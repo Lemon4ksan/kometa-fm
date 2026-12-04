@@ -1,0 +1,101 @@
+# Agent rules and repository architecture (Part 1 of 2)
+
+This file (`AGENTS.md`) and [`.agents/AGENTS.md`](file:///.agents/AGENTS.md)
+form the two-part rulebook for `kometa-fm`. Both are loaded into `<user_rules>`;
+keep each under 13.5 KB so neither is truncated.
+
+- **Part 1 (`AGENTS.md`)**: Repository map, acyclic import DAG, Goose-First
+  Design Gate, Goose-Native pattern catalog, and verified compiler idioms.
+- **Part 2 ([`.agents/AGENTS.md`](file:///.agents/AGENTS.md))**: CI,
+  `goose-lit`, streaming and media invariants, code clarity rules, geometry,
+  and communication rules.
+
+## Repository architecture and module map
+
+`kometa` is a zero-allocation live radio time-machine server, `wasm32` audio
+DSP suite, and pure-Goose Sans-IO media package built on `goose-wing`. It
+exposes a single top-level namespace (`namespace kometa;`) so it composes
+cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
+
+- [`kometa.goose`](file:///kometa.goose) (`namespace kometa`): Root package
+  facade re-exporting pure-Goose media primitives.
+- `media/` (`namespace kometa`): Pure-Goose Sans-IO parsers with zero sockets,
+  zero filesystem calls, and zero C shims (ICY demuxer, MP3/AAC ADTS `0xFFF`
+  frame sync scanner, HLS `.m3u8` parser, ID3v2 writer, `Windows-1251` decoder).
+- `server/` (`namespace kometa_server`): Dual-session upstream ingest over
+  `goose-wing`, dynamic stream resolvers, 1-writer / N-reader 60-minute
+  `PageRingBuffer` DVR, HTTP/1.1 streaming fan-out behind `goose-edge`
+  (ACME/H2/H3/QUIC), WebSocket `TopicTree` retained pub/sub, clip cutter, and
+  Podcast RSS generator.
+- `dsp/` (`namespace kometa_dsp`): Shared audio analysis modules compiling to
+  both native targets and `wasm32` (waveform decimation, FFT, EBU R128 LUFS).
+- `cli/` ([`cli/main.goose`](file:///cli/main.goose)): Standalone binary
+  entrypoint.
+- `tests/`: Native `goose-lit` verification suites.
+- `tools/`: License checker (`licensing.py`) and Windows GCC alignment wrapper
+  (`gcc_noavx.cmd`).
+
+### Acyclic import rules (strict)
+
+- `media/` may import only `std` and sibling modules inside `media/`. Never
+  import `server/`, `wing_server`, or `wing_client` from `media/`.
+- `dsp/` may import only `std` and `media/` so it stays `wasm32`-clean.
+- `server/` imports `kometa`, `wing`, and `crypto` (`SorinS/goose-crypto`).
+- `tests/*_test.goose` imports `std` and `kometa from ".."`.
+
+## Goose-First Design Gate (mandatory before hot-path or data-structure work)
+
+Never port C/Rust/Go idioms (heap pointers, hash maps, dynamic scratch vectors,
+branchy multi-pass parsers) blindly into Goose. Before editing hot streaming or
+DSP code, run `goose check --stats --bce-lines --stacks` and answer these
+questions:
+
+1. **BCE by construction (`checkfree fn`)**: Can the data layout make bounds
+   provable statically (power-of-two ring indices, entry `guard` checks,
+   `for i in n` instead of `u64` loops)?
+2. **Zero extra data stacks**: Every local `T[>..]` reserves a 2 GB virtual
+   data stack and lowers `hardware_threads()`. Keep per-chunk and per-frame
+   scratch buffers stack-fixed (`T[..N]`) or hoisted into caller-owned
+   `root struct` state.
+3. **Compile-time LUTs over giant `match`**: Replace MP3 bitrate tables,
+   sampling-rate tables, `Windows-1251` codepoint maps, and ADTS header masks
+   with static `const` lookup tables.
+4. **C-backend friendliness**: Avoid `u64` loop indices, `while i < s.len`, and
+   accidental copies of fixed structs (`for &x in xs`, `.=` binding).
+5. **Avoid `root struct` ABI explosion**: Never pass a large `root struct&`
+   into hot non-inline helpers; pass narrow slices or a small plain `struct`
+   view (1 pointer).
+
+### Anti-pattern -> Goose-Native pattern catalog
+
+| C/Rust/Go default | Goose-Native replacement |
+| :--- | :--- |
+| Passing `root struct&` to hot non-inline fn | Pass narrow slices, plain `struct` view (1 ptr), or `inline fn` wrapper |
+| Dynamic `Vec<u8>` scratch per audio chunk | Stack `u8[..4096]` or `wing_core::PageRingBuffer` |
+| Giant `match` for MPEG bitrate or CP1251 | Static `const` LUT arrays indexed by masked bits |
+| `while i < s.len` or `u64` loop index | `for &x, i in s` / `i64` index + entry `guard` + `checkfree fn` |
+| Runtime closure / function pointer | Compile-time `<T, F>` trailing block or flat state machine |
+
+## Goose language rules and compiler idioms (`v2026.5`)
+
+- **Memory model**: No heap allocator, GC, ref-counting, destructors, or
+  lifetime annotations. Fixed types (`T[k]`, `T[..k]`, plain structs) copy on
+  `=` and `for x in xs`; bind in place with `.=` and iterate by reference with
+  `for &x in xs`. Use `dst.copy_from(src)` (`copy_into` is deprecated).
+- **Root owners (`root struct`)**: Multi-array owners (ring indices, station
+  tables) must be `root struct` (local or global only, passed as `T&`).
+- **Arithmetic**: No implicit cross-width promotion. Unsigned wraps; signed
+  overflow aborts in `--debug`. `%` is Euclidean. Narrow explicitly with `as`
+  or `as!`. Prefer built-in `min(a, b)` and `max(a, b)`.
+- **No integer suffixes or `usize`/`isize`**: `.len` and indexing use
+  `i64`/`u64`. Cast hex literals `>= 0x8000000000000000` via `(lit as! i64)`.
+- **Slice caret (`^k`)**: `^k` (`len - k`) works only in slice bounds
+  (`s[..^1]`); single-element end indexing uses `s[s.len - 1]`.
+- **Transactional rollback (`defer`)**: Save cursor and output length before
+  parsing; reset in `defer if !committed { ... }` on every early `return`.
+- **Zero `import ... as ...`**: Use file-local namespace aliases
+  (`namespace core = wing_core;`).
+- **`print` spacing in LIT tests**: `print(a, b)` concatenates without spaces;
+  pass explicit `" "` separators.
+
+See [`.agents/AGENTS.md`](file:///.agents/AGENTS.md) for Part 2.

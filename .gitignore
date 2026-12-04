@@ -1,0 +1,31 @@
+# Binaries for programs and plugins
+bin/
+build/
+*.tmp
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.o
+*.wasm
+*.sock
+
+# Byte-compiled Python
+__pycache__/
+*.py[codz]
+*$py.class
+.ruff_cache/
+
+# Frontend
+web/node_modules/
+web/dist/
+
+# Agentic and local tooling
+vendor/
+.worktrees/
+reports/
+.lit/cache/
+.agents/scratch/
+.agents/audit_reports/
+.agents/goose_audit/
