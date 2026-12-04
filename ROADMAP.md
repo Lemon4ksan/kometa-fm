@@ -3,11 +3,14 @@
 ## Phase 1: Pure-Goose media primitives (`v0.1.0`)
 
 - ICY metadata demuxer (`icy-metaint`, `length_byte * 16` block parser,
-  `StreamTitle` extractor, `Windows-1251` to `UTF-8` transcoder).
-- MP3 MPEG-1/2 Layer III and AAC ADTS (`0xFFF`) frame header parser and
-  timestamp-to-offset indexer (`checkfree fn`).
-- Zero-allocation HLS `.m3u8` media and master playlist parser.
-- Minimal ID3v2.4 header writer for frame-exact clip downloads.
+  `StreamTitle` extractor) and `Windows-1251` to `UTF-8` decoder with mojibake
+  repair.
+- MP3 MPEG-1/2/2.5 Layer III and AAC ADTS (`0xFFF`) frame header parser with
+  2-frame lookahead sync confirmation (`checkfree fn`).
+- Zero-allocation HLS `.m3u8` master and media playlist cursor parser.
+- Minimal ID3v2.4 header and `APIC` frame writer for frame-exact clip downloads.
+- Ogg RFC 3533 page scanner, direct MSB-first CRC-32 verifier, BOS codec
+  identification (Opus/Vorbis/FLAC), and chained comment tag cursor.
 - Comprehensive `goose-lit` regression suites covering malformed streams,
   truncated frames, and encoding edge cases.
 

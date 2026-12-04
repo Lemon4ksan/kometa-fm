@@ -9,10 +9,25 @@ binaries such as FFmpeg.
 
 1. `media/` (pure-Goose Sans-IO core):
    Zero sockets, zero filesystem calls, zero C shims. Every parser accepts
-   `const u8[:]` slices and writes into caller-owned bounded buffers. Because
-   this layer is self-contained, both `kometa/server` and external consumers
-   such as `anser` can import `kometa` media parsers without pulling in server
-   runtime code.
+   `const u8[:]` slices and writes into caller-owned bounded buffers (`icy`,
+   `frame_sync` MP3/ADTS with 2-frame lookahead, `m3u8` zero-copy cursor,
+   `id3v2`, `ogg` RFC 3533 with CRC-32 and chained comments, and `cp1251` with
+   mojibake repair). Because this layer is self-contained, both `kometa/server`
+   and external consumers such as `anser` can import `kometa` media parsers
+   without pulling in server runtime code.
+2. Dual-profile audio codec and output boundary (future `kometa_codec` /
+   `kometa_audio`, mirroring `TlsBackendKind` in `goose-wing`):
+   For PC CLI playback (`kometa-fm play`) and `anser` `<audio>` / Web Audio
+   integration, PCM decoding exposes two selectable profiles behind one
+   Sans-IO frame interface (`decode_frame(in_bytes, out_pcm)`):
+   - `PureGoose`: zero-heap, memory-safe native Goose decoders (WAV, FLAC,
+     followed by MP3/Vorbis/AAC-LC), identical across OSes and `wasm32`.
+   - `SystemOs` / C11 shim: optional platform codecs (`mfplat.dll` Media
+     Foundation, `AudioToolbox`, `libopus`, single-header C decoders) and
+     `miniaudio.h` OS audio output, also serving as a differential PCM oracle
+     for verifying `PureGoose` decoders.
+   Server builds (`kometa-fm serve`) omit `kometa_audio` and require zero audio
+   drivers or FFmpeg.
 2. `server/` (live network engine on `goose-wing` behind `goose-edge`):
    Owns dual-session upstream ingest, dynamic stream resolvers for stations
    without static Icecast URLs, 1-writer / N-reader virtual-memory page-mirrored
