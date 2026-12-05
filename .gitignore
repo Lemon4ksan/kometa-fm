@@ -21,6 +21,9 @@ __pycache__/
 web/node_modules/
 web/dist/
 
+# Generated benchmark fixtures
+benches/data/
+
 # Agentic and local tooling
 vendor/
 .worktrees/

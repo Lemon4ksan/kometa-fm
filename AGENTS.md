@@ -32,7 +32,12 @@ cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
   LUFS, radix-2 FFT, scope/envelope, stereo mixer/resampler).
 - `codec/` (`namespace kometa_codec`): Freestanding pure-Goose audio decoders
   with zero `libm` and zero heap allocations (MSB `BitReader`, WAV PCM/IEEE
-  float, RFC 9639 FLAC, ISO/IEC 11172-3 & 13818-3 MPEG-1/2/2.5 Layer III MP3).
+  float, RFC 9639 FLAC, ISO/IEC 11172-3 & 13818-3 MPEG-1/2/2.5 Layer III MP3,
+  RFC 3533 Ogg packet reassembler, Ogg FLAC, Ogg Vorbis I, and RFC 6716 / 7845
+  Ogg Opus covering Range coder, CELT, SILK, and Hybrid).
+- `benches/` & [`BENCHMARKS.md`](file:///BENCHMARKS.md): Reproducible
+  single-threaded codec throughput benchmark suite (`benches/codec_bench.goose`
+  + `tools/bench_codecs.py`).
 - `cli/` ([`cli/main.goose`](file:///cli/main.goose)): Standalone binary
   entrypoint.
 - `tests/`: Native `goose-lit` verification suites.
