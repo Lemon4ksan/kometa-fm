@@ -10,6 +10,9 @@ import codec.types;
 import codec.bitreader;
 import codec.wav;
 import codec.flac;
+import codec.mp3_tables;
+import codec.mp3_synth;
+import codec.mp3;
 
 const CODEC_VERSION: const u8[:] = "0.1.0";
 
