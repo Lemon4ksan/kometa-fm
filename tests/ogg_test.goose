@@ -184,17 +184,17 @@ fn test_chained_streams_and_comments() {
     assert(cur1.remaining == 2);
     assert(body1[cur1.vendor_start..cur1.vendor_end] == "kometa-radio");
 
-    let t1a, tok1a = kometa::ogg_next_comment(cur1, body1);
+    let t1a, tok1a = cur1.next(body1);
     assert(tok1a);
     assert(body1[t1a.key_start..t1a.key_end] == "ARTIST");
     assert(body1[t1a.val_start..t1a.val_end] == "Cream Soda");
 
-    let t1b, tok1b = kometa::ogg_next_comment(cur1, body1);
+    let t1b, tok1b = cur1.next(body1);
     assert(tok1b);
     assert(body1[t1b.key_start..t1b.key_end] == "TITLE");
     assert(body1[t1b.val_start..t1b.val_end] == "Kometa");
 
-    let t1c, tok1c = kometa::ogg_next_comment(cur1, body1);
+    let t1c, tok1c = cur1.next(body1);
     assert(!tok1c);
     assert(t1c.key_end == 0);
     assert(cur1.remaining == 0);
@@ -225,22 +225,22 @@ fn test_chained_streams_and_comments() {
     assert(ok4);
     assert(body4[cur4.vendor_start..cur4.vendor_end] == "libVorbis");
 
-    let t4a, tok4a = kometa::ogg_next_comment(cur4, body4);
+    let t4a, tok4a = cur4.next(body4);
     assert(tok4a);
     assert(body4[t4a.key_start..t4a.key_end] == "ARTIST");
     assert(body4[t4a.val_start..t4a.val_end] == "Radio Paradise");
 
-    let t4b, tok4b = kometa::ogg_next_comment(cur4, body4);
+    let t4b, tok4b = cur4.next(body4);
     assert(tok4b);
     assert(body4[t4b.key_start..t4b.key_end] == "TITLE");
     assert(body4[t4b.val_start..t4b.val_end] == "Track=2");
 
-    let t4c, tok4c = kometa::ogg_next_comment(cur4, body4);
+    let t4c, tok4c = cur4.next(body4);
     assert(tok4c);
     assert(body4[t4c.key_start..t4c.key_end] == "EMPTY");
     assert(body4[t4c.val_start..t4c.val_end] == "");
 
-    let t4d, tok4d = kometa::ogg_next_comment(cur4, body4);
+    let t4d, tok4d = cur4.next(body4);
     assert(!tok4d);
     assert(t4d.key_end == 0);
     pos = p4.offset + p4.total_len;
@@ -398,7 +398,7 @@ fn test_malformed_comments_fail_closed() {
     var cur_zero, ok_zero = kometa::ogg_open_comments(zero_tags);
     assert(ok_zero);
     assert(cur_zero.remaining == 0);
-    let s_zero, next_zero = kometa::ogg_next_comment(cur_zero, zero_tags);
+    let s_zero, next_zero = cur_zero.next(zero_tags);
     assert(!next_zero);
     assert(s_zero.key_end == 0);
 
@@ -413,7 +413,7 @@ fn test_malformed_comments_fail_closed() {
     assert(ok_te);
     let saved_pos_te = cur_te.pos;
     let saved_rem_te = cur_te.remaining;
-    let s_te, next_te = kometa::ogg_next_comment(cur_te, trunc_entry);
+    let s_te, next_te = cur_te.next(trunc_entry);
     assert(!next_te);
     assert(s_te.key_end == 0);
     assert(cur_te.pos == saved_pos_te);
@@ -428,7 +428,7 @@ fn test_malformed_comments_fail_closed() {
     var cur_oe, ok_oe = kometa::ogg_open_comments(ovf_entry);
     assert(ok_oe);
     let saved_pos_oe = cur_oe.pos;
-    let s_oe, next_oe = kometa::ogg_next_comment(cur_oe, ovf_entry);
+    let s_oe, next_oe = cur_oe.next(ovf_entry);
     assert(!next_oe);
     assert(s_oe.key_end == 0);
     assert(cur_oe.pos == saved_pos_oe);
@@ -443,7 +443,7 @@ fn test_malformed_comments_fail_closed() {
     var cur_neq, ok_neq = kometa::ogg_open_comments(no_eq);
     assert(ok_neq);
     let saved_pos_neq = cur_neq.pos;
-    let s_neq, next_neq = kometa::ogg_next_comment(cur_neq, no_eq);
+    let s_neq, next_neq = cur_neq.next(no_eq);
     assert(!next_neq);
     assert(s_neq.key_end == 0);
     assert(cur_neq.pos == saved_pos_neq);
@@ -458,7 +458,7 @@ fn test_malformed_comments_fail_closed() {
     var cur_ek, ok_ek = kometa::ogg_open_comments(empty_key);
     assert(ok_ek);
     let saved_pos_ek = cur_ek.pos;
-    let s_ek, next_ek = kometa::ogg_next_comment(cur_ek, empty_key);
+    let s_ek, next_ek = cur_ek.next(empty_key);
     assert(!next_ek);
     assert(s_ek.key_end == 0);
     assert(cur_ek.pos == saved_pos_ek);

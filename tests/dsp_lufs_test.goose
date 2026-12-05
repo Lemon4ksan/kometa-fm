@@ -21,19 +21,19 @@ fn feed_sine_blocks(
     num_blocks:  i64,
 ) -> kometa_dsp::LufsReading {
     let total_frames = num_blocks * ((sample_rate as i64) / 10);
-    let omega = kometa_dsp::DSP_TAU * freq_hz / (sample_rate as f64);
+    let omega = kometa_dsp::DSP_TAU * freq_hz / sample_rate;
     var chunk:   f32[2048]               = [0.0; 2048];
-    var reading: kometa_dsp::LufsReading = kometa_dsp::lufs_current(m);
+    var reading: kometa_dsp::LufsReading = m.current();
     var done:    i64                     = 0;
 
     while done < total_frames {
         let batch = min(1024, total_frames - done);
         for k in 0..batch {
-            let s = kometa_dsp::dsp_sin(omega * ((done + k) as f64));
+            let s = kometa_dsp::dsp_sin(omega * (done + k));
             chunk[2 * k] = (amp_l * s) as f32;
             chunk[2 * k + 1] = (amp_r * s) as f32;
         }
-        reading = kometa_dsp::lufs_feed_stereo(m, chunk[0..2 * batch]);
+        reading = m.feed_stereo(chunk[0..2 * batch]);
         done += batch;
     }
     return reading;
@@ -42,12 +42,12 @@ fn feed_sine_blocks(
 fn feed_silence_blocks(m: kometa_dsp::LufsMeter&, sample_rate: u32, num_blocks: i64) -> kometa_dsp::LufsReading {
     let total_frames = num_blocks * ((sample_rate as i64) / 10);
     var zeros:   f32[2048]               = [0.0; 2048];
-    var reading: kometa_dsp::LufsReading = kometa_dsp::lufs_current(m);
+    var reading: kometa_dsp::LufsReading = m.current();
     var done:    i64                     = 0;
 
     while done < total_frames {
         let batch = min(1024, total_frames - done);
-        reading = kometa_dsp::lufs_feed_stereo(m, zeros[0..2 * batch]);
+        reading = m.feed_stereo(zeros[0..2 * batch]);
         done += batch;
     }
     return reading;
@@ -86,7 +86,7 @@ fn test_init_validation() {
 
     // Feeding an uninitialized/invalid meter fails closed without panicking.
     var sample_pair: f32[2] = [0.5, -0.5];
-    let bad_read = kometa_dsp::lufs_feed_stereo(bad0, sample_pair);
+    let bad_read = bad0.feed_stereo(sample_pair);
     assert(!bad_read.valid_momentary && !bad_read.valid_short_term);
     assert(bad_read.momentary_lufs == kometa_dsp::LUFS_FLOOR);
 
@@ -104,7 +104,7 @@ fn test_init_validation() {
     assert(ok192 && m192.block_samples == 19200);
 
     // Fresh meter snapshot and empty / trailing-odd slice safety.
-    let snap = kometa_dsp::lufs_current(m48);
+    let snap = m48.current();
     assert(!snap.valid_momentary && !snap.valid_short_term);
     assert(snap.momentary_lufs == kometa_dsp::LUFS_FLOOR);
     assert(snap.short_term_lufs == kometa_dsp::LUFS_FLOOR);
@@ -112,8 +112,8 @@ fn test_init_validation() {
     assert(snap.recommended_gain_db == 0.0);
 
     var odd_buf: f32[1] = [0.75];
-    let r_empty = kometa_dsp::lufs_feed_stereo(m48, odd_buf[0..0]);
-    let r_odd = kometa_dsp::lufs_feed_stereo(m48, odd_buf);
+    let r_empty = m48.feed_stereo(odd_buf[0..0]);
+    let r_odd = m48.feed_stereo(odd_buf);
     assert(!r_empty.valid_momentary && !r_odd.valid_momentary);
     assert(m48.cur_samples == 0);
 }
@@ -298,13 +298,13 @@ fn test_reset_and_nan_safety() {
     assert(r_before.valid_short_term);
     assert(r_before.recommended_gain_db < -10.0);
 
-    kometa_dsp::lufs_reset(m);
+    m.reset();
     assert(m.sample_rate == 48000);
     assert(m.block_samples == 4800);
     assert(m.target_lufs == -18.0);
     assert(m.blocks_filled == 0 && m.ring_pos == 0 && m.cur_samples == 0);
 
-    let r_clean = kometa_dsp::lufs_current(m);
+    let r_clean = m.current();
     assert(!r_clean.valid_momentary && !r_clean.valid_short_term);
     assert(r_clean.momentary_lufs == kometa_dsp::LUFS_FLOOR);
     assert(r_clean.short_term_lufs == kometa_dsp::LUFS_FLOOR);
@@ -323,7 +323,7 @@ fn test_reset_and_nan_safety() {
     let neg_inf: f32 = -one / z;
 
     var poison: f32[8] = [nan_s, pos_inf, neg_inf, nan_s, 0.25, nan_s, pos_inf, -0.25];
-    let r_poison = kometa_dsp::lufs_feed_stereo(m, poison);
+    let r_poison = m.feed_stereo(poison);
     assert(kometa_dsp::dsp_is_finite(r_poison.momentary_lufs));
     assert(kometa_dsp::dsp_is_finite(r_poison.short_term_lufs));
     assert(kometa_dsp::dsp_is_finite(r_poison.peak_dbfs));

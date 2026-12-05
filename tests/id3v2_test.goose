@@ -173,7 +173,7 @@ fn test_write_clip_tag_full() {
     };
 
     var buf: u8[..1024] = [];
-    let written, ok = kometa::id3v2_write_clip_tag(meta, buf);
+    let written, ok = meta.write_tag(buf);
     assert(ok);
     assert(written == buf.len);
 
@@ -204,7 +204,7 @@ fn test_write_clip_tag_full() {
         ..
     };
     var min_buf: u8[..256] = [];
-    let min_written, min_ok = kometa::id3v2_write_clip_tag(minimal, min_buf);
+    let min_written, min_ok = minimal.write_tag(min_buf);
     assert(min_ok);
     assert(min_written == min_buf.len);
     let min_hdr, min_hdr_ok = kometa::id3v2_parse_header(min_buf);
@@ -218,7 +218,7 @@ fn test_write_clip_tag_full() {
     // Verify appending tag after pre-existing prefix bytes backpatches the right offset.
     var prefixed: u8[..256] = [];
     prefixed.append("PRE");
-    let pre_written, pre_ok = kometa::id3v2_write_clip_tag(minimal, prefixed);
+    let pre_written, pre_ok = minimal.write_tag(prefixed);
     assert(pre_ok);
     assert(prefixed.len == 3 + pre_written);
     assert(prefixed[0..3] == "PRE");
@@ -319,7 +319,7 @@ fn test_capacity_overflow_rollback() {
     var small_tag: u8[..60] = [];
     small_tag.append("KEEP");
     // Header (10) + TIT2 (43) = 53 fits, then TPE1 (28) overflows cap 60 -> must roll back to 4.
-    let w1, ok1 = kometa::id3v2_write_clip_tag(meta, small_tag);
+    let w1, ok1 = meta.write_tag(small_tag);
     assert(!ok1);
     assert(w1 == 0);
     assert(small_tag.len == 4);
@@ -328,7 +328,7 @@ fn test_capacity_overflow_rollback() {
     // 4. Full clip tag overflow at header stage (< 10 bytes remaining) rolls back cleanly.
     var tiny_tag: u8[..8] = [];
     tiny_tag.append("AB");
-    let w2, ok2 = kometa::id3v2_write_clip_tag(meta, tiny_tag);
+    let w2, ok2 = meta.write_tag(tiny_tag);
     assert(!ok2);
     assert(w2 == 0);
     assert(tiny_tag.len == 2);

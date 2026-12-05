@@ -150,7 +150,7 @@ fn test_parse_with_junk_and_list_chunks() {
     assert(kometa_codec::codec_detect_format(wav) == kometa_codec::AudioFormat.Wav);
 
     let hdr, err = kometa_codec::wav_parse_header(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(hdr.info.format == kometa_codec::AudioFormat.Wav);
     assert(hdr.info.sample_rate == 48000);
     assert(hdr.info.channels == 2);
@@ -162,10 +162,10 @@ fn test_parse_with_junk_and_list_chunks() {
     assert(hdr.data_offset == wav.len - 8);
 
     var dec, init_err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(init_err));
+    assert(init_err.ok());
     var out: f32[4] = [0.0; 4];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[hdr.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[hdr.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 8);
     assert(res.frames_written == 2);
     assert(out[0] == -1.0);
@@ -182,13 +182,13 @@ fn test_decode_pcm_u8() {
     push_data_chunk(wav, pcm);
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.encoding == kometa_codec::WavSampleEncoding.PcmU8);
     assert(dec.header.info.total_frames == 5);
 
     var out: f32[5] = [0.0; 5];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[dec.header.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[dec.header.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 5);
     assert(res.frames_written == 5);
     assert(out[0] == -1.0);
@@ -213,13 +213,13 @@ fn test_decode_pcm_i16() {
     push_data_chunk(wav, pcm);
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.encoding == kometa_codec::WavSampleEncoding.PcmI16);
     assert(dec.header.info.total_frames == 3);
 
     var out: f32[6] = [0.0; 6];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[dec.header.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[dec.header.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 12);
     assert(res.frames_written == 3);
     assert(out[0] == -1.0);
@@ -245,13 +245,13 @@ fn test_decode_pcm_i24() {
     push_data_chunk(wav, pcm);
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.encoding == kometa_codec::WavSampleEncoding.PcmI24);
     assert(dec.header.info.total_frames == 3);
 
     var out: f32[6] = [0.0; 6];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[dec.header.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[dec.header.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 18);
     assert(res.frames_written == 3);
     assert(out[0] == -1.0);
@@ -277,13 +277,13 @@ fn test_decode_pcm_i32() {
     push_data_chunk(wav, pcm);
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.encoding == kometa_codec::WavSampleEncoding.PcmI32);
     assert(dec.header.info.total_frames == 3);
 
     var out: f32[6] = [0.0; 6];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[dec.header.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[dec.header.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 24);
     assert(res.frames_written == 3);
     assert(out[0] == -1.0);
@@ -315,13 +315,13 @@ fn test_decode_float32() {
     push_data_chunk(wav, pcm);
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.encoding == kometa_codec::WavSampleEncoding.Float32);
     assert(dec.header.info.total_frames == 6);
 
     var out: f32[12] = [9.0; 12];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[dec.header.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[dec.header.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 48);
     assert(res.frames_written == 6);
     assert(out[0] == -1.0);
@@ -359,13 +359,13 @@ fn test_decode_float64() {
     push_data_chunk(wav, pcm);
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.encoding == kometa_codec::WavSampleEncoding.Float64);
     assert(dec.header.info.total_frames == 6);
 
     var out: f32[12] = [9.0; 12];
-    let res = kometa_codec::wav_decode_chunk(dec, wav[dec.header.data_offset..], out);
-    assert(kometa_codec::codec_ok(res.err));
+    let res = dec.decode_chunk(wav[dec.header.data_offset..], out);
+    assert(res.err.ok());
     assert(res.bytes_consumed == 96);
     assert(res.frames_written == 6);
     assert(out[0] == -1.0);
@@ -394,14 +394,14 @@ fn test_wave_format_extensible() {
     push_data_chunk(wav24, pcm24);
 
     var dec24, err24 = kometa_codec::wav_init(wav24);
-    assert(kometa_codec::codec_ok(err24));
+    assert(err24.ok());
     assert(dec24.header.encoding == kometa_codec::WavSampleEncoding.PcmI24);
     assert(dec24.header.info.sample_rate == 96000);
     assert(dec24.header.info.channels == 2);
     assert(dec24.header.info.bits_per_sample == 24);
     var out24: f32[2] = [0.0; 2];
-    let res24 = kometa_codec::wav_decode_chunk(dec24, wav24[dec24.header.data_offset..], out24);
-    assert(kometa_codec::codec_ok(res24.err));
+    let res24 = dec24.decode_chunk(wav24[dec24.header.data_offset..], out24);
+    assert(res24.err.ok());
     assert(res24.frames_written == 1);
     assert(out24[0] == -1.0);
     assert(out24[1] == 0.5);
@@ -417,11 +417,11 @@ fn test_wave_format_extensible() {
     push_data_chunk(wavf, pcmf);
 
     var decf, errf = kometa_codec::wav_init(wavf);
-    assert(kometa_codec::codec_ok(errf));
+    assert(errf.ok());
     assert(decf.header.encoding == kometa_codec::WavSampleEncoding.Float32);
     var outf: f32[2] = [0.0; 2];
-    let resf = kometa_codec::wav_decode_chunk(decf, wavf[decf.header.data_offset..], outf);
-    assert(kometa_codec::codec_ok(resf.err));
+    let resf = decf.decode_chunk(wavf[decf.header.data_offset..], outf);
+    assert(resf.err.ok());
     assert(resf.frames_written == 1);
     assert(outf[0] == 0.5);
     assert(outf[1] == -1.0);
@@ -455,7 +455,7 @@ fn test_streaming_chunk_splits_i24_stereo() {
     wav.append("LISTTRAILING");
 
     var dec, err = kometa_codec::wav_init(wav);
-    assert(kometa_codec::codec_ok(err));
+    assert(err.ok());
     assert(dec.header.data_size == 24);
     let data_start = dec.header.data_offset;
     let stream = wav[data_start..];
@@ -463,36 +463,36 @@ fn test_streaming_chunk_splits_i24_stereo() {
     var out: f32[8] = [0.0; 8];
 
     // Step 1: 5 bytes (< 6-byte frame) -> NeedMoreInput, 0 consumed.
-    let r0 = kometa_codec::wav_decode_chunk(dec, stream[0..5], out);
+    let r0 = dec.decode_chunk(stream[0..5], out);
     assert(r0.err == kometa_codec::CodecError.NeedMoreInput);
     assert(r0.bytes_consumed == 0);
     assert(r0.frames_written == 0);
     assert(dec.bytes_read == 0);
 
     // Step 2: 9 bytes (1 full frame + 3 leftover bytes) -> consumes exactly 6 bytes.
-    let r1 = kometa_codec::wav_decode_chunk(dec, stream[0..9], out[0..2]);
-    assert(kometa_codec::codec_ok(r1.err));
+    let r1 = dec.decode_chunk(stream[0..9], out[0..2]);
+    assert(r1.err.ok());
     assert(r1.bytes_consumed == 6);
     assert(r1.frames_written == 1);
     assert(dec.bytes_read == 6);
 
     // Step 3: 11 bytes starting at byte 6 (1 full frame + 5 leftover bytes) -> consumes 6 bytes.
-    let r2 = kometa_codec::wav_decode_chunk(dec, stream[6..17], out[2..4]);
-    assert(kometa_codec::codec_ok(r2.err));
+    let r2 = dec.decode_chunk(stream[6..17], out[2..4]);
+    assert(r2.err.ok());
     assert(r2.bytes_consumed == 6);
     assert(r2.frames_written == 1);
     assert(dec.bytes_read == 12);
 
     // Step 4: Remaining bytes including trailing post-data bytes -> clamps to 12 bytes (2 frames).
-    let r3 = kometa_codec::wav_decode_chunk(dec, stream[12..], out[4..8]);
-    assert(kometa_codec::codec_ok(r3.err));
+    let r3 = dec.decode_chunk(stream[12..], out[4..8]);
+    assert(r3.err.ok());
     assert(r3.bytes_consumed == 12);
     assert(r3.frames_written == 2);
     assert(dec.bytes_read == 24);
 
     // Step 5: EOF returns 0/0/None.
-    let r4 = kometa_codec::wav_decode_chunk(dec, stream[24..], out);
-    assert(kometa_codec::codec_ok(r4.err));
+    let r4 = dec.decode_chunk(stream[24..], out);
+    assert(r4.err.ok());
     assert(r4.bytes_consumed == 0);
     assert(r4.frames_written == 0);
 
@@ -570,9 +570,9 @@ fn test_fail_closed_errors() {
     push_fmt_chunk(valid_wav, kometa_codec::WAV_FORMAT_PCM, 2, 48000, 4, 16);
     push_data_chunk(valid_wav, "\x00\x40\x00\xC0");
     var dec, init_err = kometa_codec::wav_init(valid_wav);
-    assert(kometa_codec::codec_ok(init_err));
+    assert(init_err.ok());
     var tiny_out: f32[1] = [0.0];
-    let res = kometa_codec::wav_decode_chunk(dec, valid_wav[dec.header.data_offset..], tiny_out);
+    let res = dec.decode_chunk(valid_wav[dec.header.data_offset..], tiny_out);
     assert(res.err == kometa_codec::CodecError.OutputBufferTooSmall);
     assert(res.bytes_consumed == 0);
     assert(res.frames_written == 0);
@@ -581,7 +581,7 @@ fn test_fail_closed_errors() {
     // 9. Uninitialized decoder fails closed.
     var uninit = kometa_codec::WavDecoder { .. };
     var out: f32[4] = [0.0; 4];
-    let uninit_res = kometa_codec::wav_decode_chunk(uninit, "\x00\x00\x00\x00", out);
+    let uninit_res = uninit.decode_chunk("\x00\x00\x00\x00", out);
     assert(uninit_res.err == kometa_codec::CodecError.InvalidHeader);
 }
 

@@ -23,13 +23,13 @@ fn test_gain_ramp_monotonic_and_snap() {
     var ramp = kometa_dsp::MixerGainRamp { current: 0.5, target: 0.5, step: 0.0, remaining_frames: 0 };
 
     // Snap immediately when ramp_frames == 0 or negative.
-    kometa_dsp::mixer_ramp_set_target(ramp, 0.0, 0);
+    ramp.set_target(0.0, 0);
     assert(ramp.current == 0.0);
     assert(ramp.target == 0.0);
     assert(ramp.step == 0.0);
     assert(ramp.remaining_frames == 0);
 
-    kometa_dsp::mixer_ramp_set_target(ramp, 0.75, -10);
+    ramp.set_target(0.75, -10);
     assert(ramp.current == 0.75);
     assert(ramp.target == 0.75);
     assert(ramp.remaining_frames == 0);
@@ -39,15 +39,15 @@ fn test_gain_ramp_monotonic_and_snap() {
     var one_f32:  f32 = 1.0;
     let nan_val: f32 = zero_f32 / zero_f32;
     let pos_inf: f32 = one_f32 / zero_f32;
-    kometa_dsp::mixer_ramp_set_target(ramp, nan_val, 0);
+    ramp.set_target(nan_val, 0);
     assert(ramp.current == 0.0);
     assert(ramp.target == 0.0);
-    kometa_dsp::mixer_ramp_set_target(ramp, pos_inf, 10);
+    ramp.set_target(pos_inf, 10);
     assert(ramp.target == 0.0);
-    kometa_dsp::mixer_ramp_set_target(ramp, 0.0, 0);
+    ramp.set_target(0.0, 0);
 
     // Monotonic ramp from 0.0 to 1.0 over 100 stereo frames.
-    kometa_dsp::mixer_ramp_set_target(ramp, 1.0, 100);
+    ramp.set_target(1.0, 100);
     assert(ramp.remaining_frames == 100);
 
     var src: f32[200] = [0.0; 200];
@@ -82,7 +82,7 @@ fn test_gain_ramp_monotonic_and_snap() {
     assert(approx_eq_f32(dst[199], -0.5, 1e-6));
 
     // Downward ramp split across two chunks (20 frames + 30 frames = 50 frames).
-    kometa_dsp::mixer_ramp_set_target(ramp, 0.25, 50);
+    ramp.set_target(0.25, 50);
     var dst_down: f32[100] = [0.0; 100];
     let m1 = kometa_dsp::mixer_accumulate_stereo(dst_down[0..40], src[0..40], ramp);
     assert(m1 == 20);
@@ -202,11 +202,11 @@ fn test_resampler_invalid_rates_and_reset() {
 
     var dummy_in:  f32[16]  = [0.5; 16];
     var dummy_out: f32[128] = [0.0; 128];
-    let res = kometa_dsp::resampler_process_stereo(rs, dummy_in, dummy_out);
+    let res = rs.process_stereo(dummy_in, dummy_out);
     assert(res.in_frames_consumed > 0);
     assert(rs.primed);
 
-    kometa_dsp::resampler_reset(rs);
+    rs.reset();
     assert(rs.in_rate == 8000);
     assert(rs.out_rate == 192000);
     assert(rs.frac_pos == 0.0);
@@ -227,14 +227,14 @@ fn test_resampler_unity_48k() {
 
     var in_pcm: f32[256] = [0.0; 256];
     for f in 0..128 {
-        let phase = kometa_dsp::DSP_TAU * 1000.0 * (f as f64) / 48000.0;
+        let phase = kometa_dsp::DSP_TAU * 1000.0 * f / 48000.0;
         in_pcm[f * 2] = kometa_dsp::dsp_sin(phase) as f32;
         in_pcm[f * 2 + 1] = kometa_dsp::dsp_cos(phase) as f32;
     }
     in_pcm[20] = nan_val;
 
     var out_pcm: f32[256] = [0.0; 256];
-    let res = kometa_dsp::resampler_process_stereo(rs, in_pcm, out_pcm);
+    let res = rs.process_stereo(in_pcm, out_pcm);
     assert(res.in_frames_consumed == 128);
     assert(res.out_frames_written == 128);
     assert(out_pcm[20] == 0.0);
@@ -259,7 +259,7 @@ fn test_resampler_upsample_44100_to_48000() {
     }
 
     var out_pcm: f32[1024] = [0.0; 1024];
-    let res = kometa_dsp::resampler_process_stereo(rs, in_pcm, out_pcm);
+    let res = rs.process_stereo(in_pcm, out_pcm);
     assert(res.in_frames_consumed == 441);
 
     // floor(441 * 48000 / 44100) == 480; allow within 2 frames for 4-point lookahead.
@@ -288,7 +288,7 @@ fn test_resampler_downsample_48000_to_44100() {
     }
 
     var out_pcm: f32[1024] = [0.0; 1024];
-    let res = kometa_dsp::resampler_process_stereo(rs, in_pcm, out_pcm);
+    let res = rs.process_stereo(in_pcm, out_pcm);
     assert(res.in_frames_consumed == 480);
 
     let expected_frames: i64 = (480 * 44100) / 48000;
@@ -319,8 +319,7 @@ fn run_chunked_resample(
         let chunk_end = min(in_off + in_chunk_frames, total_in_frames);
         var pos = in_off;
         while pos < chunk_end {
-            let res = kometa_dsp::resampler_process_stereo(
-                rs,
+            let res = rs.process_stereo(
                 in_pcm[(pos * 2)..(chunk_end * 2)],
                 out_buf[(out_off * 2)..out_buf.len],
             );
@@ -371,8 +370,7 @@ fn test_resampler_chunk_invariance() {
         let in_start = in_off * 2;
         let out_start = out_off * 2;
         let out_end = min((out_off + 13) * 2, out_small.len);
-        let res = kometa_dsp::resampler_process_stereo(
-            rs_small,
+        let res = rs_small.process_stereo(
             in_pcm[in_start..in_pcm.len],
             out_small[out_start..out_end],
         );

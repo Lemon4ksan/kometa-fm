@@ -341,8 +341,8 @@ fn ogg_find_byte(buf: const u8[:], start: i64, end: i64, needle: u8) -> i64 {
 
 // Advances `cur` to the next `KEY=VALUE` comment entry inside `body` as zero-copy byte spans.
 // Rolls `cur` back on any truncation, overflow, or malformed entry without a non-empty key.
-// Example: ogg_next_comment(cur, body) on `"ARTIST=Cream Soda"` -> (OggTagSpan { key: "ARTIST", val: "Cream Soda" }, true).
-fn ogg_next_comment(cur: OggCommentCursor&, body: const u8[:]) -> OggTagSpan, bool {
+// Example: cur.next(body) on `"ARTIST=Cream Soda"` -> (OggTagSpan { key: "ARTIST", val: "Cream Soda" }, true).
+fn next(cur: OggCommentCursor&, body: const u8[:]) -> OggTagSpan, bool {
     let saved_pos = cur.pos;
     let saved_remaining = cur.remaining;
     let saved_valid = cur.valid;

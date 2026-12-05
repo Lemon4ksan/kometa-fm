@@ -157,7 +157,7 @@ struct FlacDecoder {
 }
 
 // Converts `FlacStreamInfo` into the shared `AudioStreamInfo` contract.
-inline fn flac_stream_info_to_audio(info: const FlacStreamInfo&) -> AudioStreamInfo {
+inline fn to_audio_info(info: const FlacStreamInfo&) -> AudioStreamInfo {
     return AudioStreamInfo {
         format:          AudioFormat.Flac,
         sample_rate:     info.sample_rate,
@@ -175,8 +175,8 @@ inline fn flac_stream_info_to_audio(info: const FlacStreamInfo&) -> AudioStreamI
 //
 // Example:
 //   var dec = FlacDecoder { .. };
-//   let first_frame_off, err = flac_parse_stream_header(file_bytes, dec);
-fn flac_parse_stream_header(src: const u8[:], dec: FlacDecoder&) -> i64, CodecError {
+//   let first_frame_off, err = dec.parse_stream_header(file_bytes);
+fn parse_stream_header(dec: FlacDecoder&, src: const u8[:]) -> i64, CodecError {
     guard src.len >= 4 else { return 0, CodecError.NeedMoreInput; }
     guard src[0] == 'f' && src[1] == 'L' && src[2] == 'a' && src[3] == 'C' else {
         return 0, CodecError.InvalidMagic;
@@ -322,8 +322,8 @@ fn flac_read_utf8_number(src: const u8[:], pos: i64, max_bytes: i64) -> u64, i64
 // Parses and CRC-8-verifies one FLAC frame header (RFC 9639 Section 9.1).
 //
 // Example:
-//   let hdr, err = flac_parse_frame_header(dec, frame_bytes);
-fn flac_parse_frame_header(dec: const FlacDecoder&, frame_src: const u8[:]) -> FlacFrameHeader, CodecError {
+//   let hdr, err = dec.parse_frame_header(frame_bytes);
+fn parse_frame_header(dec: const FlacDecoder&, frame_src: const u8[:]) -> FlacFrameHeader, CodecError {
     guard frame_src.len >= 6 else { return FlacFrameHeader { .. }, CodecError.NeedMoreInput; }
 
     let b0 = frame_src[0];
@@ -407,7 +407,7 @@ fn flac_parse_frame_header(dec: const FlacDecoder&, frame_src: const u8[:]) -> F
     var pos: i64 = 4;
     let max_utf8: i64 = if variable_block_size { 7 } else { 6 };
     let num, num_len, num_err = flac_read_utf8_number(frame_src, pos, max_utf8);
-    guard codec_ok(num_err) else { return FlacFrameHeader { .. }, num_err; }
+    guard num_err.ok() else { return FlacFrameHeader { .. }, num_err; }
     pos += num_len;
 
     if bs_code == 6 {
@@ -654,14 +654,14 @@ fn flac_decode_residual(
     block_size:      i64,
     predictor_order: i64,
 ) -> CodecError {
-    let method, ok_m = br_read_u32(r, src, 2);
+    let method, ok_m = r.read_u32(src, 2);
     guard ok_m else { return CodecError.NeedMoreInput; }
     guard method == 0 || method == 1 else { return CodecError.ReservedField; }
 
     let param_bits:   i32 = if method == 0 { 4 } else { 5 };
     let escape_param: u32 = if method == 0 { 15 } else { 31 };
 
-    let p_order, ok_po = br_read_u32(r, src, 4);
+    let p_order, ok_po = r.read_u32(src, 4);
     guard ok_po else { return CodecError.NeedMoreInput; }
 
     let num_partitions: i64 = 1 << p_order;
@@ -673,11 +673,11 @@ fn flac_decode_residual(
 
     for p in 0..num_partitions {
         let count: i64 = if p == 0 { part_samples - predictor_order } else { part_samples };
-        let param, ok_p = br_read_u32(r, src, param_bits);
+        let param, ok_p = r.read_u32(src, param_bits);
         guard ok_p else { return CodecError.NeedMoreInput; }
 
         if param == escape_param {
-            let raw_bps, ok_rb = br_read_u32(r, src, 5);
+            let raw_bps, ok_rb = r.read_u32(src, 5);
             guard ok_rb else { return CodecError.NeedMoreInput; }
             if raw_bps == 0 {
                 for _ in 0..count {
@@ -687,7 +687,7 @@ fn flac_decode_residual(
             } else {
                 let raw_n: i32 = raw_bps as! i32;
                 for _ in 0..count {
-                    let val, ok_v = br_read_i32_signed(r, src, raw_n);
+                    let val, ok_v = r.read_i32_signed(src, raw_n);
                     guard ok_v else { return CodecError.NeedMoreInput; }
                     out[sample_idx] = val;
                     sample_idx += 1;
@@ -697,9 +697,9 @@ fn flac_decode_residual(
             let k_bits:  i32 = param as! i32;
             let k_shift: u64 = param;
             for _ in 0..count {
-                let q, ok_q = br_read_unary_zeros(r, src);
+                let q, ok_q = r.read_unary_zeros(src);
                 if !ok_q {
-                    if br_bits_remaining(r, src) == 0 {
+                    if r.bits_remaining(src) == 0 {
                         return CodecError.NeedMoreInput;
                     }
                     return CodecError.CorruptedBitstream;
@@ -707,7 +707,7 @@ fn flac_decode_residual(
 
                 var rem: u32 = 0;
                 if k_bits > 0 {
-                    let rv, ok_r = br_read_u32(r, src, k_bits);
+                    let rv, ok_r = r.read_u32(src, k_bits);
                     guard ok_r else { return CodecError.NeedMoreInput; }
                     rem = rv;
                 }
@@ -736,7 +736,7 @@ fn flac_decode_subframe(
     guard block_size >= 1 && block_size <= out.len else { return CodecError.UnsupportedBlockSize; }
     guard sub_bps >= 1 && sub_bps <= 32 else { return CodecError.UnsupportedBitDepth; }
 
-    let hdr, ok_hdr = br_read_u32(r, src, 8);
+    let hdr, ok_hdr = r.read_u32(src, 8);
     guard ok_hdr else { return CodecError.NeedMoreInput; }
     guard (hdr & 0x80) == 0 else { return CodecError.CorruptedBitstream; }
 
@@ -745,9 +745,9 @@ fn flac_decode_subframe(
 
     var wasted: i32 = 0;
     if has_wasted {
-        let k, ok_w = br_read_unary_zeros(r, src);
+        let k, ok_w = r.read_unary_zeros(src);
         if !ok_w {
-            if br_bits_remaining(r, src) == 0 {
+            if r.bits_remaining(src) == 0 {
                 return CodecError.NeedMoreInput;
             }
             return CodecError.CorruptedBitstream;
@@ -759,12 +759,12 @@ fn flac_decode_subframe(
     let eff_bps: i32 = sub_bps - wasted;
 
     if sub_type == 0 {
-        let val, ok_c = br_read_i32_signed(r, src, eff_bps);
+        let val, ok_c = r.read_i32_signed(src, eff_bps);
         guard ok_c else { return CodecError.NeedMoreInput; }
         flac_fill_constant(out, block_size, val);
     } else if sub_type == 1 {
         for i in 0..block_size {
-            let val, ok_v = br_read_i32_signed(r, src, eff_bps);
+            let val, ok_v = r.read_i32_signed(src, eff_bps);
             guard ok_v else { return CodecError.NeedMoreInput; }
             out[i] = val;
         }
@@ -772,12 +772,12 @@ fn flac_decode_subframe(
         let order: i64 = sub_type - 8;
         guard order <= block_size else { return CodecError.CorruptedBitstream; }
         for i in 0..order {
-            let warm, ok_wm = br_read_i32_signed(r, src, eff_bps);
+            let warm, ok_wm = r.read_i32_signed(src, eff_bps);
             guard ok_wm else { return CodecError.NeedMoreInput; }
             out[i] = warm;
         }
         let res_err = flac_decode_residual(r, src, out, block_size, order);
-        guard codec_ok(res_err) else { return res_err; }
+        guard res_err.ok() else { return res_err; }
         if order > 0 {
             flac_restore_fixed(out, block_size, order);
         }
@@ -787,29 +787,29 @@ fn flac_decode_subframe(
             return CodecError.CorruptedBitstream;
         }
         for i in 0..order {
-            let warm, ok_wm = br_read_i32_signed(r, src, eff_bps);
+            let warm, ok_wm = r.read_i32_signed(src, eff_bps);
             guard ok_wm else { return CodecError.NeedMoreInput; }
             out[i] = warm;
         }
 
-        let qlp_prec_raw, ok_qp = br_read_u32(r, src, 4);
+        let qlp_prec_raw, ok_qp = r.read_u32(src, 4);
         guard ok_qp else { return CodecError.NeedMoreInput; }
         guard qlp_prec_raw != 15 else { return CodecError.ReservedField; }
         let qlp_prec: i32 = (qlp_prec_raw as! i32) + 1;
 
-        let qlp_shift, ok_qs = br_read_i32_signed(r, src, 5);
+        let qlp_shift, ok_qs = r.read_i32_signed(src, 5);
         guard ok_qs else { return CodecError.NeedMoreInput; }
         guard qlp_shift >= 0 else { return CodecError.CorruptedBitstream; }
 
         var coefs: i32[32] = [0; 32];
         for j in 0..order {
-            let c, ok_c = br_read_i32_signed(r, src, qlp_prec);
+            let c, ok_c = r.read_i32_signed(src, qlp_prec);
             guard ok_c else { return CodecError.NeedMoreInput; }
             coefs[j] = c;
         }
 
         let res_err = flac_decode_residual(r, src, out, block_size, order);
-        guard codec_ok(res_err) else { return res_err; }
+        guard res_err.ok() else { return res_err; }
         flac_restore_lpc(out, block_size, coefs, order, qlp_shift);
     } else {
         return CodecError.ReservedField;
@@ -825,7 +825,7 @@ fn flac_decode_subframe(
 
 // Internal shared frame body decoder: decodes all subframes into `dec.ch0`/`dec.ch1`,
 // verifies zero-padding alignment and frame CRC-16, and applies stereo decorrelation.
-fn flac_decode_frame_body(
+fn decode_frame_body(
     dec:       FlacDecoder&,
     frame_src: const u8[:],
     hdr:       const FlacFrameHeader&,
@@ -842,22 +842,22 @@ fn flac_decode_frame_body(
     }
 
     let err0 = flac_decode_subframe(br, frame_src, dec.ch0, hdr.block_size, bps0);
-    guard codec_ok(err0) else { return 0, err0; }
+    guard err0.ok() else { return 0, err0; }
 
     if hdr.channels == 2 {
         let err1 = flac_decode_subframe(br, frame_src, dec.ch1, hdr.block_size, bps1);
-        guard codec_ok(err1) else { return 0, err1; }
+        guard err1.ok() else { return 0, err1; }
     }
 
     // RFC 9639 Section 9.3: zero-pad remaining bits to the next byte boundary.
     let pad_bits = br.bit_count & 7;
     if pad_bits > 0 {
-        let pad_val, ok_pad = br_read_u32(br, frame_src, pad_bits);
+        let pad_val, ok_pad = br.read_u32(frame_src, pad_bits);
         guard ok_pad else { return 0, CodecError.NeedMoreInput; }
         guard pad_val == 0 else { return 0, CodecError.CorruptedBitstream; }
     }
 
-    let body_end = br_bytes_consumed(br);
+    let body_end = br.bytes_consumed();
     guard body_end >= hdr.header_len && body_end + 2 <= frame_src.len else {
         return 0, CodecError.NeedMoreInput;
     }
@@ -879,15 +879,15 @@ fn flac_decode_frame_body(
 //
 // Example:
 //   var dec = FlacDecoder { .. };
-//   let off, err = flac_parse_stream_header(flac_bytes, dec);
-//   let res = flac_decode_frame_i32(dec, flac_bytes[off..], pcm_i32);
-fn flac_decode_frame_i32(
+//   let off, err = dec.parse_stream_header(flac_bytes);
+//   let res = dec.decode_frame_i32(flac_bytes[off..], pcm_i32);
+fn decode_frame_i32(
     dec:       FlacDecoder&,
     frame_src: const u8[:],
     out_i32:   i32[:],
 ) -> DecodeResult {
-    let hdr, hdr_err = flac_parse_frame_header(dec, frame_src);
-    guard codec_ok(hdr_err) else {
+    let hdr, hdr_err = dec.parse_frame_header(frame_src);
+    guard hdr_err.ok() else {
         return DecodeResult { err: hdr_err, .. };
     }
 
@@ -896,8 +896,8 @@ fn flac_decode_frame_i32(
         return DecodeResult { err: CodecError.OutputBufferTooSmall, .. };
     }
 
-    let consumed, body_err = flac_decode_frame_body(dec, frame_src, hdr);
-    guard codec_ok(body_err) else {
+    let consumed, body_err = dec.decode_frame_body(frame_src, hdr);
+    guard body_err.ok() else {
         return DecodeResult { err: body_err, .. };
     }
 
@@ -913,15 +913,15 @@ fn flac_decode_frame_i32(
 //
 // Example:
 //   var dec = FlacDecoder { .. };
-//   let off, err = flac_parse_stream_header(flac_bytes, dec);
-//   let res = flac_decode_frame_f32(dec, flac_bytes[off..], pcm_f32);
-fn flac_decode_frame_f32(
+//   let off, err = dec.parse_stream_header(flac_bytes);
+//   let res = dec.decode_frame_f32(flac_bytes[off..], pcm_f32);
+fn decode_frame_f32(
     dec:       FlacDecoder&,
     frame_src: const u8[:],
     out_f32:   f32[:],
 ) -> DecodeResult {
-    let hdr, hdr_err = flac_parse_frame_header(dec, frame_src);
-    guard codec_ok(hdr_err) else {
+    let hdr, hdr_err = dec.parse_frame_header(frame_src);
+    guard hdr_err.ok() else {
         return DecodeResult { err: hdr_err, .. };
     }
 
@@ -930,8 +930,8 @@ fn flac_decode_frame_f32(
         return DecodeResult { err: CodecError.OutputBufferTooSmall, .. };
     }
 
-    let consumed, body_err = flac_decode_frame_body(dec, frame_src, hdr);
-    guard codec_ok(body_err) else {
+    let consumed, body_err = dec.decode_frame_body(frame_src, hdr);
+    guard body_err.ok() else {
         return DecodeResult { err: body_err, .. };
     }
 

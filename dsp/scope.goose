@@ -58,8 +58,8 @@ struct ScopeEnvelope {
 // Example:
 //     var sb = kometa_dsp::ScopeBuffer { .. };
 //     let pcm: f32[4] = [-0.5, -0.1, 0.2, 0.6];
-//     kometa_dsp::scope_push_mono(sb, pcm);
-checkfree fn scope_push_mono(sb: ScopeBuffer&, pcm: const f32[:]) {
+//     sb.push_mono(pcm);
+checkfree fn push_mono(sb: ScopeBuffer&, pcm: const f32[:]) {
     var pos = sb.write_pos % SCOPE_RING_CAP;
     for s in pcm {
         sb.samples[pos % SCOPE_RING_CAP] = dsp_sanitize_f32(s, SCOPE_SAMPLE_MIN, SCOPE_SAMPLE_MAX);
@@ -77,8 +77,8 @@ checkfree fn scope_push_mono(sb: ScopeBuffer&, pcm: const f32[:]) {
 // Example:
 //     var sb = kometa_dsp::ScopeBuffer { .. };
 //     let stereo: f32[4] = [0.8, -0.2, -0.4, -0.4];
-//     kometa_dsp::scope_push_stereo_downmix(sb, stereo); // pushes [0.3, -0.4]
-checkfree fn scope_push_stereo_downmix(sb: ScopeBuffer&, interleaved_pcm: const f32[:]) {
+//     sb.push_stereo_downmix(stereo); // pushes [0.3, -0.4]
+checkfree fn push_stereo_downmix(sb: ScopeBuffer&, interleaved_pcm: const f32[:]) {
     var pos = sb.write_pos % SCOPE_RING_CAP;
     var left: f32 = 0.0;
     var have_left = false;
@@ -149,8 +149,8 @@ checkfree fn scope_copy_ring_frame(sb: const ScopeBuffer&, start_idx: i64, out_w
 //
 // Example:
 //     var frame: f32[256] = [0.0; 256];
-//     let ok = kometa_dsp::scope_capture_triggered(sb, frame);
-checkfree fn scope_capture_triggered(sb: const ScopeBuffer&, out_wave: f32[:]) -> bool {
+//     let ok = sb.capture_triggered(frame);
+checkfree fn capture_triggered(sb: const ScopeBuffer&, out_wave: f32[:]) -> bool {
     let n = out_wave.len;
     guard n > 0 && n <= SCOPE_MAX_CAPTURE_LEN else {
         return false;
@@ -214,8 +214,8 @@ fn scope_envelope_init(bucket_samples: i64) -> ScopeEnvelope, bool {
 //
 // Example:
 //     var peaks: kometa_dsp::ScopePeakPair[16] = [kometa_dsp::ScopePeakPair { .. }; 16];
-//     let n = kometa_dsp::scope_envelope_feed(env, pcm, peaks);
-checkfree fn scope_envelope_feed(
+//     let n = env.feed(pcm, peaks);
+checkfree fn feed(
     env:       ScopeEnvelope&,
     mono_pcm:  const f32[:],
     out_peaks: ScopePeakPair[:],
@@ -270,8 +270,8 @@ checkfree fn scope_envelope_feed(
 // the accumulator. Returns `(ScopePeakPair {}, false)` when no partial samples remain.
 //
 // Example:
-//     let tail, has_tail = kometa_dsp::scope_envelope_flush(env);
-fn scope_envelope_flush(env: ScopeEnvelope&) -> ScopePeakPair, bool {
+//     let tail, has_tail = env.flush();
+fn flush(env: ScopeEnvelope&) -> ScopePeakPair, bool {
     guard env.cur_count > 0 else {
         env.cur_min = SCOPE_SAMPLE_MAX;
         env.cur_max = SCOPE_SAMPLE_MIN;

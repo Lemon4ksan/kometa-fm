@@ -28,7 +28,11 @@ cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
   (ACME/H2/H3/QUIC), WebSocket `TopicTree` retained pub/sub, clip cutter, and
   Podcast RSS generator.
 - `dsp/` (`namespace kometa_dsp`): Shared audio analysis modules compiling to
-  both native targets and `wasm32` (waveform decimation, FFT, EBU R128 LUFS).
+  both native targets and `wasm32` (freestanding math, biquad EQ, EBU R128
+  LUFS, radix-2 FFT, scope/envelope, stereo mixer/resampler).
+- `codec/` (`namespace kometa_codec`): Freestanding pure-Goose audio decoders
+  with zero `libm` and zero heap allocations (MSB `BitReader`, WAV PCM/IEEE
+  float, RFC 9639 FLAC).
 - `cli/` ([`cli/main.goose`](file:///cli/main.goose)): Standalone binary
   entrypoint.
 - `tests/`: Native `goose-lit` verification suites.
@@ -39,9 +43,12 @@ cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
 
 - `media/` may import only `std` and sibling modules inside `media/`. Never
   import `server/`, `wing_server`, or `wing_client` from `media/`.
-- `dsp/` may import only `std` and `media/` so it stays `wasm32`-clean.
-- `server/` imports `kometa`, `wing`, and `crypto` (`SorinS/goose-crypto`).
-- `tests/*_test.goose` imports `std` and `kometa from ".."`.
+- `dsp/` and `codec/` may import only `std` (and zero `math`/libm) so both stay
+  `wasm32` freestanding-clean.
+- `server/` imports `kometa`, `kometa_dsp`, `kometa_codec`, `wing`, and
+  `crypto` (`SorinS/goose-crypto`).
+- `tests/*_test.goose` imports `std` and `kometa` / `kometa_dsp` /
+  `kometa_codec` from `".."`.
 
 ## Goose-First Design Gate (mandatory before hot-path or data-structure work)
 
@@ -93,6 +100,14 @@ questions:
   (`s[..^1]`); single-element end indexing uses `s[s.len - 1]`.
 - **Transactional rollback (`defer`)**: Save cursor and output length before
   parsing; reset in `defer if !committed { ... }` on every early `return`.
+- **UFCS receiver-first methods**: Functions whose primary operand is a domain
+  struct or enum take it as the first parameter and use short unprefixed names
+  overloaded by receiver type (`r.read_u32(src, n)`, `err.ok()`, `d.step(in)`,
+  `cur.next(src)`, `m.reset()`, `dec.decode_chunk(in, out)`). Goose resolves
+  UFCS via ADL in the receiver's namespace. Keep module prefixes only on
+  constants, factory constructors (`icy_init`, `m3u8_open`, `biquad_design`,
+  `lufs_init`, `wav_init`), and free functions taking raw slices or scalars
+  (`flac_crc8`, `ogg_crc32`, `cp1251_decode`, `dsp_sqrt`, `codec_detect_format`).
 - **Zero `import ... as ...`**: Use file-local namespace aliases
   (`namespace core = wing_core;`).
 - **`print` spacing in LIT tests**: `print(a, b)` concatenates without spaces;

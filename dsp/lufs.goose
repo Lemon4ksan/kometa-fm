@@ -232,7 +232,7 @@ checkfree fn lufs_mean_energy_short_term(m: const LufsMeter&) -> f64 {
     for i in 0..30 {
         sum += m.ring_energy[i];
     }
-    return sum / (LUFS_BLOCK_COUNT_3S as f64);
+    return sum / LUFS_BLOCK_COUNT_3S;
 }
 
 // Converts stereo K-weighted mean-square sum to LUFS, floored at `LUFS_FLOOR`.
@@ -283,7 +283,7 @@ fn lufs_update_auto_gain(m: LufsMeter&) {
 // Commits the accumulated 100 ms energy block into the 30-block ring and refreshes auto-gain.
 fn lufs_commit_block(m: LufsMeter&) {
     guard m.block_samples > 0 else { return; }
-    let mean_sq = m.cur_energy / (m.block_samples as f64);
+    let mean_sq = m.cur_energy / m.block_samples;
     let idx = if m.ring_pos >= 0 && m.ring_pos < LUFS_BLOCK_COUNT_3S { m.ring_pos } else { 0 };
     m.ring_energy[idx] = mean_sq;
     m.ring_pos = (idx + 1) % LUFS_BLOCK_COUNT_3S;
@@ -319,7 +319,7 @@ fn lufs_init(sample_rate: u32, target_lufs: f64 = LUFS_DEFAULT_TARGET) -> LufsMe
     }
 
     let clamped_target = clamp(target_lufs, LUFS_MIN_TARGET, LUFS_MAX_TARGET);
-    let block_samples = (sample_rate as i64) / LUFS_BLOCKS_PER_SEC;
+    let block_samples = sample_rate / LUFS_BLOCKS_PER_SEC;
     return LufsMeter {
         sample_rate:      sample_rate,
         block_samples:    block_samples,
@@ -341,8 +341,8 @@ fn lufs_init(sample_rate: u32, target_lufs: f64 = LUFS_DEFAULT_TARGET) -> LufsMe
 // while preserving `sample_rate`, filter coefficients, and `target_lufs`.
 //
 // Example:
-//   kometa_dsp::lufs_reset(meter);
-fn lufs_reset(m: LufsMeter&) {
+//   meter.reset();
+fn reset(m: LufsMeter&) {
     lufs_reset_filter_state(m.pre);
     lufs_reset_filter_state(m.rlb);
     for i in 0..30 {
@@ -361,8 +361,8 @@ fn lufs_reset(m: LufsMeter&) {
 // sample peak in dBFS, and smoothed automatic gain recommendation without consuming input.
 //
 // Example:
-//   let snap = kometa_dsp::lufs_current(meter);
-fn lufs_current(m: const LufsMeter&) -> LufsReading {
+//   let snap = meter.current();
+fn current(m: const LufsMeter&) -> LufsReading {
     let valid_m = m.blocks_filled >= LUFS_MOMENTARY_BLOCKS;
     let valid_s = m.blocks_filled >= LUFS_BLOCK_COUNT_3S;
 
@@ -399,10 +399,10 @@ fn lufs_current(m: const LufsMeter&) -> LufsReading {
 //
 // Example:
 //   var pcm: f32[960] = [0.0; 960];
-//   let reading = kometa_dsp::lufs_feed_stereo(meter, pcm);
-fn lufs_feed_stereo(m: LufsMeter&, interleaved_pcm: const f32[:]) -> LufsReading {
+//   let reading = meter.feed_stereo(pcm);
+fn feed_stereo(m: LufsMeter&, interleaved_pcm: const f32[:]) -> LufsReading {
     guard m.block_samples > 0 else {
-        return lufs_current(m);
+        return m.current();
     }
 
     var i: i64 = 0;
@@ -424,5 +424,5 @@ fn lufs_feed_stereo(m: LufsMeter&, interleaved_pcm: const f32[:]) -> LufsReading
         i += 2;
     }
 
-    return lufs_current(m);
+    return m.current();
 }

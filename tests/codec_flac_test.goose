@@ -42,7 +42,7 @@ fn bw_write_bits(w: TestBitWriter&, val: u64, n: i32) {
 fn bw_write_signed(w: TestBitWriter&, val: i32, n: i32) {
     assert(n >= 1 && n <= 32);
     let mask: u64 = if n == 32 { 0xFFFFFFFF } else { ((1 as u64) << (n as! u64)) - 1 };
-    let raw:  u64 = ((val as i64) as! u64) & mask;
+    let raw:  u64 = (val as! u64) & mask;
     bw_write_bits(w, raw, n);
 }
 
@@ -113,17 +113,17 @@ fn bw_write_rice_residuals(
     p_order:    u32,
     rice_param: u32,
 ) {
-    bw_write_bits(w, method as u64, 2);
-    bw_write_bits(w, p_order as u64, 4);
+    bw_write_bits(w, method, 2);
+    bw_write_bits(w, p_order, 4);
     let param_bits: i32 = if method == 0 { 4 } else { 5 };
-    let num_parts:  i64 = 1 << (p_order as i64);
-    let part_len:   i64 = block_size >> (p_order as i64);
+    let num_parts:  i64 = 1 << p_order;
+    let part_len:   i64 = block_size >> p_order;
     var idx: i64 = order;
     for p in 0..num_parts {
         let count: i64 = if p == 0 { part_len - order } else { part_len };
-        bw_write_bits(w, rice_param as u64, param_bits);
+        bw_write_bits(w, rice_param, param_bits);
         let k:       i32 = rice_param as! i32;
-        let k_shift: u64 = rice_param as u64;
+        let k_shift: u64 = rice_param;
         let mask:    u64 = ((1 as u64) << k_shift) - 1;
         for _ in 0..count {
             let r:   i64 = residuals[idx];
@@ -205,8 +205,8 @@ fn test_stream_header_metadata() {
     }
 
     var dec = kometa_codec::FlacDecoder { .. };
-    let off, err = kometa_codec::flac_parse_stream_header(w.buf[0..w.len], dec);
-    assert(kometa_codec::codec_ok(err));
+    let off, err = dec.parse_stream_header(w.buf[0..w.len]);
+    assert(err.ok());
     assert(off == w.len);
     assert(dec.has_stream_info);
     assert(dec.stream_info.min_block_size == 1152);
@@ -218,7 +218,7 @@ fn test_stream_header_metadata() {
     assert(dec.stream_info.bits_per_sample == 24);
     assert(dec.stream_info.total_samples == 123456);
 
-    let info = kometa_codec::flac_stream_info_to_audio(dec.stream_info);
+    let info = dec.stream_info.to_audio_info();
     assert(info.format == kometa_codec::AudioFormat.Flac);
     assert(info.sample_rate == 48000);
     assert(info.channels == 2);
@@ -227,16 +227,16 @@ fn test_stream_header_metadata() {
 
     // Invalid magic
     var bad_magic: u8[8] = ['W', 'A', 'V', 'E', 0, 0, 0, 0];
-    let _, err_m = kometa_codec::flac_parse_stream_header(bad_magic, dec);
+    let _, err_m = dec.parse_stream_header(bad_magic);
     assert(err_m == kometa_codec::CodecError.InvalidMagic);
 
     // Reserved metadata block type 127
     var bad_type: u8[8] = ['f', 'L', 'a', 'C', 0xFF, 0, 0, 0];
-    let _, err_t = kometa_codec::flac_parse_stream_header(bad_type, dec);
+    let _, err_t = dec.parse_stream_header(bad_type);
     assert(err_t == kometa_codec::CodecError.ReservedField);
 
     // Truncated metadata
-    let _, err_trunc = kometa_codec::flac_parse_stream_header(w.buf[0..20], dec);
+    let _, err_trunc = dec.parse_stream_header(w.buf[0..20]);
     assert(err_trunc == kometa_codec::CodecError.NeedMoreInput);
 }
 
@@ -252,8 +252,8 @@ fn test_constant_mono_16bit() {
 
     var dec = kometa_codec::FlacDecoder { .. };
     var out_i32: i32[16] = [0; 16];
-    let res_i = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
-    assert(kometa_codec::codec_ok(res_i.err));
+    let res_i = dec.decode_frame_i32(w.buf[0..w.len], out_i32);
+    assert(res_i.err.ok());
     assert(res_i.bytes_consumed == w.len);
     assert(res_i.frames_written == block_size);
     for i in 0..block_size {
@@ -261,8 +261,8 @@ fn test_constant_mono_16bit() {
     }
 
     var out_f32: f32[16] = [0.0; 16];
-    let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
-    assert(kometa_codec::codec_ok(res_f.err));
+    let res_f = dec.decode_frame_f32(w.buf[0..w.len], out_f32);
+    assert(res_f.err.ok());
     assert(res_f.bytes_consumed == w.len);
     assert(res_f.frames_written == block_size);
     for i in 0..block_size {
@@ -293,8 +293,8 @@ fn test_verbatim_stereo_24bit() {
 
     var dec = kometa_codec::FlacDecoder { .. };
     var out_i32: i32[16] = [0; 16];
-    let res_i = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
-    assert(kometa_codec::codec_ok(res_i.err));
+    let res_i = dec.decode_frame_i32(w.buf[0..w.len], out_i32);
+    assert(res_i.err.ok());
     assert(res_i.bytes_consumed == w.len);
     assert(res_i.frames_written == block_size);
     for i in 0..block_size {
@@ -303,8 +303,8 @@ fn test_verbatim_stereo_24bit() {
     }
 
     var out_f32: f32[16] = [0.0; 16];
-    let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
-    assert(kometa_codec::codec_ok(res_f.err));
+    let res_f = dec.decode_frame_f32(w.buf[0..w.len], out_f32);
+    assert(res_f.err.ok());
     assert(approx_f32(out_f32[0], -1.0, 1e-6));
     assert(approx_f32(out_f32[1], 8388607.0 / 8388608.0, 1e-6));
     assert(approx_f32(out_f32[2], -0.5, 1e-6));
@@ -329,12 +329,12 @@ fn test_fixed_predictors_and_rice() {
             if order == 1 {
                 pred = samples[i - 1];
             } else if order == 2 {
-                pred = 2 * (samples[i - 1] as i64) - (samples[i - 2] as i64);
+                pred = 2 * (samples[i - 1] as i64) - samples[i - 2];
             } else if order == 3 {
-                pred = 3 * (samples[i - 1] as i64) - 3 * (samples[i - 2] as i64) + (samples[i - 3] as i64);
+                pred = 3 * (samples[i - 1] as i64) - 3 * (samples[i - 2] as i64) + samples[i - 3];
             } else if order == 4 {
                 pred = 4 * (samples[i - 1] as i64) - 6 * (samples[i - 2] as i64)
-                    + 4 * (samples[i - 3] as i64) - (samples[i - 4] as i64);
+                    + 4 * (samples[i - 3] as i64) - samples[i - 4];
             }
             residuals[i] = (s - pred) as! i32;
         }
@@ -355,8 +355,8 @@ fn test_fixed_predictors_and_rice() {
 
         var dec = kometa_codec::FlacDecoder { .. };
         var out_i32: i32[16] = [0; 16];
-        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
-        assert(kometa_codec::codec_ok(res.err));
+        let res = dec.decode_frame_i32(w.buf[0..w.len], out_i32);
+        assert(res.err.ok());
         assert(res.bytes_consumed == w.len);
         assert(res.frames_written == block_size);
         for i in 0..block_size {
@@ -388,8 +388,8 @@ fn test_fixed_predictors_and_rice() {
 
     var dec_esc = kometa_codec::FlacDecoder { .. };
     var out_esc: i32[16] = [0; 16];
-    let res_esc = kometa_codec::flac_decode_frame_i32(dec_esc, w_esc.buf[0..w_esc.len], out_esc);
-    assert(kometa_codec::codec_ok(res_esc.err));
+    let res_esc = dec_esc.decode_frame_i32(w_esc.buf[0..w_esc.len], out_esc);
+    assert(res_esc.err.ok());
     assert(res_esc.bytes_consumed == w_esc.len);
 
     let expected_esc: i32[16] = [
@@ -423,10 +423,10 @@ fn test_lpc_and_wasted_bits() {
         }
         var residuals: i32[16] = [0; 16];
         for i in order..block_size {
-            let sum: i64 = (coefs[0] as i64) * (shifted[i - 1] as i64)
-                + (coefs[1] as i64) * (shifted[i - 2] as i64);
-            let pred: i64 = sum >> (qlp_shift as i64);
-            residuals[i] = ((shifted[i] as i64) - pred) as! i32;
+            let sum: i64 = (coefs[0] as i64) * shifted[i - 1]
+                + (coefs[1] as i64) * shifted[i - 2];
+            let pred: i64 = sum >> qlp_shift;
+            residuals[i] = (shifted[i] - pred) as! i32;
         }
 
         var w = TestBitWriter { .. };
@@ -449,8 +449,8 @@ fn test_lpc_and_wasted_bits() {
 
         var dec = kometa_codec::FlacDecoder { .. };
         var out_i32: i32[16] = [0; 16];
-        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
-        assert(kometa_codec::codec_ok(res.err));
+        let res = dec.decode_frame_i32(w.buf[0..w.len], out_i32);
+        assert(res.err.ok());
         assert(res.bytes_consumed == w.len);
         for i in 0..block_size {
             assert(out_i32[i] == expected[i]);
@@ -473,10 +473,10 @@ fn test_lpc_and_wasted_bits() {
         for i in order..block_size {
             var sum: i64 = 0;
             for j in 0..order {
-                sum += (coefs[j] as i64) * (shifted[i - 1 - j] as i64);
+                sum += (coefs[j] as i64) * shifted[i - 1 - j];
             }
-            let pred: i64 = sum >> (qlp_shift as i64);
-            residuals[i] = ((shifted[i] as i64) - pred) as! i32;
+            let pred: i64 = sum >> qlp_shift;
+            residuals[i] = (shifted[i] - pred) as! i32;
         }
 
         var w = TestBitWriter { .. };
@@ -497,18 +497,18 @@ fn test_lpc_and_wasted_bits() {
 
         var dec = kometa_codec::FlacDecoder { .. };
         var out_i32: i32[16] = [0; 16];
-        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
-        assert(kometa_codec::codec_ok(res.err));
+        let res = dec.decode_frame_i32(w.buf[0..w.len], out_i32);
+        assert(res.err.ok());
         assert(res.bytes_consumed == w.len);
         for i in 0..block_size {
             assert(out_i32[i] == expected[i]);
         }
 
         var out_f32: f32[16] = [0.0; 16];
-        let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
-        assert(kometa_codec::codec_ok(res_f.err));
-        assert(approx_f32(out_f32[0], (expected[0] as f32) / 32768.0, 1e-6));
-        assert(approx_f32(out_f32[11], (expected[11] as f32) / 32768.0, 1e-6));
+        let res_f = dec.decode_frame_f32(w.buf[0..w.len], out_f32);
+        assert(res_f.err.ok());
+        assert(approx_f32(out_f32[0], expected[0] / 32768.0, 1e-6));
+        assert(approx_f32(out_f32[11], expected[11] / 32768.0, 1e-6));
     }
 }
 
@@ -564,8 +564,8 @@ fn test_stereo_decorrelation_modes() {
 
         var dec = kometa_codec::FlacDecoder { .. };
         var out_i32: i32[16] = [0; 16];
-        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
-        assert(kometa_codec::codec_ok(res.err));
+        let res = dec.decode_frame_i32(w.buf[0..w.len], out_i32);
+        assert(res.err.ok());
         assert(res.bytes_consumed == w.len);
         assert(res.frames_written == block_size);
         for i in 0..block_size {
@@ -574,8 +574,8 @@ fn test_stereo_decorrelation_modes() {
         }
 
         var out_f32: f32[16] = [0.0; 16];
-        let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
-        assert(kometa_codec::codec_ok(res_f.err));
+        let res_f = dec.decode_frame_f32(w.buf[0..w.len], out_f32);
+        assert(res_f.err.ok());
         assert(approx_f32(out_f32[1], -1.0, 1e-6));
         assert(approx_f32(out_f32[2], -1.0, 1e-6));
     }
@@ -599,7 +599,7 @@ fn test_fail_closed_errors() {
         bad_crc8[i] = w.buf[i];
     }
     bad_crc8[6] ^= 0xFF;
-    let r1 = kometa_codec::flac_decode_frame_i32(dec, bad_crc8[0..w.len], out_i32);
+    let r1 = dec.decode_frame_i32(bad_crc8[0..w.len], out_i32);
     assert(r1.err == kometa_codec::CodecError.ChecksumMismatch);
     assert(r1.bytes_consumed == 0 && r1.frames_written == 0);
 
@@ -609,7 +609,7 @@ fn test_fail_closed_errors() {
         bad_crc16[i] = w.buf[i];
     }
     bad_crc16[w.len - 1] ^= 0x01;
-    let r2 = kometa_codec::flac_decode_frame_i32(dec, bad_crc16[0..w.len], out_i32);
+    let r2 = dec.decode_frame_i32(bad_crc16[0..w.len], out_i32);
     assert(r2.err == kometa_codec::CodecError.ChecksumMismatch);
 
     // 3. Invalid sync code
@@ -618,44 +618,44 @@ fn test_fail_closed_errors() {
         bad_sync[i] = w.buf[i];
     }
     bad_sync[0] = 0x00;
-    let r3 = kometa_codec::flac_decode_frame_i32(dec, bad_sync[0..w.len], out_i32);
+    let r3 = dec.decode_frame_i32(bad_sync[0..w.len], out_i32);
     assert(r3.err == kometa_codec::CodecError.InvalidMagic);
 
     // 4. Reserved sample size code (ss_code = 3 and 7)
     var bad_ss = TestBitWriter { .. };
     bw_write_frame_header(bad_ss, 8, 10, 0, 3, 0);
-    let r4 = kometa_codec::flac_decode_frame_i32(dec, bad_ss.buf[0..bad_ss.len], out_i32);
+    let r4 = dec.decode_frame_i32(bad_ss.buf[0..bad_ss.len], out_i32);
     assert(r4.err == kometa_codec::CodecError.ReservedField);
 
     var bad_ss7 = TestBitWriter { .. };
     bw_write_frame_header(bad_ss7, 8, 10, 0, 7, 0);
-    let r4b = kometa_codec::flac_decode_frame_i32(dec, bad_ss7.buf[0..bad_ss7.len], out_i32);
+    let r4b = dec.decode_frame_i32(bad_ss7.buf[0..bad_ss7.len], out_i32);
     assert(r4b.err == kometa_codec::CodecError.ReservedField);
 
     // 5. Unsupported channel layout (3 channels -> ch_assign = 2)
     var bad_ch = TestBitWriter { .. };
     bw_write_frame_header(bad_ch, 8, 10, 2, 4, 0);
-    let r5 = kometa_codec::flac_decode_frame_i32(dec, bad_ch.buf[0..bad_ch.len], out_i32);
+    let r5 = dec.decode_frame_i32(bad_ch.buf[0..bad_ch.len], out_i32);
     assert(r5.err == kometa_codec::CodecError.UnsupportedChannelLayout);
 
     // 6. Truncated frame (both header and body/CRC-16)
-    let r6a = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..4], out_i32);
+    let r6a = dec.decode_frame_i32(w.buf[0..4], out_i32);
     assert(r6a.err == kometa_codec::CodecError.NeedMoreInput);
-    let r6b = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len - 1], out_i32);
+    let r6b = dec.decode_frame_i32(w.buf[0..w.len - 1], out_i32);
     assert(r6b.err == kometa_codec::CodecError.NeedMoreInput);
 
     // 7. OutputBufferTooSmall for both i32 and f32 decoders
     var small_i32: i32[4] = [0; 4];
-    let r7a = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], small_i32);
+    let r7a = dec.decode_frame_i32(w.buf[0..w.len], small_i32);
     assert(r7a.err == kometa_codec::CodecError.OutputBufferTooSmall);
 
     var small_f32: f32[4] = [0.0; 4];
-    let r7b = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], small_f32);
+    let r7b = dec.decode_frame_f32(w.buf[0..w.len], small_f32);
     assert(r7b.err == kometa_codec::CodecError.OutputBufferTooSmall);
 
     // Sanity check valid frame still decodes into full f32 buffer
-    let r_ok = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
-    assert(kometa_codec::codec_ok(r_ok.err));
+    let r_ok = dec.decode_frame_f32(w.buf[0..w.len], out_f32);
+    assert(r_ok.err.ok());
 }
 
 fn main() {

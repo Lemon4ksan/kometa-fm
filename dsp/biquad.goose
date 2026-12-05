@@ -316,8 +316,8 @@ fn biquad_itu_k_rlb(sample_rate: f64) -> BiquadCoeffs, bool {
 // flushed to `0.0` to prevent denormal slowdowns.
 //
 // Example:
-//     let y = kometa_dsp::biquad_process_sample(coeffs, state, 0.5);
-inline fn biquad_process_sample(c: const BiquadCoeffs&, st: BiquadState&, x: f32) -> f32 {
+//     let y = coeffs.process_sample(state, 0.5);
+inline fn process_sample(c: const BiquadCoeffs&, st: BiquadState&, x: f32) -> f32 {
     let xf: f64 = if dsp_is_finite_f32(x) { x } else { 0.0 };
     let y = c.b0 * xf + st.z1;
     var z1 = c.b1 * xf - c.a1 * y + st.z2;
@@ -344,10 +344,10 @@ inline fn biquad_process_sample(c: const BiquadCoeffs&, st: BiquadState&, x: f32
 // Filters a mono `f32` audio buffer in place without bounds checks or allocations.
 //
 // Example:
-//     kometa_dsp::biquad_process_mono(coeffs, state, samples);
-checkfree fn biquad_process_mono(c: const BiquadCoeffs&, st: BiquadState&, buf: f32[:]) {
+//     coeffs.process_mono(state, samples);
+checkfree fn process_mono(c: const BiquadCoeffs&, st: BiquadState&, buf: f32[:]) {
     for i in 0..buf.len {
-        buf[i] = biquad_process_sample(c, st, buf[i]);
+        buf[i] = c.process_sample(st, buf[i]);
     }
 }
 
@@ -355,8 +355,8 @@ checkfree fn biquad_process_mono(c: const BiquadCoeffs&, st: BiquadState&, buf: 
 // If `buf.len` is odd, the trailing unpaired sample is left untouched.
 //
 // Example:
-//     kometa_dsp::biquad_process_stereo_interleaved(stereo, interleaved);
-checkfree fn biquad_process_stereo_interleaved(f: BiquadStereo&, buf: f32[:]) {
+//     stereo.process_stereo(interleaved);
+checkfree fn process_stereo(f: BiquadStereo&, buf: f32[:]) {
     let odd = (buf.len & 1) != 0;
     let last = buf.len - 1;
     for i in 0..buf.len {
@@ -364,23 +364,23 @@ checkfree fn biquad_process_stereo_interleaved(f: BiquadStereo&, buf: f32[:]) {
             break;
         }
         if (i & 1) == 0 {
-            buf[i] = biquad_process_sample(f.coeffs, f.left, buf[i]);
+            buf[i] = f.coeffs.process_sample(f.left, buf[i]);
         } else {
-            buf[i] = biquad_process_sample(f.coeffs, f.right, buf[i]);
+            buf[i] = f.coeffs.process_sample(f.right, buf[i]);
         }
     }
 }
 
 // Clears the DF-II-T delay registers of a mono biquad state back to zero.
-fn biquad_reset(st: BiquadState&) {
+fn reset(st: BiquadState&) {
     st.z1 = 0.0;
     st.z2 = 0.0;
 }
 
 // Clears both left and right DF-II-T delay registers of a stereo biquad filter back to zero.
-fn biquad_stereo_reset(f: BiquadStereo&) {
-    biquad_reset(f.left);
-    biquad_reset(f.right);
+fn reset(f: BiquadStereo&) {
+    f.left.reset();
+    f.right.reset();
 }
 
 // Evaluates the frequency-response magnitude `20 * log10(|H(e^(j*w))|)` in decibels at `freq_hz`.
@@ -389,8 +389,8 @@ fn biquad_stereo_reset(f: BiquadStereo&) {
 // cancellation, returning `DSP_DB_FLOOR` (`-120.0` dB) for invalid inputs or deep nulls.
 //
 // Example:
-//     let db = kometa_dsp::biquad_magnitude_db(coeffs, 48000.0, 1000.0);
-fn biquad_magnitude_db(c: const BiquadCoeffs&, sample_rate: f64, freq_hz: f64) -> f64 {
+//     let db = coeffs.magnitude_db(48000.0, 1000.0);
+fn magnitude_db(c: const BiquadCoeffs&, sample_rate: f64, freq_hz: f64) -> f64 {
     let valid = dsp_is_finite(sample_rate)
         && dsp_is_finite(freq_hz)
         && sample_rate > 0.0

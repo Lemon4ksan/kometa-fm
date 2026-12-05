@@ -91,18 +91,22 @@ in `.gitignore`.
 1. **Zero pass-through wrappers or dead code**:
    Never write 1-line wrapper functions, trivial `new_foo()` constructors when
    `Foo { .. }` suffices, or redundant slice `type` aliases.
-2. **Concrete `// Example:` docs on binary parsers and cursor mutators**:
+2. **UFCS methods over C-style prefixes**:
+   Domain struct and enum operations must be receiver-first UFCS methods
+   (`recv.reset()`, `cur.next(src)`, `err.ok()`). Keep module prefixes only on
+   constants, factory constructors, and raw-slice/scalar free functions.
+3. **Concrete `// Example:` docs on binary parsers and cursor mutators**:
    Document input bytes and return values on `parse_*`, `decode_*`, and cursor
    advancing functions. Omit on trivial helpers.
-3. **No consecutive `bool` parameter traps**:
+4. **No consecutive `bool` parameter traps**:
    Use enums or config structs instead of `fn f(a: bool, b: bool)`.
-4. **Transactional rollback on parse errors**:
+5. **Transactional rollback on parse errors**:
    Functions mutating an in-out cursor or output buffer and returning `bool` or
    an error enum must roll back partial state via `defer` on every failure path.
-5. **Named protocol constants over magic numbers**:
+6. **Named protocol constants over magic numbers**:
    Define `ICY_META_BLOCK_MULTIPLIER`, `MPEG_SYNC_MASK`, `ADTS_HEADER_LEN`, and
    frame-rate tables as module-level `const` declarations.
-6. **Zero placeholder code or silent buffer drops**:
+7. **Zero placeholder code or silent buffer drops**:
    Never leave `TODO`/`FIXME` stubs or ignore `try_push`/`try_append` overflow.
-7. **SPDX Apache-2.0 headers on every source file**:
+8. **SPDX Apache-2.0 headers on every source file**:
    Run `python tools/licensing.py --check` before committing.

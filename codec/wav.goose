@@ -317,7 +317,7 @@ checkfree fn wav_decode_float64(src: const u8[:], out: f32[:], sample_count: i64
 //
 // Example:
 //   let hdr, err = kometa_codec::wav_parse_header(wav_bytes);
-//   if kometa_codec::codec_ok(err) {
+//   if err.ok() {
 //       let pcm = wav_bytes[hdr.data_offset..];
 //   }
 fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
@@ -385,7 +385,7 @@ fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
             }
 
             let encoding, enc_err = wav_resolve_encoding(eff_tag, bits_per_sample);
-            guard codec_ok(enc_err) else {
+            guard enc_err.ok() else {
                 return WavHeader { .. }, enc_err;
             }
 
@@ -429,10 +429,10 @@ fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
 //
 // Example:
 //   var dec, err = kometa_codec::wav_init(wav_bytes);
-//   assert(kometa_codec::codec_ok(err));
+//   assert(err.ok());
 fn wav_init(src: const u8[:]) -> WavDecoder, CodecError {
     let hdr, err = wav_parse_header(src);
-    guard codec_ok(err) else {
+    guard err.ok() else {
         return WavDecoder { .. }, err;
     }
     return WavDecoder {
@@ -448,9 +448,9 @@ fn wav_init(src: const u8[:]) -> WavDecoder, CodecError {
 //
 // Example:
 //   var out: f32[256] = [0.0; 256];
-//   let res = kometa_codec::wav_decode_chunk(dec, wav_bytes[dec.header.data_offset..], out);
-//   assert(kometa_codec::codec_ok(res.err));
-fn wav_decode_chunk(dec: WavDecoder&, pcm_bytes: const u8[:], out_f32: f32[:]) -> DecodeResult {
+//   let res = dec.decode_chunk(wav_bytes[dec.header.data_offset..], out);
+//   assert(res.err.ok());
+fn decode_chunk(dec: WavDecoder&, pcm_bytes: const u8[:], out_f32: f32[:]) -> DecodeResult {
     guard dec.initialized && dec.header.block_align > 0 && dec.header.info.channels > 0 else {
         return DecodeResult { err: CodecError.InvalidHeader };
     }

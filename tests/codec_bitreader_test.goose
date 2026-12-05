@@ -69,16 +69,16 @@ fn make_ogg_page(segs: u8, body: const u8[:], out: u8[..64]&) {
 
 fn test_types_and_detect_format() {
     // Contract helpers and default struct values.
-    assert(kometa_codec::codec_ok(kometa_codec::CodecError.None));
-    assert(!kometa_codec::codec_ok(kometa_codec::CodecError.NeedMoreInput));
-    assert(!kometa_codec::codec_ok(kometa_codec::CodecError.CorruptedBitstream));
+    assert(kometa_codec::CodecError.None.ok());
+    assert(!kometa_codec::CodecError.NeedMoreInput.ok());
+    assert(!kometa_codec::CodecError.CorruptedBitstream.ok());
 
     let info = kometa_codec::AudioStreamInfo { .. };
     assert(info.format == kometa_codec::AudioFormat.Unknown);
     assert(info.sample_rate == 0 && info.channels == 0 && info.bits_per_sample == 0 && info.total_frames == 0);
 
     let res = kometa_codec::DecodeResult { .. };
-    assert(res.bytes_consumed == 0 && res.frames_written == 0 && kometa_codec::codec_ok(res.err));
+    assert(res.bytes_consumed == 0 && res.frames_written == 0 && res.err.ok());
 
     let backend = kometa_codec::CodecBackend.PureGoose;
     assert(backend != kometa_codec::CodecBackend.SystemOs);
@@ -175,78 +175,78 @@ fn test_bitreader_read_u32_buffers() {
     // 1-byte buffer: 0xA5 = 1010_0101.
     let b1: u8[1] = [0xA5];
     var r1 = kometa_codec::BitReader { .. };
-    assert(kometa_codec::br_bits_remaining(r1, b1) == 8);
-    var v, ok = kometa_codec::br_read_u32(r1, b1, 0);
-    assert(ok && v == 0 && kometa_codec::br_bits_remaining(r1, b1) == 8);
-    v, ok = kometa_codec::br_read_u32(r1, b1, 1);
-    assert(ok && v == 1 && kometa_codec::br_bits_remaining(r1, b1) == 7);
-    v, ok = kometa_codec::br_read_u32(r1, b1, 3);
-    assert(ok && v == 2 && kometa_codec::br_bits_remaining(r1, b1) == 4);
-    v, ok = kometa_codec::br_read_u32(r1, b1, 4);
-    assert(ok && v == 5 && kometa_codec::br_bits_remaining(r1, b1) == 0);
-    v, ok = kometa_codec::br_read_u32(r1, b1, 1);
+    assert(r1.bits_remaining(b1) == 8);
+    var v, ok = r1.read_u32(b1, 0);
+    assert(ok && v == 0 && r1.bits_remaining(b1) == 8);
+    v, ok = r1.read_u32(b1, 1);
+    assert(ok && v == 1 && r1.bits_remaining(b1) == 7);
+    v, ok = r1.read_u32(b1, 3);
+    assert(ok && v == 2 && r1.bits_remaining(b1) == 4);
+    v, ok = r1.read_u32(b1, 4);
+    assert(ok && v == 5 && r1.bits_remaining(b1) == 0);
+    v, ok = r1.read_u32(b1, 1);
     assert(!ok && v == 0);
 
     // 3-byte buffer: [0xAB, 0xCD, 0xEF] -> 12b 0xABC, 5b 0x1B, 7b 0x6F.
     let b3: u8[3] = [0xAB, 0xCD, 0xEF];
     var r3 = kometa_codec::BitReader { .. };
-    v, ok = kometa_codec::br_read_u32(r3, b3, 12);
-    assert(ok && v == 0xABC && kometa_codec::br_bits_remaining(r3, b3) == 12);
-    v, ok = kometa_codec::br_read_u32(r3, b3, 5);
-    assert(ok && v == 0x1B && kometa_codec::br_bits_remaining(r3, b3) == 7);
-    v, ok = kometa_codec::br_read_u32(r3, b3, 7);
-    assert(ok && v == 0x6F && kometa_codec::br_bits_remaining(r3, b3) == 0);
-    v, ok = kometa_codec::br_read_u32(r3, b3, 1);
+    v, ok = r3.read_u32(b3, 12);
+    assert(ok && v == 0xABC && r3.bits_remaining(b3) == 12);
+    v, ok = r3.read_u32(b3, 5);
+    assert(ok && v == 0x1B && r3.bits_remaining(b3) == 7);
+    v, ok = r3.read_u32(b3, 7);
+    assert(ok && v == 0x6F && r3.bits_remaining(b3) == 0);
+    v, ok = r3.read_u32(b3, 1);
     assert(!ok && v == 0);
 
     // 7-byte buffer (56 bits, exercises byte-by-byte refill path).
     let b7: u8[7] = [0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE];
     var r7 = kometa_codec::BitReader { .. };
-    v, ok = kometa_codec::br_read_u32(r7, b7, 24);
-    assert(ok && v == 0x123456 && kometa_codec::br_bits_remaining(r7, b7) == 32);
-    v, ok = kometa_codec::br_read_u32(r7, b7, 32);
-    assert(ok && v == 0x789ABCDE && kometa_codec::br_bits_remaining(r7, b7) == 0);
-    v, ok = kometa_codec::br_read_u32(r7, b7, 1);
+    v, ok = r7.read_u32(b7, 24);
+    assert(ok && v == 0x123456 && r7.bits_remaining(b7) == 32);
+    v, ok = r7.read_u32(b7, 32);
+    assert(ok && v == 0x789ABCDE && r7.bits_remaining(b7) == 0);
+    v, ok = r7.read_u32(b7, 1);
     assert(!ok && v == 0);
 
     // 8-byte buffer (64 bits, exercises 8-byte fast refill path).
     let b8: u8[8] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
     var r8 = kometa_codec::BitReader { .. };
-    v, ok = kometa_codec::br_read_u32(r8, b8, 31);
-    assert(ok && v == 0x6F56DF77 && kometa_codec::br_bits_remaining(r8, b8) == 33);
-    v, ok = kometa_codec::br_read_u32(r8, b8, 1);
-    assert(ok && v == 1 && kometa_codec::br_bits_remaining(r8, b8) == 32);
-    v, ok = kometa_codec::br_read_u32(r8, b8, 16);
-    assert(ok && v == 0xCAFE && kometa_codec::br_bits_remaining(r8, b8) == 16);
-    v, ok = kometa_codec::br_read_u32(r8, b8, 8);
-    assert(ok && v == 0xBA && kometa_codec::br_bits_remaining(r8, b8) == 8);
-    v, ok = kometa_codec::br_read_u32(r8, b8, 8);
-    assert(ok && v == 0xBE && kometa_codec::br_bits_remaining(r8, b8) == 0);
-    v, ok = kometa_codec::br_read_u32(r8, b8, 1);
+    v, ok = r8.read_u32(b8, 31);
+    assert(ok && v == 0x6F56DF77 && r8.bits_remaining(b8) == 33);
+    v, ok = r8.read_u32(b8, 1);
+    assert(ok && v == 1 && r8.bits_remaining(b8) == 32);
+    v, ok = r8.read_u32(b8, 16);
+    assert(ok && v == 0xCAFE && r8.bits_remaining(b8) == 16);
+    v, ok = r8.read_u32(b8, 8);
+    assert(ok && v == 0xBA && r8.bits_remaining(b8) == 8);
+    v, ok = r8.read_u32(b8, 8);
+    assert(ok && v == 0xBE && r8.bits_remaining(b8) == 0);
+    v, ok = r8.read_u32(b8, 1);
     assert(!ok && v == 0);
 
     // 9-byte buffer (72 bits): aligned refill crossing and unaligned crossing.
     let b9: u8[9] = [0xF1, 0xE2, 0xD3, 0xC4, 0xB5, 0xA6, 0x97, 0x88, 0x79];
     var r9a = kometa_codec::BitReader { .. };
-    v, ok = kometa_codec::br_read_u32(r9a, b9, 32);
+    v, ok = r9a.read_u32(b9, 32);
     assert(ok && v == 0xF1E2D3C4);
-    v, ok = kometa_codec::br_read_u32(r9a, b9, 32);
+    v, ok = r9a.read_u32(b9, 32);
     assert(ok && v == 0xB5A69788);
-    v, ok = kometa_codec::br_read_u32(r9a, b9, 8);
-    assert(ok && v == 0x79 && kometa_codec::br_bits_remaining(r9a, b9) == 0);
-    v, ok = kometa_codec::br_read_u32(r9a, b9, 1);
+    v, ok = r9a.read_u32(b9, 8);
+    assert(ok && v == 0x79 && r9a.bits_remaining(b9) == 0);
+    v, ok = r9a.read_u32(b9, 1);
     assert(!ok);
 
     var r9b = kometa_codec::BitReader { .. };
-    v, ok = kometa_codec::br_read_u32(r9b, b9, 1);
+    v, ok = r9b.read_u32(b9, 1);
     assert(ok && v == 1);
-    v, ok = kometa_codec::br_read_u32(r9b, b9, 31);
+    v, ok = r9b.read_u32(b9, 31);
     assert(ok && v == 0x71E2D3C4);
-    v, ok = kometa_codec::br_read_u32(r9b, b9, 24);
+    v, ok = r9b.read_u32(b9, 24);
     assert(ok && v == 0xB5A697);
-    v, ok = kometa_codec::br_read_u32(r9b, b9, 16);
-    assert(ok && v == 0x8879 && kometa_codec::br_bits_remaining(r9b, b9) == 0);
-    v, ok = kometa_codec::br_read_u32(r9b, b9, 1);
+    v, ok = r9b.read_u32(b9, 16);
+    assert(ok && v == 0x8879 && r9b.bits_remaining(b9) == 0);
+    v, ok = r9b.read_u32(b9, 1);
     assert(!ok);
 
     // 25-byte buffer (200 bits): all widths 0, 1, 3, 5, 7, 8, 12, 16, 24, 31, 32
@@ -282,12 +282,12 @@ fn test_bitreader_read_u32_buffers() {
     var r25 = kometa_codec::BitReader { .. };
     var expected_rem: i64 = 200;
     for i in 0..19 {
-        v, ok = kometa_codec::br_read_u32(r25, p.buf, widths[i]);
+        v, ok = r25.read_u32(p.buf, widths[i]);
         assert(ok && v == vals[i]);
-        expected_rem -= widths[i] as i64;
-        assert(kometa_codec::br_bits_remaining(r25, p.buf) == expected_rem);
+        expected_rem -= widths[i];
+        assert(r25.bits_remaining(p.buf) == expected_rem);
     }
-    v, ok = kometa_codec::br_read_u32(r25, p.buf, 1);
+    v, ok = r25.read_u32(p.buf, 1);
     assert(!ok && v == 0);
 }
 
@@ -325,7 +325,7 @@ fn test_bitreader_signed() {
 
     var r = kometa_codec::BitReader { .. };
     for i in 0..22 {
-        let sv, ok = kometa_codec::br_read_i32_signed(r, p.buf, widths[i]);
+        let sv, ok = r.read_i32_signed(p.buf, widths[i]);
         assert(ok && sv == expected[i]);
     }
 }
@@ -344,9 +344,9 @@ fn test_bitreader_unary_zeros() {
         bp_flush_zero_pad(p);
 
         var r = kometa_codec::BitReader { .. };
-        let q, q_ok = kometa_codec::br_read_unary_zeros(r, p.buf);
+        let q, q_ok = r.read_unary_zeros(p.buf);
         assert(q_ok && q == cases_q[i]);
-        let rem, rem_ok = kometa_codec::br_read_u32(r, p.buf, cases_k[i]);
+        let rem, rem_ok = r.read_u32(p.buf, cases_k[i]);
         assert(rem_ok && rem == cases_rem[i]);
     }
 
@@ -363,59 +363,59 @@ fn test_bitreader_unary_zeros() {
 
     var rs = kometa_codec::BitReader { .. };
     for i in 0..8 {
-        let q, q_ok = kometa_codec::br_read_unary_zeros(rs, stream.buf);
+        let q, q_ok = rs.read_unary_zeros(stream.buf);
         assert(q_ok && q == cases_q[i]);
-        let rem, rem_ok = kometa_codec::br_read_u32(rs, stream.buf, cases_k[i]);
+        let rem, rem_ok = rs.read_u32(stream.buf, cases_k[i]);
         assert(rem_ok && rem == cases_rem[i]);
     }
-    let last_q, last_ok = kometa_codec::br_read_unary_zeros(rs, stream.buf);
+    let last_q, last_ok = rs.read_unary_zeros(stream.buf);
     assert(last_ok && last_q == 0);
 
     // 3. Exact 63-zero 8-byte boundary check: [0..0, 0x01, 0xA5].
     let exact63: u8[9] = [0, 0, 0, 0, 0, 0, 0, 0x01, 0xA5];
     var r63 = kometa_codec::BitReader { .. };
-    let q63, ok63 = kometa_codec::br_read_unary_zeros(r63, exact63);
+    let q63, ok63 = r63.read_unary_zeros(exact63);
     assert(ok63 && q63 == 63);
-    assert(r63.bit_count == 0 && kometa_codec::br_bits_remaining(r63, exact63) == 8);
-    let r63_hi, ok63_hi = kometa_codec::br_read_u32(r63, exact63, 4);
-    let r63_lo, ok63_lo = kometa_codec::br_read_u32(r63, exact63, 4);
+    assert(r63.bit_count == 0 && r63.bits_remaining(exact63) == 8);
+    let r63_hi, ok63_hi = r63.read_u32(exact63, 4);
+    let r63_lo, ok63_lo = r63.read_u32(exact63, 4);
     assert(ok63_hi && r63_hi == 0x0A);
     assert(ok63_lo && r63_lo == 0x05);
 
     // 4. EOF failure when all remaining bits are 0.
     var r_empty = kometa_codec::BitReader { .. };
-    let qe, oke = kometa_codec::br_read_unary_zeros(r_empty, "");
+    let qe, oke = r_empty.read_unary_zeros("");
     assert(!oke && qe == 0);
 
     let z1: u8[1] = [0];
     var rz1 = kometa_codec::BitReader { .. };
-    let qz1, okz1 = kometa_codec::br_read_unary_zeros(rz1, z1);
+    let qz1, okz1 = rz1.read_unary_zeros(z1);
     assert(!okz1 && qz1 == 0);
 
     let z8: u8[8] = [0; 8];
     var rz8 = kometa_codec::BitReader { .. };
-    let qz8, okz8 = kometa_codec::br_read_unary_zeros(rz8, z8);
+    let qz8, okz8 = rz8.read_unary_zeros(z8);
     assert(!okz8 && qz8 == 0);
 
     let z19: u8[19] = [0; 19];
     var rz19 = kometa_codec::BitReader { .. };
-    let qz19, okz19 = kometa_codec::br_read_unary_zeros(rz19, z19);
+    let qz19, okz19 = rz19.read_unary_zeros(z19);
     assert(!okz19 && qz19 == 0);
 
     // Leading 1 followed by only zero bits -> first succeeds, second fails at EOF.
     let one_then_zeros: u8[2] = [0x80, 0x00];
     var r_otz = kometa_codec::BitReader { .. };
-    let q_first, ok_first = kometa_codec::br_read_unary_zeros(r_otz, one_then_zeros);
+    let q_first, ok_first = r_otz.read_unary_zeros(one_then_zeros);
     assert(ok_first && q_first == 0);
-    let q_second, ok_second = kometa_codec::br_read_unary_zeros(r_otz, one_then_zeros);
+    let q_second, ok_second = r_otz.read_unary_zeros(one_then_zeros);
     assert(!ok_second && q_second == 0);
 
     // Mid-byte trailing zeros in bit_buf with no more bytes in src.
     let hi_nib: u8[1] = [0xF0];
     var r_nib = kometa_codec::BitReader { .. };
-    let nib, ok_nib = kometa_codec::br_read_u32(r_nib, hi_nib, 4);
+    let nib, ok_nib = r_nib.read_u32(hi_nib, 4);
     assert(ok_nib && nib == 0x0F);
-    let q_tail, ok_tail = kometa_codec::br_read_unary_zeros(r_nib, hi_nib);
+    let q_tail, ok_tail = r_nib.read_unary_zeros(hi_nib);
     assert(!ok_tail && q_tail == 0);
 }
 
@@ -423,81 +423,81 @@ fn test_bitreader_align_and_counters() {
     let src: u8[10] = [0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9];
     var r = kometa_codec::BitReader { .. };
 
-    assert(kometa_codec::br_bytes_consumed(r) == 0);
-    assert(kometa_codec::br_bits_remaining(r, src) == 80);
+    assert(r.bytes_consumed() == 0);
+    assert(r.bits_remaining(src) == 80);
 
     // Aligning when already byte-aligned is a no-op.
-    kometa_codec::br_align_byte(r);
-    assert(kometa_codec::br_bytes_consumed(r) == 0);
-    assert(kometa_codec::br_bits_remaining(r, src) == 80);
+    r.align_byte();
+    assert(r.bytes_consumed() == 0);
+    assert(r.bits_remaining(src) == 80);
 
     // Aligned byte read.
-    var b, ok = kometa_codec::br_read_aligned_u8(r, src);
+    var b, ok = r.read_aligned_u8(src);
     assert(ok && b == 0x10);
-    assert(kometa_codec::br_bytes_consumed(r) == 1);
-    assert(kometa_codec::br_bits_remaining(r, src) == 72);
+    assert(r.bytes_consumed() == 1);
+    assert(r.bits_remaining(src) == 72);
 
     // Read 3 bits from 0x21 (0010_0001 -> 001 = 1), align discards 5 bits.
-    var v, vok = kometa_codec::br_read_u32(r, src, 3);
+    var v, vok = r.read_u32(src, 3);
     assert(vok && v == 1);
-    assert(kometa_codec::br_bits_remaining(r, src) == 69);
-    kometa_codec::br_align_byte(r);
-    assert(kometa_codec::br_bytes_consumed(r) == 2);
-    assert(kometa_codec::br_bits_remaining(r, src) == 64);
+    assert(r.bits_remaining(src) == 69);
+    r.align_byte();
+    assert(r.bytes_consumed() == 2);
+    assert(r.bits_remaining(src) == 64);
 
     // Second align is a no-op.
-    kometa_codec::br_align_byte(r);
-    assert(kometa_codec::br_bytes_consumed(r) == 2);
-    assert(kometa_codec::br_bits_remaining(r, src) == 64);
+    r.align_byte();
+    assert(r.bytes_consumed() == 2);
+    assert(r.bits_remaining(src) == 64);
 
-    b, ok = kometa_codec::br_read_aligned_u8(r, src);
+    b, ok = r.read_aligned_u8(src);
     assert(ok && b == 0x32);
-    assert(kometa_codec::br_bytes_consumed(r) == 3);
+    assert(r.bytes_consumed() == 3);
 
     // Read 1 bit from 0x43 (0100_0011 -> 0), align discards 7 bits.
-    v, vok = kometa_codec::br_read_u32(r, src, 1);
+    v, vok = r.read_u32(src, 1);
     assert(vok && v == 0);
-    kometa_codec::br_align_byte(r);
-    assert(kometa_codec::br_bytes_consumed(r) == 4);
+    r.align_byte();
+    assert(r.bytes_consumed() == 4);
 
     // Read 7 bits from 0x54 (0101_0100 -> 0x2A), align discards 1 bit.
-    v, vok = kometa_codec::br_read_u32(r, src, 7);
+    v, vok = r.read_u32(src, 7);
     assert(vok && v == 0x2A);
-    kometa_codec::br_align_byte(r);
-    assert(kometa_codec::br_bytes_consumed(r) == 5);
-    assert(kometa_codec::br_bits_remaining(r, src) == 40);
+    r.align_byte();
+    assert(r.bytes_consumed() == 5);
+    assert(r.bits_remaining(src) == 40);
 
     // Read remaining 5 aligned bytes spanning the 8-byte refill boundary.
     let tail: u8[5] = [0x65, 0x76, 0x87, 0x98, 0xA9];
     for i in 0..5 {
-        b, ok = kometa_codec::br_read_aligned_u8(r, src);
+        b, ok = r.read_aligned_u8(src);
         assert(ok && b == tail[i]);
-        assert(kometa_codec::br_bytes_consumed(r) == 6 + i);
-        assert(kometa_codec::br_bits_remaining(r, src) == (4 - i) * 8);
+        assert(r.bytes_consumed() == 6 + i);
+        assert(r.bits_remaining(src) == (4 - i) * 8);
     }
 
     // EOF aligned read fails closed.
-    b, ok = kometa_codec::br_read_aligned_u8(r, src);
+    b, ok = r.read_aligned_u8(src);
     assert(!ok && b == 0);
-    assert(kometa_codec::br_bytes_consumed(r) == 10);
-    assert(kometa_codec::br_bits_remaining(r, src) == 0);
+    assert(r.bytes_consumed() == 10);
+    assert(r.bits_remaining(src) == 0);
 
-    // Direct br_refill / br_peek_u32 / br_consume checks.
+    // Direct refill / peek_u32 / consume checks.
     var rp = kometa_codec::BitReader { .. };
-    kometa_codec::br_refill(rp, src);
+    rp.refill(src);
     assert(rp.bit_count == 64);
-    assert(kometa_codec::br_peek_u32(rp, 0) == 0);
-    assert(kometa_codec::br_peek_u32(rp, -1) == 0);
-    assert(kometa_codec::br_peek_u32(rp, 33) == 0);
-    assert(kometa_codec::br_peek_u32(rp, 8) == 0x10);
-    assert(kometa_codec::br_peek_u32(rp, 32) == 0x10213243);
+    assert(rp.peek_u32(0) == 0);
+    assert(rp.peek_u32(-1) == 0);
+    assert(rp.peek_u32(33) == 0);
+    assert(rp.peek_u32(8) == 0x10);
+    assert(rp.peek_u32(32) == 0x10213243);
     assert(rp.bit_count == 64);
-    kometa_codec::br_consume(rp, 0);
-    kometa_codec::br_consume(rp, -5);
+    rp.consume(0);
+    rp.consume(-5);
     assert(rp.bit_count == 64);
-    kometa_codec::br_consume(rp, 8);
-    assert(rp.bit_count == 56 && kometa_codec::br_peek_u32(rp, 8) == 0x21);
-    kometa_codec::br_consume(rp, 64);
+    rp.consume(8);
+    assert(rp.bit_count == 56 && rp.peek_u32(8) == 0x21);
+    rp.consume(64);
     assert(rp.bit_count == 0 && rp.bit_buf == 0);
 }
 
@@ -505,42 +505,42 @@ fn test_bitreader_underflow_and_bounds() {
     let src: u8[2] = [0xAB, 0xCD];
     var r = kometa_codec::BitReader { .. };
 
-    // Out-of-range n for br_read_u32 fails closed without mutating reader state.
-    var v, ok = kometa_codec::br_read_u32(r, src, -1);
-    assert(!ok && v == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
-    v, ok = kometa_codec::br_read_u32(r, src, -100);
-    assert(!ok && v == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
-    v, ok = kometa_codec::br_read_u32(r, src, 33);
-    assert(!ok && v == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
-    v, ok = kometa_codec::br_read_u32(r, src, 64);
-    assert(!ok && v == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
+    // Out-of-range n for read_u32 fails closed without mutating reader state.
+    var v, ok = r.read_u32(src, -1);
+    assert(!ok && v == 0 && r.bits_remaining(src) == 16);
+    v, ok = r.read_u32(src, -100);
+    assert(!ok && v == 0 && r.bits_remaining(src) == 16);
+    v, ok = r.read_u32(src, 33);
+    assert(!ok && v == 0 && r.bits_remaining(src) == 16);
+    v, ok = r.read_u32(src, 64);
+    assert(!ok && v == 0 && r.bits_remaining(src) == 16);
 
-    // Out-of-range n for br_read_i32_signed (0, <0, >32) fails closed.
-    var sv, sok = kometa_codec::br_read_i32_signed(r, src, 0);
-    assert(!sok && sv == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
-    sv, sok = kometa_codec::br_read_i32_signed(r, src, -3);
-    assert(!sok && sv == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
-    sv, sok = kometa_codec::br_read_i32_signed(r, src, 33);
-    assert(!sok && sv == 0 && kometa_codec::br_bits_remaining(r, src) == 16);
+    // Out-of-range n for read_i32_signed (0, <0, >32) fails closed.
+    var sv, sok = r.read_i32_signed(src, 0);
+    assert(!sok && sv == 0 && r.bits_remaining(src) == 16);
+    sv, sok = r.read_i32_signed(src, -3);
+    assert(!sok && sv == 0 && r.bits_remaining(src) == 16);
+    sv, sok = r.read_i32_signed(src, 33);
+    assert(!sok && sv == 0 && r.bits_remaining(src) == 16);
 
     // Partial underflow: consume 4 bits (12 left), request 13 -> fails without losing the 12 bits.
-    v, ok = kometa_codec::br_read_u32(r, src, 4);
-    assert(ok && v == 0x0A && kometa_codec::br_bits_remaining(r, src) == 12);
-    v, ok = kometa_codec::br_read_u32(r, src, 13);
-    assert(!ok && v == 0 && kometa_codec::br_bits_remaining(r, src) == 12);
-    sv, sok = kometa_codec::br_read_i32_signed(r, src, 13);
-    assert(!sok && sv == 0 && kometa_codec::br_bits_remaining(r, src) == 12);
-    v, ok = kometa_codec::br_read_u32(r, src, 12);
-    assert(ok && v == 0xBCD && kometa_codec::br_bits_remaining(r, src) == 0);
+    v, ok = r.read_u32(src, 4);
+    assert(ok && v == 0x0A && r.bits_remaining(src) == 12);
+    v, ok = r.read_u32(src, 13);
+    assert(!ok && v == 0 && r.bits_remaining(src) == 12);
+    sv, sok = r.read_i32_signed(src, 13);
+    assert(!sok && sv == 0 && r.bits_remaining(src) == 12);
+    v, ok = r.read_u32(src, 12);
+    assert(ok && v == 0xBCD && r.bits_remaining(src) == 0);
 
     // Empty input slice checks.
     var re = kometa_codec::BitReader { .. };
-    assert(kometa_codec::br_bits_remaining(re, "") == 0);
-    v, ok = kometa_codec::br_read_u32(re, "", 0);
+    assert(re.bits_remaining("") == 0);
+    v, ok = re.read_u32("", 0);
     assert(ok && v == 0);
-    v, ok = kometa_codec::br_read_u32(re, "", 1);
+    v, ok = re.read_u32("", 1);
     assert(!ok && v == 0);
-    sv, sok = kometa_codec::br_read_i32_signed(re, "", 1);
+    sv, sok = re.read_i32_signed("", 1);
     assert(!sok && sv == 0);
 }
 

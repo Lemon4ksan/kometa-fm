@@ -45,7 +45,7 @@ enum CodecError {
 }
 
 // Returns true when `err` is `CodecError.None`.
-inline fn codec_ok(err: CodecError) -> bool {
+inline fn ok(err: CodecError) -> bool {
     return err == CodecError.None;
 }
 

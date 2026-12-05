@@ -44,7 +44,7 @@ struct IcyDemuxer {
     meta_buf:        u8[..4080] = [],
 }
 
-// Event emitted by a single call to `icy_step`.
+// Event emitted by a single call to `IcyDemuxer.step`.
 // `Audio { start, end }` references a zero-copy range `input[start..end]`.
 enum IcyStepEvent {
     Audio { start: i64, end: i64 },
@@ -93,8 +93,8 @@ fn icy_init(metaint: i64) -> IcyDemuxer, bool {
 // Returns `false` without mutating `d` if `metaint < 0`.
 //
 // Example:
-//     assert(kometa::icy_reset(d, 8192));
-fn icy_reset(d: IcyDemuxer&, metaint: i64) -> bool {
+//     assert(d.reset(8192));
+fn reset(d: IcyDemuxer&, metaint: i64) -> bool {
     guard metaint >= 0 else {
         return false;
     }
@@ -110,18 +110,18 @@ fn icy_reset(d: IcyDemuxer&, metaint: i64) -> bool {
 //
 // Audio bytes are never copied: `IcyStepEvent.Audio { start, end }` yields the
 // exact slice indices into `input`. When `IcyStepEvent.Metadata` is returned,
-// read the trimmed payload via `icy_meta_bytes(d)`.
+// read the trimmed payload via `d.meta_bytes()`.
 //
 // Example:
-//     let n, ev = kometa::icy_step(d, chunk);
+//     let n, ev = d.step(chunk);
 //     match ev {
 //         Audio a => { let pcm_or_mp3 = chunk[a.start..a.end]; },
-//         Metadata => { let raw = kometa::icy_meta_bytes(d); },
+//         Metadata => { let raw = d.meta_bytes(); },
 //         EmptyMetadata => {},
 //         NeedMore => {},
 //         Error => {},
 //     }
-fn icy_step(d: IcyDemuxer&, input: const u8[:]) -> i64, IcyStepEvent {
+fn step(d: IcyDemuxer&, input: const u8[:]) -> i64, IcyStepEvent {
     if d.state == IcyState.Error {
         return 0, IcyStepEvent.Error;
     }
@@ -232,9 +232,9 @@ checkfree fn icy_trimmed_len(buf: const u8[:]) -> i64 {
 // trailing `0x00` padding bytes stripped.
 //
 // Example:
-//     let raw = kometa::icy_meta_bytes(d);
+//     let raw = d.meta_bytes();
 //     let spans = kometa::icy_parse_metadata(raw);
-fn icy_meta_bytes(d: const IcyDemuxer&) -> const u8[:] {
+fn meta_bytes(d: const IcyDemuxer&) -> const u8[:] {
     let trimmed = icy_trimmed_len(d.meta_buf);
     return d.meta_buf[..trimmed];
 }
@@ -400,8 +400,8 @@ fn icy_parse_metadata(raw: const u8[:]) -> IcyMetaSpans {
 //
 // Example:
 //     let spans = kometa::icy_parse_metadata(raw);
-//     let title = kometa::icy_title_slice(raw, spans);
-fn icy_title_slice(raw: const u8[:], spans: IcyMetaSpans) -> const u8[:] {
+//     let title = spans.title(raw);
+fn title(spans: IcyMetaSpans, raw: const u8[:]) -> const u8[:] {
     guard spans.has_title else {
         return raw[..0];
     }
@@ -416,8 +416,8 @@ fn icy_title_slice(raw: const u8[:], spans: IcyMetaSpans) -> const u8[:] {
 //
 // Example:
 //     let spans = kometa::icy_parse_metadata(raw);
-//     let url = kometa::icy_url_slice(raw, spans);
-fn icy_url_slice(raw: const u8[:], spans: IcyMetaSpans) -> const u8[:] {
+//     let url = spans.url(raw);
+fn url(spans: IcyMetaSpans, raw: const u8[:]) -> const u8[:] {
     guard spans.has_url else {
         return raw[..0];
     }

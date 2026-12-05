@@ -20,12 +20,12 @@ fn test_live_media_bom_crlf() {
     assert(cur.header.valid_magic);
 
     // Segment 0
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Segment s => {
-            expect_eq(kometa::m3u8_slice(src, s.seg.uri), "seg_1042.aac");
-            expect_eq(kometa::m3u8_slice(src, s.seg.title), "");
+            expect_eq(s.seg.uri.slice(src), "seg_1042.aac");
+            expect_eq(s.seg.title.slice(src), "");
             expect_eq(
-                kometa::m3u8_slice(src, s.seg.program_date_time),
+                s.seg.program_date_time.slice(src),
                 "2026-12-04T19:58:19.000Z",
             );
             assert(s.seg.duration_ms == 4008);
@@ -44,11 +44,11 @@ fn test_live_media_bom_crlf() {
     assert(!cur.header.end_list);
 
     // Segment 1 (with discontinuity & title)
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Segment s => {
-            expect_eq(kometa::m3u8_slice(src, s.seg.uri), "seg_1043.aac");
-            expect_eq(kometa::m3u8_slice(src, s.seg.title), "News Break");
-            expect_eq(kometa::m3u8_slice(src, s.seg.program_date_time), "");
+            expect_eq(s.seg.uri.slice(src), "seg_1043.aac");
+            expect_eq(s.seg.title.slice(src), "News Break");
+            expect_eq(s.seg.program_date_time.slice(src), "");
             assert(s.seg.duration_ms == 6006);
             assert(s.seg.sequence == 1043);
             assert(s.seg.discontinuity);
@@ -57,9 +57,9 @@ fn test_live_media_bom_crlf() {
     }
 
     // Segment 2 (integer duration, no trailing newline)
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Segment s => {
-            expect_eq(kometa::m3u8_slice(src, s.seg.uri), "seg_1044.aac");
+            expect_eq(s.seg.uri.slice(src), "seg_1044.aac");
             assert(s.seg.duration_ms == 10000);
             assert(s.seg.sequence == 1044);
             assert(!s.seg.discontinuity);
@@ -67,7 +67,7 @@ fn test_live_media_bom_crlf() {
         _ => { abort("expected segment 2"); },
     }
 
-    assert(kometa::m3u8_next(cur, src) == kometa::M3u8Item.End);
+    assert(cur.next(src) == kometa::M3u8Item.End);
 }
 
 fn test_master_playlist_variants() {
@@ -76,11 +76,11 @@ fn test_master_playlist_variants() {
     var cur, ok = kometa::m3u8_open(src);
     assert(ok);
 
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Variant v => {
-            expect_eq(kometa::m3u8_slice(src, v.var_info.uri), "radio_low.m3u8");
-            expect_eq(kometa::m3u8_slice(src, v.var_info.codecs), "mp4a.40.2,mp4a.40.5");
-            expect_eq(kometa::m3u8_slice(src, v.var_info.audio_group), "aac");
+            expect_eq(v.var_info.uri.slice(src), "radio_low.m3u8");
+            expect_eq(v.var_info.codecs.slice(src), "mp4a.40.2,mp4a.40.5");
+            expect_eq(v.var_info.audio_group.slice(src), "aac");
             assert(v.var_info.bandwidth == 128000);
             assert(v.var_info.avg_bandwidth == 112000);
         },
@@ -89,18 +89,18 @@ fn test_master_playlist_variants() {
 
     assert(cur.header.kind == kometa::M3u8PlaylistKind.Master);
 
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Variant v => {
-            expect_eq(kometa::m3u8_slice(src, v.var_info.uri), "radio_high.m3u8");
-            expect_eq(kometa::m3u8_slice(src, v.var_info.codecs), "mp4a.40.2,avc1.64001f");
-            expect_eq(kometa::m3u8_slice(src, v.var_info.audio_group), "aac-hq");
+            expect_eq(v.var_info.uri.slice(src), "radio_high.m3u8");
+            expect_eq(v.var_info.codecs.slice(src), "mp4a.40.2,avc1.64001f");
+            expect_eq(v.var_info.audio_group.slice(src), "aac-hq");
             assert(v.var_info.bandwidth == 2560000);
             assert(v.var_info.avg_bandwidth == 0);
         },
         _ => { abort("expected variant 1"); },
     }
 
-    assert(kometa::m3u8_next(cur, src) == kometa::M3u8Item.End);
+    assert(cur.next(src) == kometa::M3u8Item.End);
 }
 
 fn test_fmp4_map_and_byterange() {
@@ -109,18 +109,18 @@ fn test_fmp4_map_and_byterange() {
     var cur, ok = kometa::m3u8_open(src);
     assert(ok);
 
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         InitMap m => {
-            expect_eq(kometa::m3u8_slice(src, m.map.uri), "init.mp4");
+            expect_eq(m.map.uri.slice(src), "init.mp4");
             assert(m.map.byte_range_len == 720);
             assert(m.map.byte_range_off == 0);
         },
         _ => { abort("expected init map"); },
     }
 
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Segment s => {
-            expect_eq(kometa::m3u8_slice(src, s.seg.uri), "stream.m4s");
+            expect_eq(s.seg.uri.slice(src), "stream.m4s");
             assert(s.seg.duration_ms == 4000);
             assert(s.seg.byte_range_len == 16384);
             assert(s.seg.byte_range_off == 720);
@@ -129,9 +129,9 @@ fn test_fmp4_map_and_byterange() {
         _ => { abort("expected fmp4 segment 0"); },
     }
 
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Segment s => {
-            expect_eq(kometa::m3u8_slice(src, s.seg.uri), "stream.m4s");
+            expect_eq(s.seg.uri.slice(src), "stream.m4s");
             assert(s.seg.duration_ms == 4000);
             assert(s.seg.byte_range_len == 8192);
             assert(s.seg.byte_range_off == 17104);
@@ -140,7 +140,7 @@ fn test_fmp4_map_and_byterange() {
         _ => { abort("expected fmp4 segment 1"); },
     }
 
-    assert(kometa::m3u8_next(cur, src) == kometa::M3u8Item.End);
+    assert(cur.next(src) == kometa::M3u8Item.End);
 }
 
 fn test_vod_endlist() {
@@ -149,15 +149,15 @@ fn test_vod_endlist() {
     var cur, ok = kometa::m3u8_open(src);
     assert(ok);
 
-    match kometa::m3u8_next(cur, src) {
+    match cur.next(src) {
         Segment s => {
-            expect_eq(kometa::m3u8_slice(src, s.seg.uri), "vod_0.ts");
+            expect_eq(s.seg.uri.slice(src), "vod_0.ts");
             assert(s.seg.duration_ms == 5000);
         },
         _ => { abort("expected vod segment"); },
     }
 
-    assert(kometa::m3u8_next(cur, src) == kometa::M3u8Item.End);
+    assert(cur.next(src) == kometa::M3u8Item.End);
     assert(cur.header.end_list);
 }
 
@@ -178,20 +178,23 @@ fn test_invalid_and_error_handling() {
     var cur, ok_open = kometa::m3u8_open(bad_extinf);
     assert(ok_open);
     let pos_before = cur.pos;
-    assert(kometa::m3u8_next(cur, bad_extinf) == kometa::M3u8Item.Error);
+    assert(cur.next(bad_extinf) == kometa::M3u8Item.Error);
     assert(cur.pos == pos_before);
 
     // Unterminated quote in STREAM-INF
     let bad_quote = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS=\"mp4a.40.2\nlow.m3u8\n";
     var qcur, ok_q = kometa::m3u8_open(bad_quote);
     assert(ok_q);
-    assert(kometa::m3u8_next(qcur, bad_quote) == kometa::M3u8Item.Error);
+    assert(qcur.next(bad_quote) == kometa::M3u8Item.Error);
 
-    // Clamping behavior of m3u8_slice
+    // Clamping behavior of M3u8Span.slice
     let sample = "hello";
-    expect_eq(kometa::m3u8_slice(sample, kometa::M3u8Span { start: -10, end: 2 }), "he");
-    expect_eq(kometa::m3u8_slice(sample, kometa::M3u8Span { start: 3, end: 99 }), "lo");
-    expect_eq(kometa::m3u8_slice(sample, kometa::M3u8Span { start: 4, end: 2 }), "");
+    let sp_lo = kometa::M3u8Span { start: -10, end: 2 };
+    let sp_hi = kometa::M3u8Span { start: 3, end: 99 };
+    let sp_inv = kometa::M3u8Span { start: 4, end: 2 };
+    expect_eq(sp_lo.slice(sample), "he");
+    expect_eq(sp_hi.slice(sample), "lo");
+    expect_eq(sp_inv.slice(sample), "");
 }
 
 fn main() {

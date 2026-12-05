@@ -50,7 +50,7 @@ struct StereoResampler {
     prime_count: i64    = 0,
 }
 
-// Frame accounting returned by a streaming `resampler_process_stereo` step.
+// Frame accounting returned by a streaming `StereoResampler.process_stereo` step.
 struct ResampleResult {
     in_frames_consumed: i64 = 0,
     out_frames_written: i64 = 0,
@@ -62,7 +62,7 @@ inline fn mixer_finite_or_zero(x: f32) -> f32 {
 }
 
 // Advances a gain ramp by one stereo frame with monotonic clamping to `r.target`.
-inline fn mixer_ramp_next_gain(r: MixerGainRamp&) -> f32 {
+inline fn next_gain(r: MixerGainRamp&) -> f32 {
     if r.remaining_frames <= 0 {
         return mixer_finite_or_zero(r.current);
     }
@@ -86,8 +86,8 @@ inline fn mixer_ramp_next_gain(r: MixerGainRamp&) -> f32 {
 //
 // Example:
 //   var ramp = MixerGainRamp { current: 0.0, .. };
-//   mixer_ramp_set_target(ramp, 1.0, 100);
-fn mixer_ramp_set_target(r: MixerGainRamp&, target_gain: f32, ramp_frames: i64) {
+//   ramp.set_target(1.0, 100);
+fn set_target(r: MixerGainRamp&, target_gain: f32, ramp_frames: i64) {
     let clean_target = mixer_finite_or_zero(target_gain);
     r.current = mixer_finite_or_zero(r.current);
     if ramp_frames <= 0 {
@@ -98,7 +98,7 @@ fn mixer_ramp_set_target(r: MixerGainRamp&, target_gain: f32, ramp_frames: i64) 
         return;
     }
     r.target = clean_target;
-    r.step = ((clean_target as f64 - r.current as f64) / (ramp_frames as f64)) as f32;
+    r.step = ((clean_target as f64 - r.current) / ramp_frames) as f32;
     r.remaining_frames = ramp_frames;
 }
 
@@ -126,7 +126,7 @@ fn mixer_accumulate_constant(dst: f32[:], src: const f32[:], frames: i64, gain: 
 // Accumulates `frames` stereo frames from `src` into `dst`, stepping `ramp` once per frame.
 fn mixer_accumulate_ramped(dst: f32[:], src: const f32[:], frames: i64, ramp: MixerGainRamp&) {
     for f in frames {
-        let gain = mixer_ramp_next_gain(ramp);
+        let gain = ramp.next_gain();
         let idx = f * MIXER_CHANNELS;
         dst[idx] += mixer_finite_or_zero(src[idx]) * gain;
         dst[idx + 1] += mixer_finite_or_zero(src[idx + 1]) * gain;
@@ -187,7 +187,7 @@ fn resampler_init(in_rate: u32, out_rate: u32) -> StereoResampler, bool {
     return StereoResampler {
         in_rate:     in_rate,
         out_rate:    out_rate,
-        step_ratio:  (in_rate as f64) / (out_rate as f64),
+        step_ratio:  (in_rate as f64) / out_rate,
         frac_pos:    0.0,
         hist_l:      [0.0; 4],
         hist_r:      [0.0; 4],
@@ -199,8 +199,8 @@ fn resampler_init(in_rate: u32, out_rate: u32) -> StereoResampler, bool {
 // Clears history and fractional phase back to initial state while preserving sample rates.
 //
 // Example:
-//   resampler_reset(rs);
-fn resampler_reset(rs: StereoResampler&) {
+//   rs.reset();
+fn reset(rs: StereoResampler&) {
     rs.frac_pos = 0.0;
     rs.hist_l = [0.0; 4];
     rs.hist_r = [0.0; 4];
@@ -284,8 +284,8 @@ fn resampler_copy_unity(
 // stereo frames into `out_pcm`. Chunk-size invariant across arbitrary splits (including 1-frame chunks).
 //
 // Example:
-//   let res = resampler_process_stereo(rs, in_pcm, out_pcm);
-fn resampler_process_stereo(
+//   let res = rs.process_stereo(in_pcm, out_pcm);
+fn process_stereo(
     rs:      StereoResampler&,
     in_pcm:  const f32[:],
     out_pcm: f32[:],

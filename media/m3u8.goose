@@ -102,7 +102,7 @@ struct M3u8InitMap {
     byte_range_off: i64      = -1,
 }
 
-// Item emitted on each step of `m3u8_next`.
+// Item emitted on each step of `M3u8Cursor.next`.
 enum M3u8Item {
     Segment { seg: M3u8Segment },
     Variant { var_info: M3u8Variant },
@@ -130,8 +130,8 @@ struct M3u8Cursor {
 }
 
 // Safely clamps `sp` to `src` bounds and returns the zero-copy sub-slice.
-// Example: `let uri = kometa::m3u8_slice(playlist, seg.uri);`
-inline fn m3u8_slice(src: const u8[:], sp: M3u8Span) -> const u8[:] {
+// Example: `let uri = seg.uri.slice(playlist);`
+inline fn slice(sp: M3u8Span, src: const u8[:]) -> const u8[:] {
     let n = src.len;
     let lo = clamp(sp.start, 0, n);
     let hi = clamp(sp.end, lo, n);
@@ -424,8 +424,8 @@ fn m3u8_parse_stream_inf(src: const u8[:], attrs: M3u8Span, out_var: M3u8Variant
         if !has_more {
             break;
         }
-        let key = m3u8_slice(src, ksp);
-        let val = m3u8_slice(src, vsp);
+        let key = ksp.slice(src);
+        let val = vsp.slice(src);
         if m3u8_eq_bytes(key, M3U8_ATTR_BANDWIDTH) {
             let bw, bw_ok = m3u8_parse_u64(val);
             if !bw_ok {
@@ -469,8 +469,8 @@ fn m3u8_parse_init_map(src: const u8[:], attrs: M3u8Span, out_map: M3u8InitMap&)
         if !has_more {
             break;
         }
-        let key = m3u8_slice(src, ksp);
-        let val = m3u8_slice(src, vsp);
+        let key = ksp.slice(src);
+        let val = vsp.slice(src);
         if m3u8_eq_bytes(key, M3U8_ATTR_URI) {
             if vsp.end <= vsp.start {
                 return false;
@@ -496,7 +496,7 @@ fn m3u8_parse_init_map(src: const u8[:], attrs: M3u8Span, out_map: M3u8InitMap&)
 
 // Parses `#EXTINF:<duration>,[title]` and stores pending segment fields on `cur`.
 fn m3u8_parse_extinf(cur: M3u8Cursor&, src: const u8[:], payload: M3u8Span) -> bool {
-    let raw = m3u8_slice(src, payload);
+    let raw = payload.slice(src);
     let comma_idx = m3u8_find_byte(raw, M3U8_BYTE_COMMA);
     var dur_span = payload;
     var title_span = M3u8Span { .. };
@@ -507,7 +507,7 @@ fn m3u8_parse_extinf(cur: M3u8Cursor&, src: const u8[:], payload: M3u8Span) -> b
             M3u8Span { start: payload.start + comma_idx + 1, end: payload.end },
         );
     }
-    let clean_dur = m3u8_slice(src, m3u8_trim_span(src, dur_span));
+    let clean_dur = m3u8_trim_span(src, dur_span).slice(src);
     let ms, ok = m3u8_parse_duration_ms(clean_dur);
     if !ok {
         return false;
@@ -532,12 +532,12 @@ fn m3u8_clear_pending_segment(cur: M3u8Cursor&) {
 
 // Updates playlist-level header tags (`VERSION`, `TARGETDURATION`, `MEDIA-SEQUENCE`, `ENDLIST`).
 fn m3u8_apply_header_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> bool, bool {
-    let raw = m3u8_slice(src, line);
+    let raw = line.slice(src);
     if m3u8_starts_with(raw, M3U8_TAG_VERSION) {
-        let val = m3u8_slice(
+        let val = m3u8_trim_span(
             src,
-            m3u8_trim_span(src, M3u8Span { start: line.start + M3U8_TAG_VERSION.len, end: line.end }),
-        );
+            M3u8Span { start: line.start + M3U8_TAG_VERSION.len, end: line.end },
+        ).slice(src);
         let ver, ok = m3u8_parse_u32(val);
         if !ok || ver == 0 {
             return true, false;
@@ -546,13 +546,10 @@ fn m3u8_apply_header_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> 
         return true, true;
     }
     if m3u8_starts_with(raw, M3U8_TAG_TARGETDURATION) {
-        let val = m3u8_slice(
+        let val = m3u8_trim_span(
             src,
-            m3u8_trim_span(
-                src,
-                M3u8Span { start: line.start + M3U8_TAG_TARGETDURATION.len, end: line.end },
-            ),
-        );
+            M3u8Span { start: line.start + M3U8_TAG_TARGETDURATION.len, end: line.end },
+        ).slice(src);
         let td, ok = m3u8_parse_u32(val);
         if !ok {
             return true, false;
@@ -562,13 +559,10 @@ fn m3u8_apply_header_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> 
         return true, true;
     }
     if m3u8_starts_with(raw, M3U8_TAG_MEDIA_SEQUENCE) {
-        let val = m3u8_slice(
+        let val = m3u8_trim_span(
             src,
-            m3u8_trim_span(
-                src,
-                M3u8Span { start: line.start + M3U8_TAG_MEDIA_SEQUENCE.len, end: line.end },
-            ),
-        );
+            M3u8Span { start: line.start + M3U8_TAG_MEDIA_SEQUENCE.len, end: line.end },
+        ).slice(src);
         let seq, ok = m3u8_parse_u64(val);
         if !ok {
             return true, false;
@@ -591,16 +585,16 @@ fn m3u8_apply_header_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> 
 // Updates segment-scoped tags (`EXTINF`, `BYTERANGE`, `PROGRAM-DATE-TIME`, `DISCONTINUITY`).
 // Returns `false` only when a recognized segment tag is malformed.
 fn m3u8_apply_segment_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> bool {
-    let raw = m3u8_slice(src, line);
+    let raw = line.slice(src);
     if m3u8_starts_with(raw, M3U8_TAG_EXTINF) {
         let payload = M3u8Span { start: line.start + M3U8_TAG_EXTINF.len, end: line.end };
         return m3u8_parse_extinf(cur, src, payload);
     }
     if m3u8_starts_with(raw, M3U8_TAG_BYTERANGE) {
-        let val = m3u8_slice(
+        let val = m3u8_trim_span(
             src,
-            m3u8_trim_span(src, M3u8Span { start: line.start + M3U8_TAG_BYTERANGE.len, end: line.end }),
-        );
+            M3u8Span { start: line.start + M3U8_TAG_BYTERANGE.len, end: line.end },
+        ).slice(src);
         let blen, boff, ok = m3u8_parse_byte_range(val);
         if !ok {
             return false;
@@ -664,7 +658,7 @@ fn m3u8_open(src: const u8[:]) -> M3u8Cursor, bool {
         break;
     }
 
-    if !found_magic || !m3u8_eq_bytes(m3u8_slice(src, line), M3U8_TAG_EXTM3U) {
+    if !found_magic || !m3u8_eq_bytes(line.slice(src), M3U8_TAG_EXTM3U) {
         return M3u8Cursor { .. }, false;
     }
 
@@ -703,7 +697,7 @@ enum M3u8TagStep {
 
 // Processes a `#`-prefixed tag or comment line against `cur`.
 fn m3u8_handle_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> M3u8TagStep {
-    let text = m3u8_slice(src, line);
+    let text = line.slice(src);
     if m3u8_starts_with(text, M3U8_TAG_MAP) {
         var init_map = M3u8InitMap { .. };
         let attrs = M3u8Span { start: line.start + M3U8_TAG_MAP.len, end: line.end };
@@ -741,19 +735,18 @@ fn m3u8_handle_tag(cur: M3u8Cursor&, src: const u8[:], line: M3u8Span) -> M3u8Ta
 
 // Advances `cur` through `src` until the next `Segment`, `Variant`, `InitMap`, `End`, or `Error`.
 // On `M3u8Item.Error`, `cur` is rolled back to its pre-call state.
+//
 // Example:
-// ```goose
-// var cur, ok = kometa::m3u8_open(src);
-// loop {
-//     match kometa::m3u8_next(cur, src) {
-//         Segment s => { ... },
-//         End => { break; },
-//         Error => { break; },
-//         _ => {},
-//     }
-// }
-// ```
-fn m3u8_next(cur: M3u8Cursor&, src: const u8[:]) -> M3u8Item {
+//   var cur, ok = kometa::m3u8_open(src);
+//   loop {
+//       match cur.next(src) {
+//           Segment s => { ... },
+//           End => { break; },
+//           Error => { break; },
+//           _ => {},
+//       }
+//   }
+fn next(cur: M3u8Cursor&, src: const u8[:]) -> M3u8Item {
     let saved = cur;
     var committed = false;
     defer if !committed {

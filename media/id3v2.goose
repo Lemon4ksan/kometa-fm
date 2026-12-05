@@ -284,8 +284,8 @@ fn id3v2_write_clip_frames<B>(meta: const Id3v2ClipMeta&, out: B&) -> bool {
 // Example:
 //   var buf: u8[..1024] = [];
 //   let meta = Id3v2ClipMeta { title: "Крем Сода - Комета", station: "STVOL.FM", .. };
-//   let written, ok = id3v2_write_clip_tag(meta, buf);
-fn id3v2_write_clip_tag<B>(meta: const Id3v2ClipMeta&, out: B&) -> i64, bool {
+//   let written, ok = meta.write_tag(buf);
+fn write_tag<B>(meta: const Id3v2ClipMeta&, out: B&) -> i64, bool {
     let start_len = out.len;
     var committed = false;
     defer if !committed {

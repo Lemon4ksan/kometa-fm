@@ -44,8 +44,8 @@ struct FftWorkspace {
 //
 // Example:
 //   var plan = FftPlan {};
-//   assert(fft_plan_init(plan, 1024));
-fn fft_plan_init(plan: FftPlan&, size: i64) -> bool {
+//   assert(plan.init(1024));
+fn init(plan: FftPlan&, size: i64) -> bool {
     guard size >= FFT_MIN_SIZE && size <= FFT_MAX_SIZE && (size & (size - 1)) == 0 else {
         plan.size = 0;
         plan.log2_size = 0;
@@ -62,9 +62,9 @@ fn fft_plan_init(plan: FftPlan&, size: i64) -> bool {
     plan.size = size;
     plan.log2_size = log2_n;
 
-    let denom: f64 = (size - 1) as f64;
+    let denom: f64 = size - 1;
     for i in 0..size {
-        let phase: f64 = DSP_TAU * (i as f64) / denom;
+        let phase: f64 = DSP_TAU * i / denom;
         plan.hann[i] = (0.5 * (1.0 - dsp_cos(phase))) as f32;
     }
     for i in size..FFT_MAX_SIZE {
@@ -72,9 +72,9 @@ fn fft_plan_init(plan: FftPlan&, size: i64) -> bool {
     }
 
     let half = size >> 1;
-    let n_f64: f64 = size as f64;
+    let n_f64: f64 = size;
     for k in 0..half {
-        let angle: f64 = -DSP_TAU * (k as f64) / n_f64;
+        let angle: f64 = -DSP_TAU * k / n_f64;
         plan.twiddle_re[k] = dsp_cos(angle) as f32;
         plan.twiddle_im[k] = dsp_sin(angle) as f32;
     }
@@ -154,11 +154,11 @@ checkfree fn fft_butterfly_stage(
 //
 // Example:
 //   var plan = FftPlan {};
-//   assert(fft_plan_init(plan, 64));
+//   assert(plan.init(64));
 //   var ws = FftWorkspace {};
 //   ws.re[0] = 1.0;
-//   assert(fft_execute_inplace(plan, ws.re, ws.im));
-checkfree fn fft_execute_inplace(plan: const FftPlan&, re: f32[:], im: f32[:]) -> bool {
+//   assert(plan.execute_inplace(ws.re, ws.im));
+checkfree fn execute_inplace(plan: const FftPlan&, re: f32[:], im: f32[:]) -> bool {
     let n = plan.size;
     guard n >= FFT_MIN_SIZE && n <= FFT_MAX_SIZE && (n & (n - 1)) == 0 else {
         return false;
@@ -183,8 +183,8 @@ checkfree fn fft_execute_inplace(plan: const FftPlan&, re: f32[:], im: f32[:]) -
 }
 
 inline fn fft_bin_to_db(re_val: f32, im_val: f32, norm_denom: f64, prev_db: f32, alpha: f32) -> f32 {
-    let re_f64: f64 = re_val as f64;
-    let im_f64: f64 = im_val as f64;
+    let re_f64: f64 = re_val;
+    let im_f64: f64 = im_val;
     let mag:    f64 = dsp_sqrt(re_f64 * re_f64 + im_f64 * im_f64);
     let norm:   f64 = mag / norm_denom;
     var db: f32 = FFT_DB_FLOOR;
@@ -207,10 +207,10 @@ inline fn fft_bin_to_db(re_val: f32, im_val: f32, norm_denom: f64, prev_db: f32,
 // Example:
 //   var plan = FftPlan {};
 //   var ws = FftWorkspace {};
-//   assert(fft_plan_init(plan, 1024));
+//   assert(plan.init(1024));
 //   var pcm: f32[1024] = [0.0; 1024];
-//   let bins, ok = fft_analyze_pcm(plan, ws, pcm, 0.8);
-fn fft_analyze_pcm(
+//   let bins, ok = plan.analyze_pcm(ws, pcm, 0.8);
+fn analyze_pcm(
     plan:      const FftPlan&,
     ws:        FftWorkspace&,
     mono_pcm:  const f32[:],
@@ -235,14 +235,14 @@ fn fft_analyze_pcm(
         ws.im[i] = FFT_ZERO_F32;
     }
 
-    guard fft_execute_inplace(plan, ws.re, ws.im) else {
+    guard plan.execute_inplace(ws.re, ws.im) else {
         return 0, false;
     }
 
     let half = n >> 1;
     let bin_count = half + 1;
-    let ac_scale: f64 = (n as f64) * 0.25;
-    let dc_scale: f64 = (n as f64) * 0.5;
+    let ac_scale: f64 = n * 0.25;
+    let dc_scale: f64 = n * 0.5;
     let alpha:    f32 = dsp_sanitize_f32(smoothing, FFT_ZERO_F32, FFT_MAX_SMOOTHING);
 
     for k in 0..bin_count {
@@ -254,7 +254,7 @@ fn fft_analyze_pcm(
 
 inline fn fft_ceil_nonneg(x: f64) -> i64 {
     let i: i64 = x as i64;
-    return if (i as f64) < x { i + 1 } else { i };
+    return if i < x { i + 1 } else { i };
 }
 
 // Maps linear FFT magnitude bins (`mag_db[0..N/2 + 1]`) into `out_norm.len` logarithmically
@@ -283,23 +283,23 @@ fn fft_bin_log_bands(
     }
 
     let nyquist:   f64 = (sample_rate as f64) * 0.5;
-    let lo_hz:     f64 = min_hz as f64;
-    let req_hi_hz: f64 = max_hz as f64;
+    let lo_hz:     f64 = min_hz;
+    let req_hi_hz: f64 = max_hz;
     let hi_hz:     f64 = if req_hi_hz > nyquist { nyquist } else { req_hi_hz };
     guard lo_hz > 0.0 && hi_hz > lo_hz else {
         return false;
     }
 
     let half:      i64 = mag_db.len - 1;
-    let half_f64:  f64 = half as f64;
+    let half_f64:  f64 = half;
     let log_min:   f64 = dsp_log2(lo_hz);
     let log_span:  f64 = dsp_log2(hi_hz) - log_min;
-    let inv_bands: f64 = 1.0 / (band_count as f64);
+    let inv_bands: f64 = 1.0 / band_count;
     let db_range:  f32 = FFT_BAND_MAX_DB - FFT_BAND_MIN_DB;
 
     for b in 0..band_count {
-        let t0:       f64 = (b as f64) * inv_bands;
-        let t1:       f64 = ((b + 1) as f64) * inv_bands;
+        let t0:       f64 = b * inv_bands;
+        let t1:       f64 = (b + 1) * inv_bands;
         let exact_lo: f64 = dsp_exp2(log_min + log_span * t0) * half_f64 / nyquist;
         let exact_hi: f64 = dsp_exp2(log_min + log_span * t1) * half_f64 / nyquist;
 

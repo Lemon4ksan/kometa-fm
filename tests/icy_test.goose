@@ -36,7 +36,7 @@ fn test_init_and_passthrough() {
     var bad1, ok1 = kometa::icy_init(-1);
     assert(!ok1);
     assert(bad1.state == kometa::IcyState.Error);
-    let c_bad, ev_bad = kometa::icy_step(bad1, "audio");
+    let c_bad, ev_bad = bad1.step("audio");
     assert(c_bad == 0);
     assert(ev_bad == kometa::IcyStepEvent.Error);
 
@@ -50,7 +50,7 @@ fn test_init_and_passthrough() {
     assert(pass.metaint == 0);
     assert(pass.state == kometa::IcyState.Audio);
 
-    let c_empty, ev_empty = kometa::icy_step(pass, "");
+    let c_empty, ev_empty = pass.step("");
     assert(c_empty == 0);
     assert(ev_empty == kometa::IcyStepEvent.NeedMore);
 
@@ -60,7 +60,7 @@ fn test_init_and_passthrough() {
     raw.push(255);
     raw.append("_TAIL");
 
-    let c1, ev1 = kometa::icy_step(pass, raw);
+    let c1, ev1 = pass.step(raw);
     assert(c1 == raw.len);
     match ev1 {
         Audio a => {
@@ -73,7 +73,7 @@ fn test_init_and_passthrough() {
         },
     }
     assert(pass.state == kometa::IcyState.Audio);
-    assert(kometa::icy_meta_bytes(pass).len == 0);
+    assert(pass.meta_bytes().len == 0);
 }
 
 fn run_chunked_standard_stream(wire: const u8[:], chunk_size: i64) {
@@ -91,7 +91,7 @@ fn run_chunked_standard_stream(wire: const u8[:], chunk_size: i64) {
         var pos: i64 = 0;
         while pos < chunk.len {
             let sub = chunk[pos..];
-            let consumed, ev = kometa::icy_step(d, sub);
+            let consumed, ev = d.step(sub);
             match ev {
                 Audio a => {
                     assert(consumed > 0);
@@ -101,7 +101,7 @@ fn run_chunked_standard_stream(wire: const u8[:], chunk_size: i64) {
                 },
                 Metadata => {
                     assert(consumed > 0);
-                    let meta_slice = kometa::icy_meta_bytes(d);
+                    let meta_slice = d.meta_bytes();
                     assert(meta_slice.len <= 128);
                     var item = MetaItem { .. };
                     item.bytes.append(meta_slice);
@@ -110,7 +110,7 @@ fn run_chunked_standard_stream(wire: const u8[:], chunk_size: i64) {
                 },
                 EmptyMetadata => {
                     assert(consumed == 1);
-                    assert(kometa::icy_meta_bytes(d).len == 0);
+                    assert(d.meta_bytes().len == 0);
                     empty_count += 1;
                     pos += consumed;
                 },
@@ -135,13 +135,13 @@ fn run_chunked_standard_stream(wire: const u8[:], chunk_size: i64) {
 
     let s0 = kometa::icy_parse_metadata(metas[0].bytes);
     assert(s0.has_title && !s0.has_url);
-    assert(kometa::icy_title_slice(metas[0].bytes, s0) == "A - B");
-    assert(kometa::icy_url_slice(metas[0].bytes, s0) == "");
+    assert(s0.title(metas[0].bytes) == "A - B");
+    assert(s0.url(metas[0].bytes) == "");
 
     let s1 = kometa::icy_parse_metadata(metas[1].bytes);
     assert(s1.has_title && s1.has_url);
-    assert(kometa::icy_title_slice(metas[1].bytes, s1) == "Guns N' Roses - Don't Cry");
-    assert(kometa::icy_url_slice(metas[1].bytes, s1) == "https://stvol.fm");
+    assert(s1.title(metas[1].bytes) == "Guns N' Roses - Don't Cry");
+    assert(s1.url(metas[1].bytes) == "https://stvol.fm");
 }
 
 fn test_standard_metaint8_and_chunk_splits() {
@@ -185,14 +185,14 @@ fn run_max_meta_chunked(wire: const u8[:], chunk_size: i64) {
         var pos: i64 = 0;
         while pos < chunk.len {
             let sub = chunk[pos..];
-            let consumed, ev = kometa::icy_step(d, sub);
+            let consumed, ev = d.step(sub);
             match ev {
                 Audio a => {
                     audio_out.append(sub[a.start..a.end]);
                     pos += consumed;
                 },
                 Metadata => {
-                    let meta = kometa::icy_meta_bytes(d);
+                    let meta = d.meta_bytes();
                     meta_out.clear();
                     assert(meta.len <= meta_out.cap);
                     meta_out.append(meta);
@@ -221,7 +221,7 @@ fn run_max_meta_chunked(wire: const u8[:], chunk_size: i64) {
 
     let spans = kometa::icy_parse_metadata(meta_out);
     assert(spans.has_title && !spans.has_url);
-    let title = kometa::icy_title_slice(meta_out, spans);
+    let title = spans.title(meta_out);
     assert(title.len == 4060);
     assert(title[0] == 'x');
     assert(title[4059] == 'x');
@@ -257,7 +257,7 @@ fn test_max_metadata_block_4080() {
     }
     var d, ok = kometa::icy_init(4);
     assert(ok);
-    let c1, ev1 = kometa::icy_step(d, nul_wire);
+    let c1, ev1 = d.step(nul_wire);
     assert(c1 == 4);
     match ev1 {
         Audio a => {
@@ -267,10 +267,10 @@ fn test_max_metadata_block_4080() {
             assert(false);
         },
     }
-    let c2, ev2 = kometa::icy_step(d, nul_wire[4..]);
+    let c2, ev2 = d.step(nul_wire[4..]);
     assert(c2 == 17);
     assert(ev2 == kometa::IcyStepEvent.Metadata);
-    let raw_nul = kometa::icy_meta_bytes(d);
+    let raw_nul = d.meta_bytes();
     assert(raw_nul.len == 0);
     let spans_nul = kometa::icy_parse_metadata(raw_nul);
     assert(!spans_nul.has_title && !spans_nul.has_url);
@@ -288,53 +288,53 @@ fn test_parse_metadata_cases() {
     let m2 = "StreamTitle='Rockin'';StreamUrl='https://example.org';";
     let s2 = kometa::icy_parse_metadata(m2);
     assert(s2.has_title && s2.has_url);
-    assert(kometa::icy_title_slice(m2, s2) == "Rockin'");
-    assert(kometa::icy_url_slice(m2, s2) == "https://example.org");
+    assert(s2.title(m2) == "Rockin'");
+    assert(s2.url(m2) == "https://example.org");
 
     // Missing StreamUrl.
     let m3 = "StreamTitle='Solo Artist - Track';";
     let s3 = kometa::icy_parse_metadata(m3);
     assert(s3.has_title && !s3.has_url);
-    assert(kometa::icy_title_slice(m3, s3) == "Solo Artist - Track");
-    assert(kometa::icy_url_slice(m3, s3) == "");
+    assert(s3.title(m3) == "Solo Artist - Track");
+    assert(s3.url(m3) == "");
 
     // Empty StreamTitle='' followed by StreamUrl.
     let m4 = "StreamTitle='';StreamUrl='https://stvol.fm';";
     let s4 = kometa::icy_parse_metadata(m4);
     assert(s4.has_title && s4.has_url);
-    assert(kometa::icy_title_slice(m4, s4) == "");
-    assert(kometa::icy_url_slice(m4, s4) == "https://stvol.fm");
+    assert(s4.title(m4) == "");
+    assert(s4.url(m4) == "https://stvol.fm");
 
     // Empty StreamTitle='' at end of metadata without trailing semicolon.
     let m5 = "StreamTitle=''";
     let s5 = kometa::icy_parse_metadata(m5);
     assert(s5.has_title && !s5.has_url);
-    assert(kometa::icy_title_slice(m5, s5) == "");
+    assert(s5.title(m5) == "");
 
     // Case-insensitive keys (`streamtitle=`, `STREAMURL=`, mixed case).
     let m6 = "streamtitle='Lower Key';STREAMURL='https://upper.example';";
     let s6 = kometa::icy_parse_metadata(m6);
     assert(s6.has_title && s6.has_url);
-    assert(kometa::icy_title_slice(m6, s6) == "Lower Key");
-    assert(kometa::icy_url_slice(m6, s6) == "https://upper.example");
+    assert(s6.title(m6) == "Lower Key");
+    assert(s6.url(m6) == "https://upper.example");
 
     let m7 = "sTrEaMtItLe='Mixed Case'";
     let s7 = kometa::icy_parse_metadata(m7);
     assert(s7.has_title && !s7.has_url);
-    assert(kometa::icy_title_slice(m7, s7) == "Mixed Case");
+    assert(s7.title(m7) == "Mixed Case");
 
     // Unknown keys, leading/extra semicolons, and spaces.
     let m8 = "; StreamGenre='Ambient'; StreamTitle='After Unknown'; adw_ad='1'; StreamUrl='https://radio.example';";
     let s8 = kometa::icy_parse_metadata(m8);
     assert(s8.has_title && s8.has_url);
-    assert(kometa::icy_title_slice(m8, s8) == "After Unknown");
-    assert(kometa::icy_url_slice(m8, s8) == "https://radio.example");
+    assert(s8.title(m8) == "After Unknown");
+    assert(s8.url(m8) == "https://radio.example");
 
     // Direct NUL-padded input.
     let m9 = "StreamTitle='Padded';\0\0\0\0";
     let s9 = kometa::icy_parse_metadata(m9);
     assert(s9.has_title && !s9.has_url);
-    assert(kometa::icy_title_slice(m9, s9) == "Padded");
+    assert(s9.title(m9) == "Padded");
 
     // Empty and malformed inputs.
     let s_empty = kometa::icy_parse_metadata("");
@@ -343,13 +343,13 @@ fn test_parse_metadata_cases() {
     let m_mal = "broken;StreamTitle='Recovered';trailing_no_eq";
     let s_mal = kometa::icy_parse_metadata(m_mal);
     assert(s_mal.has_title && !s_mal.has_url);
-    assert(kometa::icy_title_slice(m_mal, s_mal) == "Recovered");
+    assert(s_mal.title(m_mal) == "Recovered");
 }
 
 fn test_reset_and_error_guards() {
     var d, ok = kometa::icy_init(4);
     assert(ok);
-    let c1, ev1 = kometa::icy_step(d, "1234");
+    let c1, ev1 = d.step("1234");
     assert(c1 == 4);
     match ev1 {
         Audio a => {
@@ -362,21 +362,21 @@ fn test_reset_and_error_guards() {
     assert(d.state == kometa::IcyState.MetaLen);
 
     // Invalid reset preserves existing state.
-    assert(!kometa::icy_reset(d, -10));
+    assert(!d.reset(-10));
     assert(d.metaint == 4);
     assert(d.state == kometa::IcyState.MetaLen);
 
     // Valid reset returns to fresh Audio state.
-    assert(kometa::icy_reset(d, 6));
+    assert(d.reset(6));
     assert(d.metaint == 6);
     assert(d.audio_remaining == 6);
     assert(d.state == kometa::IcyState.Audio);
-    assert(kometa::icy_meta_bytes(d).len == 0);
+    assert(d.meta_bytes().len == 0);
 
     // Corrupted meta_remaining transitions demuxer to Error safely.
     d.state = kometa::IcyState.MetaBody;
     d.meta_remaining = 9999;
-    let c_err, ev_err = kometa::icy_step(d, "abcd");
+    let c_err, ev_err = d.step("abcd");
     assert(c_err == 0);
     assert(ev_err == kometa::IcyStepEvent.Error);
     assert(d.state == kometa::IcyState.Error);
