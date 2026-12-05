@@ -524,8 +524,9 @@ checkfree fn vorbis_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, out: f32
     guard adx > 0 && n <= out.len else { return; }
 
     var x: i64 = x0;
-    let x_lim = min(x1 as i64, n);
-    guard x >= 0 else { return; }
+    let x1_i: i64 = x1;
+    let x_lim = if x1_i < n { x1_i } else { n };
+    guard x >= 0 && x_lim <= out.len else { return; }
 
     // Fast path for flat horizontal segments (SIMD-vectorizable).
     if dy == 0 && x < x_lim {

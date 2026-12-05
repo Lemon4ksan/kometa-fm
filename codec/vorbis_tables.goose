@@ -207,7 +207,7 @@ fn vorbis_sin_f64(x: f64) -> f64 {
     if (x - x) != 0.0 {
         return 0.0;
     }
-    let turns = (x / VORBIS_TAU) as i64;
+    let turns = (x / VORBIS_TAU) as! i64;
     var r = x - turns * VORBIS_TAU;
     if r > VORBIS_PI {
         r -= VORBIS_TAU;

@@ -1924,22 +1924,25 @@ checkfree fn celt_denormalise_bands(
 ) {
     guard start >= 0 && end >= start && end <= CELT_NB_EBANDS else { return; }
     guard m_blk >= 1 && n_tot >= 0 && n_tot <= x.len && n_tot <= freq.len && old_band_e.len >= CELT_NB_EBANDS else { return; }
-    let start_bin = min(CELT_EBANDS_48K[start] * m_blk, n_tot);
-    guard start_bin >= 0 else { return; }
+    let start_bin_raw = CELT_EBANDS_48K[start] * m_blk;
+    let start_bin = if start_bin_raw < n_tot { start_bin_raw } else { n_tot };
+    guard start_bin >= 0 && start_bin <= freq.len else { return; }
     for j in start_bin {
         freq[j] = 0.0;
     }
     for i in start..end {
         let e0 = CELT_EBANDS_48K[i] * m_blk;
-        let e1 = min(CELT_EBANDS_48K[i + 1] * m_blk, n_tot);
-        guard e0 >= 0 && e0 <= e1 else { continue; }
+        let e1_raw = CELT_EBANDS_48K[i + 1] * m_blk;
+        let e1 = if e1_raw < n_tot { e1_raw } else { n_tot };
+        guard e0 >= 0 && e0 <= e1 && e1 <= x.len && e1 <= freq.len else { continue; }
         let g = opus_exp2_f32(min(32.0, old_band_e[i] + CELT_E_MEANS[i]));
         for j in e0..e1 {
             freq[j] = x[j] * g;
         }
     }
-    let end_bin = min(CELT_EBANDS_48K[end] * m_blk, n_tot);
-    guard end_bin >= 0 else { return; }
+    let end_bin_raw = CELT_EBANDS_48K[end] * m_blk;
+    let end_bin = if end_bin_raw < n_tot { end_bin_raw } else { n_tot };
+    guard end_bin >= 0 && end_bin <= n_tot else { return; }
     for j in end_bin..n_tot {
         freq[j] = 0.0;
     }

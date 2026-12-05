@@ -66,7 +66,7 @@ inline fn opus_sqrt_f32(x: f32) -> f32 {
 inline fn opus_exp2_f32(x: f32) -> f32 {
     guard opus_is_finite_f32(x) else { return 0.0; }
     let xc: f32 = clamp(x, -125.0, 125.0);
-    var k: i32 = xc as i32;
+    var k: i32 = xc as! i32;
     var f: f32 = xc - k;
     if f > 0.5 {
         f -= 1.0;
@@ -92,7 +92,7 @@ inline fn opus_exp2_f32(x: f32) -> f32 {
 fn opus_sin_f32(x: f32) -> f32 {
     guard opus_is_finite_f32(x) else { return 0.0; }
     let xd:    f64 = x;
-    let turns: i64 = (xd / OPUS_TAU) as i64;
+    let turns: i64 = (xd / OPUS_TAU) as! i64;
     var r: f64 = xd - turns * OPUS_TAU;
     if r > OPUS_PI {
         r -= OPUS_TAU;

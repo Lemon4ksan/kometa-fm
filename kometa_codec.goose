@@ -24,6 +24,10 @@ import codec.opus_celt;
 import codec.opus_silk_tables;
 import codec.opus_silk;
 import codec.opus;
+import codec.aac_tables;
+import codec.aac;
+import codec.mime;
+import codec.decoder;
 
 const CODEC_VERSION: const u8[:] = "0.1.0";
 

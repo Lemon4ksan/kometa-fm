@@ -454,6 +454,7 @@ checkfree fn mp3_antialias(xr: f32[:], num_subbands: i64) {
         for i in 8 {
             let lo = base - 1 - i;
             let hi = base + i;
+            guard lo >= 0 && lo < xr.len && hi >= 0 && hi < xr.len else { return; }
             let a = xr[lo];
             let b = xr[hi];
             let cs = MP3_AA_CS[i];
