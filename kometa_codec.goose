@@ -13,6 +13,17 @@ import codec.flac;
 import codec.mp3_tables;
 import codec.mp3_synth;
 import codec.mp3;
+import codec.ogg_packet;
+import codec.ogg_flac;
+import codec.vorbis_tables;
+import codec.vorbis_codebook;
+import codec.vorbis;
+import codec.opus_ec;
+import codec.opus_tables;
+import codec.opus_celt;
+import codec.opus_silk_tables;
+import codec.opus_silk;
+import codec.opus;
 
 const CODEC_VERSION: const u8[:] = "0.1.0";
 
