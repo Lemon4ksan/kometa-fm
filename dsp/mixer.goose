@@ -50,10 +50,16 @@ struct StereoResampler {
     prime_count: i64    = 0,
 }
 
-// Frame accounting returned by a streaming `StereoResampler.process_stereo` step.
+// Frame accounting returned by a streaming `StereoResampler.process_stereo` or
+// `StereoResampler.resample_to_planar` step.
 struct ResampleResult {
     in_frames_consumed: i64 = 0,
     out_frames_written: i64 = 0,
+}
+
+enum ResampleOutLayout {
+    Interleaved,
+    Planar,
 }
 
 // Returns `x` when finite, or `0.0` for NaN and +/-Inf.
@@ -255,19 +261,120 @@ inline fn resampler_prime_frame(rs: StereoResampler&, l: f32, r: f32) {
     rs.primed = true;
 }
 
+// Deinterleaves `interleaved` PCM (`channels >= 1`) into planar `left` and `right` slices,
+// sanitizing non-finite samples to `0.0` and returning the number of frames written.
+//
+// - `channels == 1`: copies mono samples into `left` (and mirrors into `right` when `right.len > 0`).
+// - `channels >= 2`: extracts channel 0 into `left` and channel 1 into `right`.
+//
+// Example:
+//   let frames = dsp_interleaved_to_planar_f32(pcm, 2, left_ch, right_ch);
+checkfree fn dsp_interleaved_to_planar_f32(
+    interleaved: const f32[:],
+    channels:    i64,
+    left:        f32[:],
+    right:       f32[:],
+) -> i64 {
+    guard channels >= 1 && left.len > 0 else {
+        return 0;
+    }
+    if channels == 1 {
+        let out_max = if right.len > 0 && right.len < left.len { right.len } else { left.len };
+        let frames = if interleaved.len < out_max { interleaved.len } else { out_max };
+        guard frames > 0 && frames <= interleaved.len && frames <= left.len else {
+            return 0;
+        }
+        if right.len > 0 {
+            guard frames <= right.len else {
+                return 0;
+            }
+            for f in 0..frames {
+                let s = mixer_finite_or_zero(interleaved[f]);
+                left[f] = s;
+                right[f] = s;
+            }
+            return frames;
+        }
+        for f in 0..frames {
+            left[f] = mixer_finite_or_zero(interleaved[f]);
+        }
+        return frames;
+    }
+    let in_frames = interleaved.len / channels;
+    let out_max = if left.len < right.len { left.len } else { right.len };
+    let frames = if in_frames < out_max { in_frames } else { out_max };
+    guard frames > 0 && frames <= left.len && frames <= right.len else {
+        return 0;
+    }
+    for f in 0..frames {
+        let idx = f * channels;
+        if idx >= 0 && idx < interleaved.len && idx + 1 < interleaved.len {
+            left[f] = mixer_finite_or_zero(interleaved[idx]);
+            right[f] = mixer_finite_or_zero(interleaved[idx + 1]);
+        }
+    }
+    return frames;
+}
+
+checkfree inline fn resampler_read_frame(in_pcm: const f32[:], channels: i64, frame_idx: i64) -> f32, f32 {
+    if channels == 1 {
+        guard frame_idx >= 0 && frame_idx < in_pcm.len else {
+            return 0.0, 0.0;
+        }
+        let s = mixer_finite_or_zero(in_pcm[frame_idx]);
+        return s, s;
+    }
+    let off = frame_idx * channels;
+    guard off >= 0 && off < in_pcm.len && off + 1 < in_pcm.len else {
+        return 0.0, 0.0;
+    }
+    return mixer_finite_or_zero(in_pcm[off]), mixer_finite_or_zero(in_pcm[off + 1]);
+}
+
+checkfree inline fn resampler_write_frame(
+    layout:    ResampleOutLayout,
+    out_pcm:   f32[:],
+    out_left:  f32[:],
+    out_right: f32[:],
+    out_idx:   i64,
+    l:         f32,
+    r:         f32,
+) {
+    match layout {
+        Interleaved => {
+            let dst_off = out_idx * MIXER_CHANNELS;
+            guard dst_off >= 0 && dst_off < out_pcm.len && dst_off + 1 < out_pcm.len else {
+                return;
+            }
+            out_pcm[dst_off] = l;
+            out_pcm[dst_off + 1] = r;
+        },
+        Planar => {
+            guard out_idx >= 0 && out_idx < out_left.len else {
+                return;
+            }
+            out_left[out_idx] = l;
+            if out_idx < out_right.len {
+                out_right[out_idx] = r;
+            }
+        },
+    }
+}
+
 // Fast path for unity resampling (`in_rate == out_rate` and `frac_pos == 0.0`).
-fn resampler_copy_unity(
-    rs:      StereoResampler&,
-    in_pcm:  const f32[:],
-    out_pcm: f32[:],
-    frames:  i64,
+inline fn resampler_copy_unity(
+    rs:        StereoResampler&,
+    in_pcm:    const f32[:],
+    channels:  i64,
+    layout:    ResampleOutLayout,
+    out_pcm:   f32[:],
+    out_left:  f32[:],
+    out_right: f32[:],
+    frames:    i64,
 ) -> ResampleResult {
     for f in frames {
-        let idx = f * MIXER_CHANNELS;
-        let l = mixer_finite_or_zero(in_pcm[idx]);
-        let r = mixer_finite_or_zero(in_pcm[idx + 1]);
-        out_pcm[idx] = l;
-        out_pcm[idx + 1] = r;
+        let l, r = resampler_read_frame(in_pcm, channels, f);
+        resampler_write_frame(layout, out_pcm, out_left, out_right, f, l, r);
         resampler_push_history(rs, l, r);
     }
     if frames > 0 {
@@ -280,15 +387,14 @@ fn resampler_copy_unity(
     };
 }
 
-// Advances the streaming stereo resampler over interleaved `in_pcm`, writing resampled
-// stereo frames into `out_pcm`. Chunk-size invariant across arbitrary splits (including 1-frame chunks).
-//
-// Example:
-//   let res = rs.process_stereo(in_pcm, out_pcm);
-fn process_stereo(
-    rs:      StereoResampler&,
-    in_pcm:  const f32[:],
-    out_pcm: f32[:],
+inline fn resampler_process_core(
+    rs:        StereoResampler&,
+    in_pcm:    const f32[:],
+    channels:  i64,
+    layout:    ResampleOutLayout,
+    out_pcm:   f32[:],
+    out_left:  f32[:],
+    out_right: f32[:],
 ) -> ResampleResult {
     guard dsp_is_finite(rs.step_ratio) && rs.step_ratio > 0.0 else {
         return ResampleResult {};
@@ -297,15 +403,34 @@ fn process_stereo(
         rs.frac_pos = 0.0;
         return ResampleResult {};
     }
+    guard channels >= 1 else {
+        return ResampleResult {};
+    }
 
-    let in_frames = in_pcm.len / MIXER_CHANNELS;
-    let out_frames = out_pcm.len / MIXER_CHANNELS;
+    let in_frames = in_pcm.len / channels;
+    let out_frames = match layout {
+        Interleaved => out_pcm.len / MIXER_CHANNELS,
+        Planar => if channels == 1 && out_right.len == 0 {
+            out_left.len
+        } else {
+            min(out_left.len, out_right.len)
+        },
+    };
     guard out_frames > 0 else {
         return ResampleResult {};
     }
 
     if rs.in_rate == rs.out_rate && rs.frac_pos == 0.0 {
-        return resampler_copy_unity(rs, in_pcm, out_pcm, min(in_frames, out_frames));
+        return resampler_copy_unity(
+            rs,
+            in_pcm,
+            channels,
+            layout,
+            out_pcm,
+            out_left,
+            out_right,
+            min(in_frames, out_frames),
+        );
     }
 
     var in_idx: i64 = 0;
@@ -316,9 +441,7 @@ fn process_stereo(
                 out_frames_written: 0,
             };
         }
-        let src_off = in_idx * MIXER_CHANNELS;
-        let l = mixer_finite_or_zero(in_pcm[src_off]);
-        let r = mixer_finite_or_zero(in_pcm[src_off + 1]);
+        let l, r = resampler_read_frame(in_pcm, channels, in_idx);
         resampler_prime_frame(rs, l, r);
         in_idx += 1;
     }
@@ -332,18 +455,16 @@ fn process_stereo(
                     out_frames_written: out_idx,
                 };
             }
-            let src_off = in_idx * MIXER_CHANNELS;
-            let l = mixer_finite_or_zero(in_pcm[src_off]);
-            let r = mixer_finite_or_zero(in_pcm[src_off + 1]);
+            let l, r = resampler_read_frame(in_pcm, channels, in_idx);
             resampler_push_history(rs, l, r);
             in_idx += 1;
             rs.frac_pos -= 1.0;
         }
 
         let t: f32 = rs.frac_pos as f32;
-        let dst_off = out_idx * MIXER_CHANNELS;
-        out_pcm[dst_off] = resampler_hermite4(rs.hist_l[0], rs.hist_l[1], rs.hist_l[2], rs.hist_l[3], t);
-        out_pcm[dst_off + 1] = resampler_hermite4(rs.hist_r[0], rs.hist_r[1], rs.hist_r[2], rs.hist_r[3], t);
+        let l_out = resampler_hermite4(rs.hist_l[0], rs.hist_l[1], rs.hist_l[2], rs.hist_l[3], t);
+        let r_out = resampler_hermite4(rs.hist_r[0], rs.hist_r[1], rs.hist_r[2], rs.hist_r[3], t);
+        resampler_write_frame(layout, out_pcm, out_left, out_right, out_idx, l_out, r_out);
         out_idx += 1;
         rs.frac_pos += rs.step_ratio;
     }
@@ -352,4 +473,49 @@ fn process_stereo(
         in_frames_consumed: in_idx,
         out_frames_written: out_idx,
     };
+}
+
+// Advances the streaming stereo resampler over interleaved `in_pcm`, writing resampled
+// stereo frames into `out_pcm`. Chunk-size invariant across arbitrary splits (including 1-frame chunks).
+//
+// Example:
+//   let res = rs.process_stereo(in_pcm, out_pcm);
+fn process_stereo(
+    rs:      StereoResampler&,
+    in_pcm:  const f32[:],
+    out_pcm: f32[:],
+) -> ResampleResult {
+    return resampler_process_core(
+        rs,
+        in_pcm,
+        MIXER_CHANNELS,
+        ResampleOutLayout.Interleaved,
+        out_pcm,
+        out_pcm[0..0],
+        out_pcm[0..0],
+    );
+}
+
+// Advances the streaming resampler over `in_pcm` (`channels >= 1` interleaved stride, default `2`),
+// writing resampled planar `f32` frames into `out_left` and `out_right` for Web Audio `AudioBuffer`.
+// When `channels == 1` and `out_right.len == 0`, writes mono samples into `out_left` only.
+//
+// Example:
+//   let res = rs.resample_to_planar(in_pcm, out_left, out_right, 2);
+fn resample_to_planar(
+    rs:        StereoResampler&,
+    in_pcm:    const f32[:],
+    out_left:  f32[:],
+    out_right: f32[:],
+    channels:  i64 = MIXER_CHANNELS,
+) -> ResampleResult {
+    return resampler_process_core(
+        rs,
+        in_pcm,
+        channels,
+        ResampleOutLayout.Planar,
+        out_left[0..0],
+        out_left,
+        out_right,
+    );
 }

@@ -16,6 +16,11 @@ const BIQUAD_MIN_DEN2_EPS: f64 = 1e-24;
 const BIQUAD_MIN_GAIN_DB:  f64 = -120.0;
 const BIQUAD_MAX_GAIN_DB:  f64 = 120.0;
 
+// Range-reduction constants for pure-Goose `atan2` (`tan(PI/12) = 2 - sqrt(3)`).
+const BIQUAD_TAN_PI_12: f64 = 0.26794919243112270647;
+const BIQUAD_SQRT3:     f64 = 1.73205080756887729353;
+const BIQUAD_PI_6:      f64 = 0.52359877559829887308;
+
 // ITU-R BS.1770-4 reference sample rate and analog prototype parameters for K-weighting.
 const BIQUAD_ITU_REF_SR:     f64 = 48000.0;
 const BIQUAD_ITU_PRE_F0:     f64 = 1681.974450955533;
@@ -383,6 +388,145 @@ fn reset(f: BiquadStereo&) {
     f.right.reset();
 }
 
+// Evaluates `atan(z)` on `[0.0, 1.0]` via `PI/12` reduction and a degree-23 polynomial (< 1e-15 error).
+fn biquad_atan_unit(z: f64) -> f64 {
+    var w = z;
+    var offset = 0.0;
+    if z > BIQUAD_TAN_PI_12 {
+        w = (BIQUAD_SQRT3 * z - 1.0) / (z + BIQUAD_SQRT3);
+        offset = BIQUAD_PI_6;
+    }
+    let w2 = w * w;
+    var p: f64 = -1.0 / 23.0;
+    p = p * w2 + (1.0 / 21.0);
+    p = p * w2 - (1.0 / 19.0);
+    p = p * w2 + (1.0 / 17.0);
+    p = p * w2 - (1.0 / 15.0);
+    p = p * w2 + (1.0 / 13.0);
+    p = p * w2 - (1.0 / 11.0);
+    p = p * w2 + (1.0 / 9.0);
+    p = p * w2 - (1.0 / 7.0);
+    p = p * w2 + (1.0 / 5.0);
+    p = p * w2 - (1.0 / 3.0);
+    p = p * w2 + 1.0;
+    return offset + w * p;
+}
+
+// Pure-Goose `atan2(y, x)` returning angle in `[-PI, PI]` (`0.0` for non-finite inputs or `(0, 0)`).
+fn biquad_atan2(y: f64, x: f64) -> f64 {
+    guard dsp_is_finite(y) && dsp_is_finite(x) else {
+        return 0.0;
+    }
+    if x == 0.0 {
+        if y > 0.0 {
+            return DSP_HALF_PI;
+        }
+        if y < 0.0 {
+            return -DSP_HALF_PI;
+        }
+        return 0.0;
+    }
+    if y == 0.0 {
+        return if x > 0.0 { 0.0 } else { DSP_PI };
+    }
+    let abs_y = if y < 0.0 { -y } else { y };
+    let abs_x = if x < 0.0 { -x } else { x };
+    let a = if abs_x >= abs_y {
+        biquad_atan_unit(abs_y / abs_x)
+    } else {
+        DSP_HALF_PI - biquad_atan_unit(abs_x / abs_y)
+    };
+    if x > 0.0 {
+        return if y >= 0.0 { a } else { -a };
+    }
+    return if y >= 0.0 { DSP_PI - a } else { a - DSP_PI };
+}
+
+inline fn biquad_freq_valid(c: const BiquadCoeffs&, sample_rate: f64, freq_hz: f64) -> bool {
+    return dsp_is_finite(sample_rate)
+        && dsp_is_finite(freq_hz)
+        && dsp_is_finite(c.b0)
+        && dsp_is_finite(c.b1)
+        && dsp_is_finite(c.b2)
+        && dsp_is_finite(c.a1)
+        && dsp_is_finite(c.a2)
+        && sample_rate > 0.0
+        && freq_hz >= 0.0
+        && freq_hz <= 0.5 * sample_rate;
+}
+
+inline fn biquad_poly_mag2(c0: f64, c1: f64, c2: f64, phi: f64, psi: f64) -> f64 {
+    if phi <= 0.5 {
+        let sum = c0 + c1 + c2;
+        return sum * sum
+            - 4.0 * phi * (c0 * c1 + 4.0 * c0 * c2 + c1 * c2)
+            + 16.0 * phi * phi * c0 * c2;
+    }
+    let alt = c0 - c1 + c2;
+    return alt * alt
+        + 4.0 * psi * (c0 * c1 - 4.0 * c0 * c2 + c1 * c2)
+        + 16.0 * psi * psi * c0 * c2;
+}
+
+inline fn biquad_poly_complex(
+    c0:    f64,
+    c1:    f64,
+    c2:    f64,
+    phi:   f64,
+    psi:   f64,
+    cos_w: f64,
+    sin_w: f64,
+) -> f64, f64 {
+    let re = if phi <= 0.5 {
+        (c0 + c1 + c2) - 2.0 * phi * (c1 + 4.0 * c2) + 8.0 * phi * phi * c2
+    } else {
+        (c0 - c1 + c2) + 2.0 * psi * (c1 - 4.0 * c2) + 8.0 * psi * psi * c2
+    };
+    let im = -sin_w * (c1 + 2.0 * c2 * cos_w);
+    return re, im;
+}
+
+// Evaluates the complex frequency response `H(e^(j*w))` at `freq_hz`, returning
+// `(linear_magnitude, phase_radians)` with `phase_radians` in `[-PI, PI]`.
+//
+// Uses a cancellation-free half-angle formulation for magnitude and complex ratio phase,
+// returning `(0.0, 0.0)` for invalid or non-finite parameters.
+//
+// Example:
+//     let mag, phase = coeffs.frequency_response(48000.0, 1000.0);
+fn frequency_response(c: const BiquadCoeffs&, sample_rate: f64, freq_hz: f64) -> f64, f64 {
+    guard biquad_freq_valid(c, sample_rate, freq_hz) else {
+        return 0.0, 0.0;
+    }
+
+    let half_w = DSP_PI * freq_hz / sample_rate;
+    let s = dsp_sin(half_w);
+    let c_half = dsp_cos(half_w);
+    let phi = s * s;
+    let psi = c_half * c_half;
+    let cos_w = 1.0 - 2.0 * phi;
+    let sin_w = 2.0 * s * c_half;
+
+    let num2 = biquad_poly_mag2(c.b0, c.b1, c.b2, phi, psi);
+    let den2 = biquad_poly_mag2(1.0, c.a1, c.a2, phi, psi);
+    guard dsp_is_finite(num2) && dsp_is_finite(den2) else {
+        return 0.0, 0.0;
+    }
+    guard den2 > BIQUAD_MIN_DEN2_EPS else {
+        return dsp_db_to_lin(BIQUAD_MAX_GAIN_DB), 0.0;
+    }
+
+    let mag = if num2 > 0.0 { dsp_sqrt(num2 / den2) } else { 0.0 };
+    guard mag > 0.0 else {
+        return 0.0, 0.0;
+    }
+    let n_re, n_im = biquad_poly_complex(c.b0, c.b1, c.b2, phi, psi, cos_w, sin_w);
+    let d_re, d_im = biquad_poly_complex(1.0, c.a1, c.a2, phi, psi, cos_w, sin_w);
+    let h_re = n_re * d_re + n_im * d_im;
+    let h_im = n_im * d_re - n_re * d_im;
+    return mag, biquad_atan2(h_im, h_re);
+}
+
 // Evaluates the frequency-response magnitude `20 * log10(|H(e^(j*w))|)` in decibels at `freq_hz`.
 //
 // Uses the numerically stable half-angle `sin^2(w / 2)` formulation to avoid low-frequency
@@ -391,27 +535,18 @@ fn reset(f: BiquadStereo&) {
 // Example:
 //     let db = coeffs.magnitude_db(48000.0, 1000.0);
 fn magnitude_db(c: const BiquadCoeffs&, sample_rate: f64, freq_hz: f64) -> f64 {
-    let valid = dsp_is_finite(sample_rate)
-        && dsp_is_finite(freq_hz)
-        && sample_rate > 0.0
-        && freq_hz >= 0.0
-        && freq_hz <= 0.5 * sample_rate;
-    guard valid else {
+    guard biquad_freq_valid(c, sample_rate, freq_hz) else {
         return DSP_DB_FLOOR;
     }
 
-    let s = dsp_sin(DSP_PI * freq_hz / sample_rate);
+    let half_w = DSP_PI * freq_hz / sample_rate;
+    let s = dsp_sin(half_w);
+    let c_half = dsp_cos(half_w);
     let phi = s * s;
+    let psi = c_half * c_half;
 
-    let b_sum = c.b0 + c.b1 + c.b2;
-    let num2 = b_sum * b_sum
-        - 4.0 * phi * (c.b0 * c.b1 + 4.0 * c.b0 * c.b2 + c.b1 * c.b2)
-        + 16.0 * phi * phi * c.b0 * c.b2;
-
-    let a_sum = 1.0 + c.a1 + c.a2;
-    let den2 = a_sum * a_sum
-        - 4.0 * phi * (c.a1 + 4.0 * c.a2 + c.a1 * c.a2)
-        + 16.0 * phi * phi * c.a2;
+    let num2 = biquad_poly_mag2(c.b0, c.b1, c.b2, phi, psi);
+    let den2 = biquad_poly_mag2(1.0, c.a1, c.a2, phi, psi);
 
     guard dsp_is_finite(num2) && dsp_is_finite(den2) && num2 > 0.0 else {
         return DSP_DB_FLOOR;

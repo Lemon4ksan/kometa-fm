@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Pure-Goose zero-allocation in-place Radix-2 Cooley-Tukey FFT, Hann windowing,
-// and log-spaced spectrum band analyzer with exponential temporal smoothing.
+// Pure-Goose zero-allocation in-place Radix-2 Cooley-Tukey FFT, Hann/Blackman windowing,
+// Web Audio byte conversion helpers, and log-spaced spectrum band analyzer with temporal smoothing.
 namespace kometa_dsp;
 
 import std;
 import .math;
 
+// Supported FFT power-of-two size range (`[64, 2048]`) so `FftPlan` and `FftWorkspace`
+// remain stack-safe plain structs embeddable in caller pools without `root struct` nesting limits.
 const FFT_MIN_SIZE:  i64 = 64;
 const FFT_MAX_SIZE:  i64 = 2048;
 const FFT_MAX_HALF:  i64 = 1024;
@@ -24,12 +26,25 @@ const FFT_BAND_MAX_DB:   f32 = 0.0;
 const FFT_MAX_SMOOTHING: f32 = 0.99;
 const FFT_SAMPLE_LIMIT:  f32 = 1000.0;
 
+// Web Audio AnalyserNode Blackman window coefficients (`alpha = 0.16`).
+const FFT_BLACKMAN_A0: f64 = 0.42;
+const FFT_BLACKMAN_A1: f64 = 0.5;
+const FFT_BLACKMAN_A2: f64 = 0.08;
+
+// Supported analysis window functions for `FftPlan`.
+enum FftWindowKind {
+    Hann,
+    Blackman,
+}
+
 struct FftPlan {
-    size:       i64       = 0,
-    log2_size:  i64       = 0,
-    hann:       f32[2048] = [0.0; 2048],
-    twiddle_re: f32[1024] = [0.0; 1024],
-    twiddle_im: f32[1024] = [0.0; 1024],
+    size:        i64           = 0,
+    log2_size:   i64           = 0,
+    window_kind: FftWindowKind = FftWindowKind.Hann,
+    hann:        f32[2048]     = [0.0; 2048],
+    blackman:    f32[2048]     = [0.0; 2048],
+    twiddle_re:  f32[1024]     = [0.0; 1024],
+    twiddle_im:  f32[1024]     = [0.0; 1024],
 }
 
 struct FftWorkspace {
@@ -38,17 +53,20 @@ struct FftWorkspace {
     mag_db: f32[1025] = [-120.0; 1025],
 }
 
-// Initializes an in-place Radix-2 FFT plan for `size` (power of two in `[64, 2048]`).
-// Precomputes the Hann analysis window and twiddle factors using freestanding math
-// so per-frame transforms execute with zero trigonometric calls.
+// Initializes an in-place Radix-2 FFT plan for `size` (power of two in `[64, 2048]`)
+// and selects the default analysis window (`Hann` or Web Audio `Blackman`).
+// Precomputes Hann, Blackman, and twiddle tables using freestanding math so per-frame
+// transforms execute with zero trigonometric calls.
 //
 // Example:
 //   var plan = FftPlan {};
 //   assert(plan.init(1024));
-fn init(plan: FftPlan&, size: i64) -> bool {
+//   assert(plan.init(2048, FftWindowKind.Blackman));
+fn init(plan: FftPlan&, size: i64, window: FftWindowKind = FftWindowKind.Hann) -> bool {
     guard size >= FFT_MIN_SIZE && size <= FFT_MAX_SIZE && (size & (size - 1)) == 0 else {
         plan.size = 0;
         plan.log2_size = 0;
+        plan.window_kind = window;
         return false;
     }
 
@@ -61,18 +79,26 @@ fn init(plan: FftPlan&, size: i64) -> bool {
 
     plan.size = size;
     plan.log2_size = log2_n;
+    plan.window_kind = window;
 
     let denom: f64 = size - 1;
+    let n_f64: f64 = size;
     for i in 0..size {
-        let phase: f64 = DSP_TAU * i / denom;
-        plan.hann[i] = (0.5 * (1.0 - dsp_cos(phase))) as f32;
+        let phase_h: f64 = DSP_TAU * i / denom;
+        plan.hann[i] = (0.5 * (1.0 - dsp_cos(phase_h))) as f32;
+
+        let phase_b: f64 = DSP_TAU * i / n_f64;
+        let cb:      f64 = dsp_cos(phase_b);
+        let c2b:     f64 = 2.0 * cb * cb - 1.0;
+        let bw:      f64 = FFT_BLACKMAN_A0 - FFT_BLACKMAN_A1 * cb + FFT_BLACKMAN_A2 * c2b;
+        plan.blackman[i] = (if bw > 0.0 { bw } else { 0.0 }) as f32;
     }
     for i in size..FFT_MAX_SIZE {
         plan.hann[i] = FFT_ZERO_F32;
+        plan.blackman[i] = FFT_ZERO_F32;
     }
 
     let half = size >> 1;
-    let n_f64: f64 = size;
     for k in 0..half {
         let angle: f64 = -DSP_TAU * k / n_f64;
         plan.twiddle_re[k] = dsp_cos(angle) as f32;
@@ -199,9 +225,35 @@ inline fn fft_bin_to_db(re_val: f32, im_val: f32, norm_denom: f64, prev_db: f32,
     return db;
 }
 
-// Applies Hann windowing to `mono_pcm` (zero-padding if shorter, sanitizing non-finite samples),
-// runs the forward in-place FFT, and writes normalized dBFS magnitudes (`[-100.0, 0.0]`) into
-// `ws.mag_db[0..plan.size/2 + 1]` with optional exponential temporal smoothing (`[0.0, 0.99]`).
+checkfree fn fft_fill_windowed(
+    re:       f32[:],
+    im:       f32[:],
+    mono_pcm: const f32[:],
+    win:      const f32[:],
+    n:        i64,
+) {
+    guard n > 0 && n <= re.len && n <= im.len && n <= win.len else {
+        return;
+    }
+    let copy_len = if mono_pcm.len < n { mono_pcm.len } else { n };
+    guard copy_len >= 0 && copy_len <= mono_pcm.len && copy_len <= n else {
+        return;
+    }
+    for i in 0..copy_len {
+        let sample = dsp_sanitize_f32(mono_pcm[i], -FFT_SAMPLE_LIMIT, FFT_SAMPLE_LIMIT);
+        re[i] = sample * win[i];
+        im[i] = FFT_ZERO_F32;
+    }
+    for i in copy_len..n {
+        re[i] = FFT_ZERO_F32;
+        im[i] = FFT_ZERO_F32;
+    }
+}
+
+// Applies `plan.window_kind` windowing (`Hann` or Web Audio `Blackman`) to `mono_pcm`
+// (zero-padding if shorter, sanitizing non-finite samples), runs the forward in-place FFT,
+// and writes normalized dBFS magnitudes (`[-100.0, 0.0]`) into `ws.mag_db[0..plan.size/2 + 1]`
+// with optional exponential temporal smoothing (`[0.0, 0.99]`).
 // Returns `(bin_count, true)` on success.
 //
 // Example:
@@ -224,15 +276,11 @@ fn analyze_pcm(
         return 0, false;
     }
 
-    let copy_len = if mono_pcm.len < n { mono_pcm.len } else { n };
-    for i in 0..copy_len {
-        let sample = dsp_sanitize_f32(mono_pcm[i], -FFT_SAMPLE_LIMIT, FFT_SAMPLE_LIMIT);
-        ws.re[i] = sample * plan.hann[i];
-        ws.im[i] = FFT_ZERO_F32;
-    }
-    for i in copy_len..n {
-        ws.re[i] = FFT_ZERO_F32;
-        ws.im[i] = FFT_ZERO_F32;
+    let use_blackman = plan.window_kind == FftWindowKind.Blackman;
+    if use_blackman {
+        fft_fill_windowed(ws.re, ws.im, mono_pcm, plan.blackman[0..n], n);
+    } else {
+        fft_fill_windowed(ws.re, ws.im, mono_pcm, plan.hann[0..n], n);
     }
 
     guard plan.execute_inplace(ws.re, ws.im) else {
@@ -241,8 +289,9 @@ fn analyze_pcm(
 
     let half = n >> 1;
     let bin_count = half + 1;
-    let ac_scale: f64 = n * 0.25;
-    let dc_scale: f64 = n * 0.5;
+    let win_gain: f64 = if use_blackman { FFT_BLACKMAN_A0 } else { 0.5 };
+    let dc_scale: f64 = n * win_gain;
+    let ac_scale: f64 = n * (win_gain * 0.5);
     let alpha:    f32 = dsp_sanitize_f32(smoothing, FFT_ZERO_F32, FFT_MAX_SMOOTHING);
 
     for k in 0..bin_count {
@@ -252,8 +301,91 @@ fn analyze_pcm(
     return bin_count, true;
 }
 
+// Converts frequency-bin magnitudes in dB (`mag_db`) to Web Audio `Uint8Array` bytes `[0..255]`,
+// linearly mapping `[min_db, max_db]` via `clamp(floor(255 * (db - min_db) / (max_db - min_db)), 0, 255)`.
+// Processes `min(mag_db.len, out_bytes.len)` bins; returns `false` when `min_db >= max_db` or empty.
+//
+// Example:
+//   var bytes: u8[512] = [0; 512];
+//   assert(fft_byte_frequency_data(ws.mag_db[0..512], -100.0, -30.0, bytes));
+checkfree fn fft_byte_frequency_data(
+    mag_db:    const f32[:],
+    min_db:    f32,
+    max_db:    f32,
+    out_bytes: u8[:],
+) -> bool {
+    guard dsp_is_finite_f32(min_db) && dsp_is_finite_f32(max_db) && min_db < max_db else {
+        return false;
+    }
+    let count = if mag_db.len < out_bytes.len { mag_db.len } else { out_bytes.len };
+    guard count > 0 && count <= mag_db.len && count <= out_bytes.len else {
+        return false;
+    }
+
+    let min_f64:  f64 = min_db;
+    let max_f64:  f64 = max_db;
+    let inv_span: f64 = 255.0 / (max_f64 - min_f64);
+    guard dsp_is_finite(inv_span) && inv_span > 0.0 else {
+        return false;
+    }
+    for i in 0..count {
+        let db = mag_db[i];
+        if !dsp_is_finite_f32(db) {
+            out_bytes[i] = if db > max_db { 255 } else { 0 };
+        } else if db <= min_db {
+            out_bytes[i] = 0;
+        } else if db >= max_db {
+            out_bytes[i] = 255;
+        } else {
+            let db_f64: f64 = db;
+            let scaled: f64 = (db_f64 - min_f64) * inv_span;
+            out_bytes[i] = clamp(scaled as! i64, 0, 255) as u8;
+        }
+    }
+    return true;
+}
+
+// Converts time-domain `f32` PCM samples to Web Audio `Uint8Array` bytes `[0..255]` via
+// `clamp(floor((x + 1.0) * 128.0), 0, 255)`, mapping `0.0` and non-finite inputs to `128`.
+// If `pcm.len < out_bytes.len`, remaining bytes are filled with `128`.
+//
+// Example:
+//   var wave: u8[1024] = [128; 1024];
+//   assert(fft_byte_time_domain_data(pcm, wave));
+checkfree fn fft_byte_time_domain_data(
+    pcm:       const f32[:],
+    out_bytes: u8[:],
+) -> bool {
+    guard pcm.len > 0 && out_bytes.len > 0 else {
+        return false;
+    }
+    let count = if pcm.len < out_bytes.len { pcm.len } else { out_bytes.len };
+    guard count > 0 && count <= pcm.len && count <= out_bytes.len else {
+        return false;
+    }
+    for i in 0..count {
+        let x = pcm[i];
+        if !dsp_is_finite_f32(x) {
+            out_bytes[i] = 128;
+        } else {
+            let scaled: f64 = ((x as f64) + 1.0) * 128.0;
+            if scaled <= 0.0 {
+                out_bytes[i] = 0;
+            } else if scaled >= 255.0 {
+                out_bytes[i] = 255;
+            } else {
+                out_bytes[i] = (scaled as! i64) as u8;
+            }
+        }
+    }
+    for i in count..out_bytes.len {
+        out_bytes[i] = 128;
+    }
+    return true;
+}
+
 inline fn fft_ceil_nonneg(x: f64) -> i64 {
-    let i: i64 = x as i64;
+    let i: i64 = x as! i64;
     return if i < x { i + 1 } else { i };
 }
 
@@ -304,9 +436,9 @@ fn fft_bin_log_bands(
         let exact_hi: f64 = dsp_exp2(log_min + log_span * t1) * half_f64 / nyquist;
 
         var bin_lo: i64 = fft_ceil_nonneg(exact_lo);
-        var bin_hi: i64 = exact_hi as i64;
+        var bin_hi: i64 = exact_hi as! i64;
         if bin_lo > bin_hi {
-            let mid: i64 = (0.5 * (exact_lo + exact_hi) + 0.5) as i64;
+            let mid: i64 = (0.5 * (exact_lo + exact_hi) + 0.5) as! i64;
             bin_lo = mid;
             bin_hi = mid;
         }

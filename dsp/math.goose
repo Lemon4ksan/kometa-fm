@@ -72,7 +72,7 @@ fn dsp_sqrt(x: f64) -> f64 {
 // Reduces `x` (radians) into `[-PI, PI]` using integer turns.
 fn dsp_wrap_pi(x: f64) -> f64 {
     guard dsp_is_finite(x) else { return 0.0; }
-    let turns = (x / DSP_TAU) as i64;
+    let turns = (x / DSP_TAU) as! i64;
     var r = x - turns * DSP_TAU;
     if r > DSP_PI {
         r -= DSP_TAU;
@@ -174,7 +174,7 @@ inline fn dsp_log10(x: f64) -> f64 {
 fn dsp_exp2(x: f64) -> f64 {
     guard dsp_is_finite(x) else { return 0.0; }
     let xc = clamp(x, -100.0, 100.0);
-    var k: i64 = xc as i64;
+    var k: i64 = xc as! i64;
     var f = xc - k;
     if f > 0.5 {
         f -= 1.0;

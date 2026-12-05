@@ -178,9 +178,9 @@ inline fn scope_quantize_sample(v: f32) -> i8 {
     let clean = dsp_sanitize_f32(v, SCOPE_SAMPLE_MIN, SCOPE_SAMPLE_MAX);
     let scaled = clean * SCOPE_QUANT_SCALE;
     let rounded: i64 = if scaled >= 0.0 {
-        (scaled + 0.5) as i64
+        (scaled + 0.5) as! i64
     } else {
-        (scaled - 0.5) as i64
+        (scaled - 0.5) as! i64
     };
     return clamp(rounded, SCOPE_QUANT_MIN, SCOPE_QUANT_MAX) as i8;
 }
