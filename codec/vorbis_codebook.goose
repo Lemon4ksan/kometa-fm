@@ -11,9 +11,10 @@ import .types;
 const VORBIS_MAX_CODEBOOKS:   i64 = 64;
 const VORBIS_MAX_TREE_NODES:  i64 = 20480;
 const VORBIS_MAX_MULTS:       i64 = 8192;
-const VORBIS_FAST_LUT_BITS:   i32 = 8;
-const VORBIS_FAST_LUT_SIZE:   i64 = 256;
-const VORBIS_FAST_LUT_POOL:   i64 = 16384; // 64 * 256
+const VORBIS_FAST_LUT_BITS:   i32 = 10;
+const VORBIS_FAST_LUT_SIZE:   i64 = 1024;
+const VORBIS_FAST_LUT_MASK:   u64 = 0x3FF;
+const VORBIS_FAST_LUT_POOL:   i64 = 65536; // 64 * 1024
 const VORBIS_HUFF_NODE_EMPTY: i32 = -1;
 
 // LSB-first 64-bit bitstream reader for Xiph Vorbis I packets.
@@ -23,22 +24,46 @@ struct VorbisBitReader {
     bit_count: i32 = 0,
 }
 
-// Refills `r.bit_buf` LSB-first until `bit_count > 56` or `src` is exhausted.
+// Refills `r.bit_buf` LSB-first using 32-bit bulk loads until `bit_count > 32`,
+// with byte-by-byte tail refill near the end of `src`.
 checkfree fn refill(r: VorbisBitReader&, src: const u8[:]) {
-    var pos = r.byte_pos;
-    guard pos >= 0 && pos < src.len else { return; }
-    while r.bit_count <= 56 && pos < src.len {
-        let b:  u64 = src[pos];
-        let sh: u64 = r.bit_count as! u64;
-        r.bit_buf |= b << sh;
-        r.bit_count += 8;
-        pos += 1;
+    let start = r.byte_pos;
+    let n = src.len;
+    guard start >= 0 && start < n else { return; }
+    let tail = src[start..n];
+    let tlen = tail.len;
+    var i: i64 = 0;
+    var buf = r.bit_buf;
+    var cnt = r.bit_count;
+    while i + 4 <= tlen {
+        if cnt > 32 {
+            break;
+        }
+        let b0: u64 = tail[i];
+        let b1: u64 = tail[i + 1];
+        let b2: u64 = tail[i + 2];
+        let b3: u64 = tail[i + 3];
+        let w:  u64 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+        buf |= w << (cnt as! u64);
+        cnt += 32;
+        i += 4;
     }
-    r.byte_pos = pos;
+    while i < tlen {
+        if cnt > 56 {
+            break;
+        }
+        let b: u64 = tail[i];
+        buf |= b << (cnt as! u64);
+        cnt += 8;
+        i += 1;
+    }
+    r.bit_buf = buf;
+    r.bit_count = cnt;
+    r.byte_pos = start + i;
 }
 
 // Reads `n` bits (`0 <= n <= 32`) LSB-first from `src`.
-fn read_bits(r: VorbisBitReader&, src: const u8[:], n: i32) -> u32, bool {
+inline fn read_bits(r: VorbisBitReader&, src: const u8[:], n: i32) -> u32, bool {
     guard n >= 0 && n <= 32 else { return 0, false; }
     if n == 0 {
         return 0, true;
@@ -134,13 +159,14 @@ struct VorbisCodebook {
     entries:     i64  = 0,
     used_count:  i64  = 0,
     single_sym:  i32  = -1,
-    tree_root:   i32  = -1,
+    single_len:  i32  = 0,
     lut_off:     i64  = 0,
     lookup_type: u8   = 0,
     min_val:     f32  = 0.0,
     delta_val:   f32  = 0.0,
     seq_p:       bool = false,
     lookup_vals: i64  = 0,
+    lv_recip:    u64  = 0, // ceil(2^32 / lookup_vals) for division-free lookup_type == 1
     mult_off:    i64  = 0,
 }
 
@@ -153,11 +179,12 @@ struct VorbisBookPool {
     // Child values: `>= 0` = internal node index, `<= -2` = leaf symbol `-(v + 2)`, `-1` = unassigned.
     child0: i32[20480] = [-1; 20480],
     child1: i32[20480] = [-1; 20480],
-    // 8-bit fast LUT per codebook (`cb * 256 + peek8`):
-    // `>= 0`: `(bit_len << 24) | sym`; `< 0`: `-(next_node + 1)` after consuming 8 bits (or `-1` invalid).
-    fast_lut:   i32[16384] = [-1; 16384],
+    // 10-bit fast LUT per codebook (`cb * 1024 + peek10`):
+    // `>= 0`: `(bit_len << 24) | sym`; `< 0`: `-(next_node + 1)` after consuming 10 bits (or `-1` invalid).
+    fast_lut:   i32[65536] = [-1; 65536],
     mult_count: i64        = 0,
-    mults:      u16[8192]  = [0; 8192],
+    // Pre-scaled VQ values: `mv * delta_val + min_val` computed once at header-parse time.
+    mults_f32: f32[8192] = [0.0; 8192],
 }
 
 fn reset(pool: VorbisBookPool&) {
@@ -166,7 +193,7 @@ fn reset(pool: VorbisBookPool&) {
     pool.mult_count = 0;
 }
 
-fn vorbis_pool_alloc_node(pool: VorbisBookPool&) -> i32 {
+inline fn vorbis_pool_alloc_node(pool: VorbisBookPool&) -> i32 {
     guard pool.node_count < VORBIS_MAX_TREE_NODES else { return -1; }
     let idx = pool.node_count as! i32;
     pool.child0[idx] = VORBIS_HUFF_NODE_EMPTY;
@@ -175,104 +202,123 @@ fn vorbis_pool_alloc_node(pool: VorbisBookPool&) -> i32 {
     return idx;
 }
 
-// Inserts symbol `sym` at exact `code_len` into the leftmost available leaf slot of the canonical Vorbis tree.
-fn vorbis_tree_insert(pool: VorbisBookPool&, root: i32, sym: i32, code_len: i32) -> bool {
-    guard root >= 0 && code_len >= 1 && code_len <= 32 else { return false; }
-    // Track path for iterative leftmost-slot search (depth <= 32).
-    var path_node: i32[33] = [0; 33];
-    var path_side: u8[33]  = [0; 33];
-    var depth:     i32     = 0;
-    path_node[0] = root;
-    path_side[0] = 0;
+// Reverses the bottom `n` bits (`1 <= n <= 32`) of `v` in O(1) for LSB-first Vorbis matching.
+inline fn vorbis_bitrev_u32(v_in: u32, n: i32) -> u32 {
+    var v = ((v_in >> 1) & 0x55555555) | ((v_in & 0x55555555) << 1);
+    v = ((v >> 2) & 0x33333333) | ((v & 0x33333333) << 2);
+    v = ((v >> 4) & 0x0F0F0F0F) | ((v & 0x0F0F0F0F) << 4);
+    v = ((v >> 8) & 0x00FF00FF) | ((v & 0x00FF00FF) << 8);
+    v = (v >> 16) | (v << 16);
+    return v >> ((32 - n) as! u32);
+}
 
-    loop {
-        let cur = path_node[depth];
-        let side = path_side[depth];
-        if side >= 2 {
-            if depth == 0 {
-                return false;
-            }
-            depth -= 1;
-            path_side[depth] += 1;
-            continue;
-        }
-        let child = if side == 0 { pool.child0[cur] } else { pool.child1[cur] };
-        if depth + 1 == code_len {
-            if child == VORBIS_HUFF_NODE_EMPTY {
-                let leaf: i32 = -(sym + 2);
-                if side == 0 {
-                    pool.child0[cur] = leaf;
-                } else {
-                    pool.child1[cur] = leaf;
-                }
-                return true;
-            }
-            path_side[depth] += 1;
-        } else {
-            if child == VORBIS_HUFF_NODE_EMPTY {
-                let nn = vorbis_pool_alloc_node(pool);
-                guard nn >= 0 else { return false; }
-                if side == 0 {
-                    pool.child0[cur] = nn;
-                } else {
-                    pool.child1[cur] = nn;
-                }
-                depth += 1;
-                path_node[depth] = nn;
-                path_side[depth] = 0;
-            } else if child >= 0 {
-                depth += 1;
-                path_node[depth] = child;
-                path_side[depth] = 0;
-            } else {
-                // Already a leaf above our target depth -> try right sibling.
-                path_side[depth] += 1;
-            }
-        }
+// Fills one codebook's 10-bit fast LUT slice with `-1` (`checkfree`).
+checkfree fn vorbis_clear_lut(lut: i32[:], lut_base: i64) {
+    let lut_end = lut_base + VORBIS_FAST_LUT_SIZE;
+    guard lut_base >= 0 && lut_base <= lut_end && lut_end <= lut.len else { return; }
+    let sl = lut[lut_base..lut_end];
+    guard sl.len >= VORBIS_FAST_LUT_SIZE else { return; }
+    for p in VORBIS_FAST_LUT_SIZE {
+        sl[p] = -1;
     }
 }
 
-// Builds the 256-entry 8-bit fast LUT for codebook `cb_idx` by walking the binary tree.
-fn vorbis_build_fast_lut(pool: VorbisBookPool&, cb_idx: i64) {
-    let cb = pool.books[cb_idx];
-    let base = cb_idx * VORBIS_FAST_LUT_SIZE;
-    pool.books[cb_idx].lut_off = base;
-
-    if cb.used_count == 1 && cb.single_sym >= 0 {
-        for p in VORBIS_FAST_LUT_SIZE {
-            pool.fast_lut[base + p] = cb.single_sym;
-        }
-        return;
+// Assigns the next canonical leftmost Vorbis codeword of length `clen` in O(1) amortized time
+// (Xiph libvorbis `_make_words` marker algorithm) and inserts directly into `fast_lut` (or tail tree if `clen > 10`).
+fn vorbis_codebook_add_sym(
+    pool:     VorbisBookPool&,
+    lut_base: i64,
+    marker:   u32[:],
+    sym:      i32,
+    clen:     i32,
+) -> bool {
+    guard clen >= 1 && clen <= 32 else { return false; }
+    var entry = marker[clen];
+    if clen < 32 && (entry >> (clen as! u32)) != 0 {
+        return false;
     }
-    if cb.tree_root < 0 {
-        for p in VORBIS_FAST_LUT_SIZE {
-            pool.fast_lut[base + p] = -1;
-        }
-        return;
-    }
+    let lsb_code = vorbis_bitrev_u32(entry, clen);
 
-    for p in VORBIS_FAST_LUT_SIZE {
-        var node = cb.tree_root;
-        var entry: i32 = -1;
-        for b in VORBIS_FAST_LUT_BITS {
-            let bit = (p >> b) & 1;
-            let next = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
-            if next <= -2 {
-                let sym = -(next + 2);
-                entry = ((b + 1) << 24) | sym;
-                break;
-            } else if next >= 0 {
-                node = next;
-                if b + 1 == VORBIS_FAST_LUT_BITS {
-                    entry = -(node + 1);
-                }
+    // Update canonical markers for lengths `clen` down to 1.
+    var i = clen;
+    while i > 0 {
+        if (marker[i] & 1) != 0 {
+            if i == 1 {
+                marker[1] += 1;
             } else {
-                entry = -1;
-                break;
+                marker[i] = marker[i - 1] << 1;
             }
+            break;
         }
-        pool.fast_lut[base + p] = entry;
+        marker[i] += 1;
+        i -= 1;
     }
+    // Propagate updated prefix forward to longer code lengths.
+    for j in (clen + 1)..33 {
+        if (marker[j] >> 1) == entry {
+            entry = marker[j];
+            marker[j] = marker[j - 1] << 1;
+        } else {
+            break;
+        }
+    }
+
+    // Fast path: code fits in the 10-bit LUT -> stride-fill directly with zero tree nodes.
+    if clen <= VORBIS_FAST_LUT_BITS {
+        let lut_val: i32 = (clen << 24) | sym;
+        let step:    i64 = 1 << (clen as! u32);
+        var p: i64 = lsb_code;
+        while p < VORBIS_FAST_LUT_SIZE {
+            pool.fast_lut[lut_base + p] = lut_val;
+            p += step;
+        }
+        return true;
+    }
+
+    // Long codeword (`clen > 10`): attach suffix tree directly beneath the 10-bit prefix slot.
+    let prefix: i64 = (lsb_code & (VORBIS_FAST_LUT_MASK as! u32));
+    var cur_entry = pool.fast_lut[lut_base + prefix];
+    var node: i32 = -1;
+    if cur_entry == -1 {
+        node = vorbis_pool_alloc_node(pool);
+        guard node >= 0 else { return false; }
+        pool.fast_lut[lut_base + prefix] = -(node + 1);
+    } else if cur_entry < -1 {
+        node = -(cur_entry + 1);
+    } else {
+        return false;
+    }
+
+    let rem_bits = clen - VORBIS_FAST_LUT_BITS;
+    let rem_code = lsb_code >> (VORBIS_FAST_LUT_BITS as! u32);
+    for b in (rem_bits - 1) {
+        let bit = (rem_code >> (b as! u32)) & 1;
+        let child = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
+        if child == VORBIS_HUFF_NODE_EMPTY {
+            let nn = vorbis_pool_alloc_node(pool);
+            guard nn >= 0 else { return false; }
+            if bit == 0 {
+                pool.child0[node] = nn;
+            } else {
+                pool.child1[node] = nn;
+            }
+            node = nn;
+        } else if child >= 0 {
+            node = child;
+        } else {
+            return false;
+        }
+    }
+    let last_bit = (rem_code >> ((rem_bits - 1) as! u32)) & 1;
+    let leaf: i32 = -(sym + 2);
+    if last_bit == 0 {
+        guard pool.child0[node] == VORBIS_HUFF_NODE_EMPTY else { return false; }
+        pool.child0[node] = leaf;
+    } else {
+        guard pool.child1[node] == VORBIS_HUFF_NODE_EMPTY else { return false; }
+        pool.child1[node] = leaf;
+    }
+    return true;
 }
 
 // Parses one Vorbis codebook from the setup header bitstream into `pool.books[cb_idx]`.
@@ -292,18 +338,20 @@ fn vorbis_parse_codebook(
     guard ok_d && ok_e && ok_o else { return CodecError.CorruptedBitstream; }
     guard dim_u >= 1 && ent_u <= 131072 else { return CodecError.InvalidHeader; }
 
+    let lut_base = cb_idx * VORBIS_FAST_LUT_SIZE;
+    vorbis_clear_lut(pool.fast_lut[..], lut_base);
+
     var cb = VorbisCodebook {
         dim:     dim_u,
         entries: ent_u,
+        lut_off: lut_base,
         ..
     };
 
-    let root = vorbis_pool_alloc_node(pool);
-    guard root >= 0 else { return CodecError.OutputBufferTooSmall; }
-    cb.tree_root = root;
-
-    var used:     i64 = 0;
-    var last_sym: i32 = -1;
+    var marker:   u32[33] = [0; 33];
+    var used:     i64     = 0;
+    var last_sym: i32     = -1;
+    var last_len: i32     = 0;
 
     if ord_u == 0 {
         let sparse_u, ok_sp = r.read_bits(src, 1);
@@ -319,11 +367,12 @@ fn vorbis_parse_codebook(
             let len_m1, ok_l = r.read_bits(src, 5);
             guard ok_l else { return CodecError.CorruptedBitstream; }
             let clen: i32 = (len_m1 as! i32) + 1;
-            guard vorbis_tree_insert(pool, root, sym as! i32, clen) else {
+            guard vorbis_codebook_add_sym(pool, lut_base, marker[..], sym as! i32, clen) else {
                 return CodecError.InvalidHuffmanCode;
             }
             used += 1;
             last_sym = sym as! i32;
+            last_len = clen;
         }
     } else {
         let start_len_m1, ok_sl = r.read_bits(src, 5);
@@ -339,11 +388,12 @@ fn vorbis_parse_codebook(
             guard cur_ent + cnt <= cb.entries else { return CodecError.InvalidHuffmanCode; }
             for k in cnt {
                 let sym = (cur_ent + k) as! i32;
-                guard vorbis_tree_insert(pool, root, sym, cur_len) else {
+                guard vorbis_codebook_add_sym(pool, lut_base, marker[..], sym, cur_len) else {
                     return CodecError.InvalidHuffmanCode;
                 }
                 used += 1;
                 last_sym = sym;
+                last_len = cur_len;
             }
             cur_ent += cnt;
             cur_len += 1;
@@ -353,6 +403,7 @@ fn vorbis_parse_codebook(
     cb.used_count = used;
     if used == 1 {
         cb.single_sym = last_sym;
+        cb.single_len = last_len;
     }
 
     let ltype_u, ok_lt = r.read_bits(src, 4);
@@ -382,32 +433,34 @@ fn vorbis_parse_codebook(
             return CodecError.OutputBufferTooSmall;
         }
         cb.lookup_vals = nvals;
+        if cb.lookup_type == 1 && nvals >= 2 && cb.dim >= 2 {
+            let nv_u: u64 = nvals as! u64;
+            cb.lv_recip = (((1 as u64) << 32) + nv_u - 1) / nv_u;
+        } else {
+            cb.lv_recip = 0;
+        }
         cb.mult_off = pool.mult_count;
         for i in nvals {
             let mv, ok_m = r.read_bits(src, vbits);
             guard ok_m else { return CodecError.CorruptedBitstream; }
-            pool.mults[pool.mult_count + i] = mv as! u16;
+            pool.mults_f32[pool.mult_count + i] = mv * cb.delta_val + cb.min_val;
         }
         pool.mult_count += nvals;
     }
 
     pool.books[cb_idx] = cb;
-    vorbis_build_fast_lut(pool, cb_idx);
     return CodecError.None;
 }
 
-// Decodes one Huffman scalar symbol from codebook `cb_idx` using the 8-bit fast LUT + tree fallback.
-fn vorbis_decode_scalar(
-    r:      VorbisBitReader&,
-    src:    const u8[:],
-    pool:   const VorbisBookPool&,
-    cb_idx: i64,
+// Decodes one Huffman scalar symbol from codebook `cb` using the 10-bit fast LUT + tree fallback.
+inline fn vorbis_decode_scalar_cb(
+    r:    VorbisBitReader&,
+    src:  const u8[:],
+    pool: const VorbisBookPool&,
+    cb:   const VorbisCodebook&,
 ) -> i32, bool {
-    guard cb_idx >= 0 && cb_idx < pool.count else { return 0, false; }
-    let cb = pool.books[cb_idx];
     if cb.used_count == 1 && cb.single_sym >= 0 {
-        // Consume 1 bit if a single-entry codebook has a 1-bit codeword.
-        if cb.tree_root >= 0 && (pool.child0[cb.tree_root] <= -2 || pool.child1[cb.tree_root] <= -2) {
+        if cb.single_len == 1 {
             let _, _ = r.read_bits(src, 1);
         }
         return cb.single_sym, true;
@@ -416,8 +469,9 @@ fn vorbis_decode_scalar(
     if r.bit_count < VORBIS_FAST_LUT_BITS {
         r.refill(src);
     }
-    let peek: i64 = (r.bit_buf & 0xFF) as! i64;
-    let entry = pool.fast_lut[cb.lut_off + peek];
+    let peek:    i64 = (r.bit_buf & VORBIS_FAST_LUT_MASK) as! i64;
+    let lut_idx: i64 = (cb.lut_off & 0xFC00) | peek;
+    let entry = pool.fast_lut[lut_idx];
     if entry >= 0 {
         let clen: i32 = entry >> 24;
         guard r.bit_count >= clen else { return 0, false; }
@@ -450,7 +504,18 @@ fn vorbis_decode_scalar(
     return 0, false;
 }
 
-// Decodes one VQ vector (`cb.dim` floats) into `out[0..cb.dim]`.
+// Decodes one Huffman scalar symbol from codebook `cb_idx` using the 8-bit fast LUT + tree fallback.
+inline fn vorbis_decode_scalar(
+    r:      VorbisBitReader&,
+    src:    const u8[:],
+    pool:   const VorbisBookPool&,
+    cb_idx: i64,
+) -> i32, bool {
+    guard cb_idx >= 0 && cb_idx < pool.count else { return 0, false; }
+    return vorbis_decode_scalar_cb(r, src, pool, pool.books[cb_idx]);
+}
+
+// Decodes one VQ vector (`cb.dim` floats) into `out[0..cb.dim]` without integer division.
 fn vorbis_decode_vq(
     r:      VorbisBitReader&,
     src:    const u8[:],
@@ -458,38 +523,354 @@ fn vorbis_decode_vq(
     cb_idx: i64,
     out:    f32[:],
 ) -> bool {
-    let sym, ok = vorbis_decode_scalar(r, src, pool, cb_idx);
+    guard cb_idx >= 0 && cb_idx < pool.count else { return false; }
+    let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[cb_idx]);
     guard ok else { return false; }
-    let cb = pool.books[cb_idx];
-    guard cb.dim <= out.len && cb.lookup_type >= 1 else { return false; }
+    let dim = pool.books[cb_idx].dim;
+    let ltype = pool.books[cb_idx].lookup_type;
+    let mult_off = pool.books[cb_idx].mult_off;
+    let seq_p = pool.books[cb_idx].seq_p;
+    guard dim <= out.len && ltype >= 1 else { return false; }
 
     var last: f32 = 0.0;
-    if cb.lookup_type == 1 {
-        var idx_div: i64 = 1;
-        let lv = cb.lookup_vals;
+    if ltype == 1 {
+        let lv = pool.books[cb_idx].lookup_vals;
         guard lv > 0 else { return false; }
-        for i in cb.dim {
-            let m_idx = (sym / idx_div) % lv;
-            let mv: f32 = pool.mults[cb.mult_off + m_idx];
-            let v = mv * cb.delta_val + cb.min_val + last;
+        if dim == 1 {
+            guard sym >= 0 && sym < lv else { return false; }
+            out[0] = pool.mults_f32[mult_off + sym];
+            return true;
+        }
+        let recip = pool.books[cb_idx].lv_recip;
+        var rem: i64 = sym;
+        for i in dim {
+            var m_idx: i64 = 0;
+            if lv >= 2 {
+                let q = (((rem as! u64) * recip) >> 32) as! i64;
+                m_idx = rem - q * lv;
+                rem = q;
+            }
+            let v = pool.mults_f32[mult_off + m_idx] + last;
             out[i] = v;
-            if cb.seq_p {
+            if seq_p {
                 last = v;
             }
-            idx_div *= lv;
         }
         return true;
     }
 
     // Lookup type 2: explicit direct table.
-    let base = cb.mult_off + sym * cb.dim;
-    guard base + cb.dim <= VORBIS_MAX_MULTS else { return false; }
-    for i in cb.dim {
-        let mv: f32 = pool.mults[base + i];
-        let v = mv * cb.delta_val + cb.min_val + last;
+    let base = mult_off + sym * dim;
+    guard base >= 0 && base + dim <= VORBIS_MAX_MULTS else { return false; }
+    for i in dim {
+        let v = pool.mults_f32[base + i] + last;
         out[i] = v;
-        if cb.seq_p {
+        if seq_p {
             last = v;
+        }
+    }
+    return true;
+}
+
+// Compact `checkfree` Residue 2 stereo fast path (`lookup_type == 1`, `!seq_p`, even `off` and `dim`).
+checkfree fn vorbis_decode_r2_stereo_fast(
+    r:     VorbisBitReader&,
+    src:   const u8[:],
+    pool:  const VorbisBookPool&,
+    cb:    const VorbisCodebook&,
+    off:   i64,
+    psize: i64,
+    n:     i64,
+    spec0: f32[:],
+    spec1: f32[:],
+) -> bool {
+    let lut_off = cb.lut_off;
+    let mult_off = cb.mult_off;
+    let dim = cb.dim;
+    let lv = cb.lookup_vals;
+    let recip = cb.lv_recip;
+    let lut_end = lut_off + VORBIS_FAST_LUT_SIZE;
+    let mult_end = mult_off + lv;
+    let pairs = dim >> 1;
+    guard lut_off >= 0 && lut_off <= lut_end && lut_end <= pool.fast_lut.len else { return false; }
+    guard mult_off >= 0 && lv >= 1 && mult_off <= mult_end && mult_end <= pool.mults_f32.len else { return false; }
+    guard dim >= 2 && pairs >= 1 && pairs * 2 == dim else { return false; }
+    guard off >= 0 && psize >= 0 && n >= 0 && (off + psize) <= n * 2 else { return false; }
+    guard spec0.len >= n && spec1.len >= n else { return false; }
+
+    let lut = pool.fast_lut[lut_off..lut_end];
+    let mults = pool.mults_f32[mult_off..mult_end];
+    guard lut.len >= VORBIS_FAST_LUT_SIZE && mults.len >= lv else { return false; }
+
+    var buf = r.bit_buf;
+    var cnt = r.bit_count;
+    var s_idx = off >> 1;
+    var v: i64 = 0;
+    while v < psize {
+        if cnt < VORBIS_FAST_LUT_BITS {
+            r.bit_buf = buf;
+            r.bit_count = cnt;
+            r.refill(src);
+            buf = r.bit_buf;
+            cnt = r.bit_count;
+        }
+        let peek: i64 = (buf & VORBIS_FAST_LUT_MASK) as! i64;
+        let entry = lut[peek];
+        var sym: i64 = 0;
+        if entry >= 0 {
+            let clen: i32 = entry >> 24;
+            if cnt < clen {
+                r.bit_buf = buf;
+                r.bit_count = cnt;
+                return false;
+            }
+            buf >>= (clen as! u64);
+            cnt -= clen;
+            sym = entry & 0x00FFFFFF;
+        } else {
+            if cnt < VORBIS_FAST_LUT_BITS {
+                r.bit_buf = buf;
+                r.bit_count = cnt;
+                return false;
+            }
+            var node: i32 = -(entry + 1);
+            if node < 0 || node >= VORBIS_MAX_TREE_NODES {
+                r.bit_buf = buf;
+                r.bit_count = cnt;
+                return false;
+            }
+            buf >>= (VORBIS_FAST_LUT_BITS as! u64);
+            cnt -= VORBIS_FAST_LUT_BITS;
+            var found = false;
+            for _ in 23 {
+                if cnt == 0 {
+                    r.bit_buf = buf;
+                    r.bit_count = cnt;
+                    r.refill(src);
+                    buf = r.bit_buf;
+                    cnt = r.bit_count;
+                    if cnt == 0 {
+                        return false;
+                    }
+                }
+                let bit = buf & 1;
+                buf >>= 1;
+                cnt -= 1;
+                guard node >= 0 && node < VORBIS_MAX_TREE_NODES else {
+                    r.bit_buf = buf;
+                    r.bit_count = cnt;
+                    return false;
+                }
+                let next = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
+                if next <= -2 {
+                    sym = -(next + 2);
+                    found = true;
+                    break;
+                }
+                if next < 0 || next >= VORBIS_MAX_TREE_NODES {
+                    r.bit_buf = buf;
+                    r.bit_count = cnt;
+                    return false;
+                }
+                node = next;
+            }
+            if !found {
+                r.bit_buf = buf;
+                r.bit_count = cnt;
+                return false;
+            }
+        }
+
+        var rem: i64 = sym;
+        for _ in pairs {
+            guard s_idx >= 0 && s_idx < n else { break; }
+            var m0: i64 = 0;
+            var m1: i64 = 0;
+            if lv >= 2 {
+                let q0 = (((rem as! u64) * recip) >> 32) as! i64;
+                m0 = rem - q0 * lv;
+                rem = q0;
+                let q1 = (((rem as! u64) * recip) >> 32) as! i64;
+                m1 = rem - q1 * lv;
+                rem = q1;
+                guard m0 >= 0 && m0 < lv && m1 >= 0 && m1 < lv else { break; }
+            }
+            spec0[s_idx] += mults[m0];
+            spec1[s_idx] += mults[m1];
+            s_idx += 1;
+        }
+        v += dim;
+    }
+
+    r.bit_buf = buf;
+    r.bit_count = cnt;
+    return true;
+}
+
+// Fast fused Residue 2 stereo partition decoder: decodes `psize` interleaved samples
+// directly into `spec0` and `spec1` without intermediate `vq_tmp` copies or integer divisions.
+inline fn vorbis_decode_r2_stereo_part(
+    r:     VorbisBitReader&,
+    src:   const u8[:],
+    pool:  const VorbisBookPool&,
+    bk:    i64,
+    off:   i64,
+    psize: i64,
+    n:     i64,
+    spec0: f32[:],
+    spec1: f32[:],
+) -> bool {
+    guard bk >= 0 && bk < pool.count else { return false; }
+    let dim = pool.books[bk].dim;
+    let ltype = pool.books[bk].lookup_type;
+    let mult_off = pool.books[bk].mult_off;
+    let seq_p = pool.books[bk].seq_p;
+    let lv = pool.books[bk].lookup_vals;
+    let recip = pool.books[bk].lv_recip;
+    let used = pool.books[bk].used_count;
+    guard dim >= 1 && ltype >= 1 else { return false; }
+
+    var v: i64 = 0;
+    if ltype == 1 {
+        guard lv > 0 else { return false; }
+        if !seq_p && used != 1 && (off & 1) == 0 && (dim & 1) == 0 && (off + psize) <= n * 2 && spec0.len >= n && spec1.len >= n {
+            return vorbis_decode_r2_stereo_fast(r, src, pool, pool.books[bk], off, psize, n, spec0, spec1);
+        }
+        while v < psize {
+            let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+            if !ok {
+                return false;
+            }
+            var rem:  i64 = sym;
+            var last: f32 = 0.0;
+            for _ in dim {
+                var m_idx: i64 = 0;
+                if dim == 1 {
+                    m_idx = rem;
+                } else if lv >= 2 {
+                    let q = (((rem as! u64) * recip) >> 32) as! i64;
+                    m_idx = rem - q * lv;
+                    rem = q;
+                }
+                let val = pool.mults_f32[mult_off + m_idx] + last;
+                if seq_p {
+                    last = val;
+                }
+                let flat = off + v;
+                let s_idx = flat >> 1;
+                if s_idx < n {
+                    if (flat & 1) == 0 {
+                        spec0[s_idx] += val;
+                    } else {
+                        spec1[s_idx] += val;
+                    }
+                }
+                v += 1;
+            }
+        }
+        return true;
+    }
+
+    // Lookup type 2.
+    while v < psize {
+        let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+        if !ok {
+            return false;
+        }
+        let base = mult_off + sym * dim;
+        guard base >= 0 && base + dim <= VORBIS_MAX_MULTS else { return false; }
+        var last: f32 = 0.0;
+        for d in dim {
+            let val = pool.mults_f32[base + d] + last;
+            if seq_p {
+                last = val;
+            }
+            let flat = off + v;
+            let s_idx = flat >> 1;
+            if s_idx < n {
+                if (flat & 1) == 0 {
+                    spec0[s_idx] += val;
+                } else {
+                    spec1[s_idx] += val;
+                }
+            }
+            v += 1;
+        }
+    }
+    return true;
+}
+
+// Fast fused Residue 1 / mono Residue 2 partition decoder: adds `psize` samples directly into `spec`.
+fn vorbis_decode_r1_part(
+    r:     VorbisBitReader&,
+    src:   const u8[:],
+    pool:  const VorbisBookPool&,
+    bk:    i64,
+    off:   i64,
+    psize: i64,
+    n:     i64,
+    spec:  f32[:],
+) -> bool {
+    guard bk >= 0 && bk < pool.count else { return false; }
+    let dim = pool.books[bk].dim;
+    let ltype = pool.books[bk].lookup_type;
+    let mult_off = pool.books[bk].mult_off;
+    let seq_p = pool.books[bk].seq_p;
+    let lv = pool.books[bk].lookup_vals;
+    let recip = pool.books[bk].lv_recip;
+    guard dim >= 1 && ltype >= 1 else { return false; }
+
+    var v: i64 = 0;
+    if ltype == 1 {
+        guard lv > 0 else { return false; }
+        while v < psize {
+            let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+            if !ok {
+                return false;
+            }
+            var rem:  i64 = sym;
+            var last: f32 = 0.0;
+            for _ in dim {
+                var m_idx: i64 = 0;
+                if dim == 1 {
+                    m_idx = rem;
+                } else if lv >= 2 {
+                    let q = (((rem as! u64) * recip) >> 32) as! i64;
+                    m_idx = rem - q * lv;
+                    rem = q;
+                }
+                let val = pool.mults_f32[mult_off + m_idx] + last;
+                if seq_p {
+                    last = val;
+                }
+                let idx = off + v;
+                if idx < n {
+                    spec[idx] += val;
+                }
+                v += 1;
+            }
+        }
+        return true;
+    }
+
+    while v < psize {
+        let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+        if !ok {
+            return false;
+        }
+        let base = mult_off + sym * dim;
+        guard base >= 0 && base + dim <= VORBIS_MAX_MULTS else { return false; }
+        var last: f32 = 0.0;
+        for d in dim {
+            let val = pool.mults_f32[base + d] + last;
+            if seq_p {
+                last = val;
+            }
+            let idx = off + v;
+            if idx < n {
+                spec[idx] += val;
+            }
+            v += 1;
         }
     }
     return true;

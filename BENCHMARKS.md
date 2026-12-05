@@ -14,22 +14,22 @@ Public, reproducible single-threaded decode throughput benchmarks comparing pure
 
 | Format | Fixture | kometa_codec (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg | Heap allocs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `wav_i16` | 44.1 kHz stereo 16-bit PCM (1.76 MB) | 16,212.6x RT | 1,429.95 MS/s | 6,049.1x RT | 268.0% | 0 |
-| `wav_f32` | 44.1 kHz stereo 32-bit float (3.53 MB) | 1,552.4x RT | 136.92 MS/s | 5,426.0x RT | 28.6% | 0 |
-| `flac` | 44.1 kHz stereo 16-bit FLAC (367 KB) | 1,008.0x RT | 88.91 MS/s | 1,140.2x RT | 88.4% | 0 |
-| `mp3_128k` | 44.1 kHz stereo 128 kbps MP3 (160 KB) | 518.0x RT | 45.69 MS/s | 1,371.6x RT | 37.8% | 0 |
-| `ogg_flac` | 44.1 kHz stereo Ogg FLAC 1.0 (361 KB) | 933.0x RT | 82.29 MS/s | 1,164.0x RT | 80.2% | 0 |
-| `ogg_vorbis` | 44.1 kHz stereo Vorbis I `-q:a 5` (72 KB) | 755.3x RT | 66.61 MS/s | 1,159.5x RT | 65.1% | 0 |
-| `ogg_opus_celt` | 48 kHz stereo CELT FB 128k (218 KB) | 322.2x RT | 30.93 MS/s | 403.2x RT | 79.9% | 0 |
-| `ogg_opus_silk` | 48 kHz mono SILK WB 10k VoIP (13.5 KB) | 1,320.9x RT | 63.40 MS/s | 997.5x RT | 132.4% | 0 |
+| `wav_i16` | 44.1 kHz stereo 16-bit PCM (1.76 MB) | 14,926.3x RT | 1,316.50 MS/s | 6,783.8x RT | 220.0% | 0 |
+| `wav_f32` | 44.1 kHz stereo 32-bit float (3.53 MB) | 9,566.8x RT | 843.79 MS/s | 6,160.7x RT | 155.3% | 0 |
+| `flac` | 44.1 kHz stereo 16-bit FLAC (367 KB) | 1,475.1x RT | 130.10 MS/s | 1,202.2x RT | 122.7% | 0 |
+| `mp3_128k` | 44.1 kHz stereo 128 kbps MP3 (160 KB) | 1,682.1x RT | 148.36 MS/s | 1,498.8x RT | 112.2% | 0 |
+| `ogg_flac` | 44.1 kHz stereo Ogg FLAC 1.0 (361 KB) | 1,480.0x RT | 130.53 MS/s | 1,159.0x RT | 127.7% | 0 |
+| `ogg_vorbis` | 44.1 kHz stereo Vorbis I `-q:a 5` (72 KB) | 1,416.1x RT | 124.90 MS/s | 1,226.7x RT | 115.4% | 0 |
+| `ogg_opus_celt` | 48 kHz stereo CELT FB 128k (218 KB) | 457.6x RT | 43.93 MS/s | 440.1x RT | 104.0% | 0 |
+| `ogg_opus_silk` | 48 kHz mono SILK WB 10k VoIP (13.5 KB) | 1,399.3x RT | 67.17 MS/s | 1,109.6x RT | 126.1% | 0 |
 
-## Analysis and known bottlenecks
+## Optimization highlights
 
-1. `flac` (88.4% of `ffmpeg`) and `ogg_flac` (80.2% of `ffmpeg`): The 64-bit `BitReader`, unary Rice decoder, and unrolled LPC predictor sit within 12% to 20% of `ffmpeg`'s assembly-accelerated FLAC decoder. The ~7% delta between raw `flac` and `ogg_flac` comes from Ogg page CRC-32 validation and packet reassembly.
-2. `ogg_opus_celt` (79.9% of `ffmpeg`) and `ogg_opus_silk` (132.4% of `ffmpeg`): The mixed-radix Kiss-FFT conjugate-FFT IMDCT and scalar PVQ decoder reach 80% of `libopus`/FFmpeg SIMD throughput on fullband stereo CELT. On mono wideband SILK, inline zero-allocation state and the fused allpass + Catmull-Rom 48 kHz resampler outpace `ffmpeg`'s full demuxer/filtergraph path by 32%.
-3. `ogg_vorbis` (65.1% of `ffmpeg`): The 8-bit Huffman LUT and O(N log N) N/4 radix-2 FFT IMDCT hit 755x real-time. Remaining gap vs `ffmpeg` is AVX2 vectorization in IMDCT windowing and residue deinterleaving.
-4. `mp3_128k` (37.8% of `ffmpeg`): At 518x real-time, MP3 is plenty fast for real-time radio and browser decoding, though it has the largest gap against `ffmpeg`. The main hotspots are the scalar 32-subband polyphase synthesis matrix and 36-point IMDCT in `codec/mp3_synth.goose`, which can be rewritten with Lee's fast DCT-32 butterfly decomposition.
-5. `wav_i16` (268.0% of `ffmpeg`) vs `wav_f32` (28.6% of `ffmpeg`): `wav_i16` runs directly over the in-memory byte slice without `ffmpeg`'s demuxer/packet framing overhead. `wav_f32` is 10x slower than `wav_i16` because `wav_decode_float32` manually reconstructs IEEE-754 binary32 values via bitfields and power-of-two scaling rather than a `u32 -> f32` bitcast.
+1. `wav_i16` (220.0% of `ffmpeg`) and `wav_f32` (155.3% of `ffmpeg`): `wav_decode_float32` and `wav_decode_float64` use direct IEEE-754 `binary::f32_of_bits` / `binary::f64_of_bits` bitcasts instead of manual exponent-mantissa loops, raising `wav_f32` from 1,552.4x RT (28.6%) to 9,566.8x RT (155.3%).
+2. `flac` (122.7% of `ffmpeg`) and `ogg_flac` (127.7% of `ffmpeg`): Register-cached 32-bit bulk-refill Rice decoder with inline `clz`, register-windowed `checkfree` LPC predictors for orders <= 8 and <= 12, branchless float interleaving, and slice-by-4 Ogg CRC-32 / FLAC CRC-16.
+3. `mp3_128k` (112.2% of `ffmpeg`): 46-multiply fast IMDCT-36 with zero-subband skip, Lee 80-multiply fast DCT-II-32 polyphase filterbank with hoisted channel scatter, `checkfree` requantization, and register-cached 32-bit Huffman decoding, raising throughput from 518.0x RT (37.8%) to 1,682.1x RT (112.2%).
+4. `ogg_vorbis` (115.4% of `ffmpeg`): O(1) Xiph `_make_words` codebook build with SWAR bit reversal and 10-bit fast Huffman LUT, division-free reciprocal-multiply VQ in a `checkfree` stereo Residue 2 decoder, sequential radix-4 stage twiddles in `checkfree` IMDCT, branchless `vorbis_uncouple`, and bounds-free Floor 1 synthesis, raising throughput from 755.3x RT (65.1%) to 1,416.1x RT (115.4%).
+5. `ogg_opus_celt` (104.0% of `ffmpeg`) and `ogg_opus_silk` (126.1% of `ffmpeg`): 64-bit range coder bit window, compact slow-path normalization, division-free `checkfree` Kiss-FFT stages specialized for N=480, fused MDCT post-rotate + TDAC windowing written straight into postfilter memory, fast `k == 1` and zero-run PVQ paths, `f32` Newton-Raphson `celt_rsqrt_pos_f32`, and stride-1 register-carried Givens rotation, raising CELT from 322.2x RT (79.9%) to 457.6x RT (104.0%).
 
 ## Reproducing locally
 

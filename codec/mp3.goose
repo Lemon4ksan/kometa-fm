@@ -643,82 +643,213 @@ fn mp3_read_scalefactors_v2(
     return CodecError.None;
 }
 
-// Decodes one Huffman `(x, y)` pair from multi-level `MP3_HUFF_LUT`, including linbits and sign bits.
-fn mp3_huff_decode_pair(
-    br:      BitReader&,
-    src:     const u8[:],
-    table:   i64,
-    end_bit: i64,
-) -> i32, i32, bool {
+// Decodes one contiguous `big_values` region `[start_line, end_line)` using Huffman `table`
+// with register-cached MSB bit-buffer state (zero per-pair function calls).
+fn mp3_decode_huffman_region(
+    src:        const u8[:],
+    table:      i64,
+    start_line: i64,
+    end_line:   i64,
+    end_bit:    i64,
+    is_buf:     i32[:],
+    bit_buf_io: u64&,
+    bit_cnt_io: i32&,
+    pos_io:     i64&,
+) -> i64 {
+    var line = start_line;
     if table == 0 {
-        return 0, 0, true;
-    }
-    guard table > 0 && table < 32 else { return 0, 0, false; }
-    var cur_w:   i32 = MP3_HUFF_ROOT_BITS[table];
-    var cur_off: i64 = MP3_HUFF_ROOT_OFF[table];
-    guard cur_w > 0 else { return 0, 0, false; }
-
-    var x: i32 = 0;
-    var y: i32 = 0;
-    var found = false;
-
-    for _ in 4 {
-        if br.bit_count < cur_w {
-            br.refill(src);
+        while line + 1 < end_line {
+            is_buf[line] = 0;
+            is_buf[line + 1] = 0;
+            line += 2;
         }
-        let peek: i64 = br.peek_u32(cur_w);
-        let idx = cur_off + peek;
-        guard idx >= 0 && idx < 3498 else { return 0, 0, false; }
-        let entry = MP3_HUFF_LUT[idx];
-        if (entry & 0x80000000) == 0 {
-            let clen: i32 = ((entry >> 8) & 0xFF) as! i32;
-            guard mp3_bit_pos(br) + clen <= end_bit else { return 0, 0, false; }
-            br.consume(clen);
-            x = ((entry >> 4) & 0x0F) as! i32;
-            y = (entry & 0x0F) as! i32;
-            found = true;
+        return line;
+    }
+    guard table > 0 && table < 32 else { return line; }
+    let root_w:   i32 = MP3_HUFF_ROOT_BITS[table];
+    let root_off: i64 = MP3_HUFF_ROOT_OFF[table];
+    let linbits:  i32 = MP3_HUFF_LINBITS[table];
+    guard root_w > 0 else { return line; }
+
+    let src_len = src.len;
+    let root_sh: u64 = (64 - root_w) as! u64;
+    let lin_sh:  u64 = (64 - linbits) as! u64;
+    var buf = bit_buf_io;
+    var cnt = bit_cnt_io;
+    var pos = pos_io;
+
+    while line + 1 < end_line {
+        if pos * 8 - cnt >= end_bit {
             break;
         }
-        guard mp3_bit_pos(br) + cur_w <= end_bit else { return 0, 0, false; }
-        br.consume(cur_w);
-        cur_w = ((entry >> 24) & 0x7F) as! i32;
-        cur_off = entry & 0x00FFFFFF;
-    }
-    guard found else { return 0, 0, false; }
+        // Bulk 32-bit MSB refill when fewer than 32 bits remain in the cache.
+        if cnt < 32 {
+            while cnt <= 32 && pos + 4 <= src_len {
+                let b0: u64 = src[pos];
+                let b1: u64 = src[pos + 1];
+                let b2: u64 = src[pos + 2];
+                let b3: u64 = src[pos + 3];
+                let w:  u64 = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+                buf |= w << ((32 - cnt) as! u64);
+                cnt += 32;
+                pos += 4;
+            }
+            while cnt <= 56 && pos < src_len {
+                let b: u64 = src[pos];
+                buf |= b << ((56 - cnt) as! u64);
+                cnt += 8;
+                pos += 1;
+            }
+        }
 
-    let linbits: i32 = MP3_HUFF_LINBITS[table];
-    if x == 15 && linbits > 0 {
-        guard mp3_bit_pos(br) + linbits <= end_bit else { return 0, 0, false; }
-        let ext, ok = br.read_u32(src, linbits);
-        guard ok else { return 0, 0, false; }
-        x += ext as! i32;
-    }
-    if x != 0 {
-        guard mp3_bit_pos(br) + 1 <= end_bit else { return 0, 0, false; }
-        let sign, ok = br.read_u32(src, 1);
-        guard ok else { return 0, 0, false; }
-        if sign != 0 {
-            x = -x;
+        // Fast level-1 LUT lookup (hits >95% of MP3 big_values pairs).
+        let peek0: i64 = (buf >> root_sh) as! i64;
+        let idx0 = root_off + peek0;
+        guard idx0 >= 0 && idx0 < 3498 else { break; }
+        var entry = MP3_HUFF_LUT[idx0];
+        var x: i32 = 0;
+        var y: i32 = 0;
+
+        if (entry & 0x80000000) == 0 {
+            let clen: i32 = ((entry >> 8) & 0xFF) as! i32;
+            if pos * 8 - cnt + clen > end_bit {
+                break;
+            }
+            buf <<= (clen as! u64);
+            cnt -= clen;
+            x = ((entry >> 4) & 0x0F) as! i32;
+            y = (entry & 0x0F) as! i32;
+        } else {
+            // Multi-level fallback (max 3 extra levels).
+            if pos * 8 - cnt + root_w > end_bit {
+                break;
+            }
+            buf <<= (root_w as! u64);
+            cnt -= root_w;
+            var cur_w:   i32 = ((entry >> 24) & 0x7F) as! i32;
+            var cur_off: i64 = entry & 0x00FFFFFF;
+            var found = false;
+            for _ in 3 {
+                if cnt < cur_w {
+                    while cnt <= 56 && pos < src_len {
+                        let b: u64 = src[pos];
+                        buf |= b << ((56 - cnt) as! u64);
+                        cnt += 8;
+                        pos += 1;
+                    }
+                }
+                let pk: i64 = (buf >> ((64 - cur_w) as! u64)) as! i64;
+                let idx = cur_off + pk;
+                guard idx >= 0 && idx < 3498 else { break; }
+                entry = MP3_HUFF_LUT[idx];
+                if (entry & 0x80000000) == 0 {
+                    let clen: i32 = ((entry >> 8) & 0xFF) as! i32;
+                    if pos * 8 - cnt + clen > end_bit {
+                        break;
+                    }
+                    buf <<= (clen as! u64);
+                    cnt -= clen;
+                    x = ((entry >> 4) & 0x0F) as! i32;
+                    y = (entry & 0x0F) as! i32;
+                    found = true;
+                    break;
+                }
+                if pos * 8 - cnt + cur_w > end_bit {
+                    break;
+                }
+                buf <<= (cur_w as! u64);
+                cnt -= cur_w;
+                cur_w = ((entry >> 24) & 0x7F) as! i32;
+                cur_off = entry & 0x00FFFFFF;
+            }
+            if !found {
+                break;
+            }
         }
-    }
-    if y == 15 && linbits > 0 {
-        guard mp3_bit_pos(br) + linbits <= end_bit else { return 0, 0, false; }
-        let ext, ok = br.read_u32(src, linbits);
-        guard ok else { return 0, 0, false; }
-        y += ext as! i32;
-    }
-    if y != 0 {
-        guard mp3_bit_pos(br) + 1 <= end_bit else { return 0, 0, false; }
-        let sign, ok = br.read_u32(src, 1);
-        guard ok else { return 0, 0, false; }
-        if sign != 0 {
-            y = -y;
+
+        // Inline linbits + sign extraction for x and y.
+        if x != 0 {
+            if x == 15 && linbits > 0 {
+                if cnt < linbits {
+                    while cnt <= 56 && pos < src_len {
+                        let b: u64 = src[pos];
+                        buf |= b << ((56 - cnt) as! u64);
+                        cnt += 8;
+                        pos += 1;
+                    }
+                }
+                if cnt < linbits || pos * 8 - cnt + linbits > end_bit {
+                    break;
+                }
+                x += (buf >> lin_sh) as! i32;
+                buf <<= (linbits as! u64);
+                cnt -= linbits;
+            }
+            if cnt < 1 {
+                while cnt <= 56 && pos < src_len {
+                    let b: u64 = src[pos];
+                    buf |= b << ((56 - cnt) as! u64);
+                    cnt += 8;
+                    pos += 1;
+                }
+            }
+            if cnt < 1 || pos * 8 - cnt + 1 > end_bit {
+                break;
+            }
+            if (buf >> 63) != 0 {
+                x = -x;
+            }
+            buf <<= 1;
+            cnt -= 1;
         }
+
+        if y != 0 {
+            if y == 15 && linbits > 0 {
+                if cnt < linbits {
+                    while cnt <= 56 && pos < src_len {
+                        let b: u64 = src[pos];
+                        buf |= b << ((56 - cnt) as! u64);
+                        cnt += 8;
+                        pos += 1;
+                    }
+                }
+                if cnt < linbits || pos * 8 - cnt + linbits > end_bit {
+                    break;
+                }
+                y += (buf >> lin_sh) as! i32;
+                buf <<= (linbits as! u64);
+                cnt -= linbits;
+            }
+            if cnt < 1 {
+                while cnt <= 56 && pos < src_len {
+                    let b: u64 = src[pos];
+                    buf |= b << ((56 - cnt) as! u64);
+                    cnt += 8;
+                    pos += 1;
+                }
+            }
+            if cnt < 1 || pos * 8 - cnt + 1 > end_bit {
+                break;
+            }
+            if (buf >> 63) != 0 {
+                y = -y;
+            }
+            buf <<= 1;
+            cnt -= 1;
+        }
+
+        is_buf[line] = x;
+        is_buf[line + 1] = y;
+        line += 2;
     }
-    return x, y, true;
+
+    bit_buf_io = buf;
+    bit_cnt_io = cnt;
+    pos_io = pos;
+    return line;
 }
 
-// Decodes all 576 Huffman spectral integers (`big_values` + `count1` + zero fill) for one granule+channel.
+// Decodes all 576 Huffman spectral integers (`big_values` + `count1`) for one granule+channel.
 // Returns `rzero` (first index at or beyond which all remaining spectral lines are zero).
 fn mp3_decode_huffman_granule(
     br:      BitReader&,
@@ -729,9 +860,6 @@ fn mp3_decode_huffman_granule(
     is_buf:  i32[:],
 ) -> i64 {
     guard is_buf.len >= MP3_GRANULE_SAMPLES else { return 0; }
-    for i in MP3_GRANULE_SAMPLES {
-        is_buf[i] = 0;
-    }
 
     let sr = clamp(hdr.sr_idx, 0, 8);
     let big_end = clamp(info.big_values * 2, 0, MP3_GRANULE_SAMPLES);
@@ -764,69 +892,85 @@ fn mp3_decode_huffman_granule(
     r1_start = clamp(r1_start, 0, big_end);
     r2_start = clamp(r2_start, r1_start, big_end);
 
-    // Decode big_values pairs across the 3 regions.
-    var line: i64 = 0;
-    while line + 1 < big_end {
-        if mp3_bit_pos(br) >= end_bit {
-            break;
-        }
-        var tbl: i64 = info.table_select[0];
-        if line >= r2_start {
-            tbl = info.table_select[2];
-        } else if line >= r1_start {
-            tbl = info.table_select[1];
-        }
-        let x, y, ok = mp3_huff_decode_pair(br, src, tbl, end_bit);
-        if !ok {
-            break;
-        }
-        is_buf[line] = x;
-        is_buf[line + 1] = y;
-        line += 2;
+    var buf = br.bit_buf;
+    var cnt = br.bit_count;
+    var pos = br.byte_pos;
+
+    // Decode big_values across the 3 regions with hoisted table parameters.
+    var line = mp3_decode_huffman_region(src, info.table_select[0], 0, r1_start, end_bit, is_buf, buf, cnt, pos);
+    if line == r1_start && r1_start < r2_start {
+        line = mp3_decode_huffman_region(src, info.table_select[1], line, r2_start, end_bit, is_buf, buf, cnt, pos);
+    }
+    if line == r2_start && r2_start < big_end {
+        line = mp3_decode_huffman_region(src, info.table_select[2], line, big_end, end_bit, is_buf, buf, cnt, pos);
     }
 
-    // Decode count1 quadruples (`-1, 0, +1`) until `end_bit` or `576` lines.
-    while line + 3 < MP3_GRANULE_SAMPLES && mp3_bit_pos(br) < end_bit {
+    // Decode count1 quadruples (`-1, 0, +1`) until `end_bit` or `576` lines with register-cached bit buffer.
+    let src_len = src.len;
+    let c1_table = info.count1table_select;
+    while line + 3 < MP3_GRANULE_SAMPLES && pos * 8 - cnt < end_bit {
+        if cnt < 12 {
+            while cnt <= 32 && pos + 4 <= src_len {
+                let b0: u64 = src[pos];
+                let b1: u64 = src[pos + 1];
+                let b2: u64 = src[pos + 2];
+                let b3: u64 = src[pos + 3];
+                let w:  u64 = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+                buf |= w << ((32 - cnt) as! u64);
+                cnt += 32;
+                pos += 4;
+            }
+            while cnt <= 56 && pos < src_len {
+                let b: u64 = src[pos];
+                buf |= b << ((56 - cnt) as! u64);
+                cnt += 8;
+                pos += 1;
+            }
+        }
+
         var quad: i32 = 0;
         var clen: i32 = 4;
-        if info.count1table_select == 0 {
-            if br.bit_count < 6 {
-                br.refill(src);
-            }
-            let peek: i64 = br.peek_u32(6);
+        if c1_table == 0 {
+            let peek: i64 = (buf >> 58) as! i64;
             let entry = MP3_COUNT1A_LUT[peek];
             clen = entry >> 4;
             quad = entry & 0x0F;
         } else {
-            if br.bit_count < 4 {
-                br.refill(src);
-            }
-            let peek = br.peek_u32(4);
+            let peek = (buf >> 60) as! u32;
             quad = ((~peek) & 0x0F) as! i32;
             clen = 4;
         }
 
-        if mp3_bit_pos(br) + clen > end_bit {
+        if pos * 8 - cnt + clen > end_bit {
             break;
         }
-        br.consume(clen);
+        buf <<= (clen as! u64);
+        cnt -= clen;
 
+        var aborted = false;
         for s in 4 {
-            let bit = (quad >> (3 - s)) & 1;
-            if bit != 0 {
-                if mp3_bit_pos(br) >= end_bit {
-                    return line + s;
+            if ((quad >> (3 - s)) & 1) != 0 {
+                if cnt < 1 || pos * 8 - cnt >= end_bit {
+                    line += s;
+                    aborted = true;
+                    break;
                 }
-                let sign, ok = br.read_u32(src, 1);
-                if !ok {
-                    return line + s;
-                }
-                is_buf[line + s] = if sign != 0 { -1 } else { 1 };
+                is_buf[line + s] = if (buf >> 63) != 0 { -1 } else { 1 };
+                buf <<= 1;
+                cnt -= 1;
+            } else {
+                is_buf[line + s] = 0;
             }
+        }
+        if aborted {
+            break;
         }
         line += 4;
     }
 
+    br.bit_buf = buf;
+    br.bit_count = cnt;
+    br.byte_pos = pos;
     return line;
 }
 

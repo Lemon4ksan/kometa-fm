@@ -108,16 +108,102 @@ checkfree fn flac_crc8(data: const u8[:]) -> u8 {
     return crc;
 }
 
-// Computes RFC 9639 FLAC frame-footer CRC-16 (polynomial 0x8005, MSB-first, init 0x0000).
+const FLAC_CRC16_T1: u16[256] = [
+    0x0000, 0x8603, 0x8C03, 0x0A00, 0x9803, 0x1E00, 0x1400, 0x9203, 0xB003, 0x3600, 0x3C00, 0xBA03,
+    0x2800, 0xAE03, 0xA403, 0x2200, 0xE003, 0x6600, 0x6C00, 0xEA03, 0x7800, 0xFE03, 0xF403, 0x7200,
+    0x5000, 0xD603, 0xDC03, 0x5A00, 0xC803, 0x4E00, 0x4400, 0xC203, 0x4003, 0xC600, 0xCC00, 0x4A03,
+    0xD800, 0x5E03, 0x5403, 0xD200, 0xF000, 0x7603, 0x7C03, 0xFA00, 0x6803, 0xEE00, 0xE400, 0x6203,
+    0xA000, 0x2603, 0x2C03, 0xAA00, 0x3803, 0xBE00, 0xB400, 0x3203, 0x1003, 0x9600, 0x9C00, 0x1A03,
+    0x8800, 0x0E03, 0x0403, 0x8200, 0x8006, 0x0605, 0x0C05, 0x8A06, 0x1805, 0x9E06, 0x9406, 0x1205,
+    0x3005, 0xB606, 0xBC06, 0x3A05, 0xA806, 0x2E05, 0x2405, 0xA206, 0x6005, 0xE606, 0xEC06, 0x6A05,
+    0xF806, 0x7E05, 0x7405, 0xF206, 0xD006, 0x5605, 0x5C05, 0xDA06, 0x4805, 0xCE06, 0xC406, 0x4205,
+    0xC005, 0x4606, 0x4C06, 0xCA05, 0x5806, 0xDE05, 0xD405, 0x5206, 0x7006, 0xF605, 0xFC05, 0x7A06,
+    0xE805, 0x6E06, 0x6406, 0xE205, 0x2006, 0xA605, 0xAC05, 0x2A06, 0xB805, 0x3E06, 0x3406, 0xB205,
+    0x9005, 0x1606, 0x1C06, 0x9A05, 0x0806, 0x8E05, 0x8405, 0x0206, 0x8009, 0x060A, 0x0C0A, 0x8A09,
+    0x180A, 0x9E09, 0x9409, 0x120A, 0x300A, 0xB609, 0xBC09, 0x3A0A, 0xA809, 0x2E0A, 0x240A, 0xA209,
+    0x600A, 0xE609, 0xEC09, 0x6A0A, 0xF809, 0x7E0A, 0x740A, 0xF209, 0xD009, 0x560A, 0x5C0A, 0xDA09,
+    0x480A, 0xCE09, 0xC409, 0x420A, 0xC00A, 0x4609, 0x4C09, 0xCA0A, 0x5809, 0xDE0A, 0xD40A, 0x5209,
+    0x7009, 0xF60A, 0xFC0A, 0x7A09, 0xE80A, 0x6E09, 0x6409, 0xE20A, 0x2009, 0xA60A, 0xAC0A, 0x2A09,
+    0xB80A, 0x3E09, 0x3409, 0xB20A, 0x900A, 0x1609, 0x1C09, 0x9A0A, 0x0809, 0x8E0A, 0x840A, 0x0209,
+    0x000F, 0x860C, 0x8C0C, 0x0A0F, 0x980C, 0x1E0F, 0x140F, 0x920C, 0xB00C, 0x360F, 0x3C0F, 0xBA0C,
+    0x280F, 0xAE0C, 0xA40C, 0x220F, 0xE00C, 0x660F, 0x6C0F, 0xEA0C, 0x780F, 0xFE0C, 0xF40C, 0x720F,
+    0x500F, 0xD60C, 0xDC0C, 0x5A0F, 0xC80C, 0x4E0F, 0x440F, 0xC20C, 0x400C, 0xC60F, 0xCC0F, 0x4A0C,
+    0xD80F, 0x5E0C, 0x540C, 0xD20F, 0xF00F, 0x760C, 0x7C0C, 0xFA0F, 0x680C, 0xEE0F, 0xE40F, 0x620C,
+    0xA00F, 0x260C, 0x2C0C, 0xAA0F, 0x380C, 0xBE0F, 0xB40F, 0x320C, 0x100C, 0x960F, 0x9C0F, 0x1A0C,
+    0x880F, 0x0E0C, 0x040C, 0x820F,
+];
+
+const FLAC_CRC16_T2: u16[256] = [
+    0x0000, 0x8017, 0x802B, 0x003C, 0x8053, 0x0044, 0x0078, 0x806F, 0x80A3, 0x00B4, 0x0088, 0x809F,
+    0x00F0, 0x80E7, 0x80DB, 0x00CC, 0x8143, 0x0154, 0x0168, 0x817F, 0x0110, 0x8107, 0x813B, 0x012C,
+    0x01E0, 0x81F7, 0x81CB, 0x01DC, 0x81B3, 0x01A4, 0x0198, 0x818F, 0x8283, 0x0294, 0x02A8, 0x82BF,
+    0x02D0, 0x82C7, 0x82FB, 0x02EC, 0x0220, 0x8237, 0x820B, 0x021C, 0x8273, 0x0264, 0x0258, 0x824F,
+    0x03C0, 0x83D7, 0x83EB, 0x03FC, 0x8393, 0x0384, 0x03B8, 0x83AF, 0x8363, 0x0374, 0x0348, 0x835F,
+    0x0330, 0x8327, 0x831B, 0x030C, 0x8503, 0x0514, 0x0528, 0x853F, 0x0550, 0x8547, 0x857B, 0x056C,
+    0x05A0, 0x85B7, 0x858B, 0x059C, 0x85F3, 0x05E4, 0x05D8, 0x85CF, 0x0440, 0x8457, 0x846B, 0x047C,
+    0x8413, 0x0404, 0x0438, 0x842F, 0x84E3, 0x04F4, 0x04C8, 0x84DF, 0x04B0, 0x84A7, 0x849B, 0x048C,
+    0x0780, 0x8797, 0x87AB, 0x07BC, 0x87D3, 0x07C4, 0x07F8, 0x87EF, 0x8723, 0x0734, 0x0708, 0x871F,
+    0x0770, 0x8767, 0x875B, 0x074C, 0x86C3, 0x06D4, 0x06E8, 0x86FF, 0x0690, 0x8687, 0x86BB, 0x06AC,
+    0x0660, 0x8677, 0x864B, 0x065C, 0x8633, 0x0624, 0x0618, 0x860F, 0x8A03, 0x0A14, 0x0A28, 0x8A3F,
+    0x0A50, 0x8A47, 0x8A7B, 0x0A6C, 0x0AA0, 0x8AB7, 0x8A8B, 0x0A9C, 0x8AF3, 0x0AE4, 0x0AD8, 0x8ACF,
+    0x0B40, 0x8B57, 0x8B6B, 0x0B7C, 0x8B13, 0x0B04, 0x0B38, 0x8B2F, 0x8BE3, 0x0BF4, 0x0BC8, 0x8BDF,
+    0x0BB0, 0x8BA7, 0x8B9B, 0x0B8C, 0x0880, 0x8897, 0x88AB, 0x08BC, 0x88D3, 0x08C4, 0x08F8, 0x88EF,
+    0x8823, 0x0834, 0x0808, 0x881F, 0x0870, 0x8867, 0x885B, 0x084C, 0x89C3, 0x09D4, 0x09E8, 0x89FF,
+    0x0990, 0x8987, 0x89BB, 0x09AC, 0x0960, 0x8977, 0x894B, 0x095C, 0x8933, 0x0924, 0x0918, 0x890F,
+    0x0F00, 0x8F17, 0x8F2B, 0x0F3C, 0x8F53, 0x0F44, 0x0F78, 0x8F6F, 0x8FA3, 0x0FB4, 0x0F88, 0x8F9F,
+    0x0FF0, 0x8FE7, 0x8FDB, 0x0FCC, 0x8E43, 0x0E54, 0x0E68, 0x8E7F, 0x0E10, 0x8E07, 0x8E3B, 0x0E2C,
+    0x0EE0, 0x8EF7, 0x8ECB, 0x0EDC, 0x8EB3, 0x0EA4, 0x0E98, 0x8E8F, 0x8D83, 0x0D94, 0x0DA8, 0x8DBF,
+    0x0DD0, 0x8DC7, 0x8DFB, 0x0DEC, 0x0D20, 0x8D37, 0x8D0B, 0x0D1C, 0x8D73, 0x0D64, 0x0D58, 0x8D4F,
+    0x0CC0, 0x8CD7, 0x8CEB, 0x0CFC, 0x8C93, 0x0C84, 0x0CB8, 0x8CAF, 0x8C63, 0x0C74, 0x0C48, 0x8C5F,
+    0x0C30, 0x8C27, 0x8C1B, 0x0C0C,
+];
+
+const FLAC_CRC16_T3: u16[256] = [
+    0x0000, 0x9403, 0xA803, 0x3C00, 0xD003, 0x4400, 0x7800, 0xEC03, 0x2003, 0xB400, 0x8800, 0x1C03,
+    0xF000, 0x6403, 0x5803, 0xCC00, 0x4006, 0xD405, 0xE805, 0x7C06, 0x9005, 0x0406, 0x3806, 0xAC05,
+    0x6005, 0xF406, 0xC806, 0x5C05, 0xB006, 0x2405, 0x1805, 0x8C06, 0x800C, 0x140F, 0x280F, 0xBC0C,
+    0x500F, 0xC40C, 0xF80C, 0x6C0F, 0xA00F, 0x340C, 0x080C, 0x9C0F, 0x700C, 0xE40F, 0xD80F, 0x4C0C,
+    0xC00A, 0x5409, 0x6809, 0xFC0A, 0x1009, 0x840A, 0xB80A, 0x2C09, 0xE009, 0x740A, 0x480A, 0xDC09,
+    0x300A, 0xA409, 0x9809, 0x0C0A, 0x801D, 0x141E, 0x281E, 0xBC1D, 0x501E, 0xC41D, 0xF81D, 0x6C1E,
+    0xA01E, 0x341D, 0x081D, 0x9C1E, 0x701D, 0xE41E, 0xD81E, 0x4C1D, 0xC01B, 0x5418, 0x6818, 0xFC1B,
+    0x1018, 0x841B, 0xB81B, 0x2C18, 0xE018, 0x741B, 0x481B, 0xDC18, 0x301B, 0xA418, 0x9818, 0x0C1B,
+    0x0011, 0x9412, 0xA812, 0x3C11, 0xD012, 0x4411, 0x7811, 0xEC12, 0x2012, 0xB411, 0x8811, 0x1C12,
+    0xF011, 0x6412, 0x5812, 0xCC11, 0x4017, 0xD414, 0xE814, 0x7C17, 0x9014, 0x0417, 0x3817, 0xAC14,
+    0x6014, 0xF417, 0xC817, 0x5C14, 0xB017, 0x2414, 0x1814, 0x8C17, 0x803F, 0x143C, 0x283C, 0xBC3F,
+    0x503C, 0xC43F, 0xF83F, 0x6C3C, 0xA03C, 0x343F, 0x083F, 0x9C3C, 0x703F, 0xE43C, 0xD83C, 0x4C3F,
+    0xC039, 0x543A, 0x683A, 0xFC39, 0x103A, 0x8439, 0xB839, 0x2C3A, 0xE03A, 0x7439, 0x4839, 0xDC3A,
+    0x3039, 0xA43A, 0x983A, 0x0C39, 0x0033, 0x9430, 0xA830, 0x3C33, 0xD030, 0x4433, 0x7833, 0xEC30,
+    0x2030, 0xB433, 0x8833, 0x1C30, 0xF033, 0x6430, 0x5830, 0xCC33, 0x4035, 0xD436, 0xE836, 0x7C35,
+    0x9036, 0x0435, 0x3835, 0xAC36, 0x6036, 0xF435, 0xC835, 0x5C36, 0xB035, 0x2436, 0x1836, 0x8C35,
+    0x0022, 0x9421, 0xA821, 0x3C22, 0xD021, 0x4422, 0x7822, 0xEC21, 0x2021, 0xB422, 0x8822, 0x1C21,
+    0xF022, 0x6421, 0x5821, 0xCC22, 0x4024, 0xD427, 0xE827, 0x7C24, 0x9027, 0x0424, 0x3824, 0xAC27,
+    0x6027, 0xF424, 0xC824, 0x5C27, 0xB024, 0x2427, 0x1827, 0x8C24, 0x802E, 0x142D, 0x282D, 0xBC2E,
+    0x502D, 0xC42E, 0xF82E, 0x6C2D, 0xA02D, 0x342E, 0x082E, 0x9C2D, 0x702E, 0xE42D, 0xD82D, 0x4C2E,
+    0xC028, 0x542B, 0x682B, 0xFC28, 0x102B, 0x8428, 0xB828, 0x2C2B, 0xE02B, 0x7428, 0x4828, 0xDC2B,
+    0x3028, 0xA42B, 0x982B, 0x0C28,
+];
+
+// Computes RFC 9639 FLAC frame-footer CRC-16 (polynomial 0x8005, MSB-first, init 0x0000) via slice-by-4.
 //
 // Example:
 //   flac_crc16("123456789") == 0xFEE8
 checkfree fn flac_crc16(data: const u8[:]) -> u16 {
     var crc: u16 = 0;
-    for i in 0..data.len {
+    let n = data.len;
+    var i: i64 = 0;
+    while i + 4 <= n {
+        let b0: u8 = ((crc >> 8) as! u8) ^ data[i];
+        let b1: u8 = (crc as! u8) ^ data[i + 1];
+        let b2: u8 = data[i + 2];
+        let b3: u8 = data[i + 3];
+        crc = FLAC_CRC16_T3[b0] ^ FLAC_CRC16_T2[b1] ^ FLAC_CRC16_T1[b2] ^ FLAC_CRC16_TABLE[b3];
+        i += 4;
+    }
+    while i < n {
         let hi:  u8 = (crc >> 8) as! u8;
         let idx: u8 = hi ^ data[i];
         crc = (crc << 8) ^ FLAC_CRC16_TABLE[idx];
+        i += 1;
     }
     return crc;
 }
@@ -521,6 +607,112 @@ checkfree fn flac_restore_lpc(
         return;
     }
     let shift: i64 = qlp_shift;
+
+    // Register-resident sliding window for orders <= 8 (eliminates inner-loop memory reads).
+    if order <= 8 && block_size >= 8 {
+        var i: i64 = order;
+        while i < 8 {
+            var sum: i64 = 0;
+            for j in 0..order {
+                let p = i - 1 - j;
+                if p >= 0 && p < out.len {
+                    sum += (coefs[j] as i64) * out[p];
+                }
+            }
+            out[i] = (out[i] + (sum >> shift)) as! i32;
+            i += 1;
+        }
+        let c0: i64 = coefs[0];
+        let c1: i64 = if order > 1 { coefs[1] } else { 0 };
+        let c2: i64 = if order > 2 { coefs[2] } else { 0 };
+        let c3: i64 = if order > 3 { coefs[3] } else { 0 };
+        let c4: i64 = if order > 4 { coefs[4] } else { 0 };
+        let c5: i64 = if order > 5 { coefs[5] } else { 0 };
+        let c6: i64 = if order > 6 { coefs[6] } else { 0 };
+        let c7: i64 = if order > 7 { coefs[7] } else { 0 };
+        var s0: i64 = out[7];
+        var s1: i64 = out[6];
+        var s2: i64 = out[5];
+        var s3: i64 = out[4];
+        var s4: i64 = out[3];
+        var s5: i64 = out[2];
+        var s6: i64 = out[1];
+        var s7: i64 = out[0];
+        for idx in 8..block_size {
+            let sum = s0 * c0 + s1 * c1 + s2 * c2 + s3 * c3 + s4 * c4 + s5 * c5 + s6 * c6 + s7 * c7;
+            let cur = out[idx] + (sum >> shift);
+            out[idx] = cur as! i32;
+            s7 = s6;
+            s6 = s5;
+            s5 = s4;
+            s4 = s3;
+            s3 = s2;
+            s2 = s1;
+            s1 = s0;
+            s0 = cur;
+        }
+        return;
+    }
+
+    // Register-resident sliding window for orders 9..12 (standard FLAC high-compression orders).
+    if order <= 12 && block_size >= 12 {
+        var i: i64 = order;
+        while i < 12 {
+            var sum: i64 = 0;
+            for j in 0..order {
+                let p = i - 1 - j;
+                if p >= 0 && p < out.len {
+                    sum += (coefs[j] as i64) * out[p];
+                }
+            }
+            out[i] = (out[i] + (sum >> shift)) as! i32;
+            i += 1;
+        }
+        let c0:  i64 = coefs[0];
+        let c1:  i64 = coefs[1];
+        let c2:  i64 = coefs[2];
+        let c3:  i64 = coefs[3];
+        let c4:  i64 = coefs[4];
+        let c5:  i64 = coefs[5];
+        let c6:  i64 = coefs[6];
+        let c7:  i64 = coefs[7];
+        let c8:  i64 = coefs[8];
+        let c9:  i64 = if order > 9 { coefs[9] } else { 0 };
+        let c10: i64 = if order > 10 { coefs[10] } else { 0 };
+        let c11: i64 = if order > 11 { coefs[11] } else { 0 };
+        var s0:  i64 = out[11];
+        var s1:  i64 = out[10];
+        var s2:  i64 = out[9];
+        var s3:  i64 = out[8];
+        var s4:  i64 = out[7];
+        var s5:  i64 = out[6];
+        var s6:  i64 = out[5];
+        var s7:  i64 = out[4];
+        var s8:  i64 = out[3];
+        var s9:  i64 = out[2];
+        var s10: i64 = out[1];
+        var s11: i64 = out[0];
+        for idx in 12..block_size {
+            let sum = s0 * c0 + s1 * c1 + s2 * c2 + s3 * c3 + s4 * c4 + s5 * c5
+                + s6 * c6 + s7 * c7 + s8 * c8 + s9 * c9 + s10 * c10 + s11 * c11;
+            let cur = out[idx] + (sum >> shift);
+            out[idx] = cur as! i32;
+            s11 = s10;
+            s10 = s9;
+            s9 = s8;
+            s8 = s7;
+            s7 = s6;
+            s6 = s5;
+            s5 = s4;
+            s4 = s3;
+            s3 = s2;
+            s2 = s1;
+            s1 = s0;
+            s0 = cur;
+        }
+        return;
+    }
+
     for i in order..block_size {
         var sum: i64 = 0;
         for j in 0..order {
@@ -620,13 +812,13 @@ checkfree fn flac_interleave_f32(
     guard bits_per_sample >= FLAC_MIN_BITS_SAMPLE && bits_per_sample <= FLAC_MAX_BITS_SAMPLE else {
         return;
     }
-    let scale: f64 = 1.0 / (1 << (bits_per_sample - 1));
+    let scale: f32 = (1.0 / (1 << (bits_per_sample - 1))) as f32;
     if channels == 1 {
         guard block_size >= 0 && block_size <= ch0.len && block_size <= out_f32.len else {
             return;
         }
         for i in 0..block_size {
-            out_f32[i] = (ch0[i] * scale) as f32;
+            out_f32[i] = ch0[i] * scale;
         }
     } else if channels == 2 {
         guard block_size >= 0 && block_size <= ch0.len && block_size <= ch1.len
@@ -635,10 +827,8 @@ checkfree fn flac_interleave_f32(
         }
         for i in 0..block_size {
             let base = i * 2;
-            if base >= 0 && base + 1 < out_f32.len {
-                out_f32[base] = (ch0[i] * scale) as f32;
-                out_f32[base + 1] = (ch1[i] * scale) as f32;
-            }
+            out_f32[base] = ch0[i] * scale;
+            out_f32[base + 1] = ch1[i] * scale;
         }
     }
 }
@@ -696,7 +886,48 @@ fn flac_decode_residual(
         } else {
             let k_bits:  i32 = param as! i32;
             let k_shift: u64 = param;
-            for _ in 0..count {
+            let rem_sh:  u64 = if k_bits > 0 { (64 - k_bits) as! u64 } else { 0 };
+            let src_len = src.len;
+            let end_idx = sample_idx + count;
+            guard end_idx <= out.len else { return CodecError.CorruptedBitstream; }
+
+            var bb = r.bit_buf;
+            var bc = r.bit_count;
+            var pos = r.byte_pos;
+
+            for si in sample_idx..end_idx {
+                if bc <= 32 && pos + 3 < src_len {
+                    let b0:  u64 = src[pos];
+                    let b1:  u64 = src[pos + 1];
+                    let b2:  u64 = src[pos + 2];
+                    let b3:  u64 = src[pos + 3];
+                    let w32: u64 = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+                    bb |= w32 << ((32 - bc) as! u64);
+                    bc += 32;
+                    pos += 4;
+                }
+                if bb != 0 {
+                    let lz = clz(bb) as! i32;
+                    let need = lz + 1 + k_bits;
+                    if need <= bc {
+                        let rem: u64 = if k_bits > 0 {
+                            (bb << ((lz + 1) as! u64)) >> rem_sh
+                        } else {
+                            0
+                        };
+                        bb = if need < 64 { bb << (need as! u64) } else { 0 };
+                        bc -= need;
+                        let u:   u64 = ((lz as u64) << k_shift) | rem;
+                        let res: i32 = ((u >> 1) as! i32) ^ -((u & 1) as! i32);
+                        out[si] = res;
+                        continue;
+                    }
+                }
+
+                // Slow path: very long unary run (> 32 zeros) or near end-of-buffer.
+                r.bit_buf = bb;
+                r.bit_count = bc;
+                r.byte_pos = pos;
                 let q, ok_q = r.read_unary_zeros(src);
                 if !ok_q {
                     if r.bits_remaining(src) == 0 {
@@ -704,21 +935,25 @@ fn flac_decode_residual(
                     }
                     return CodecError.CorruptedBitstream;
                 }
-
-                var rem: u32 = 0;
+                var rem_s: u32 = 0;
                 if k_bits > 0 {
                     let rv, ok_r = r.read_u32(src, k_bits);
                     guard ok_r else { return CodecError.NeedMoreInput; }
-                    rem = rv;
+                    rem_s = rv;
                 }
-
-                let u: u64 = ((q as u64) << k_shift) | rem;
-                guard u <= 0xFFFFFFFF else { return CodecError.CorruptedBitstream; }
-                let half: i64 = (u >> 1) as! i64;
-                let res:  i64 = if (u & 1) == 0 { half } else { -half - 1 };
-                out[sample_idx] = res as! i32;
-                sample_idx += 1;
+                let u_s: u64 = ((q as u64) << k_shift) | rem_s;
+                guard u_s <= 0xFFFFFFFF else { return CodecError.CorruptedBitstream; }
+                let half_s: i64 = (u_s >> 1) as! i64;
+                let res_s:  i64 = if (u_s & 1) == 0 { half_s } else { -half_s - 1 };
+                out[si] = res_s as! i32;
+                bb = r.bit_buf;
+                bc = r.bit_count;
+                pos = r.byte_pos;
             }
+            r.bit_buf = bb;
+            r.bit_count = bc;
+            r.byte_pos = pos;
+            sample_idx = end_idx;
         }
     }
 

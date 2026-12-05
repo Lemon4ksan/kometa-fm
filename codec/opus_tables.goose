@@ -6,6 +6,7 @@
 namespace kometa_codec;
 
 import std;
+import binary;
 
 // ---- freestanding math constants & helpers ---------------------------------
 
@@ -24,42 +25,49 @@ inline fn opus_is_finite_f32(x: f32) -> bool {
     return (x - x) == 0.0;
 }
 
-// Pure-Goose freestanding `sqrt(x)` in `f32` via power-of-4 reduction and 6 Newton-Raphson steps.
-fn opus_sqrt_f32(x: f32) -> f32 {
+// Pure-Goose freestanding `1 / sqrt(x)` in `f32` via IEEE-754 bit initial guess
+// and 2 `f64` Newton-Raphson steps (exact to < 1 ULP of `f32`, zero loops, zero divisions).
+inline fn opus_rsqrt_f32(x: f32) -> f32 {
     guard opus_is_finite_f32(x) && x > 0.0 else { return 0.0; }
-    var m:     f64 = x;
-    var scale: f64 = 1.0;
-
-    while m >= 256.0 {
-        m *= 0.00390625;
-        scale *= 16.0;
+    var xv = x;
+    var post_scale: f64 = 1.0;
+    let bits0 = binary::bits_of_f32(xv);
+    if bits0 < 0x00800000 {
+        xv *= 16777216.0;
+        post_scale = 4096.0;
     }
-    while m < 0.00390625 {
-        m *= 256.0;
-        scale *= 0.0625;
-    }
-    while m >= 4.0 {
-        m *= 0.25;
-        scale *= 2.0;
-    }
-    while m < 0.25 {
-        m *= 4.0;
-        scale *= 0.5;
-    }
-
-    var g: f64 = 0.5 * (m + 1.0);
-    for _ in 6 {
-        g = 0.5 * (g + m / g);
-    }
-    return (g * scale) as f32;
+    let bits = binary::bits_of_f32(xv);
+    let y0: f64 = binary::f32_of_bits(0x5F375A86 - (bits >> 1));
+    let hx: f64 = 0.5 * xv;
+    var y = y0 * (1.5 - hx * y0 * y0);
+    y = y * (1.5 - hx * y * y);
+    return (y * post_scale) as f32;
 }
 
-// Pure-Goose freestanding `2^x` in `f32` via integer/fractional split and degree-7 Taylor series.
-fn opus_exp2_f32(x: f32) -> f32 {
+// Fast `f32`-only `1 / sqrt(x)` for positive finite `x >= 1e-15` (PVQ norms/energy),
+// avoiding NaN/subnormal checks and `f64` conversions while staying < 1 ULP accurate.
+inline fn celt_rsqrt_pos_f32(x: f32) -> f32 {
+    let bits = binary::bits_of_f32(x);
+    var y = binary::f32_of_bits(0x5F375A86 - (bits >> 1));
+    let hx: f32 = 0.5 * x;
+    y = y * (1.5 - hx * y * y);
+    y = y * (1.5 - hx * y * y);
+    return y;
+}
+
+// Pure-Goose freestanding `sqrt(x)` in `f32` (`x * rsqrt(x)`, zero loops, zero divisions).
+inline fn opus_sqrt_f32(x: f32) -> f32 {
+    guard opus_is_finite_f32(x) && x > 0.0 else { return 0.0; }
+    return x * opus_rsqrt_f32(x);
+}
+
+// Pure-Goose freestanding `2^x` in `f32` via IEEE-754 exponent construction and degree-7 Horner series
+// (exact to < 1 ULP of `f32`, zero loops).
+inline fn opus_exp2_f32(x: f32) -> f32 {
     guard opus_is_finite_f32(x) else { return 0.0; }
-    let xc: f64 = clamp(x as f64, -100.0, 100.0);
-    var k: i64 = xc as i64;
-    var f: f64 = xc - k;
+    let xc: f32 = clamp(x, -125.0, 125.0);
+    var k: i32 = xc as i32;
+    var f: f32 = xc - k;
     if f > 0.5 {
         f -= 1.0;
         k += 1;
@@ -67,27 +75,17 @@ fn opus_exp2_f32(x: f32) -> f32 {
         f += 1.0;
         k -= 1;
     }
-
-    let y = f * OPUS_LN2;
-    var p: f64 = 1.0 / 5040.0;
-    p = p * y + (1.0 / 720.0);
-    p = p * y + (1.0 / 120.0);
-    p = p * y + (1.0 / 24.0);
-    p = p * y + (1.0 / 6.0);
+    let y: f32 = f * 0.69314718;
+    var p: f32 = 1.984127e-4;
+    p = p * y + 1.3888889e-3;
+    p = p * y + 8.3333338e-3;
+    p = p * y + 4.1666668e-2;
+    p = p * y + 1.6666667e-1;
     p = p * y + 0.5;
     p = p * y + 1.0;
-    var res = p * y + 1.0;
-
-    var rem_k = if k >= 0 { k } else { -k };
-    var base: f64 = if k >= 0 { 2.0 } else { 0.5 };
-    while rem_k > 0 {
-        if (rem_k & 1) != 0 {
-            res *= base;
-        }
-        base *= base;
-        rem_k >>= 1;
-    }
-    return res as f32;
+    let frac: f32 = p * y + 1.0;
+    let pow2k = binary::f32_of_bits(((k + 127) as! u32) << 23);
+    return frac * pow2k;
 }
 
 // Pure-Goose freestanding `sin(x)` in `f32` via range reduction to `[-pi/2, pi/2]` and degree-11 Horner polynomial.
@@ -160,7 +158,8 @@ const CELT_CACHE_INDEX50: i16[105] = [
 ];
 
 // Pulse-cache required bit counts in 1/8-bit units (`cache[0]` = max pseudo-pulse index).
-const CELT_CACHE_BITS50: u8[392] = [
+// Padded with 64 zero bytes past entry 391 so 6-bit-masked binary search accesses stay check-free.
+const CELT_CACHE_BITS50: u8[456] = [
     40, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
     7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
     7, 7, 7, 7, 7, 7, 7, 7, 7, 40, 15, 23, 28, 31, 34, 36,
@@ -186,6 +185,10 @@ const CELT_CACHE_BITS50: u8[392] = [
     52, 97, 137, 174, 208, 240, 5, 57, 106, 151, 192, 231, 5, 59, 111, 158,
     202, 243, 5, 55, 103, 147, 187, 224, 5, 60, 113, 161, 206, 248, 4, 65,
     122, 175, 224, 4, 67, 127, 182, 234,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 // Per-band allocation caps for `(LM = 0..3, C = 1..2, band = 0..20)`.

@@ -13,7 +13,7 @@ const EC_CODE_BITS:   i32 = 32;
 const EC_CODE_TOP:    u32 = 0x80000000;
 const EC_CODE_BOT:    u32 = 0x00800000;
 const EC_CODE_EXTRA:  i32 = 7;
-const EC_WINDOW_SIZE: i32 = 32;
+const EC_WINDOW_SIZE: i32 = 64;
 const EC_UINT_BITS:   i32 = 8;
 const EC_BITRES:      u32 = 3;
 
@@ -28,7 +28,7 @@ struct OpusRangeDec {
     buf_len:      i64  = 0,
     byte_pos:     i64  = 0,
     end_byte_pos: i64  = 0,
-    end_window:   u32  = 0,
+    end_window:   u64  = 0,
     nend_bits:    i32  = 0,
     nbits_total:  i32  = 0,
     rng:          u32  = 0,
@@ -62,29 +62,41 @@ inline fn ec_read_byte(dec: OpusRangeDec&, buf: const u8[:]) -> i32 {
     return 0;
 }
 
-// Reads the next byte from the backward raw-bits stream, returning `0` past start of packet.
-inline fn ec_read_byte_from_end(dec: OpusRangeDec&, buf: const u8[:]) -> u32 {
-    if dec.end_byte_pos < dec.buf_len {
-        dec.end_byte_pos += 1;
-        let idx = dec.buf_len - dec.end_byte_pos;
-        if idx >= 0 && idx < buf.len {
-            return buf[idx];
+// Slow byte-shift path extracted out of `inline fn ec_dec_normalize` to keep callers compact in L1 I-cache.
+fn ec_dec_normalize_slow(dec: OpusRangeDec&, buf: const u8[:]) {
+    var rng = dec.rng;
+    var val = dec.val;
+    var rem = dec.rem;
+    var pos = dec.byte_pos;
+    var nbits = dec.nbits_total;
+    let blen = min(dec.buf_len, buf.len);
+    while rng <= EC_CODE_BOT {
+        nbits += EC_SYM_BITS;
+        rng <<= 8;
+        var sym: i32 = rem;
+        if pos < blen && pos >= 0 {
+            rem = buf[pos];
+            pos += 1;
+        } else {
+            rem = 0;
         }
+        sym = ((sym << 8) | rem) >> 1;
+        let inv_sym: u32 = ((sym as! u32) & EC_SYM_MAX) ^ EC_SYM_MAX;
+        val = ((val << 8) + inv_sym) & (EC_CODE_TOP - 1);
     }
-    return 0;
+    dec.rng = rng;
+    dec.val = val;
+    dec.rem = rem;
+    dec.byte_pos = pos;
+    dec.nbits_total = nbits;
 }
 
 // Renormalizes `rng` and `val` whenever `rng <= EC_CODE_BOT` by shifting in bytes.
-fn ec_dec_normalize(dec: OpusRangeDec&, buf: const u8[:]) {
-    while dec.rng <= EC_CODE_BOT {
-        dec.nbits_total += EC_SYM_BITS;
-        dec.rng <<= 8;
-        var sym: i32 = dec.rem;
-        dec.rem = dec.ec_read_byte(buf);
-        sym = ((sym << 8) | dec.rem) >> 1;
-        let inv_sym: u32 = ((sym as! u32) & EC_SYM_MAX) ^ EC_SYM_MAX;
-        dec.val = ((dec.val << 8) + inv_sym) & (EC_CODE_TOP - 1);
+inline fn ec_dec_normalize(dec: OpusRangeDec&, buf: const u8[:]) {
+    if dec.rng > EC_CODE_BOT {
+        return;
     }
+    dec.ec_dec_normalize_slow(buf);
 }
 
 // Initializes the RFC 6716 arithmetic range decoder on packet slice `buf`.
@@ -105,7 +117,7 @@ fn ec_init(dec: OpusRangeDec&, buf: const u8[:]) {
 }
 
 // Computes the cumulative frequency in `[0, ft)` for a symbol with total frequency `ft`.
-fn ec_decode(dec: OpusRangeDec&, ft: u32) -> u32 {
+inline fn ec_decode(dec: OpusRangeDec&, ft: u32) -> u32 {
     guard ft > 0 else { return 0; }
     dec.ext = dec.rng / ft;
     guard dec.ext > 0 else { return 0; }
@@ -115,7 +127,7 @@ fn ec_decode(dec: OpusRangeDec&, ft: u32) -> u32 {
 }
 
 // Computes the cumulative frequency in `[0, 1 << bits)` using a power-of-two scale.
-fn ec_decode_bin(dec: OpusRangeDec&, bits: u32) -> u32 {
+inline fn ec_decode_bin(dec: OpusRangeDec&, bits: u32) -> u32 {
     guard bits < 32 else { return 0; }
     dec.ext = dec.rng >> bits;
     guard dec.ext > 0 else { return 0; }
@@ -127,7 +139,7 @@ fn ec_decode_bin(dec: OpusRangeDec&, bits: u32) -> u32 {
 }
 
 // Updates the range coder interval `[fl, fh)` out of `ft` and renormalizes.
-fn ec_update(dec: OpusRangeDec&, buf: const u8[:], fl: u32, fh: u32, ft: u32) {
+inline fn ec_update(dec: OpusRangeDec&, buf: const u8[:], fl: u32, fh: u32, ft: u32) {
     let s: u32 = dec.ext * (ft - fh);
     dec.val -= s;
     dec.rng = if fl > 0 { dec.ext * (fh - fl) } else { dec.rng - s };
@@ -135,7 +147,7 @@ fn ec_update(dec: OpusRangeDec&, buf: const u8[:], fl: u32, fh: u32, ft: u32) {
 }
 
 // Decodes a single binary flag where `P(1) = 2^(-logp)`.
-fn ec_dec_bit_logp(dec: OpusRangeDec&, buf: const u8[:], logp: u32) -> i32 {
+inline fn ec_dec_bit_logp(dec: OpusRangeDec&, buf: const u8[:], logp: u32) -> i32 {
     guard logp < 32 else { return 0; }
     let r:   u32  = dec.rng;
     let d:   u32  = dec.val;
@@ -150,7 +162,7 @@ fn ec_dec_bit_logp(dec: OpusRangeDec&, buf: const u8[:], logp: u32) -> i32 {
 }
 
 // Decodes a symbol from an inverse CDF table `icdf` scaled by `1 << ftb`.
-fn ec_dec_icdf(dec: OpusRangeDec&, buf: const u8[:], icdf: const u8[:], ftb: u32) -> i32 {
+inline fn ec_dec_icdf(dec: OpusRangeDec&, buf: const u8[:], icdf: const u8[:], ftb: u32) -> i32 {
     guard icdf.len > 0 && ftb < 32 else { return 0; }
     var s: u32 = dec.rng;
     let d: u32 = dec.val;
@@ -175,23 +187,34 @@ fn ec_dec_icdf(dec: OpusRangeDec&, buf: const u8[:], icdf: const u8[:], ftb: u32
     return ret as! i32;
 }
 
-// Internal helper decoding `1 <= bits <= 25` raw bits from the end of the packet.
-fn ec_dec_bits_small(dec: OpusRangeDec&, buf: const u8[:], bits: u32) -> u32 {
-    var window:    u32 = dec.end_window;
+// Decodes `bits` (`0 <= bits <= 32`) raw unsigned bits packed backwards from the end of the packet
+// using a 64-bit refill window.
+inline fn ec_dec_bits(dec: OpusRangeDec&, buf: const u8[:], bits: u32) -> u32 {
+    if bits == 0 {
+        return 0;
+    }
+    var window:    u64 = dec.end_window;
     var available: i32 = dec.nend_bits;
     if (available as! u32) < bits {
-        loop {
-            let b = dec.ec_read_byte_from_end(buf);
-            window |= b << (available as! u32);
-            available += EC_SYM_BITS;
-            if available > EC_WINDOW_SIZE - EC_SYM_BITS {
-                break;
+        var epos = dec.end_byte_pos;
+        let blen = dec.buf_len;
+        let slen = buf.len;
+        while available <= EC_WINDOW_SIZE - EC_SYM_BITS {
+            var b: u64 = 0;
+            if epos < blen {
+                epos += 1;
+                let idx = blen - epos;
+                if idx >= 0 && idx < slen {
+                    b = buf[idx];
+                }
             }
+            window |= b << (available as! u64);
+            available += EC_SYM_BITS;
         }
+        dec.end_byte_pos = epos;
     }
-    let one:  u32 = 1;
-    let mask: u32 = (one << bits) - 1;
-    let ret:  u32 = window & mask;
+    let mask: u64 = if bits >= 32 { 0xFFFFFFFF } else { ((1 as u64) << bits) - 1 };
+    let ret:  u32 = (window & mask) as! u32;
     window >>= bits;
     available -= bits as! i32;
     dec.end_window = window;
@@ -200,30 +223,19 @@ fn ec_dec_bits_small(dec: OpusRangeDec&, buf: const u8[:], bits: u32) -> u32 {
     return ret;
 }
 
-// Decodes `bits` raw unsigned bits packed backwards from the end of the packet.
-fn ec_dec_bits(dec: OpusRangeDec&, buf: const u8[:], bits: u32) -> u32 {
-    if bits == 0 {
-        return 0;
-    }
-    if bits > 25 {
-        let lo = ec_dec_bits_small(dec, buf, 16);
-        let rem_bits = min(bits - 16, 16);
-        let hi = ec_dec_bits_small(dec, buf, rem_bits);
-        return lo | (hi << 16);
-    }
-    return ec_dec_bits_small(dec, buf, bits);
-}
-
 // Decodes a uniformly distributed unsigned integer in `[0, ft)`.
-fn ec_dec_uint(dec: OpusRangeDec&, buf: const u8[:], ft_in: u32) -> u32 {
+inline fn ec_dec_uint(dec: OpusRangeDec&, buf: const u8[:], ft_in: u32) -> u32 {
     guard ft_in > 1 else { return 0; }
     let ft_m1: u32 = ft_in - 1;
     var ftb: i32 = ec_ilog(ft_m1);
     if ftb > EC_UINT_BITS {
         ftb -= EC_UINT_BITS;
-        let ft: u32 = (ft_m1 >> (ftb as! u32)) + 1;
-        let s:  u32 = dec.ec_decode(ft);
-        dec.ec_update(buf, s, s + 1, ft);
+        let ft:    u32 = (ft_m1 >> (ftb as! u32)) + 1;
+        let s:     u32 = dec.ec_decode(ft);
+        let rem_s: u32 = dec.ext * (ft - s - 1);
+        dec.val -= rem_s;
+        dec.rng = if s > 0 { dec.ext } else { dec.rng - rem_s };
+        dec.ec_dec_normalize(buf);
         let t: u32 = (s << (ftb as! u32)) | dec.ec_dec_bits(buf, ftb as! u32);
         if t <= ft_m1 {
             return t;
@@ -231,8 +243,11 @@ fn ec_dec_uint(dec: OpusRangeDec&, buf: const u8[:], ft_in: u32) -> u32 {
         dec.error = true;
         return ft_m1;
     } else {
-        let s: u32 = dec.ec_decode(ft_in);
-        dec.ec_update(buf, s, s + 1, ft_in);
+        let s:     u32 = dec.ec_decode(ft_in);
+        let rem_s: u32 = dec.ext * (ft_in - s - 1);
+        dec.val -= rem_s;
+        dec.rng = if s > 0 { dec.ext } else { dec.rng - rem_s };
+        dec.ec_dec_normalize(buf);
         return s;
     }
 }
@@ -243,7 +258,7 @@ inline fn ec_tell(dec: const OpusRangeDec&) -> i32 {
 }
 
 // Returns the fractional number of bits consumed so far, scaled by `2^3` (1/8-bit units).
-fn ec_tell_frac(dec: const OpusRangeDec&) -> u32 {
+inline fn ec_tell_frac(dec: const OpusRangeDec&) -> u32 {
     let nbits: u32 = (dec.nbits_total as! u32) << EC_BITRES;
     let l:     i32 = ec_ilog(dec.rng);
     if l < 16 {

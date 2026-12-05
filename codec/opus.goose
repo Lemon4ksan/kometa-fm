@@ -255,15 +255,25 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
     let ch: i64 = if dec.head.channels > 0 { dec.head.channels } else { 2 };
     let toc = opus_parse_toc(pkt[0]);
 
+    // Fast path for single-frame packets (RFC 6716 count code 0, >99% of streams):
+    // avoids zero-initializing 768 bytes of `frame_offs`/`frame_lens` arrays on stack.
+    if toc.count_code == 0 {
+        let ferr = opus_decode_single_frame(dec, toc, pkt[1..pkt.len], out_pcm);
+        if !ferr.ok() {
+            return DecodeResult { err: ferr };
+        }
+        return DecodeResult {
+            bytes_consumed: pkt.len,
+            frames_written: toc.frame_size,
+            err:            CodecError.None,
+        };
+    }
+
     var frame_offs: i64[48] = [0; 48];
     var frame_lens: i64[48] = [0; 48];
     var n_frames:   i64     = 0;
 
-    if toc.count_code == 0 {
-        n_frames = 1;
-        frame_offs[0] = 1;
-        frame_lens[0] = pkt.len - 1;
-    } else if toc.count_code == 1 {
+    if toc.count_code == 1 {
         let body = pkt.len - 1;
         guard (body & 1) == 0 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let half = body >> 1;

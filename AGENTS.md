@@ -48,8 +48,8 @@ cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
 
 - `media/` may import only `std` and sibling modules inside `media/`. Never
   import `server/`, `wing_server`, or `wing_client` from `media/`.
-- `dsp/` and `codec/` may import only `std` (and zero `math`/libm) so both stay
-  `wasm32` freestanding-clean.
+- `dsp/` and `codec/` may import only freestanding `std` and `binary` (zero
+  `math`/libm, zero `os`, zero heap) so both stay `wasm32` freestanding-clean.
 - `server/` imports `kometa`, `kometa_dsp`, `kometa_codec`, `wing`, and
   `crypto` (`SorinS/goose-crypto`).
 - `tests/*_test.goose` imports `std` and `kometa` / `kometa_dsp` /

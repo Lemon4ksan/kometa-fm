@@ -6,6 +6,7 @@
 namespace kometa_codec;
 
 import std;
+import binary;
 import .types;
 
 // Standard RIFF/WAVE format tags (`wFormatTag` and `WAVEFORMATEXTENSIBLE` subformat tag).
@@ -157,51 +158,23 @@ inline fn wav_scale_pow2_f64(x: f64, exp: i32) -> f64 {
     return val;
 }
 
-// Decodes an IEEE-754 binary32 bit pattern into a finite `f32` in pure Goose.
-// Handles normals, subnormals, signed zero, and sanitizes NaN and +/-Inf to `0.0`.
+// Decodes an IEEE-754 binary32 bit pattern into a finite `f32` via `binary::f32_of_bits`.
+// Sanitizes NaN and +/-Inf to `0.0`.
 inline fn wav_f32_from_bits(bits: u32) -> f32 {
-    let exp: i32 = ((bits >> 23) & 0xFF) as i32;
-    if exp == 255 {
+    if (bits & 0x7F800000) == 0x7F800000 {
         return 0.0;
     }
-    let mant: u32 = bits & 0x7FFFFF;
-    if exp == 0 && mant == 0 {
-        return 0.0;
-    }
-    let sign: u32 = (bits >> 31) & 1;
-    var val: f64 = 0.0;
-    if exp == 0 {
-        val = wav_scale_pow2_f64(mant, -149);
-    } else {
-        let sig: u32 = 0x800000 | mant;
-        val = wav_scale_pow2_f64(sig, exp - 150);
-    }
-    if sign != 0 {
-        val = -val;
-    }
-    return val as f32;
+    return binary::f32_of_bits(bits);
 }
 
 // Decodes a little-endian IEEE-754 binary64 bit pattern `(lo, hi)` into a finite `f32`.
-// Handles normals, underflow to `0.0`, overflow/NaN/Inf sanitization to `0.0`.
+// Sanitizes NaN, +/-Inf, and f32 overflow to `0.0`.
 inline fn wav_f32_from_f64_bits(lo: u32, hi: u32) -> f32 {
-    let exp: i32 = ((hi >> 20) & 0x7FF) as i32;
-    if exp == 2047 || exp == 0 {
+    if (hi & 0x7FF00000) == 0x7FF00000 {
         return 0.0;
     }
-    let unbiased: i32 = exp - 1023;
-    if unbiased < -150 || unbiased > 127 {
-        return 0.0;
-    }
-    let sign:    u32 = (hi >> 31) & 1;
-    let mant_hi: u64 = hi & 0xFFFFF;
-    let mant_lo: u64 = lo;
-    let sig_u64: u64 = 0x0010000000000000 | (mant_hi << 32) | mant_lo;
-    var val: f64 = wav_scale_pow2_f64(sig_u64, unbiased - 52);
-    if sign != 0 {
-        val = -val;
-    }
-    let res: f32 = val as f32;
+    let bits: u64 = lo | ((hi as u64) << 32);
+    let res:  f32 = binary::f64_of_bits(bits) as f32;
     if (res - res) != 0.0 {
         return 0.0;
     }

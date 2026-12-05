@@ -260,69 +260,72 @@ fn vorbis_fill_window(dst: f32[:], half_n: i64) {
     }
 }
 
-// Precomputes the N/4-point complex FFT IMDCT twiddle tables for `blocksize` (power of two in `64..4096`).
-// `tw_re`/`tw_im` hold `M = blocksize / 4` pre/post-rotation factors; `fft_re`/`fft_im` hold `M / 2` IFFT twiddles.
+// Precomputes the N/4-point complex FFT IMDCT twiddle and bit-reversal tables for `blocksize` (power of two in `64..4096`).
+// `tw_re`/`tw_im` hold `M = blocksize / 4` pre/post-rotation factors; `fft_re`/`fft_im` hold `M` IFFT twiddles;
+// `r4_tw` (`>= 2432`) packs unit-stride per-stage radix-4 twiddles (`w1r, w1i, w2r, w2i, w3r, w3i`);
+// `bitrev` holds the `M`-entry radix-2 bit-reversal permutation.
 fn vorbis_init_imdct_tables(
     blocksize: i64,
     tw_re:     f32[:],
     tw_im:     f32[:],
     fft_re:    f32[:],
     fft_im:    f32[:],
+    r4_tw:     f32[:],
+    bitrev:    u16[:],
 ) {
     guard blocksize >= 64 && blocksize <= 4096 && (blocksize & (blocksize - 1)) == 0 else { return; }
     let m = blocksize >> 2;
-    let m2 = m >> 1;
-    guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m2 && fft_im.len >= m2 else { return; }
+    guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return; }
 
     let m_f64: f64 = m;
     let c_step = VORBIS_PI / (2.0 * m_f64);
+    let c_dc = vorbis_cos_f64(c_step);
+    let c_ds = vorbis_sin_f64(c_step);
+    var cr = vorbis_cos_f64(c_step * 0.125);
+    var ci = vorbis_sin_f64(c_step * 0.125);
     for k in m {
-        let ang = c_step * (k + 0.125);
-        tw_re[k] = vorbis_cos_f64(ang) as f32;
-        tw_im[k] = vorbis_sin_f64(ang) as f32;
+        tw_re[k] = cr as f32;
+        tw_im[k] = ci as f32;
+        let nr = cr * c_dc - ci * c_ds;
+        let ni = ci * c_dc + cr * c_ds;
+        cr = nr;
+        ci = ni;
     }
 
     let fft_step = VORBIS_TAU / m_f64;
-    for k in m2 {
-        let ang = fft_step * k;
-        fft_re[k] = vorbis_cos_f64(ang) as f32;
-        fft_im[k] = vorbis_sin_f64(ang) as f32;
-    }
-}
-
-// Executes the exact Xiph Vorbis I IMDCT in O(N log N) via an `M = N/4`-point complex radix-2 IFFT:
-//   out[i] = sum_{k=0}^{N/2 - 1} spec[k] * cos((2*pi / N) * (i + 0.5 + N/4) * (k + 0.5))
-// Zero heap allocations; `work_re`/`work_im` must have length >= `blocksize / 4`.
-fn vorbis_imdct(
-    spec:      const f32[:],
-    blocksize: i64,
-    tw_re:     const f32[:],
-    tw_im:     const f32[:],
-    fft_re:    const f32[:],
-    fft_im:    const f32[:],
-    work_re:   f32[:],
-    work_im:   f32[:],
-    out:       f32[:],
-) {
-    guard blocksize >= 64 && blocksize <= 4096 && (blocksize & (blocksize - 1)) == 0 else { return; }
-    let n2 = blocksize >> 1;
-    let m = blocksize >> 2;
-    let m2 = m >> 1;
-    guard spec.len >= n2 && out.len >= blocksize else { return; }
-    guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m2 && fft_im.len >= m2 else { return; }
-    guard work_re.len >= m && work_im.len >= m else { return; }
-
-    // Step 1: Pack N/2 real spectral coefficients into M complex inputs and apply pre-twiddle.
-    for j in m {
-        let xr = spec[j * 2];
-        let xi = -spec[n2 - 1 - j * 2];
-        let tr = tw_re[j];
-        let ti = tw_im[j];
-        work_re[j] = xr * tr - xi * ti;
-        work_im[j] = xr * ti + xi * tr;
+    let f_dc = vorbis_cos_f64(fft_step);
+    let f_ds = vorbis_sin_f64(fft_step);
+    var fr: f64 = 1.0;
+    var fi: f64 = 0.0;
+    for k in m {
+        fft_re[k] = fr as f32;
+        fft_im[k] = fi as f32;
+        let nr = fr * f_dc - fi * f_ds;
+        let ni = fi * f_dc + fr * f_ds;
+        fr = nr;
+        fi = ni;
     }
 
-    // Step 2: Bit-reversal permutation of length M.
+    var half:  i64 = 4;
+    var step:  i64 = m >> 4;
+    var t_off: i64 = 0;
+    while half >= 4 && (half << 2) <= m && t_off + half <= 384 {
+        let step2 = step << 1;
+        let step3 = step2 + step;
+        for k in half {
+            r4_tw[t_off + k] = fft_re[k * step];
+            r4_tw[384 + t_off + k] = fft_im[k * step];
+            r4_tw[768 + t_off + k] = fft_re[k * step2];
+            r4_tw[1152 + t_off + k] = fft_im[k * step2];
+            r4_tw[1536 + t_off + k] = fft_re[k * step3];
+            r4_tw[1920 + t_off + k] = fft_im[k * step3];
+        }
+        t_off += half;
+        half <<= 2;
+        step >>= 2;
+    }
+
+    bitrev[0] = 0;
     var rev: i64 = 0;
     for i in 1..m {
         var bit = m >> 1;
@@ -331,64 +334,310 @@ fn vorbis_imdct(
             bit >>= 1;
         }
         rev ^= bit;
-        if i < rev {
-            let tr = work_re[i];
-            work_re[i] = work_re[rev];
-            work_re[rev] = tr;
-            let ti = work_im[i];
-            work_im[i] = work_im[rev];
-            work_im[rev] = ti;
-        }
+        bitrev[i] = rev as! u16;
+    }
+}
+
+// Executes the exact Xiph Vorbis I IMDCT in O(N log N) via an `M = N/4`-point mixed radix-4/2 complex IFFT:
+//   out[i] = sum_{k=0}^{N/2 - 1} spec[k] * cos((2*pi / N) * (i + 0.5 + N/4) * (k + 0.5))
+// Zero heap allocations; `work_re`/`work_im` must have length >= `blocksize / 4`.
+checkfree fn vorbis_imdct(
+    spec:      const f32[:],
+    blocksize: i64,
+    tw_re:     const f32[:],
+    tw_im:     const f32[:],
+    fft_re:    const f32[:],
+    fft_im:    const f32[:],
+    r4_tw:     const f32[:],
+    bitrev:    const u16[:],
+    work_re:   f32[:],
+    work_im:   f32[:],
+    out:       f32[:],
+) {
+    guard blocksize >= 64 && blocksize <= 4096 && (blocksize & (blocksize - 1)) == 0 else { return; }
+    let n2 = blocksize >> 1;
+    let m = blocksize >> 2;
+    let m2 = m >> 1;
+    guard m2 >= 8 && m2 * 2 == m && m * 2 == n2 && n2 * 2 == blocksize else { return; }
+    guard spec.len >= n2 && out.len >= blocksize else { return; }
+    guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return; }
+    guard work_re.len >= m && work_im.len >= m else { return; }
+
+    // Step 1 + 2 fused: Pack N/2 real spectral coefficients, apply pre-twiddle, and bit-reverse gather in one pass.
+    for j in m {
+        let r: i64 = bitrev[j];
+        guard r >= 0 && r < m else { return; }
+        let r2 = r * 2;
+        let ri = n2 - 1 - r2;
+        guard ri >= 0 && ri < n2 else { return; }
+        let xr = spec[r2];
+        let xi = -spec[ri];
+        let tr = tw_re[r];
+        let ti = tw_im[r];
+        work_re[j] = xr * tr - xi * ti;
+        work_im[j] = xr * ti + xi * tr;
     }
 
-    // Step 3: In-place Radix-2 Cooley-Tukey IFFT (unscaled, +2*pi*r*j/M phase).
-    var half: i64 = 1;
-    var step: i64 = m >> 1;
-    while half < m {
-        let grp = half << 1;
+    // Step 3a: Fused Radix-4 pass for the first two IFFT stages (`half = 1, 2`, zero multiplies).
+    var base0: i64 = 0;
+    while base0 + 4 <= m {
+        let wr = work_re[base0..base0 + 4];
+        let wi = work_im[base0..base0 + 4];
+        let x0r = wr[0];
+        let x0i = wi[0];
+        let x1r = wr[1];
+        let x1i = wi[1];
+        let x2r = wr[2];
+        let x2i = wi[2];
+        let x3r = wr[3];
+        let x3i = wi[3];
+
+        let a0r = x0r + x1r;
+        let a0i = x0i + x1i;
+        let a1r = x0r - x1r;
+        let a1i = x0i - x1i;
+        let a2r = x2r + x3r;
+        let a2i = x2i + x3i;
+        let a3r = x2r - x3r;
+        let a3i = x2i - x3i;
+
+        wr[0] = a0r + a2r;
+        wi[0] = a0i + a2i;
+        wr[2] = a0r - a2r;
+        wi[2] = a0i - a2i;
+        wr[1] = a1r - a3i;
+        wi[1] = a1i + a3r;
+        wr[3] = a1r + a3i;
+        wi[3] = a1i - a3r;
+        base0 += 4;
+    }
+
+    // Step 3b: Unit-stride Radix-4 DIT IFFT stages (`half = 4, 16, 64, ...`), single twiddle pointer,
+    // zero inner-loop guards/breaks for SSE2 auto-vectorization and zero register spills.
+    var half:  i64 = 4;
+    var t_off: i64 = 0;
+    while half >= 4 && (half << 2) <= m && t_off + half <= 384 {
+        let t_end = t_off + 2304;
+        guard t_off >= 0 && t_off <= t_end && t_end <= r4_tw.len else { break; }
+        let tw_s = r4_tw[t_off..t_end];
+        guard tw_s.len >= 2304 && half <= 384 else { break; }
+
+        let grp = half << 2;
+        let h2 = half << 1;
+        let h3 = h2 + half;
         var base: i64 = 0;
-        while base < m {
-            var tw_i: i64 = 0;
-            for k in half {
-                let wr = fft_re[tw_i];
-                let wi = fft_im[tw_i];
-                let i0 = base + k;
-                let i1 = i0 + half;
-                let ur = work_re[i0];
-                let ui = work_im[i0];
-                let vr = work_re[i1];
-                let vi = work_im[i1];
-                let tr = wr * vr - wi * vi;
-                let ti = wr * vi + wi * vr;
-                work_re[i0] = ur + tr;
-                work_im[i0] = ui + ti;
-                work_re[i1] = ur - tr;
-                work_im[i1] = ui - ti;
-                tw_i += step;
+        while base >= 0 && base + grp <= m {
+            let b1 = base + half;
+            let b2 = base + h2;
+            let b3 = base + h3;
+            let b4 = base + grp;
+            guard b1 >= base && b2 >= b1 && b3 >= b2 && b4 >= b3 && b4 <= m else { break; }
+            let re0 = work_re[base..b1];
+            let im0 = work_im[base..b1];
+            let re1 = work_re[b1..b2];
+            let im1 = work_im[b1..b2];
+            let re2 = work_re[b2..b3];
+            let im2 = work_im[b2..b3];
+            let re3 = work_re[b3..b4];
+            let im3 = work_im[b3..b4];
+            guard re0.len >= half && im0.len >= half && re1.len >= half && im1.len >= half else { break; }
+            guard re2.len >= half && im2.len >= half && re3.len >= half && im3.len >= half else { break; }
+
+            // k = 0: all twiddles are (1, 0).
+            let z0r = re0[0];
+            let z0i = im0[0];
+            let z1r = re1[0];
+            let z1i = im1[0];
+            let z2r = re2[0];
+            let z2i = im2[0];
+            let z3r = re3[0];
+            let z3i = im3[0];
+
+            let b0r = z0r + z1r;
+            let b0i = z0i + z1i;
+            let b1r = z0r - z1r;
+            let b1i = z0i - z1i;
+            let b2r = z2r + z3r;
+            let b2i = z2i + z3i;
+            let b3r = z2r - z3r;
+            let b3i = z2i - z3i;
+
+            re0[0] = b0r + b2r;
+            im0[0] = b0i + b2i;
+            re2[0] = b0r - b2r;
+            im2[0] = b0i - b2i;
+            re1[0] = b1r - b3i;
+            im1[0] = b1i + b3r;
+            re3[0] = b1r + b3i;
+            im3[0] = b1i - b3r;
+
+            for k in 1..half {
+                let w1r = tw_s[k];
+                let w1i = tw_s[384 + k];
+                let w2r = tw_s[768 + k];
+                let w2i = tw_s[1152 + k];
+                let w3r = tw_s[1536 + k];
+                let w3i = tw_s[1920 + k];
+
+                let u0r = re0[k];
+                let u0i = im0[k];
+                let v1r = re1[k];
+                let v1i = im1[k];
+                let v2r = re2[k];
+                let v2i = im2[k];
+                let v3r = re3[k];
+                let v3i = im3[k];
+
+                let t2r = w2r * v1r - w2i * v1i;
+                let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i;
+                let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i;
+                let t3i = w3r * v3i + w3i * v3r;
+
+                let c0r = u0r + t2r;
+                let c0i = u0i + t2i;
+                let c1r = u0r - t2r;
+                let c1i = u0i - t2i;
+                let c2r = t1r + t3r;
+                let c2i = t1i + t3i;
+                let c3r = t1r - t3r;
+                let c3i = t1i - t3i;
+
+                re0[k] = c0r + c2r;
+                im0[k] = c0i + c2i;
+                re2[k] = c0r - c2r;
+                im2[k] = c0i - c2i;
+                re1[k] = c1r - c3i;
+                im1[k] = c1i + c3r;
+                re3[k] = c1r + c3i;
+                im3[k] = c1i - c3r;
             }
             base += grp;
         }
-        half <<= 1;
-        step >>= 1;
+        t_off += half;
+        half <<= 2;
     }
 
-    // Step 4: Post-twiddle and unfold by IMDCT quarter-wave symmetry into `out[0..N]`.
-    for r in m {
+    // Step 3c: Final Radix-2 stage when `log2(M)` is odd (e.g. `M = 512` for blocksize 2048).
+    if half == m2 {
+        // k = 0: twiddle is (1, 0).
+        let u0r = work_re[0];
+        let u0i = work_im[0];
+        let v0r = work_re[m2];
+        let v0i = work_im[m2];
+        work_re[0] = u0r + v0r;
+        work_im[0] = u0i + v0i;
+        work_re[m2] = u0r - v0r;
+        work_im[m2] = u0i - v0i;
+
+        for k in 1..m2 {
+            let wr = fft_re[k];
+            let wi = fft_im[k];
+            let ur = work_re[k];
+            let ui = work_im[k];
+            let vr = work_re[m2 + k];
+            let vi = work_im[m2 + k];
+            let tr = wr * vr - wi * vi;
+            let ti = wr * vi + wi * vr;
+            work_re[k] = ur + tr;
+            work_im[k] = ui + ti;
+            work_re[m2 + k] = ur - tr;
+            work_im[m2 + k] = ui - ti;
+        }
+    }
+
+    // Step 4: Post-twiddle and branchless unfold by IMDCT quarter-wave symmetry into `out[0..N]`.
+    // Specialize M=512 (blocksize 2048) and M=64 (blocksize 256) with bitwise-proven indices so zero inner guards remain.
+    let q2 = m * 2;
+    let q3 = m * 3;
+    guard q2 >= m && q3 >= q2 && q3 <= blocksize else { return; }
+    let out0 = out[0..m];
+    let out1 = out[m..q2];
+    let out2 = out[q2..q3];
+    let out3 = out[q3..blocksize];
+    guard out0.len >= m && out1.len >= m && out2.len >= m && out3.len >= m else { return; }
+    if m == 512 {
+        for r in 256 {
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = work_re[r] * tr - work_im[r] * ti;
+            let ci = work_re[r] * ti + work_im[r] * tr;
+            let r2 = (r << 1) & 511;
+            let rev = (511 - r2) & 511;
+            out3[r2] = -cr;
+            out2[rev] = -cr;
+            out0[rev] = ci;
+            out1[r2] = -ci;
+        }
+        for j in 256 {
+            let r = 256 + j;
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = work_re[r] * tr - work_im[r] * ti;
+            let ci = work_re[r] * ti + work_im[r] * tr;
+            let idx = (j << 1) & 511;
+            let rev = (511 - idx) & 511;
+            out0[idx] = cr;
+            out1[rev] = -cr;
+            out3[rev] = -ci;
+            out2[idx] = -ci;
+        }
+        return;
+    }
+    if m == 64 {
+        for r in 32 {
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = work_re[r] * tr - work_im[r] * ti;
+            let ci = work_re[r] * ti + work_im[r] * tr;
+            let r2 = (r << 1) & 63;
+            let rev = (63 - r2) & 63;
+            out3[r2] = -cr;
+            out2[rev] = -cr;
+            out0[rev] = ci;
+            out1[r2] = -ci;
+        }
+        for j in 32 {
+            let r = 32 + j;
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = work_re[r] * tr - work_im[r] * ti;
+            let ci = work_re[r] * ti + work_im[r] * tr;
+            let idx = (j << 1) & 63;
+            let rev = (63 - idx) & 63;
+            out0[idx] = cr;
+            out1[rev] = -cr;
+            out3[rev] = -ci;
+            out2[idx] = -ci;
+        }
+        return;
+    }
+    for r in m2 {
         let tr = tw_re[r];
         let ti = tw_im[r];
         let cr = work_re[r] * tr - work_im[r] * ti;
         let ci = work_re[r] * ti + work_im[r] * tr;
-        if r < m2 {
-            out[3 * m + 2 * r] = -cr;
-            out[3 * m - 1 - 2 * r] = -cr;
-            out[m - 1 - 2 * r] = ci;
-            out[m + 2 * r] = -ci;
-        } else {
-            let idx = 2 * r - m;
-            out[idx] = cr;
-            out[2 * m - 1 - idx] = -cr;
-            out[5 * m - 1 - 2 * r] = -ci;
-            out[m + 2 * r] = -ci;
-        }
+        let r2 = r * 2;
+        let rev = m - 1 - r2;
+        guard r2 < m && rev >= 0 && rev < m else { return; }
+        out3[r2] = -cr;
+        out2[rev] = -cr;
+        out0[rev] = ci;
+        out1[r2] = -ci;
+    }
+    for j in m2 {
+        let r = m2 + j;
+        let tr = tw_re[r];
+        let ti = tw_im[r];
+        let cr = work_re[r] * tr - work_im[r] * ti;
+        let ci = work_re[r] * ti + work_im[r] * tr;
+        let idx = j * 2;
+        let rev = m - 1 - idx;
+        guard idx < m && rev >= 0 && rev < m else { return; }
+        out0[idx] = cr;
+        out1[rev] = -cr;
+        out3[rev] = -ci;
+        out2[idx] = -ci;
     }
 }
