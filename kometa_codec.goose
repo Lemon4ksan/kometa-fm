@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// kometa_codec: freestanding pure-Goose audio codec package (`x86_64`, `arm64`, and `wasm32`).
+namespace kometa_codec;
+
+import std;
+
+import codec.types;
+import codec.bitreader;
+import codec.wav;
+import codec.flac;
+
+const CODEC_VERSION: const u8[:] = "0.1.0";
+
+// Returns the current semantic version string of kometa_codec.
+fn codec_version() -> const u8[:] {
+    return CODEC_VERSION;
+}

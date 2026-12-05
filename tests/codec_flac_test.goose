@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// RUN: goose build -O2 -o %t.exe %s
+// RUN: %t.exe
+// CHECK: codec flac tests ok
+import std;
+import kometa_codec from "..";
+
+// ---- test-only rfc 9639 flac bitstream writer ------------------------------
+
+struct TestBitWriter {
+    buf:     u8[4096] = [0; 4096],
+    len:     i64      = 0,
+    cur:     u8       = 0,
+    cur_bit: i32      = 0,
+}
+
+fn bw_push_byte(w: TestBitWriter&, b: u8) {
+    assert(w.cur_bit == 0 && w.len < 4096);
+    w.buf[w.len] = b;
+    w.len += 1;
+}
+
+fn bw_write_bits(w: TestBitWriter&, val: u64, n: i32) {
+    assert(n >= 0 && n <= 36);
+    for k in 0..n {
+        let shift: u64 = (n - 1 - k) as! u64;
+        let bit:   u8  = ((val >> shift) & 1) as! u8;
+        w.cur = (w.cur << 1) | bit;
+        w.cur_bit += 1;
+        if w.cur_bit == 8 {
+            assert(w.len < 4096);
+            w.buf[w.len] = w.cur;
+            w.len += 1;
+            w.cur = 0;
+            w.cur_bit = 0;
+        }
+    }
+}
+
+fn bw_write_signed(w: TestBitWriter&, val: i32, n: i32) {
+    assert(n >= 1 && n <= 32);
+    let mask: u64 = if n == 32 { 0xFFFFFFFF } else { ((1 as u64) << (n as! u64)) - 1 };
+    let raw:  u64 = ((val as i64) as! u64) & mask;
+    bw_write_bits(w, raw, n);
+}
+
+fn bw_write_unary(w: TestBitWriter&, zeros: u32) {
+    for _ in 0..(zeros as i64) {
+        bw_write_bits(w, 0, 1);
+    }
+    bw_write_bits(w, 1, 1);
+}
+
+fn bw_align_zero(w: TestBitWriter&) {
+    if w.cur_bit > 0 {
+        bw_write_bits(w, 0, 8 - w.cur_bit);
+    }
+}
+
+fn bw_write_utf8_num(w: TestBitWriter&, num: u64) {
+    assert(w.cur_bit == 0);
+    if num < 0x80 {
+        bw_push_byte(w, num as! u8);
+    } else if num < 0x800 {
+        bw_push_byte(w, (0xC0 | ((num >> 6) & 0x1F)) as! u8);
+        bw_push_byte(w, (0x80 | (num & 0x3F)) as! u8);
+    } else {
+        bw_push_byte(w, (0xE0 | ((num >> 12) & 0x0F)) as! u8);
+        bw_push_byte(w, (0x80 | ((num >> 6) & 0x3F)) as! u8);
+        bw_push_byte(w, (0x80 | (num & 0x3F)) as! u8);
+    }
+}
+
+// Writes an RFC 9639 frame header using 8-bit block size (`bs_code = 6`, up to 256 samples)
+// and appends the exact CRC-8 byte.
+fn bw_write_frame_header(
+    w:          TestBitWriter&,
+    block_size: i64,
+    sr_code:    u8,
+    ch_assign:  u8,
+    ss_code:    u8,
+    frame_num:  u64,
+) {
+    assert(w.cur_bit == 0 && block_size >= 1 && block_size <= 256);
+    let start = w.len;
+    bw_push_byte(w, 0xFF);
+    bw_push_byte(w, 0xF8); // fixed block size, reserved bit = 0
+    bw_push_byte(w, (6 << 4) | (sr_code & 0x0F));
+    bw_push_byte(w, ((ch_assign & 0x0F) << 4) | ((ss_code & 0x07) << 1));
+    bw_write_utf8_num(w, frame_num);
+    bw_push_byte(w, (block_size - 1) as! u8);
+    let crc8 = kometa_codec::flac_crc8(w.buf[start..w.len]);
+    bw_push_byte(w, crc8);
+}
+
+// Zero-pads to a byte boundary and appends the exact big-endian frame CRC-16.
+fn bw_finish_frame(w: TestBitWriter&, frame_start: i64) {
+    bw_align_zero(w);
+    let crc16 = kometa_codec::flac_crc16(w.buf[frame_start..w.len]);
+    bw_push_byte(w, (crc16 >> 8) as! u8);
+    bw_push_byte(w, (crc16 & 0xFF) as! u8);
+}
+
+// Writes Rice residuals (single or multi partition) for `residuals[order..block_size]`.
+fn bw_write_rice_residuals(
+    w:          TestBitWriter&,
+    residuals:  const i32[:],
+    block_size: i64,
+    order:      i64,
+    method:     u32,
+    p_order:    u32,
+    rice_param: u32,
+) {
+    bw_write_bits(w, method as u64, 2);
+    bw_write_bits(w, p_order as u64, 4);
+    let param_bits: i32 = if method == 0 { 4 } else { 5 };
+    let num_parts:  i64 = 1 << (p_order as i64);
+    let part_len:   i64 = block_size >> (p_order as i64);
+    var idx: i64 = order;
+    for p in 0..num_parts {
+        let count: i64 = if p == 0 { part_len - order } else { part_len };
+        bw_write_bits(w, rice_param as u64, param_bits);
+        let k:       i32 = rice_param as! i32;
+        let k_shift: u64 = rice_param as u64;
+        let mask:    u64 = ((1 as u64) << k_shift) - 1;
+        for _ in 0..count {
+            let r:   i64 = residuals[idx];
+            let u:   u64 = if r >= 0 { (r as! u64) << 1 } else { (((-r - 1) as! u64) << 1) | 1 };
+            let q:   u32 = (u >> k_shift) as! u32;
+            let rem: u64 = u & mask;
+            bw_write_unary(w, q);
+            if k > 0 {
+                bw_write_bits(w, rem, k);
+            }
+            idx += 1;
+        }
+    }
+}
+
+fn approx_f32(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b;
+    let mag = if d < 0.0 { -d } else { d };
+    return mag <= tol;
+}
+
+// ---- tests -----------------------------------------------------------------
+
+fn test_crc_vectors() {
+    let empty: const u8[:] = "";
+    assert(kometa_codec::flac_crc8(empty) == 0x00);
+    assert(kometa_codec::flac_crc16(empty) == 0x0000);
+
+    let vec: const u8[:] = "123456789";
+    assert(kometa_codec::flac_crc8(vec) == 0xF4);
+    assert(kometa_codec::flac_crc16(vec) == 0xFEE8);
+}
+
+fn test_stream_header_metadata() {
+    var w = TestBitWriter { .. };
+    // Magic "fLaC"
+    bw_push_byte(w, 'f');
+    bw_push_byte(w, 'L');
+    bw_push_byte(w, 'a');
+    bw_push_byte(w, 'C');
+
+    // Block 0: STREAMINFO (type 0, last=0, len=34)
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 34);
+    // min_block_size = 1152, max_block_size = 4608
+    bw_write_bits(w, 1152, 16);
+    bw_write_bits(w, 4608, 16);
+    // min_frame_size = 64, max_frame_size = 8192
+    bw_write_bits(w, 64, 24);
+    bw_write_bits(w, 8192, 24);
+    // sample_rate = 48000 (20 bits), channels - 1 = 1 (3 bits), bps - 1 = 23 (5 bits), total = 123456 (36 bits)
+    bw_write_bits(w, 48000, 20);
+    bw_write_bits(w, 1, 3);
+    bw_write_bits(w, 23, 5);
+    bw_write_bits(w, 123456, 36);
+    // 16-byte MD5 signature
+    for _ in 0..16 {
+        bw_push_byte(w, 0xA5);
+    }
+
+    // Block 1: PADDING (type 1, last=0, len=12)
+    bw_push_byte(w, 0x01);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 12);
+    for _ in 0..12 {
+        bw_push_byte(w, 0x00);
+    }
+
+    // Block 2: VORBIS_COMMENT (type 4, last=1, len=16)
+    bw_push_byte(w, 0x84);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 16);
+    for i in 0..16 {
+        bw_push_byte(w, i as! u8);
+    }
+
+    var dec = kometa_codec::FlacDecoder { .. };
+    let off, err = kometa_codec::flac_parse_stream_header(w.buf[0..w.len], dec);
+    assert(kometa_codec::codec_ok(err));
+    assert(off == w.len);
+    assert(dec.has_stream_info);
+    assert(dec.stream_info.min_block_size == 1152);
+    assert(dec.stream_info.max_block_size == 4608);
+    assert(dec.stream_info.min_frame_size == 64);
+    assert(dec.stream_info.max_frame_size == 8192);
+    assert(dec.stream_info.sample_rate == 48000);
+    assert(dec.stream_info.channels == 2);
+    assert(dec.stream_info.bits_per_sample == 24);
+    assert(dec.stream_info.total_samples == 123456);
+
+    let info = kometa_codec::flac_stream_info_to_audio(dec.stream_info);
+    assert(info.format == kometa_codec::AudioFormat.Flac);
+    assert(info.sample_rate == 48000);
+    assert(info.channels == 2);
+    assert(info.bits_per_sample == 24);
+    assert(info.total_frames == 123456);
+
+    // Invalid magic
+    var bad_magic: u8[8] = ['W', 'A', 'V', 'E', 0, 0, 0, 0];
+    let _, err_m = kometa_codec::flac_parse_stream_header(bad_magic, dec);
+    assert(err_m == kometa_codec::CodecError.InvalidMagic);
+
+    // Reserved metadata block type 127
+    var bad_type: u8[8] = ['f', 'L', 'a', 'C', 0xFF, 0, 0, 0];
+    let _, err_t = kometa_codec::flac_parse_stream_header(bad_type, dec);
+    assert(err_t == kometa_codec::CodecError.ReservedField);
+
+    // Truncated metadata
+    let _, err_trunc = kometa_codec::flac_parse_stream_header(w.buf[0..20], dec);
+    assert(err_trunc == kometa_codec::CodecError.NeedMoreInput);
+}
+
+fn test_constant_mono_16bit() {
+    var w = TestBitWriter { .. };
+    let block_size: i64 = 16;
+    // sr_code=10 (48000), ch_assign=0 (mono), ss_code=4 (16-bit)
+    bw_write_frame_header(w, block_size, 10, 0, 4, 0);
+    // Subframe header: zero=0, type=0 (CONSTANT), wasted=0
+    bw_write_bits(w, 0x00, 8);
+    bw_write_signed(w, -16384, 16);
+    bw_finish_frame(w, 0);
+
+    var dec = kometa_codec::FlacDecoder { .. };
+    var out_i32: i32[16] = [0; 16];
+    let res_i = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
+    assert(kometa_codec::codec_ok(res_i.err));
+    assert(res_i.bytes_consumed == w.len);
+    assert(res_i.frames_written == block_size);
+    for i in 0..block_size {
+        assert(out_i32[i] == -16384);
+    }
+
+    var out_f32: f32[16] = [0.0; 16];
+    let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
+    assert(kometa_codec::codec_ok(res_f.err));
+    assert(res_f.bytes_consumed == w.len);
+    assert(res_f.frames_written == block_size);
+    for i in 0..block_size {
+        assert(approx_f32(out_f32[i], -0.5, 1e-6));
+    }
+}
+
+fn test_verbatim_stereo_24bit() {
+    let block_size: i64    = 8;
+    let left:       i32[8] = [-8388608, -4194304, -1, 0, 1, 4194304, 8388607, -123456];
+    let right:      i32[8] = [8388607, 4194304, 1, 0, -1, -4194304, -8388608, 654321];
+
+    var w = TestBitWriter { .. };
+    // sr_code=9 (44100), ch_assign=1 (independent stereo), ss_code=6 (24-bit)
+    bw_write_frame_header(w, block_size, 9, 1, 6, 1);
+
+    // Channel 0: VERBATIM (type=1 -> 0x02)
+    bw_write_bits(w, 0x02, 8);
+    for i in 0..block_size {
+        bw_write_signed(w, left[i], 24);
+    }
+    // Channel 1: VERBATIM
+    bw_write_bits(w, 0x02, 8);
+    for i in 0..block_size {
+        bw_write_signed(w, right[i], 24);
+    }
+    bw_finish_frame(w, 0);
+
+    var dec = kometa_codec::FlacDecoder { .. };
+    var out_i32: i32[16] = [0; 16];
+    let res_i = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
+    assert(kometa_codec::codec_ok(res_i.err));
+    assert(res_i.bytes_consumed == w.len);
+    assert(res_i.frames_written == block_size);
+    for i in 0..block_size {
+        assert(out_i32[i * 2] == left[i]);
+        assert(out_i32[i * 2 + 1] == right[i]);
+    }
+
+    var out_f32: f32[16] = [0.0; 16];
+    let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
+    assert(kometa_codec::codec_ok(res_f.err));
+    assert(approx_f32(out_f32[0], -1.0, 1e-6));
+    assert(approx_f32(out_f32[1], 8388607.0 / 8388608.0, 1e-6));
+    assert(approx_f32(out_f32[2], -0.5, 1e-6));
+    assert(approx_f32(out_f32[3], 0.5, 1e-6));
+    assert(approx_f32(out_f32[6], 0.0, 1e-6));
+    assert(approx_f32(out_f32[7], 0.0, 1e-6));
+}
+
+fn test_fixed_predictors_and_rice() {
+    let block_size: i64 = 16;
+    let samples: i32[16] = [
+        100, 112, 128, 150, 175, 198, 210, 205,
+        180, 140, 85, 20, -45, -110, -160, -195,
+    ];
+
+    // Test all FIXED orders 0..4 with both Rice method 0 and Rice method 1 + p_order 0 and 1.
+    for order in 0..5 {
+        var residuals: i32[16] = [0; 16];
+        for i in order..block_size {
+            let s: i64 = samples[i];
+            var pred: i64 = 0;
+            if order == 1 {
+                pred = samples[i - 1];
+            } else if order == 2 {
+                pred = 2 * (samples[i - 1] as i64) - (samples[i - 2] as i64);
+            } else if order == 3 {
+                pred = 3 * (samples[i - 1] as i64) - 3 * (samples[i - 2] as i64) + (samples[i - 3] as i64);
+            } else if order == 4 {
+                pred = 4 * (samples[i - 1] as i64) - 6 * (samples[i - 2] as i64)
+                    + 4 * (samples[i - 3] as i64) - (samples[i - 4] as i64);
+            }
+            residuals[i] = (s - pred) as! i32;
+        }
+
+        let method:     u32 = if (order & 1) == 0 { 0 } else { 1 };
+        let p_order:    u32 = if order <= 2 { 1 } else { 0 };
+        let rice_param: u32 = if method == 0 { 3 } else { 5 };
+
+        var w = TestBitWriter { .. };
+        bw_write_frame_header(w, block_size, 10, 0, 4, order as! u64);
+        let sub_type: u64 = (8 + order) as! u64;
+        bw_write_bits(w, sub_type << 1, 8);
+        for i in 0..order {
+            bw_write_signed(w, samples[i], 16);
+        }
+        bw_write_rice_residuals(w, residuals, block_size, order, method, p_order, rice_param);
+        bw_finish_frame(w, 0);
+
+        var dec = kometa_codec::FlacDecoder { .. };
+        var out_i32: i32[16] = [0; 16];
+        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
+        assert(kometa_codec::codec_ok(res.err));
+        assert(res.bytes_consumed == w.len);
+        assert(res.frames_written == block_size);
+        for i in 0..block_size {
+            assert(out_i32[i] == samples[i]);
+        }
+    }
+
+    // Test Rice escape partition (`param == 15` in method 0) with 2 partitions:
+    // partition 0 uses raw 9-bit signed residuals, partition 1 uses raw_bps == 0 (all zero residuals).
+    var w_esc = TestBitWriter { .. };
+    bw_write_frame_header(w_esc, 16, 10, 0, 4, 7);
+    // FIXED order 1 (sub_type = 9 -> 0x12)
+    bw_write_bits(w_esc, 9 << 1, 8);
+    bw_write_signed(w_esc, 50, 16); // warmup s[0] = 50
+    // Residual header: method 0, p_order 1 (2 partitions of 8 samples each)
+    bw_write_bits(w_esc, 0, 2);
+    bw_write_bits(w_esc, 1, 4);
+    // Partition 0 (7 residuals): escape param 15, raw_bps = 9
+    bw_write_bits(w_esc, 15, 4);
+    bw_write_bits(w_esc, 9, 5);
+    let esc_res: i32[7] = [10, -20, 35, -15, 0, 40, -10];
+    for i in 0..7 {
+        bw_write_signed(w_esc, esc_res[i], 9);
+    }
+    // Partition 1 (8 residuals): escape param 15, raw_bps = 0 (all zeros -> flat hold!)
+    bw_write_bits(w_esc, 15, 4);
+    bw_write_bits(w_esc, 0, 5);
+    bw_finish_frame(w_esc, 0);
+
+    var dec_esc = kometa_codec::FlacDecoder { .. };
+    var out_esc: i32[16] = [0; 16];
+    let res_esc = kometa_codec::flac_decode_frame_i32(dec_esc, w_esc.buf[0..w_esc.len], out_esc);
+    assert(kometa_codec::codec_ok(res_esc.err));
+    assert(res_esc.bytes_consumed == w_esc.len);
+
+    let expected_esc: i32[16] = [
+        50, 60, 40, 75, 60, 60, 100, 90,
+        90, 90, 90, 90, 90, 90, 90, 90,
+    ];
+    for i in 0..16 {
+        assert(out_esc[i] == expected_esc[i]);
+    }
+}
+
+fn test_lpc_and_wasted_bits() {
+    let block_size: i64 = 16;
+    // All samples are exact multiples of 4 (wasted = 2 bits).
+    let expected: i32[16] = [
+        40, 84, 120, 144, 152, 136, 96, 36,
+        -32, -100, -156, -188, -184, -148, -84, -12,
+    ];
+
+    // Subcase A: LPC order 2, wasted = 2, positive + negative coefficients, qlp_shift = 4.
+    {
+        let order:     i64    = 2;
+        let wasted:    i32    = 2;
+        let qlp_prec:  i32    = 8;
+        let qlp_shift: i32    = 4;
+        let coefs:     i32[2] = [24, -10]; // 1.5 * s[i-1] - 0.625 * s[i-2]
+
+        var shifted: i32[16] = [0; 16];
+        for i in 0..block_size {
+            shifted[i] = expected[i] >> wasted;
+        }
+        var residuals: i32[16] = [0; 16];
+        for i in order..block_size {
+            let sum: i64 = (coefs[0] as i64) * (shifted[i - 1] as i64)
+                + (coefs[1] as i64) * (shifted[i - 2] as i64);
+            let pred: i64 = sum >> (qlp_shift as i64);
+            residuals[i] = ((shifted[i] as i64) - pred) as! i32;
+        }
+
+        var w = TestBitWriter { .. };
+        bw_write_frame_header(w, block_size, 10, 0, 4, 10);
+        // Subframe header: type = 31 + 2 = 33, wasted_flag = 1
+        bw_write_bits(w, ((33 as u64) << 1) | 1, 8);
+        // wasted = 2 -> unary zeros = 1 ("01")
+        bw_write_unary(w, 1);
+        // eff_bps = 16 - 2 = 14
+        for i in 0..order {
+            bw_write_signed(w, shifted[i], 14);
+        }
+        bw_write_bits(w, (qlp_prec - 1) as! u64, 4);
+        bw_write_signed(w, qlp_shift, 5);
+        for j in 0..order {
+            bw_write_signed(w, coefs[j], qlp_prec);
+        }
+        bw_write_rice_residuals(w, residuals, block_size, order, 0, 0, 3);
+        bw_finish_frame(w, 0);
+
+        var dec = kometa_codec::FlacDecoder { .. };
+        var out_i32: i32[16] = [0; 16];
+        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
+        assert(kometa_codec::codec_ok(res.err));
+        assert(res.bytes_consumed == w.len);
+        for i in 0..block_size {
+            assert(out_i32[i] == expected[i]);
+        }
+    }
+
+    // Subcase B: LPC order 4, wasted = 2, mixed-sign QLP coefficients, qlp_shift = 6.
+    {
+        let order:     i64    = 4;
+        let wasted:    i32    = 2;
+        let qlp_prec:  i32    = 10;
+        let qlp_shift: i32    = 6;
+        let coefs:     i32[4] = [96, -48, 20, -4];
+
+        var shifted: i32[16] = [0; 16];
+        for i in 0..block_size {
+            shifted[i] = expected[i] >> wasted;
+        }
+        var residuals: i32[16] = [0; 16];
+        for i in order..block_size {
+            var sum: i64 = 0;
+            for j in 0..order {
+                sum += (coefs[j] as i64) * (shifted[i - 1 - j] as i64);
+            }
+            let pred: i64 = sum >> (qlp_shift as i64);
+            residuals[i] = ((shifted[i] as i64) - pred) as! i32;
+        }
+
+        var w = TestBitWriter { .. };
+        bw_write_frame_header(w, block_size, 10, 0, 4, 11);
+        // Subframe header: type = 31 + 4 = 35, wasted_flag = 1
+        bw_write_bits(w, ((35 as u64) << 1) | 1, 8);
+        bw_write_unary(w, 1); // wasted = 2
+        for i in 0..order {
+            bw_write_signed(w, shifted[i], 14);
+        }
+        bw_write_bits(w, (qlp_prec - 1) as! u64, 4);
+        bw_write_signed(w, qlp_shift, 5);
+        for j in 0..order {
+            bw_write_signed(w, coefs[j], qlp_prec);
+        }
+        bw_write_rice_residuals(w, residuals, block_size, order, 1, 0, 4);
+        bw_finish_frame(w, 0);
+
+        var dec = kometa_codec::FlacDecoder { .. };
+        var out_i32: i32[16] = [0; 16];
+        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
+        assert(kometa_codec::codec_ok(res.err));
+        assert(res.bytes_consumed == w.len);
+        for i in 0..block_size {
+            assert(out_i32[i] == expected[i]);
+        }
+
+        var out_f32: f32[16] = [0.0; 16];
+        let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
+        assert(kometa_codec::codec_ok(res_f.err));
+        assert(approx_f32(out_f32[0], (expected[0] as f32) / 32768.0, 1e-6));
+        assert(approx_f32(out_f32[11], (expected[11] as f32) / 32768.0, 1e-6));
+    }
+}
+
+fn test_stereo_decorrelation_modes() {
+    let block_size: i64 = 8;
+    // Deliberately include odd and even differences, positive, negative, and extreme 16-bit edges
+    // where `side = left - right` requires 17 bits (`bps + 1`).
+    let left:  i32[8] = [32767, -32768, 5, -5, -3, 4, 1001, -2047];
+    let right: i32[8] = [-32768, 32767, 2, -2, 4, -2, -1000, -2048];
+
+    let modes: u8[4] = [1, 8, 9, 10]; // Independent, LeftSide, RightSide, MidSide
+    for m_idx in 0..4 {
+        let mode = modes[m_idx];
+        var ch0:  i32[8] = [0; 8];
+        var ch1:  i32[8] = [0; 8];
+        var bps0: i32    = 16;
+        var bps1: i32    = 16;
+
+        for i in 0..block_size {
+            let l: i64 = left[i];
+            let r: i64 = right[i];
+            if mode == 1 {
+                ch0[i] = left[i];
+                ch1[i] = right[i];
+            } else if mode == 8 {
+                ch0[i] = left[i];
+                ch1[i] = (l - r) as! i32;
+                bps1 = 17;
+            } else if mode == 9 {
+                ch0[i] = (l - r) as! i32;
+                ch1[i] = right[i];
+                bps0 = 17;
+            } else {
+                ch0[i] = ((l + r) >> 1) as! i32;
+                ch1[i] = (l - r) as! i32;
+                bps1 = 17;
+            }
+        }
+
+        var w = TestBitWriter { .. };
+        bw_write_frame_header(w, block_size, 10, mode, 4, m_idx as! u64);
+        // Channel 0: VERBATIM
+        bw_write_bits(w, 0x02, 8);
+        for i in 0..block_size {
+            bw_write_signed(w, ch0[i], bps0);
+        }
+        // Channel 1: VERBATIM
+        bw_write_bits(w, 0x02, 8);
+        for i in 0..block_size {
+            bw_write_signed(w, ch1[i], bps1);
+        }
+        bw_finish_frame(w, 0);
+
+        var dec = kometa_codec::FlacDecoder { .. };
+        var out_i32: i32[16] = [0; 16];
+        let res = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], out_i32);
+        assert(kometa_codec::codec_ok(res.err));
+        assert(res.bytes_consumed == w.len);
+        assert(res.frames_written == block_size);
+        for i in 0..block_size {
+            assert(out_i32[i * 2] == left[i]);
+            assert(out_i32[i * 2 + 1] == right[i]);
+        }
+
+        var out_f32: f32[16] = [0.0; 16];
+        let res_f = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
+        assert(kometa_codec::codec_ok(res_f.err));
+        assert(approx_f32(out_f32[1], -1.0, 1e-6));
+        assert(approx_f32(out_f32[2], -1.0, 1e-6));
+    }
+}
+
+fn test_fail_closed_errors() {
+    // Build one valid mono 16-bit CONSTANT frame to mutate for negative tests.
+    var w = TestBitWriter { .. };
+    bw_write_frame_header(w, 8, 10, 0, 4, 0);
+    bw_write_bits(w, 0x00, 8);
+    bw_write_signed(w, 1234, 16);
+    bw_finish_frame(w, 0);
+
+    var dec = kometa_codec::FlacDecoder { .. };
+    var out_i32: i32[8] = [0; 8];
+    var out_f32: f32[8] = [0.0; 8];
+
+    // 1. Corrupted CRC-8 (header byte 6 in our 7-byte header)
+    var bad_crc8: u8[32] = [0; 32];
+    for i in 0..w.len {
+        bad_crc8[i] = w.buf[i];
+    }
+    bad_crc8[6] ^= 0xFF;
+    let r1 = kometa_codec::flac_decode_frame_i32(dec, bad_crc8[0..w.len], out_i32);
+    assert(r1.err == kometa_codec::CodecError.ChecksumMismatch);
+    assert(r1.bytes_consumed == 0 && r1.frames_written == 0);
+
+    // 2. Corrupted CRC-16 (last byte of frame)
+    var bad_crc16: u8[32] = [0; 32];
+    for i in 0..w.len {
+        bad_crc16[i] = w.buf[i];
+    }
+    bad_crc16[w.len - 1] ^= 0x01;
+    let r2 = kometa_codec::flac_decode_frame_i32(dec, bad_crc16[0..w.len], out_i32);
+    assert(r2.err == kometa_codec::CodecError.ChecksumMismatch);
+
+    // 3. Invalid sync code
+    var bad_sync: u8[32] = [0; 32];
+    for i in 0..w.len {
+        bad_sync[i] = w.buf[i];
+    }
+    bad_sync[0] = 0x00;
+    let r3 = kometa_codec::flac_decode_frame_i32(dec, bad_sync[0..w.len], out_i32);
+    assert(r3.err == kometa_codec::CodecError.InvalidMagic);
+
+    // 4. Reserved sample size code (ss_code = 3 and 7)
+    var bad_ss = TestBitWriter { .. };
+    bw_write_frame_header(bad_ss, 8, 10, 0, 3, 0);
+    let r4 = kometa_codec::flac_decode_frame_i32(dec, bad_ss.buf[0..bad_ss.len], out_i32);
+    assert(r4.err == kometa_codec::CodecError.ReservedField);
+
+    var bad_ss7 = TestBitWriter { .. };
+    bw_write_frame_header(bad_ss7, 8, 10, 0, 7, 0);
+    let r4b = kometa_codec::flac_decode_frame_i32(dec, bad_ss7.buf[0..bad_ss7.len], out_i32);
+    assert(r4b.err == kometa_codec::CodecError.ReservedField);
+
+    // 5. Unsupported channel layout (3 channels -> ch_assign = 2)
+    var bad_ch = TestBitWriter { .. };
+    bw_write_frame_header(bad_ch, 8, 10, 2, 4, 0);
+    let r5 = kometa_codec::flac_decode_frame_i32(dec, bad_ch.buf[0..bad_ch.len], out_i32);
+    assert(r5.err == kometa_codec::CodecError.UnsupportedChannelLayout);
+
+    // 6. Truncated frame (both header and body/CRC-16)
+    let r6a = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..4], out_i32);
+    assert(r6a.err == kometa_codec::CodecError.NeedMoreInput);
+    let r6b = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len - 1], out_i32);
+    assert(r6b.err == kometa_codec::CodecError.NeedMoreInput);
+
+    // 7. OutputBufferTooSmall for both i32 and f32 decoders
+    var small_i32: i32[4] = [0; 4];
+    let r7a = kometa_codec::flac_decode_frame_i32(dec, w.buf[0..w.len], small_i32);
+    assert(r7a.err == kometa_codec::CodecError.OutputBufferTooSmall);
+
+    var small_f32: f32[4] = [0.0; 4];
+    let r7b = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], small_f32);
+    assert(r7b.err == kometa_codec::CodecError.OutputBufferTooSmall);
+
+    // Sanity check valid frame still decodes into full f32 buffer
+    let r_ok = kometa_codec::flac_decode_frame_f32(dec, w.buf[0..w.len], out_f32);
+    assert(kometa_codec::codec_ok(r_ok.err));
+}
+
+fn main() {
+    test_crc_vectors();
+    test_stream_header_metadata();
+    test_constant_mono_16bit();
+    test_verbatim_stereo_24bit();
+    test_fixed_predictors_and_rice();
+    test_lpc_and_wasted_bits();
+    test_stereo_decorrelation_modes();
+    test_fail_closed_errors();
+    print("codec flac tests ok\n");
+}
