@@ -12,6 +12,37 @@ import media.frame_sync;
 import media.m3u8;
 import media.id3v2;
 import media.ogg;
+import media.mp4;
+
+import codec.types;
+import codec.bitreader;
+import codec.wav;
+import codec.flac;
+import codec.mp3_tables;
+import codec.mp3_synth;
+import codec.mp3;
+import codec.ogg_packet;
+import codec.ogg_flac;
+import codec.vorbis_tables;
+import codec.vorbis_codebook;
+import codec.vorbis;
+import codec.opus_ec;
+import codec.opus_tables;
+import codec.opus_celt;
+import codec.opus_silk_tables;
+import codec.opus_silk;
+import codec.opus;
+import codec.aac_tables;
+import codec.aac;
+import codec.mime;
+import codec.decoder;
+
+import dsp.math;
+import dsp.biquad;
+import dsp.lufs;
+import dsp.fft;
+import dsp.scope;
+import dsp.mixer;
 
 const VERSION: const u8[:] = "0.1.0";
 
