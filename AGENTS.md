@@ -18,35 +18,55 @@ exposes a single top-level namespace (`namespace kometa;`) so it composes
 cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
 
 - [`kometa.goose`](file:///kometa.goose) (`namespace kometa`): Root package
-  facade exporting all pure-Goose `media.*`, `codec.*`, and `dsp.*` modules.
+  facade exporting `media.*`, `codec.*`, `dsp.*`, and
+  `player.stream_pipeline`.
 - `media/` (`namespace kometa`): Pure-Goose Sans-IO parsers with zero sockets,
   zero filesystem calls, and zero C shims (ICY demuxer, MP3/AAC ADTS `0xFFF`
   frame sync scanner, HLS `.m3u8` parser, ID3v2 writer, Ogg parser, ISO
-  BMFF MP4/fMP4 audio demuxer in [`media/mp4.goose`](file:///media/mp4.goose),
-  `Windows-1251` decoder).
+  BMFF MP4/fMP4 audio demuxer in [`media/mp4.goose`](file:///media/mp4.goose)
+  for AAC/Opus(`dOps`)/FLAC(`dfLa`)/MP3 with `mp4_seek_time_us` and
+  `mp4_probe_moov_location`, WebM/Matroska EBML audio demuxer in
+  [`media/webm.goose`](file:///media/webm.goose) for Opus/Vorbis/FLAC with
+  `Cues`/block seeking, and `Windows-1251` decoder).
+- `player/` (`namespace kometa`,
+  [`player/stream_pipeline.goose`](file:///player/stream_pipeline.goose)):
+  Sans-IO `AudioStreamPipeline` (optional `IcyDemuxer` + CP1251 repair,
+  progressive MP3/ADTS/Ogg/FLAC/WAV/MP4/fMP4/WebM auto-detect, O(1) prefix
+  compaction, `seek_to_ms`) and `HlsPlaylistCursor`; excluded from
+  `kometa_codec.build` and `kometa_dsp.build`.
 - `server/` (`namespace kometa_server`): Dual-session upstream ingest over
   `goose-wing`, dynamic stream resolvers, 1-writer / N-reader 60-minute
   `PageRingBuffer` DVR, HTTP/1.1 streaming fan-out behind `goose-edge`
   (ACME/H2/H3/QUIC), WebSocket `TopicTree` retained pub/sub, clip cutter, and
   Podcast RSS generator.
-- `dsp/` (`namespace kometa_dsp`): Shared audio analysis modules compiling to
-  both native targets and `wasm32` (freestanding math, biquad EQ & frequency
-  response, EBU R128 LUFS, radix-2 FFT, scope/envelope, stereo mixer/resampler).
+- `dsp/` (`namespace kometa_dsp`): Shared audio analysis and processing modules
+  compiling to both native targets and `wasm32` (freestanding math, biquad EQ
+  & frequency response, EBU R128 LUFS, radix-2 `FftPlan` `[64..2048]` and
+  `FftWidePlan` `[32..32768]`, scope/envelope, stereo mixer/resampler, and
+  Web Audio nodes in [`dsp/nodes.goose`](file:///dsp/nodes.goose):
+  `CompressorStereo`, `DelayLine`/`StereoDelayLine`, `StereoPanner`,
+  `WaveShaper`, `IirFilter`, `AudioParamStepper`, and
+  `biquad_frequency_response_batch`).
 - `codec/` (`namespace kometa_codec`): Freestanding pure-Goose audio decoders
   with zero `libm` and zero heap allocations (MSB `BitReader`, WAV PCM/IEEE
-  float, RFC 9639 FLAC, ISO/IEC 11172-3 & 13818-3 MPEG-1/2/2.5 Layer III MP3,
-  RFC 3533 Ogg packet reassembler, Ogg FLAC, Ogg Vorbis I, RFC 6716 / 7845
-  Ogg Opus covering Range coder, CELT, SILK, and Hybrid, AAC-LC ADTS/PCE in
-  `codec/{aac_tables,aac}.goose`, Web Audio MIME classifier in
-  [`codec/mime.goose`](file:///codec/mime.goose), and unified 7-format
-  `AudioDecoder` facade in [`codec/decoder.goose`](file:///codec/decoder.goose)).
+  float, RFC 9639 FLAC up to 6ch + `SEEKTABLE`, MP3 with Xing/CBR seek, RFC
+  3533 Ogg packet reassembler with `ogg_seek_granule`/`rebase`, Ogg FLAC, Ogg
+  Vorbis I up to 6ch, RFC 6716/7845 Opus up to 6ch, AAC-LC 5.1 & HE-AAC SBR
+  in `codec/{aac_tables,aac}.goose`, container/codec MIME prober
+  `MimeProbeInfo` in [`codec/mime.goose`](file:///codec/mime.goose), and
+  unified `AudioDecoder` facade in
+  [`codec/decoder.goose`](file:///codec/decoder.goose) with `rebase_input`,
+  raw packet/header entrypoints, `seek_to_frame`/`seek_to_ms`, and ITU stereo
+  downmix).
 - `audio/` (`namespace kometa_audio`,
   [`audio/kometa_audio.goose`](file:///audio/kometa_audio.goose)): Thin C11 OS
-  audio playback sink boundary (`AudioBackend.Null` SPSC ring buffer +
+  audio playback sink boundary (`AudioBackend.Null` SPSC ring +
   `AudioBackend.OsNative` dynamic OS loader via `audio/shim/audio_bridge.c`
-  with zero link-time SDK deps); excluded from `kometa.build`,
-  `kometa_codec.build`, and `kometa_dsp.build` so freestanding packages stay
-  C-free.
+  for WASAPI/WinMM/AudioQueue/Pulse/ALSA with `played_frames`/`flush`/`drain_pending`
+  and zero link-time SDK deps) plus multi-source `MixerBus` with Hermite
+  resampling in [`audio/mixer_bus.goose`](file:///audio/mixer_bus.goose);
+  excluded from `kometa.build`, `kometa_codec.build`, and `kometa_dsp.build` so
+  freestanding packages stay C-free.
 - `benches/` & [`BENCHMARKS.md`](file:///BENCHMARKS.md): Reproducible
   single-threaded codec throughput benchmark suite (`benches/codec_bench.goose`
   + `tools/bench_codecs.py`).
@@ -62,10 +82,13 @@ cleanly alongside `goose-wing`, `goose-icu`, and `anser`:
   import `server/`, `wing_server`, or `wing_client` from `media/`.
 - `dsp/` and `codec/` may import only freestanding `std` and `binary` (zero
   `math`/libm, zero `os`, zero heap) so both stay `wasm32` freestanding-clean.
+- `player/` sits above `media/`, `codec/`, and `dsp/` (imported only by
+  `kometa.goose`), and must remain in `exclude` of `kometa_codec.build` and
+  `kometa_dsp.build`.
 - `audio/` (`kometa_audio`, isolated via `audio/kometa_audio.build`) imports
   only `std`, `slice_pool`, sibling `audio/ring_buffer.goose`, and
-  `audio/shim/audio_bridge.c`, and must remain in `exclude` of
-  `kometa*.build` (`kometa`, `kometa_codec`, `kometa_dsp`).
+  `audio/mixer_bus.goose` plus `audio/shim/audio_bridge.c`, and must remain in
+  `exclude` of `kometa*.build` (`kometa`, `kometa_codec`, `kometa_dsp`).
 - `server/` imports `kometa`, `kometa_dsp`, `kometa_codec`, `wing`, and
   `crypto` (`SorinS/goose-crypto`).
 - `tests/*_test.goose` imports `std` and `kometa` / `kometa_dsp` /
