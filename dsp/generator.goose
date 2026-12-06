@@ -92,7 +92,7 @@ inline fn gen_next_uniform(g: SignalGenerator&) -> f64 {
     x ^= x >> 7;
     x ^= x << 17;
     g.rng = x;
-    let u: f64 = ((x >> 11) as f64) * GEN_INV_53BIT;
+    let u: f64 = (x >> 11) * GEN_INV_53BIT;
     return 2.0 * u - 1.0;
 }
 

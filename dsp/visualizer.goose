@@ -248,7 +248,7 @@ inline fn vis_step_peak_hold_db(
     } else {
         let fall_dt = dt_ms - hold_ms;
         hold_ms = 0.0;
-        let drop_db = (fall_dt * 0.012) as f32; // ~12 dB/s fallback
+        let drop_db = fall_dt * 0.012; // ~12 dB/s fallback
         hold_db = max(cur_db, max(VIS_DB_FLOOR, hold_db - drop_db));
     }
 }
@@ -269,7 +269,7 @@ fn step(v: VisualizerEngine&, dt_ms: f32, out: VisualizerSnapshot&) {
         let lead_zeros = fft_n - avail;
         for i in 0..avail {
             let idx = (start + i) & VIS_RING_MASK;
-            mono_win[lead_zeros + i] = ((v.ring_l[idx] + v.ring_r[idx]) * 0.5) as f32;
+            mono_win[lead_zeros + i] = (v.ring_l[idx] + v.ring_r[idx]) * 0.5;
         }
     }
 
@@ -278,7 +278,7 @@ fn step(v: VisualizerEngine&, dt_ms: f32, out: VisualizerSnapshot&) {
     if fft_ok && bins >= 2 {
         let _ = fft_bin_log_bands(
             v.ws.mag_db[..bins],
-            v.sample_rate as f32,
+            v.sample_rate,
             v.cfg.min_hz,
             v.cfg.max_hz,
             raw_bands[..bands],
