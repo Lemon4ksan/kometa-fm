@@ -541,19 +541,49 @@ fn test_mime_probing() {
     assert_mime("audio/aac", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
     assert_mime("audio/x-aac", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
     assert_mime("audio/adts", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/aacp", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
     assert_mime("audio/aac; codecs=\"aac\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
     assert_mime("audio/adts; codecs=\"adts\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
     assert_mime("audio/aac; codecs=\"mp4a.40.2\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/aac; codecs=\"mp4a.40.5\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/aac; codecs=\"mp4a.40.29\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+
+    assert_mime("audio/webm", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Maybe, "maybe");
+    assert_mime("audio/webm; codecs=\"opus\"", kometa_codec::AudioFormat.OggOpus, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/webm; codecs=\"vorbis\"", kometa_codec::AudioFormat.OggVorbis, kometa_codec::CodecSupport.Probably, "probably");
+
+    assert_mime("audio/mp4", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Maybe, "maybe");
+    assert_mime("audio/m4a", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Maybe, "maybe");
+    assert_mime("audio/x-m4a", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Maybe, "maybe");
+    assert_mime("audio/mp4; codecs=\"mp4a.40.2\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/mp4; codecs=\"mp4a.40.5\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/mp4; codecs=\"mp4a.40.29\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/mp4; codecs=\"mp4a.40.34\"", kometa_codec::AudioFormat.Mp3, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/mp4; codecs=\"opus\"", kometa_codec::AudioFormat.OggOpus, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/mp4; codecs=\"flac\"", kometa_codec::AudioFormat.Flac, kometa_codec::CodecSupport.Probably, "probably");
+
+    let p_he = kometa_codec::codec_probe_container_mime("audio/mp4; codecs=\"mp4a.40.5\"");
+    expect(p_he.container == kometa_codec::MimeContainer.Mp4 && p_he.codec == kometa_codec::MimeCodec.AacHe &&
+           p_he.is_mp4 && p_he.is_he_aac && !p_he.is_ps_aac && p_he.support == kometa_codec::CodecSupport.Probably,
+           "probe mp4 he-aac");
+    let p_ps = kometa_codec::codec_probe_container_mime("audio/mp4; codecs=\"mp4a.40.29\"");
+    expect(p_ps.is_mp4 && p_ps.is_he_aac && p_ps.is_ps_aac && p_ps.codec == kometa_codec::MimeCodec.AacPs,
+           "probe mp4 ps-aac");
+    let p_wb = kometa_codec::codec_probe_container_mime("audio/webm; codecs=\"vorbis\"");
+    expect(p_wb.container == kometa_codec::MimeContainer.Webm && p_wb.is_webm &&
+           p_wb.codec == kometa_codec::MimeCodec.Vorbis && p_wb.format == kometa_codec::AudioFormat.OggVorbis,
+           "probe webm vorbis");
+    let p_wc = kometa_codec::codec_probe_codec_str("mp4a.40.5");
+    expect(p_wc.codec == kometa_codec::MimeCodec.AacHe && p_wc.is_he_aac && p_wc.is_mp4, "probe bare webcodec");
 
     // Fail-closed unsupported containers, unknown codecs, and malformed MIME parameters
     assert_mime("", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("   ", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("; codecs=opus", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
-    assert_mime("audio/webm", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
-    assert_mime("audio/webm; codecs=\"opus\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
-    assert_mime("audio/mp4", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
-    assert_mime("audio/mp4; codecs=\"mp4a.40.2\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
-    assert_mime("audio/aac; codecs=\"mp4a.40.5\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
+    assert_mime("audio/webm; codecs=\"bogus\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
+    assert_mime("audio/webm; codecs=\"flac\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
+    assert_mime("audio/mp4; codecs=\"adts\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
+    assert_mime("audio/mp4; codecs=\"vorbis\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/ogg; codecs=\"speex\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/ogg; codecs=\"vorbis, theora\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/wav; codecs=\"2\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");

@@ -632,11 +632,16 @@ fn test_fail_closed_errors() {
     let r4b = dec.decode_frame_i32(bad_ss7.buf[0..bad_ss7.len], out_i32);
     assert(r4b.err == kometa_codec::CodecError.ReservedField);
 
-    // 5. Unsupported channel layout (3 channels -> ch_assign = 2)
+    // 5. Unsupported channel layout (7 channels -> ch_assign = 6; reserved -> ch_assign = 11)
     var bad_ch = TestBitWriter { .. };
-    bw_write_frame_header(bad_ch, 8, 10, 2, 4, 0);
+    bw_write_frame_header(bad_ch, 8, 10, 6, 4, 0);
     let r5 = dec.decode_frame_i32(bad_ch.buf[0..bad_ch.len], out_i32);
     assert(r5.err == kometa_codec::CodecError.UnsupportedChannelLayout);
+
+    var bad_ch_res = TestBitWriter { .. };
+    bw_write_frame_header(bad_ch_res, 8, 10, 11, 4, 0);
+    let r5b = dec.decode_frame_i32(bad_ch_res.buf[0..bad_ch_res.len], out_i32);
+    assert(r5b.err == kometa_codec::CodecError.UnsupportedChannelLayout);
 
     // 6. Truncated frame (both header and body/CRC-16)
     let r6a = dec.decode_frame_i32(w.buf[0..4], out_i32);

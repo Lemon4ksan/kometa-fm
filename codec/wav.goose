@@ -492,3 +492,28 @@ fn decode_chunk(dec: WavDecoder&, pcm_bytes: const u8[:], out_f32: f32[:]) -> De
         err:            CodecError.None,
     };
 }
+
+// Seeks to `target_frame` (clamped to `header.info.total_frames`) in O(1) time.
+// Updates `dec.bytes_read` and returns `(actual_frame, data_byte_offset, err)`.
+//
+// Example:
+//   let frame, data_off, err = wav_dec.seek_to_frame(4800);
+//   // caller repositions pcm slice to `hdr.data_offset + data_off`
+fn seek_to_frame(dec: WavDecoder&, target_frame: u64) -> u64, i64, CodecError {
+    guard dec.initialized && dec.header.block_align > 0 else {
+        return 0, 0, CodecError.InvalidHeader;
+    }
+    let total = dec.header.info.total_frames;
+    let actual = if target_frame > total { total } else { target_frame };
+    let align_u64:  u64 = dec.header.block_align;
+    let max_frames: u64 = 0x7FFF_FFFF_FFFF_FFFF / align_u64;
+    guard actual <= max_frames else {
+        return 0, 0, CodecError.InvalidHeader;
+    }
+    let byte_off_u64: u64 = actual * align_u64;
+    guard byte_off_u64 <= dec.header.data_size else {
+        return 0, 0, CodecError.InvalidHeader;
+    }
+    dec.bytes_read = byte_off_u64;
+    return actual, byte_off_u64 as! i64, CodecError.None;
+}

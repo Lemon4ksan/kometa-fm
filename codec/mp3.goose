@@ -16,6 +16,11 @@ const MP3_MAX_CHANNELS:        i64 = 2;
 const MP3_RESERVOIR_CAP:       i64 = 2048;
 const MP3_MAX_MAIN_DATA_BEGIN: i64 = 511;
 
+const MP3_XING_FLAG_FRAMES:  u32 = 0x01;
+const MP3_XING_FLAG_BYTES:   u32 = 0x02;
+const MP3_XING_FLAG_TOC:     u32 = 0x04;
+const MP3_XING_FLAG_QUALITY: u32 = 0x08;
+
 // MPEG audio standard version parsed from the 4-byte frame header.
 enum Mp3Version {
     Mpeg1,
@@ -74,20 +79,34 @@ struct Mp3SideInfo {
     granules:        Mp3GranuleInfo[4] = [Mp3GranuleInfo { .. }; 4],
 }
 
+// Parsed Xing / Info VBR/CBR seek metadata header.
+struct Mp3XingInfo {
+    valid:        bool    = false,
+    is_info:      bool    = false,
+    has_frames:   bool    = false,
+    has_bytes:    bool    = false,
+    has_toc:      bool    = false,
+    total_frames: u32     = 0,
+    total_bytes:  u32     = 0,
+    toc:          u8[100] = [0; 100],
+    header_bytes: i64     = 0,
+}
+
 // Stateful zero-allocation MP3 Layer III streaming decoder (~22 KiB inline state).
 // Pass by reference (`Mp3Decoder&`) and call `dec.decode_frame(frame, out_pcm)`.
 struct Mp3Decoder {
-    last_header:   Mp3Header = Mp3Header { .. },
-    reservoir:     u8[2048]  = [0; 2048],
-    reservoir_len: i64       = 0,
-    overlap:       f32[1152] = [0.0; 1152],
-    synth_v:       f32[2048] = [0.0; 2048],
-    synth_v_pos:   i64[2]    = [0; 2],
-    sf_long:       u8[46]    = [0; 46],
-    sf_short:      u8[78]    = [0; 78],
-    sf_ill_long:   u8[23]    = [0; 23],
-    sf_ill_short:  u8[39]    = [0; 39],
-    frames_seen:   u64       = 0,
+    last_header:   Mp3Header   = Mp3Header { .. },
+    xing:          Mp3XingInfo = Mp3XingInfo { .. },
+    reservoir:     u8[2048]    = [0; 2048],
+    reservoir_len: i64         = 0,
+    overlap:       f32[1152]   = [0.0; 1152],
+    synth_v:       f32[2048]   = [0.0; 2048],
+    synth_v_pos:   i64[2]      = [0; 2],
+    sf_long:       u8[46]      = [0; 46],
+    sf_short:      u8[78]      = [0; 78],
+    sf_ill_long:   u8[23]      = [0; 23],
+    sf_ill_short:  u8[39]      = [0; 39],
+    frames_seen:   u64         = 0,
 }
 
 // Converts a parsed `Mp3Header` into the unified `AudioStreamInfo` descriptor.
@@ -103,6 +122,7 @@ fn to_audio_info(hdr: const Mp3Header&) -> AudioStreamInfo {
 
 // Resets all streaming decoder state (bit reservoir, overlap-add history, and synthesis FIFO).
 fn reset(dec: Mp3Decoder&) {
+    dec.xing = Mp3XingInfo { .. };
     dec.reservoir_len = 0;
     dec.frames_seen = 0;
     dec.synth_v_pos[0] = 0;
@@ -269,6 +289,243 @@ fn mp3_is_vbr_info_frame(frame_src: const u8[:], hdr: const Mp3Header&) -> bool 
         return true;
     }
     return false;
+}
+
+// Parses a Xing or Info metadata frame header (including total frame/byte counts and 100-byte TOC).
+//
+// Example:
+//   let xing, ok = mp3_parse_xing_header(frame[..hdr.frame_bytes], hdr);
+fn mp3_parse_xing_header(frame_src: const u8[:], hdr: const Mp3Header&) -> Mp3XingInfo, bool {
+    var info = Mp3XingInfo { .. };
+    let xing_off = 4 + (if hdr.has_crc { 2 } else { 0 }) + hdr.side_info_bytes;
+    guard hdr.frame_bytes > 0 && frame_src.len >= hdr.frame_bytes && xing_off + 8 <= hdr.frame_bytes else {
+        return info, false;
+    }
+    let a = frame_src[xing_off];
+    let b = frame_src[xing_off + 1];
+    let c = frame_src[xing_off + 2];
+    let d = frame_src[xing_off + 3];
+    let is_xing = a == 'X' && b == 'i' && c == 'n' && d == 'g';
+    let is_info = a == 'I' && b == 'n' && c == 'f' && d == 'o';
+    guard is_xing || is_info else {
+        return info, false;
+    }
+
+    let flags = codec_read_be_u32(frame_src, xing_off + 4);
+    var pos = xing_off + 8;
+
+    if (flags & MP3_XING_FLAG_FRAMES) != 0 {
+        guard pos + 4 <= hdr.frame_bytes else { return Mp3XingInfo { .. }, false; }
+        info.total_frames = codec_read_be_u32(frame_src, pos);
+        info.has_frames = true;
+        pos += 4;
+    }
+    if (flags & MP3_XING_FLAG_BYTES) != 0 {
+        guard pos + 4 <= hdr.frame_bytes else { return Mp3XingInfo { .. }, false; }
+        info.total_bytes = codec_read_be_u32(frame_src, pos);
+        info.has_bytes = true;
+        pos += 4;
+    }
+    if (flags & MP3_XING_FLAG_TOC) != 0 {
+        guard pos + 100 <= hdr.frame_bytes else { return Mp3XingInfo { .. }, false; }
+        for i in 100 {
+            info.toc[i] = frame_src[pos + i];
+        }
+        info.has_toc = true;
+    }
+
+    info.valid = true;
+    info.is_info = is_info;
+    info.header_bytes = hdr.frame_bytes;
+    return info, true;
+}
+
+// Seeks inside `stream_src` (slice starting at the first MP3 frame sync, after any ID3v2 tag)
+// to the frame matching `target_frame` using Xing/Info TOC interpolation or CBR bitrate estimation.
+// Resets MP3 synthesis/reservoir history cleanly and returns `(byte_offset, frame_sample, err)`.
+//
+// Example:
+//   let byte_off, sample, err = mp3_dec.seek_to_frame(mp3_bytes[sync_off..], 2304);
+fn seek_to_frame(dec: Mp3Decoder&, stream_src: const u8[:], target_frame: u64) -> i64, u64, CodecError {
+    let h0, herr = mp3_parse_header(stream_src);
+    guard herr.ok() else { return 0, 0, herr; }
+    guard stream_src.len >= h0.frame_bytes else { return 0, 0, CodecError.NeedMoreInput; }
+
+    var xing = dec.xing;
+    if !xing.valid {
+        let parsed_xing, xok = mp3_parse_xing_header(stream_src[..h0.frame_bytes], h0);
+        if xok {
+            xing = parsed_xing;
+        }
+    }
+
+    let audio_start: i64 = if xing.valid { xing.header_bytes } else { 0 };
+    let spf:         u64 = h0.samples_per_frame as! u64;
+    var target = target_frame;
+    if xing.valid && xing.has_frames {
+        let total_samples: u64 = xing.total_frames * spf;
+        if target > total_samples {
+            target = total_samples;
+        }
+    }
+
+    if target == 0 {
+        dec.reset();
+        dec.xing = xing;
+        dec.last_header = h0;
+        return audio_start, 0, CodecError.None;
+    }
+
+    if xing.valid && xing.has_frames {
+        let total_samples: u64 = xing.total_frames * spf;
+        if total_samples > 0 && target >= total_samples {
+            dec.reset();
+            dec.xing = xing;
+            dec.last_header = h0;
+            return stream_src.len, total_samples, CodecError.None;
+        }
+    }
+
+    var est_off: i64 = audio_start;
+    var used_toc = false;
+    if xing.valid && xing.has_toc && xing.has_frames && xing.total_frames > 0 {
+        used_toc = true;
+        let total_samples: u64 = xing.total_frames * spf;
+        let tb_i64:        i64 = xing.total_bytes;
+        let total_bytes: i64 = if xing.has_bytes && tb_i64 > 0 && tb_i64 <= stream_src.len {
+            tb_i64
+        } else {
+            stream_src.len
+        };
+        let target_f: f64 = target;
+        let total_f:  f64 = total_samples;
+        let pct = clamp((target_f * 100.0) / total_f, 0.0, 99.9999);
+        let idx:  i64 = pct as! i64;
+        let frac: f64 = pct - idx;
+        let fa:   f64 = xing.toc[idx];
+        let fb:   f64 = if idx < 99 { xing.toc[idx + 1] } else { 256.0 };
+        let fx:   f64 = fa + frac * (fb - fa);
+        est_off = ((fx * total_bytes) / 256.0) as! i64;
+        est_off = clamp(est_off, audio_start, stream_src.len);
+    } else {
+        let br_u64:    u64 = h0.bitrate_kbps;
+        let sr_u64:    u64 = h0.sample_rate;
+        let mul_br:    u64 = br_u64 * 125;
+        let max_delta: u64 = (stream_src.len - audio_start) as! u64;
+        if mul_br > 0 && target > 0xFFFF_FFFF_FFFF_FFFF / mul_br {
+            dec.reset();
+            dec.xing = xing;
+            dec.last_header = h0;
+            return stream_src.len, target, CodecError.None;
+        }
+        let est_delta: u64 = (target * mul_br) / sr_u64;
+        if est_delta >= max_delta {
+            dec.reset();
+            dec.xing = xing;
+            dec.last_header = h0;
+            return stream_src.len, target, CodecError.None;
+        }
+        est_off = audio_start + (est_delta as! i64);
+    }
+
+    if est_off >= stream_src.len {
+        dec.reset();
+        dec.xing = xing;
+        dec.last_header = h0;
+        return stream_src.len, target, CodecError.None;
+    }
+
+    var search_from = est_off;
+    if !used_toc && search_from > audio_start {
+        let back = search_from - h0.frame_bytes;
+        search_from = if back > audio_start { back } else { audio_start };
+    }
+
+    var sync_off, sync_hdr, ok = mp3_find_sync(stream_src, search_from);
+    if !ok && search_from > audio_start {
+        let back2 = if search_from > audio_start + h0.frame_bytes * 2 {
+            search_from - h0.frame_bytes * 2
+        } else {
+            audio_start
+        };
+        sync_off, sync_hdr, ok = mp3_find_sync(stream_src, back2);
+    }
+    guard ok else { return 0, 0, CodecError.InvalidHeader; }
+
+    // Advance while the found frame ends at or before `est_off` in CBR mode.
+    if !used_toc {
+        while sync_off + sync_hdr.frame_bytes <= est_off {
+            let next_off = sync_off + sync_hdr.frame_bytes;
+            if next_off + 4 > stream_src.len {
+                break;
+            }
+            let nh, nerr = mp3_parse_header(stream_src[next_off..]);
+            if !nerr.ok() || nh.sample_rate != sync_hdr.sample_rate || nh.version != sync_hdr.version {
+                break;
+            }
+            sync_off = next_off;
+            sync_hdr = nh;
+        }
+    }
+
+    dec.reset();
+    dec.xing = xing;
+    dec.last_header = sync_hdr;
+    mp3_warm_reservoir(dec, stream_src, audio_start, sync_off);
+    return sync_off, target, CodecError.None;
+}
+
+// Populates `dec.reservoir` with up to `MP3_MAX_MAIN_DATA_BEGIN` lookback bytes from
+// valid contiguous MP3 frames immediately preceding `sync_off`.
+fn mp3_warm_reservoir(dec: Mp3Decoder&, stream_src: const u8[:], audio_start: i64, sync_off: i64) {
+    guard sync_off > audio_start && sync_off <= stream_src.len else { return; }
+    var scan = sync_off - 2048;
+    if scan < audio_start {
+        scan = audio_start;
+    }
+
+    var f_off, _h0, ok = mp3_find_sync(stream_src, scan);
+    guard ok && f_off < sync_off else { return; }
+
+    while f_off + 4 <= sync_off {
+        let fh, herr = mp3_parse_header(stream_src[f_off..]);
+        if !herr.ok() {
+            dec.reservoir_len = 0;
+            if f_off + 1 >= sync_off {
+                break;
+            }
+            let nf, _nh, nok = mp3_find_sync(stream_src, f_off + 1);
+            if !nok || nf >= sync_off {
+                break;
+            }
+            f_off = nf;
+            continue;
+        }
+        let f_end = f_off + fh.frame_bytes;
+        if f_end > sync_off {
+            break;
+        }
+        let side_off = 4 + (if fh.has_crc { 2 } else { 0 });
+        let main_off = side_off + fh.side_info_bytes;
+        let main_len = fh.frame_bytes - main_off;
+        if main_len > 0 && main_len <= MP3_RESERVOIR_CAP - MP3_MAX_MAIN_DATA_BEGIN {
+            if dec.reservoir_len + main_len > MP3_RESERVOIR_CAP {
+                mp3_reservoir_keep_tail(dec, dec.reservoir_len);
+            }
+            if dec.reservoir_len + main_len <= MP3_RESERVOIR_CAP {
+                for i in main_len {
+                    dec.reservoir[dec.reservoir_len + i] = stream_src[f_off + main_off + i];
+                }
+                dec.reservoir_len += main_len;
+                mp3_reservoir_keep_tail(dec, dec.reservoir_len);
+            }
+        }
+        f_off = f_end;
+    }
+
+    if f_off != sync_off {
+        dec.reservoir_len = 0;
+    }
 }
 
 // Parses MPEG-1 or MPEG-2/2.5 Layer III side information bytes into `si`.

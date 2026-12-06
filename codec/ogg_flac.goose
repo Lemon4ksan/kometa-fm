@@ -106,8 +106,23 @@ fn parse_headers(dec: OggFlacDecoder&, src: const u8[:]) -> CodecError {
         }
     }
 
+    dec.ogg.data_start_pos = dec.ogg.safe_discard_pos();
     dec.headers_parsed = true;
     return CodecError.None;
+}
+
+// Seeks inside an Ogg FLAC stream to the Ogg page containing `target_frame`.
+// Returns `(page_start_granule, err)`.
+//
+// Example:
+//   let start_gran, err = dec.seek_to_frame(ogg_bytes, 44100);
+fn seek_to_frame(dec: OggFlacDecoder&, src: const u8[:], target_frame: u64) -> u64, CodecError {
+    guard dec.headers_parsed else { return 0, CodecError.InvalidHeader; }
+    var target = target_frame;
+    if dec.flac.stream_info.total_samples > 0 && target > dec.flac.stream_info.total_samples {
+        target = dec.flac.stream_info.total_samples;
+    }
+    return ogg_seek_granule(dec.ogg, src, target);
 }
 
 // Returns the parsed `AudioStreamInfo` with `AudioFormat.OggFlac`.

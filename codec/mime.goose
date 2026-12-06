@@ -8,6 +8,43 @@ namespace kometa_codec;
 import std;
 import .types;
 
+// Recognized container / framing format from MIME probing.
+enum MimeContainer {
+    Unknown,
+    Wav,
+    Flac,
+    Mp3,
+    AacAdts,
+    Ogg,
+    Mp4,
+    Webm,
+}
+
+// Specific audio codec identified by `codecs=` parameter or bare WebCodecs string.
+enum MimeCodec {
+    Unknown,
+    Pcm,
+    Flac,
+    Mp3,
+    AacLc,
+    AacHe,
+    AacPs,
+    Opus,
+    Vorbis,
+}
+
+// Structured result of probing a container MIME type and optional `codecs=` parameter.
+struct MimeProbeInfo {
+    container: MimeContainer = MimeContainer.Unknown,
+    codec:     MimeCodec     = MimeCodec.Unknown,
+    format:    AudioFormat   = AudioFormat.Unknown,
+    support:   CodecSupport  = CodecSupport.Unsupported,
+    is_mp4:    bool          = false,
+    is_webm:   bool          = false,
+    is_he_aac: bool          = false,
+    is_ps_aac: bool          = false,
+}
+
 // HTMLMediaElement.canPlayType() compatibility level for a probed MIME type.
 enum CodecSupport {
     Unsupported,
@@ -76,22 +113,33 @@ fn mime_strip_quotes(s: const u8[:]) -> const u8[:], bool {
     return s, true;
 }
 
-fn mime_probe_mp3(has_codecs: bool, codec: const u8[:]) -> AudioFormat, CodecSupport {
-    if !has_codecs {
-        return AudioFormat.Mp3, CodecSupport.Probably;
-    }
-    if mime_eq_ci(codec, "mp3")
+inline fn mime_is_mp3_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "mp3")
         || mime_eq_ci(codec, "mp4a.40.34")
         || mime_eq_ci(codec, "mp4a.69")
-        || mime_eq_ci(codec, "mp4a.6b") {
-        return AudioFormat.Mp3, CodecSupport.Probably;
-    }
-    return AudioFormat.Unknown, CodecSupport.Unsupported;
+        || mime_eq_ci(codec, "mp4a.6b");
 }
 
-fn mime_probe_wav(has_codecs: bool, codec: const u8[:]) -> AudioFormat, CodecSupport {
+fn mime_probe_mp3(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
+    if !has_codecs || mime_is_mp3_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp3,
+            codec:     MimeCodec.Mp3,
+            format:    AudioFormat.Mp3,
+            support:   CodecSupport.Probably,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+fn mime_probe_wav(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
     if !has_codecs {
-        return AudioFormat.Wav, CodecSupport.Maybe;
+        return MimeProbeInfo {
+            container: MimeContainer.Wav,
+            codec:     MimeCodec.Pcm,
+            format:    AudioFormat.Wav,
+            support:   CodecSupport.Maybe,
+        };
     }
     if mime_eq_ci(codec, "1")
         || mime_eq_ci(codec, "3")
@@ -99,100 +147,308 @@ fn mime_probe_wav(has_codecs: bool, codec: const u8[:]) -> AudioFormat, CodecSup
         || mime_eq_ci(codec, "lpcm")
         || mime_eq_ci(codec, "float")
         || mime_eq_ci(codec, "ieee_float") {
-        return AudioFormat.Wav, CodecSupport.Probably;
+        return MimeProbeInfo {
+            container: MimeContainer.Wav,
+            codec:     MimeCodec.Pcm,
+            format:    AudioFormat.Wav,
+            support:   CodecSupport.Probably,
+        };
     }
-    return AudioFormat.Unknown, CodecSupport.Unsupported;
+    return MimeProbeInfo { .. };
 }
 
-fn mime_probe_flac(has_codecs: bool, codec: const u8[:]) -> AudioFormat, CodecSupport {
+fn mime_probe_flac(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
     if !has_codecs || mime_eq_ci(codec, "flac") {
-        return AudioFormat.Flac, CodecSupport.Probably;
+        return MimeProbeInfo {
+            container: MimeContainer.Flac,
+            codec:     MimeCodec.Flac,
+            format:    AudioFormat.Flac,
+            support:   CodecSupport.Probably,
+        };
     }
-    return AudioFormat.Unknown, CodecSupport.Unsupported;
+    return MimeProbeInfo { .. };
 }
 
-fn mime_probe_ogg(has_codecs: bool, codec: const u8[:]) -> AudioFormat, CodecSupport {
+fn mime_probe_ogg(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
     if !has_codecs {
-        return AudioFormat.Unknown, CodecSupport.Maybe;
+        return MimeProbeInfo {
+            container: MimeContainer.Ogg,
+            support:   CodecSupport.Maybe,
+        };
     }
     if mime_eq_ci(codec, "opus") {
-        return AudioFormat.OggOpus, CodecSupport.Probably;
+        return MimeProbeInfo {
+            container: MimeContainer.Ogg,
+            codec:     MimeCodec.Opus,
+            format:    AudioFormat.OggOpus,
+            support:   CodecSupport.Probably,
+        };
     }
     if mime_eq_ci(codec, "vorbis") {
-        return AudioFormat.OggVorbis, CodecSupport.Probably;
+        return MimeProbeInfo {
+            container: MimeContainer.Ogg,
+            codec:     MimeCodec.Vorbis,
+            format:    AudioFormat.OggVorbis,
+            support:   CodecSupport.Probably,
+        };
     }
     if mime_eq_ci(codec, "flac") {
-        return AudioFormat.OggFlac, CodecSupport.Probably;
+        return MimeProbeInfo {
+            container: MimeContainer.Ogg,
+            codec:     MimeCodec.Flac,
+            format:    AudioFormat.OggFlac,
+            support:   CodecSupport.Probably,
+        };
     }
-    return AudioFormat.Unknown, CodecSupport.Unsupported;
+    return MimeProbeInfo { .. };
 }
 
-fn mime_probe_aac(has_codecs: bool, codec: const u8[:]) -> AudioFormat, CodecSupport {
-    if !has_codecs
-        || mime_eq_ci(codec, "aac")
+fn mime_probe_aac_codec_fields(
+    codec:     const u8[:],
+    container: MimeContainer,
+    is_mp4:    bool,
+) -> MimeProbeInfo, bool {
+    if mime_eq_ci(codec, "aac")
         || mime_eq_ci(codec, "adts")
-        || mime_eq_ci(codec, "mp4a.40.2") {
-        return AudioFormat.AacAdts, CodecSupport.Probably;
+        || mime_eq_ci(codec, "mp4a.40.2")
+        || mime_eq_ci(codec, "mp4a.40.02") {
+        return MimeProbeInfo {
+            container: container,
+            codec:     MimeCodec.AacLc,
+            format:    AudioFormat.AacAdts,
+            support:   CodecSupport.Probably,
+            is_mp4:    is_mp4,
+        }, true;
     }
-    return AudioFormat.Unknown, CodecSupport.Unsupported;
+    if mime_eq_ci(codec, "mp4a.40.5") || mime_eq_ci(codec, "mp4a.40.05") {
+        return MimeProbeInfo {
+            container: container,
+            codec:     MimeCodec.AacHe,
+            format:    AudioFormat.AacAdts,
+            support:   CodecSupport.Probably,
+            is_mp4:    is_mp4,
+            is_he_aac: true,
+        }, true;
+    }
+    if mime_eq_ci(codec, "mp4a.40.29") {
+        return MimeProbeInfo {
+            container: container,
+            codec:     MimeCodec.AacPs,
+            format:    AudioFormat.AacAdts,
+            support:   CodecSupport.Probably,
+            is_mp4:    is_mp4,
+            is_he_aac: true,
+            is_ps_aac: true,
+        }, true;
+    }
+    return MimeProbeInfo { .. }, false;
 }
 
-// Probes an audio MIME string (with optional `; codecs="..."` parameter) against
-// formats actually decoded by `kometa_codec` (MP3, WAV/PCM, FLAC, Ogg Vorbis/Opus/FLAC, ADTS AAC).
-// Fails closed on unsupported containers such as `audio/webm` or unknown `codecs=` values.
+fn mime_probe_aac(is_aacp: bool, has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
+    if !has_codecs {
+        return MimeProbeInfo {
+            container: MimeContainer.AacAdts,
+            codec:     if is_aacp { MimeCodec.AacHe } else { MimeCodec.AacLc },
+            format:    AudioFormat.AacAdts,
+            support:   CodecSupport.Probably,
+            is_he_aac: is_aacp,
+        };
+    }
+    let info, ok = mime_probe_aac_codec_fields(codec, MimeContainer.AacAdts, false);
+    if ok {
+        return info;
+    }
+    return MimeProbeInfo { .. };
+}
+
+fn mime_probe_webm(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
+    if !has_codecs {
+        return MimeProbeInfo {
+            container: MimeContainer.Webm,
+            support:   CodecSupport.Maybe,
+            is_webm:   true,
+        };
+    }
+    if mime_eq_ci(codec, "opus") {
+        return MimeProbeInfo {
+            container: MimeContainer.Webm,
+            codec:     MimeCodec.Opus,
+            format:    AudioFormat.OggOpus,
+            support:   CodecSupport.Probably,
+            is_webm:   true,
+        };
+    }
+    if mime_eq_ci(codec, "vorbis") {
+        return MimeProbeInfo {
+            container: MimeContainer.Webm,
+            codec:     MimeCodec.Vorbis,
+            format:    AudioFormat.OggVorbis,
+            support:   CodecSupport.Probably,
+            is_webm:   true,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+fn mime_probe_mp4(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
+    if !has_codecs {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            support:   CodecSupport.Maybe,
+            is_mp4:    true,
+        };
+    }
+    if mime_eq_ci(codec, "adts") {
+        return MimeProbeInfo { .. };
+    }
+    let aac_info, aac_ok = mime_probe_aac_codec_fields(codec, MimeContainer.Mp4, true);
+    if aac_ok {
+        return aac_info;
+    }
+    if mime_is_mp3_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Mp3,
+            format:    AudioFormat.Mp3,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    if mime_eq_ci(codec, "opus") {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Opus,
+            format:    AudioFormat.OggOpus,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    if mime_eq_ci(codec, "flac") {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Flac,
+            format:    AudioFormat.Flac,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+// Probes a bare WebCodecs `AudioDecoderConfig.codec` string (e.g. `"mp4a.40.5"`, `"opus"`, `"flac"`).
 //
 // Example:
-//   let fmt, sup = kometa_codec::codec_from_mime("audio/ogg; codecs=\"opus\"");
-//   // fmt == AudioFormat.OggOpus, sup == CodecSupport.Probably
-fn codec_from_mime(mime: const u8[:]) -> AudioFormat, CodecSupport {
+//   let info = kometa_codec::codec_probe_codec_str("mp4a.40.5");
+//   // info.codec == MimeCodec.AacHe, info.is_he_aac == true
+fn codec_probe_codec_str(codec_str: const u8[:]) -> MimeProbeInfo {
+    let tok = mime_trim(codec_str);
+    if tok.len == 0 {
+        return MimeProbeInfo { .. };
+    }
+    if mime_eq_ci(tok, "aac") || mime_eq_ci(tok, "adts") {
+        return MimeProbeInfo {
+            container: MimeContainer.AacAdts,
+            codec:     MimeCodec.AacLc,
+            format:    AudioFormat.AacAdts,
+            support:   CodecSupport.Probably,
+        };
+    }
+    let aac_info, aac_ok = mime_probe_aac_codec_fields(tok, MimeContainer.Mp4, true);
+    if aac_ok {
+        return aac_info;
+    }
+    if mime_is_mp3_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp3,
+            codec:     MimeCodec.Mp3,
+            format:    AudioFormat.Mp3,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_eq_ci(tok, "opus") {
+        return MimeProbeInfo {
+            container: MimeContainer.Ogg,
+            codec:     MimeCodec.Opus,
+            format:    AudioFormat.OggOpus,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_eq_ci(tok, "vorbis") {
+        return MimeProbeInfo {
+            container: MimeContainer.Ogg,
+            codec:     MimeCodec.Vorbis,
+            format:    AudioFormat.OggVorbis,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_eq_ci(tok, "flac") {
+        return MimeProbeInfo {
+            container: MimeContainer.Flac,
+            codec:     MimeCodec.Flac,
+            format:    AudioFormat.Flac,
+            support:   CodecSupport.Probably,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+// Parses MIME essence and optional single `codecs=` parameter, returning `(essence, codec_tok, has_codecs, ok)`.
+fn mime_parse_header(mime: const u8[:]) -> const u8[:], const u8[:], bool, bool {
     let trimmed = mime_trim(mime);
+    let empty = trimmed[0..0];
     if trimmed.len == 0 {
-        return AudioFormat.Unknown, CodecSupport.Unsupported;
+        return empty, empty, false, false;
     }
 
     let semi = mime_find_byte(trimmed, 0, ';');
     let essence = if semi >= 0 { mime_trim(trimmed[..semi]) } else { trimmed };
     if essence.len == 0 {
-        return AudioFormat.Unknown, CodecSupport.Unsupported;
+        return empty, empty, false, false;
     }
 
     var has_codecs = false;
-    var codec_tok = trimmed[0..0];
+    var codec_tok = empty;
+    if semi < 0 {
+        return essence, codec_tok, false, true;
+    }
 
-    if semi >= 0 {
-        var pos = semi + 1;
-        while pos <= trimmed.len {
-            let next_semi = mime_find_byte(trimmed, pos, ';');
-            let end_p = if next_semi >= 0 { next_semi } else { trimmed.len };
-            let param = mime_trim(trimmed[pos..end_p]);
-            if param.len > 0 {
-                let eq = mime_find_byte(param, 0, '=');
-                guard eq > 0 else {
-                    return AudioFormat.Unknown, CodecSupport.Unsupported;
-                }
-                let p_name = mime_trim(param[..eq]);
-                let p_val = mime_trim(param[eq + 1..]);
-                if mime_eq_ci(p_name, "codecs") {
-                    guard !has_codecs else {
-                        return AudioFormat.Unknown, CodecSupport.Unsupported;
-                    }
-                    let unquoted, ok_q = mime_strip_quotes(p_val);
-                    guard ok_q && unquoted.len > 0 else {
-                        return AudioFormat.Unknown, CodecSupport.Unsupported;
-                    }
-                    // Reject multi-codec lists (e.g. "vorbis, theora") or empty items.
-                    guard mime_find_byte(unquoted, 0, ',') < 0 else {
-                        return AudioFormat.Unknown, CodecSupport.Unsupported;
-                    }
-                    codec_tok = unquoted;
-                    has_codecs = true;
-                }
+    var pos = semi + 1;
+    while pos <= trimmed.len {
+        let next_semi = mime_find_byte(trimmed, pos, ';');
+        let end_p = if next_semi >= 0 { next_semi } else { trimmed.len };
+        let param = mime_trim(trimmed[pos..end_p]);
+        if param.len > 0 {
+            let eq = mime_find_byte(param, 0, '=');
+            guard eq > 0 else { return empty, empty, false, false; }
+            let p_name = mime_trim(param[..eq]);
+            let p_val = mime_trim(param[eq + 1..]);
+            if mime_eq_ci(p_name, "codecs") {
+                guard !has_codecs else { return empty, empty, false, false; }
+                let unquoted, ok_q = mime_strip_quotes(p_val);
+                guard ok_q && unquoted.len > 0 else { return empty, empty, false, false; }
+                guard mime_find_byte(unquoted, 0, ',') < 0 else { return empty, empty, false, false; }
+                codec_tok = unquoted;
+                has_codecs = true;
             }
-            if next_semi < 0 {
-                break;
-            }
-            pos = next_semi + 1;
         }
+        if next_semi < 0 {
+            break;
+        }
+        pos = next_semi + 1;
+    }
+    return essence, codec_tok, has_codecs, true;
+}
+
+// Probes an audio container MIME type (with optional `; codecs="..."`) and returns structured `MimeProbeInfo`
+// covering MP3, WAV/PCM, FLAC, Ogg, AAC/HE-AAC, MP4/M4A, and WebM.
+//
+// Example:
+//   let info = kometa_codec::codec_probe_container_mime("audio/mp4; codecs=\"mp4a.40.5\"");
+//   // info.is_mp4 && info.is_he_aac && info.support == CodecSupport.Probably
+fn codec_probe_container_mime(mime: const u8[:]) -> MimeProbeInfo {
+    let essence, codec_tok, has_codecs, ok = mime_parse_header(mime);
+    if !ok {
+        return MimeProbeInfo { .. };
     }
 
     if mime_eq_ci(essence, "audio/mpeg")
@@ -203,29 +459,46 @@ fn codec_from_mime(mime: const u8[:]) -> AudioFormat, CodecSupport {
         || mime_eq_ci(essence, "audio/x-mpeg-3") {
         return mime_probe_mp3(has_codecs, codec_tok);
     }
-
     if mime_eq_ci(essence, "audio/wav")
         || mime_eq_ci(essence, "audio/wave")
         || mime_eq_ci(essence, "audio/x-wav")
         || mime_eq_ci(essence, "audio/vnd.wave") {
         return mime_probe_wav(has_codecs, codec_tok);
     }
-
     if mime_eq_ci(essence, "audio/flac") || mime_eq_ci(essence, "audio/x-flac") {
         return mime_probe_flac(has_codecs, codec_tok);
     }
-
     if mime_eq_ci(essence, "audio/ogg")
         || mime_eq_ci(essence, "application/ogg")
         || mime_eq_ci(essence, "audio/x-ogg") {
         return mime_probe_ogg(has_codecs, codec_tok);
     }
-
     if mime_eq_ci(essence, "audio/aac")
         || mime_eq_ci(essence, "audio/x-aac")
         || mime_eq_ci(essence, "audio/adts") {
-        return mime_probe_aac(has_codecs, codec_tok);
+        return mime_probe_aac(false, has_codecs, codec_tok);
     }
+    if mime_eq_ci(essence, "audio/aacp") {
+        return mime_probe_aac(true, has_codecs, codec_tok);
+    }
+    if mime_eq_ci(essence, "audio/webm") {
+        return mime_probe_webm(has_codecs, codec_tok);
+    }
+    if mime_eq_ci(essence, "audio/mp4")
+        || mime_eq_ci(essence, "audio/m4a")
+        || mime_eq_ci(essence, "audio/x-m4a") {
+        return mime_probe_mp4(has_codecs, codec_tok);
+    }
+    return MimeProbeInfo { .. };
+}
 
-    return AudioFormat.Unknown, CodecSupport.Unsupported;
+// Probes an audio MIME string (with optional `; codecs="..."` parameter) against supported
+// containers and codecs (MP3, WAV/PCM, FLAC, Ogg, WebM, MP4/M4A, ADTS AAC/HE-AAC).
+//
+// Example:
+//   let fmt, sup = kometa_codec::codec_from_mime("audio/ogg; codecs=\"opus\"");
+//   // fmt == AudioFormat.OggOpus, sup == CodecSupport.Probably
+fn codec_from_mime(mime: const u8[:]) -> AudioFormat, CodecSupport {
+    let info = codec_probe_container_mime(mime);
+    return info.format, info.support;
 }

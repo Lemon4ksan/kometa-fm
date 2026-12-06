@@ -10,18 +10,23 @@ import .types;
 import .bitreader;
 import .aac_tables;
 
-const AAC_FRAME_SAMPLES: i64 = 1024;
-const AAC_SHORT_SAMPLES: i64 = 128;
-const AAC_MAX_CHANNELS:  i64 = 2;
-const AAC_MAX_SWB_LONG:  i64 = 51;
-const AAC_MAX_SWB_SHORT: i64 = 15;
-const AAC_MAX_GROUPS:    i64 = 8;
-const AAC_MAX_TNS_FILTS: i64 = 8;
-const AAC_MAX_TNS_ORDER: i64 = 20;
-const AAC_MAX_SFB_SLOTS: i64 = 416; // 8 groups * 52 slots
+const AAC_FRAME_SAMPLES:     i64 = 1024;
+const AAC_SBR_FRAME_SAMPLES: i64 = 2048;
+const AAC_SHORT_SAMPLES:     i64 = 128;
+const AAC_MAX_CHANNELS:      i64 = 6;
+const AAC_MAX_SWB_LONG:      i64 = 51;
+const AAC_MAX_SWB_SHORT:     i64 = 15;
+const AAC_MAX_GROUPS:        i64 = 8;
+const AAC_MAX_TNS_FILTS:     i64 = 8;
+const AAC_MAX_TNS_ORDER:     i64 = 20;
+const AAC_MAX_SFB_SLOTS:     i64 = 416; // 8 groups * 52 slots
+const AAC_DOWNMIX_INV_SQRT2: f32 = 0.70710678;
+const AAC_DOWNMIX_HALF:      f32 = 0.5;
 
 // MPEG-4 Audio Object Type & ADTS constants.
 const AAC_AOT_LC:            u8  = 2;
+const AAC_AOT_SBR:           u8  = 5;
+const AAC_AOT_PS:            u8  = 29;
 const AAC_ADTS_MIN_HDR:      i64 = 7;
 const AAC_ADTS_CRC_HDR:      i64 = 9;
 const AAC_ADTS_SYNC_B1_MASK: u8  = 0xF6;
@@ -51,6 +56,17 @@ const AAC_HCB_NOISE:      u8 = 13;
 const AAC_HCB_INTENSITY2: u8 = 14;
 const AAC_HCB_INTENSITY:  u8 = 15;
 
+// SBR constants (ISO/IEC 14496-3 Section 4.6.18).
+const AAC_SBR_MAX_BANDS:     i64 = 48;
+const AAC_SBR_MAX_Q:         i64 = 5;
+const AAC_SBR_MAX_ENV:       i64 = 5;
+const AAC_SBR_MAX_NOISE_ENV: i64 = 2;
+const AAC_SBR_MAX_ELEM:      i64 = 3;
+const AAC_SBR_MAX_FIL:       i64 = 512;
+const AAC_SBR_ANA_SCALE:     f32 = 32768.0;
+const AAC_SBR_GAIN_BOOST:    f32 = 1.58489319;
+const AAC_SBR_INVF_HYST_MIN: f32 = 0.015625;
+
 // Parsed 7/9-byte ADTS frame header.
 struct AacAdtsHeader {
     is_mpeg2:          bool = false,
@@ -68,12 +84,21 @@ struct AacAdtsHeader {
 
 // Parsed MPEG-4 `AudioSpecificConfig` (for raw MP4/M4A/fMP4 access units).
 struct AacAudioConfig {
-    object_type:    u8  = 2,
-    sr_idx:         i64 = 0,
-    sample_rate:    u32 = 0,
-    channel_config: u8  = 0,
-    channels:       u8  = 0,
-    frame_length:   i64 = 1024,
+    object_type:      u8    = 2,
+    ext_aot:          u8    = 0,
+    sr_idx:           i64   = 0,
+    core_sr_idx:      i64   = 0,
+    ext_sr_idx:       i64   = -1,
+    sample_rate:      u32   = 0,
+    core_sample_rate: u32   = 0,
+    ext_sample_rate:  u32   = 0,
+    channel_config:   u8    = 0,
+    channels:         u8    = 0,
+    frame_length:     i64   = 1024,
+    sbr_present:      i8    = -1,
+    ps_present:       i8    = -1,
+    has_pce_map:      bool  = false,
+    pce_map:          u8[6] = [0, 1, 2, 3, 4, 5],
 }
 
 // Pulse coding descriptor within an individual channel stream.
@@ -115,46 +140,303 @@ struct AacIcsState {
     tns:               AacTnsData   = AacTnsData { .. },
 }
 
-// Stateful zero-allocation AAC-LC decoder (plain `struct` for clean embedding in `AudioDecoder`).
-// Pass by reference (`AacDecoder&`) and call `init_raw_asc`, `decode_adts_frame`, or `decode_raw_block`.
-struct AacDecoder {
-    last_header:    AacAdtsHeader = AacAdtsHeader { .. },
-    sample_rate:    u32           = 0,
-    sr_idx:         i64           = 0,
-    channels:       u8            = 0,
-    is_adts:        bool          = false,
-    initialized:    bool          = false,
-    frames_seen:    u64           = 0,
-    prev_win_shape: u8[2]         = [0; 2],
-    pns_rng:        u32           = 0x13579BDF,
-    overlap:        f32[2048]     = [0.0; 2048],
-    ics0:           AacIcsState   = AacIcsState { .. },
-    ics1:           AacIcsState   = AacIcsState { .. },
-    ms_used:        u8[416]       = [0; 416],
-    quant0:         i32[1024]     = [0; 1024],
-    quant1:         i32[1024]     = [0; 1024],
-    spec0:          f32[1024]     = [0.0; 1024],
-    spec1:          f32[1024]     = [0.0; 1024],
-    time_buf:       f32[2048]     = [0.0; 2048],
-    work_re:        f32[512]      = [0.0; 512],
-    work_im:        f32[512]      = [0.0; 512],
+// Parsed SBR extension header fields (`sbr_header`).
+struct AacSbrHeader {
+    amp_res:        u8 = 1,
+    start_freq:     u8 = 0,
+    stop_freq:      u8 = 0,
+    xover_band:     u8 = 0,
+    freq_scale:     u8 = 2,
+    alter_scale:    u8 = 1,
+    noise_bands:    u8 = 2,
+    limiter_bands:  u8 = 2,
+    limiter_gains:  u8 = 2,
+    interp_freq:    u8 = 1,
+    smoothing_mode: u8 = 0,
 }
 
-// Resets overlap-add history, window shapes, and initialization state.
+// Derived SBR frequency, noise, limiter, and HF patch tables.
+struct AacSbrTables {
+    k0:          u8     = 0,
+    k2:          u8     = 0,
+    kx:          u8     = 0,
+    m_bands:     u8     = 0,
+    nh:          u8     = 0,
+    nl:          u8     = 0,
+    nq:          u8     = 0,
+    n_lim:       u8     = 0,
+    num_patches: u8     = 0,
+    fh:          u8[49] = [0; 49],
+    fl:          u8[26] = [0; 26],
+    f_noise:     u8[6]  = [0; 6],
+    f_lim:       u8[32] = [0; 32],
+    patch_num:   u8[6]  = [0; 6],
+    patch_start: u8[6]  = [0; 6],
+}
+
+// Time/frequency SBR envelope grid for one channel.
+struct AacSbrGrid {
+    frame_class: u8    = 0,
+    num_env:     u8    = 0,
+    num_noise:   u8    = 0,
+    amp_res:     u8    = 1,
+    l_a:         i8    = -1,
+    fres:        u8[5] = [0; 5],
+    t_e:         u8[6] = [0; 6],
+    t_q:         u8[3] = [0; 3],
+}
+
+// Persistent SBR configuration per audio element (`SCE`/`CPE`).
+struct AacSbrElemState {
+    has_hdr: bool         = false,
+    hdr:     AacSbrHeader = AacSbrHeader { .. },
+    tbls:    AacSbrTables = AacSbrTables { .. },
+}
+
+// Persistent QMF, envelope/noise delta, and smoothing state for one SBR channel.
+struct AacSbrChanState {
+    x_ana:         f32[320]  = [0.0; 320],
+    v_syn:         f32[1280] = [0.0; 1280],
+    x_low_tail_re: f32[256]  = [0.0; 256],
+    x_low_tail_im: f32[256]  = [0.0; 256],
+    y_tail_re:     f32[384]  = [0.0; 384],
+    y_tail_im:     f32[384]  = [0.0; 384],
+    g_temp_hist:   f32[256]  = [0.0; 256],
+    q_temp_hist:   f32[256]  = [0.0; 256],
+    e_prev:        i16[48]   = [0; 48],
+    q_prev:        i16[5]    = [0; 5],
+    bw_prev:       f32[5]    = [0.0; 5],
+    s_prev:        u8[48]    = [0; 48],
+    fres_prev:     u8        = 1,
+    index_noise:   u16       = 0,
+    index_sine:    u8        = 0,
+    l_a_prev:      i8        = -1,
+    reset_flag:    bool      = true,
+}
+
+// Staged SBR parse output for one element before atomic commit.
+struct AacSbrElemWork {
+    used:        bool          = false,
+    is_cpe:      bool          = false,
+    ch_base:     u8            = 0,
+    elem_idx:    u8            = 0,
+    has_new_hdr: bool          = false,
+    hdr:         AacSbrHeader  = AacSbrHeader { .. },
+    tbls:        AacSbrTables  = AacSbrTables { .. },
+    grid:        AacSbrGrid[2] = [AacSbrGrid { .. }; 2],
+    invf:        u8[10]        = [0; 10],
+    sins:        u8[96]        = [0; 96],
+    e_orig:      f32[480]      = [0.0; 480],
+    q_orig:      f32[20]       = [0.0; 20],
+    last_e:      i16[96]       = [0; 96],
+    last_q:      i16[10]       = [0; 10],
+    last_fres:   u8[2]         = [1; 2],
+}
+
+// Shared per-frame scratch buffers for SBR table building, parsing, and QMF DSP.
+struct AacSbrScratch {
+    stage_buf:  u8[1536]  = [0; 1536],
+    stage_len:  u16[3]    = [0; 3],
+    stage_ch:   u8[3]     = [0; 3],
+    stage_cpe:  bool[3]   = [false; 3],
+    stage_elem: u8[3]     = [0; 3],
+    stage_cnt:  u8        = 0,
+    ch_work:    i8[6]     = [-1; 6],
+    ch_sub:     u8[6]     = [0; 6],
+    x_low_re:   f32[1280] = [0.0; 1280],
+    x_low_im:   f32[1280] = [0.0; 1280],
+    x_high_re:  f32[2560] = [0.0; 2560],
+    x_high_im:  f32[2560] = [0.0; 2560],
+    x64_re:     f32[2048] = [0.0; 2048],
+    x64_im:     f32[2048] = [0.0; 2048],
+    qmf_u:      f32[64]   = [0.0; 64],
+    fft_in_re:  f32[64]   = [0.0; 64],
+    fft_in_im:  f32[64]   = [0.0; 64],
+    fft_out_re: f32[64]   = [0.0; 64],
+    fft_out_im: f32[64]   = [0.0; 64],
+    a0_re:      f32[32]   = [0.0; 32],
+    a0_im:      f32[32]   = [0.0; 32],
+    a1_re:      f32[32]   = [0.0; 32],
+    a1_im:      f32[32]   = [0.0; 32],
+    e_curr:     f32[48]   = [0.0; 48],
+    q_vec:      f32[48]   = [0.0; 48],
+    g_arr:      f32[48]   = [0.0; 48],
+    q_arr:      f32[48]   = [0.0; 48],
+    s_arr:      f32[48]   = [0.0; 48],
+    s_m:        u8[240]   = [0; 240],
+    bw:         f32[5]    = [0.0; 5],
+    de:         u8[10]    = [0; 10],
+    dq:         u8[4]     = [0; 4],
+    e_row:      i32[48]   = [0; 48],
+    q_row:      i32[5]    = [0; 5],
+    t_fm:       i32[65]   = [0; 65],
+    t_v0:       i32[65]   = [0; 65],
+    t_v1:       i32[65]   = [0; 65],
+    t_dk:       i32[16]   = [0; 16],
+    t_pb:       i32[16]   = [0; 16],
+    t_lim:      i32[32]   = [0; 32],
+    e_raw:      i16[480]  = [0; 480],
+    q_raw:      i16[20]   = [0; 20],
+}
+
+// Persistent SBR state across frames embedded inside `AacDecoder`.
+struct AacSbrState {
+    elem:    AacSbrElemState[3] = [AacSbrElemState { .. }; 3],
+    ch:      AacSbrChanState[6] = [AacSbrChanState { .. }; 6],
+    work:    AacSbrElemWork[3]  = [AacSbrElemWork { .. }; 3],
+    scratch: AacSbrScratch      = AacSbrScratch { .. },
+}
+
+// Stateful zero-allocation AAC-LC / HE-AAC decoder (plain `struct` for clean embedding in `AudioDecoder`).
+// Pass by reference (`AacDecoder&`) and call `init_raw_asc`, `decode_adts_frame`, or `decode_raw_block`.
+struct AacDecoder {
+    last_header:       AacAdtsHeader = AacAdtsHeader { .. },
+    sample_rate:       u32           = 0,
+    core_sample_rate:  u32           = 0,
+    sbr_sample_rate:   u32           = 0,
+    sr_idx:            i64           = 0,
+    sbr_sr_idx:        i64           = -1,
+    channels:          u8            = 0,
+    raw_channels:      u8            = 0,
+    is_adts:           bool          = false,
+    initialized:       bool          = false,
+    sbr_present:       bool          = false,
+    sbr_explicit_off:  bool          = false,
+    has_asc_pce:       bool          = false,
+    downmix_stereo:    bool          = false,
+    samples_per_frame: i64           = 1024,
+    frames_seen:       u64           = 0,
+    ch_map:            u8[6]         = [0, 1, 2, 3, 4, 5],
+    prev_win_shape:    u8[6]         = [0; 6],
+    pns_rng:           u32           = 0x13579BDF,
+    overlap:           f32[6144]     = [0.0; 6144],
+    ics0:              AacIcsState   = AacIcsState { .. },
+    ics1:              AacIcsState   = AacIcsState { .. },
+    ms_used:           u8[416]       = [0; 416],
+    quant0:            i32[1024]     = [0; 1024],
+    quant1:            i32[1024]     = [0; 1024],
+    chan_spec:         f32[6144]     = [0.0; 6144],
+    chan_wseq:         u8[6]         = [0; 6],
+    chan_wshp:         u8[6]         = [0; 6],
+    chan_is_lfe:       bool[6]       = [false; 6],
+    core_pcm:          f32[1024]     = [0.0; 1024],
+    time_buf:          f32[2048]     = [0.0; 2048],
+    work_re:           f32[512]      = [0.0; 512],
+    work_im:           f32[512]      = [0.0; 512],
+    sbr:               AacSbrState   = AacSbrState { .. },
+}
+
+// Fills standard ISO/IEC 14496-3 coded->PCM channel slot map for `ch_cfg` (1..6).
+fn aac_fill_ch_map(ch_cfg: u8, dst: u8[:]) {
+    guard dst.len >= 6 else { return; }
+    for i in 6 {
+        dst[i] = i as! u8;
+    }
+    if ch_cfg == 3 {
+        dst[0] = 2; dst[1] = 0; dst[2] = 1;
+    } else if ch_cfg == 4 {
+        dst[0] = 2; dst[1] = 0; dst[2] = 1; dst[3] = 3;
+    } else if ch_cfg == 5 {
+        dst[0] = 2; dst[1] = 0; dst[2] = 1; dst[3] = 3; dst[4] = 4;
+    } else if ch_cfg == 6 {
+        dst[0] = 2; dst[1] = 0; dst[2] = 1; dst[3] = 4; dst[4] = 5; dst[5] = 3;
+    }
+}
+
+// Enables or disables ITU-R BS.775 stereo downmix for multichannel (>2 ch) streams.
+fn set_downmix_stereo(dec: AacDecoder&, enabled: bool) {
+    dec.downmix_stereo = enabled;
+    if dec.initialized && dec.raw_channels > 2 {
+        dec.channels = if enabled { 2 } else { dec.raw_channels };
+    }
+}
+
+// Resets one SBR channel QMF history and smoothing state in place (`&` reference, no struct copy).
+fn sbr_reset_one_chan(ch: AacSbrChanState&) {
+    for i in 320 { ch.x_ana[i] = 0.0; }
+    for i in 1280 { ch.v_syn[i] = 0.0; }
+    for i in 256 {
+        ch.x_low_tail_re[i] = 0.0;
+        ch.x_low_tail_im[i] = 0.0;
+        ch.g_temp_hist[i] = 0.0;
+        ch.q_temp_hist[i] = 0.0;
+    }
+    for i in 384 {
+        ch.y_tail_re[i] = 0.0;
+        ch.y_tail_im[i] = 0.0;
+    }
+    for i in 48 {
+        ch.e_prev[i] = 0;
+        ch.s_prev[i] = 0;
+    }
+    for i in 5 {
+        ch.q_prev[i] = 0;
+        ch.bw_prev[i] = 0.0;
+    }
+    ch.fres_prev = 1;
+    ch.index_noise = 0;
+    ch.index_sine = 0;
+    ch.l_a_prev = -1;
+    ch.reset_flag = true;
+}
+
+// Resets SBR channel QMF history and temporal smoothing state in place (keeps element headers).
+fn sbr_reset_channels(sbr: AacSbrState&) {
+    for c in AAC_MAX_CHANNELS {
+        sbr_reset_one_chan(sbr.ch[c]);
+    }
+    sbr.scratch.stage_cnt = 0;
+}
+
+// Resets SBR channel smoothing, QMF history, and element headers in place.
+fn sbr_reset_state(sbr: AacSbrState&) {
+    for e in AAC_SBR_MAX_ELEM {
+        sbr.elem[e].has_hdr = false;
+    }
+    sbr_reset_channels(sbr);
+}
+
+// Flushes overlap-add, PNS, and SBR time/filterbank history for seeking while keeping stream format & headers.
+fn flush_for_seek(dec: AacDecoder&) {
+    dec.frames_seen = 0;
+    dec.pns_rng = 0x13579BDF;
+    for i in 6 {
+        dec.prev_win_shape[i] = 0;
+        dec.chan_is_lfe[i] = false;
+    }
+    for i in 6144 {
+        dec.overlap[i] = 0.0;
+    }
+    sbr_reset_channels(dec.sbr);
+}
+
+// Resets overlap-add history, window shapes, and initialization state (preserves `downmix_stereo`).
 fn reset(dec: AacDecoder&) {
     dec.last_header = AacAdtsHeader { .. };
     dec.sample_rate = 0;
+    dec.core_sample_rate = 0;
+    dec.sbr_sample_rate = 0;
     dec.sr_idx = 0;
+    dec.sbr_sr_idx = -1;
     dec.channels = 0;
+    dec.raw_channels = 0;
     dec.is_adts = false;
     dec.initialized = false;
+    dec.sbr_present = false;
+    dec.sbr_explicit_off = false;
+    dec.has_asc_pce = false;
+    dec.samples_per_frame = AAC_FRAME_SAMPLES;
     dec.frames_seen = 0;
-    dec.prev_win_shape[0] = 0;
-    dec.prev_win_shape[1] = 0;
     dec.pns_rng = 0x13579BDF;
-    for i in 2048 {
+    for i in 6 {
+        dec.ch_map[i] = i as! u8;
+        dec.prev_win_shape[i] = 0;
+        dec.chan_is_lfe[i] = false;
+    }
+    for i in 6144 {
         dec.overlap[i] = 0.0;
     }
+    sbr_reset_state(dec.sbr);
 }
 
 // Converts decoder state to the unified `AudioStreamInfo` descriptor.
@@ -222,7 +504,7 @@ fn aac_parse_adts_header(src: const u8[:]) -> AacAdtsHeader, CodecError {
     guard sr_idx >= 0 && sr_idx < 13 else { return hdr, CodecError.UnsupportedSampleRate; }
 
     let ch_cfg: u8 = ((b2 & 0x01) << 2) | ((b3 >> 6) & 0x03);
-    guard ch_cfg <= 2 else { return hdr, CodecError.UnsupportedChannelLayout; }
+    guard ch_cfg <= 6 else { return hdr, CodecError.UnsupportedChannelLayout; }
 
     let prot_absent = (b1 & 0x01) != 0;
     let num_rdb: i64 = b6 & 0x03;
@@ -298,8 +580,9 @@ fn aac_find_adts_sync(src: const u8[:], start_off: i64) -> i64, AacAdtsHeader, b
     return 0, hdr, false;
 }
 
-// Parses a `program_config_element()` from `br`, returning `(sr_idx, total_channels, err)`.
-fn aac_parse_pce(br: BitReader&, src: const u8[:]) -> i64, u8, CodecError {
+// Parses a `program_config_element()` from `br`, returning `(sr_idx, total_channels, err)`
+// and optionally populating `pce_map[0..6]` when `pce_map.len >= 6`.
+fn aac_parse_pce_mapped(br: BitReader&, src: const u8[:], pce_map: u8[:]) -> i64, u8, CodecError {
     let _tag, ok0 = br.read_u32(src, 4);
     let _obj, ok1 = br.read_u32(src, 2);
     let sr_idx, ok2 = br.read_u32(src, 4);
@@ -334,8 +617,33 @@ fn aac_parse_pce(br: BitReader&, src: const u8[:]) -> i64, u8, CodecError {
     }
 
     var total_ch: u32 = 0;
-    let n_fsb = n_front + n_side + n_back;
-    for _ in n_fsb {
+    var front_ch: u32 = 0;
+    var front_has_cpe = false;
+    var front_first_sce = false;
+    var cpe_idx0: i64 = -1;
+    var cpe_idx1: i64 = -1;
+    var sce_idx:  i64 = -1;
+    for i in n_front {
+        let v, ok_v = br.read_u32(src, 5);
+        guard ok_v else { return 0, 0, CodecError.CorruptedBitstream; }
+        let is_cpe = (v & 0x10) != 0;
+        if is_cpe {
+            if !front_has_cpe && total_ch + 2 <= 6 {
+                cpe_idx0 = total_ch;
+                cpe_idx1 = total_ch + 1;
+            }
+            front_has_cpe = true;
+        } else {
+            if i == 0 { front_first_sce = true; }
+            if sce_idx < 0 && total_ch + 1 <= 6 {
+                sce_idx = total_ch;
+            }
+        }
+        let dc: u32 = if is_cpe { 2 } else { 1 };
+        front_ch += dc;
+        total_ch += dc;
+    }
+    for _ in (n_side + n_back) {
         let v, ok_v = br.read_u32(src, 5);
         guard ok_v else { return 0, 0, CodecError.CorruptedBitstream; }
         total_ch += if (v & 0x10) != 0 { 2 } else { 1 };
@@ -363,10 +671,60 @@ fn aac_parse_pce(br: BitReader&, src: const u8[:]) -> i64, u8, CodecError {
     }
 
     let ch_u8: u8 = if total_ch <= 255 { total_ch as! u8 } else { 255 };
+    if pce_map.len >= 6 {
+        if total_ch >= 3 && total_ch <= 6 && front_ch == 3 && front_has_cpe && front_first_sce {
+            aac_fill_ch_map(ch_u8, pce_map);
+        } else {
+            aac_fill_ch_map(1, pce_map);
+            if front_ch == 3 && front_has_cpe && cpe_idx0 >= 0 && cpe_idx1 >= 0 && sce_idx >= 0 && total_ch <= 6 {
+                pce_map[cpe_idx0] = 0;
+                pce_map[cpe_idx1] = 1;
+                pce_map[sce_idx] = 2;
+                if total_ch == 6 && n_lfe == 1 {
+                    pce_map[3] = 4;
+                    pce_map[4] = 5;
+                    pce_map[5] = 3;
+                }
+            }
+        }
+    }
     return sr_idx, ch_u8, CodecError.None;
 }
 
-// Parses a 2-byte+ MPEG-4 `AudioSpecificConfig` (ISO/IEC 14496-3 Section 1.6.2.1).
+// Parses a `program_config_element()` from `br`, returning `(sr_idx, total_channels, err)`.
+fn aac_parse_pce(br: BitReader&, src: const u8[:]) -> i64, u8, CodecError {
+    var dummy: u8[1] = [0];
+    return aac_parse_pce_mapped(br, src, dummy[..0]);
+}
+
+// Reads an AudioSpecificConfig sampling frequency index (4 bits) or explicit 24-bit frequency.
+fn aac_asc_read_sr(br: BitReader&, asc: const u8[:]) -> i64, u32, CodecError {
+    let sf_idx, ok = br.read_u32(asc, 4);
+    guard ok else { return 0, 0, CodecError.InvalidHeader; }
+    if sf_idx == 15 {
+        let sr_raw, ok_sr = br.read_u32(asc, 24);
+        guard ok_sr else { return 0, 0, CodecError.InvalidHeader; }
+        guard sr_raw >= 7350 && sr_raw <= 96000 else { return 0, 0, CodecError.UnsupportedSampleRate; }
+        return aac_sr_to_index(sr_raw), sr_raw, CodecError.None;
+    }
+    guard sf_idx < 13 else { return 0, 0, CodecError.UnsupportedSampleRate; }
+    return sf_idx, AAC_SAMPLE_RATES[sf_idx], CodecError.None;
+}
+
+// Reads an AudioObjectType (5 bits, or 31 + 6 bits extended).
+fn aac_asc_read_aot(br: BitReader&, asc: const u8[:]) -> u32, bool {
+    var aot, ok = br.read_u32(asc, 5);
+    guard ok else { return 0, false; }
+    if aot == 31 {
+        let ext, ok_ext = br.read_u32(asc, 6);
+        guard ok_ext else { return 0, false; }
+        aot = 32 + ext;
+    }
+    return aot, true;
+}
+
+// Parses a 2-byte+ MPEG-4 `AudioSpecificConfig` (ISO/IEC 14496-3 Section 1.6.2.1),
+// supporting AAC-LC (`AOT 2`), HE-AAC (`AOT 5`), HE-AACv2 (`AOT 29`), and explicit SBR/PS sync extensions (`0x2b7` / `0x548`).
 //
 // Example:
 //   let cfg, err = kometa_codec::aac_parse_audio_specific_config([0x12, 0x10]);
@@ -375,35 +733,40 @@ fn aac_parse_audio_specific_config(asc: const u8[:]) -> AacAudioConfig, CodecErr
     guard asc.len >= 2 else { return cfg, CodecError.NeedMoreInput; }
 
     var br = BitReader {};
-    var aot, ok0 = br.read_u32(asc, 5);
+    let aot, ok0 = aac_asc_read_aot(br, asc);
     guard ok0 else { return cfg, CodecError.InvalidHeader; }
-    if aot == 31 {
-        let ext, ok_ext = br.read_u32(asc, 6);
-        guard ok_ext else { return cfg, CodecError.InvalidHeader; }
-        aot = 32 + ext;
+    guard aot == AAC_AOT_LC || aot == AAC_AOT_SBR || aot == AAC_AOT_PS else {
+        return cfg, CodecError.UnsupportedFormat;
     }
-    guard aot == AAC_AOT_LC else { return cfg, CodecError.UnsupportedFormat; }
 
-    let sf_idx, ok1 = br.read_u32(asc, 4);
-    guard ok1 else { return cfg, CodecError.InvalidHeader; }
-
-    var sample_rate: u32 = 0;
-    var sr_idx:      i64 = 0;
-    if sf_idx == 15 {
-        let sr_raw, ok_sr = br.read_u32(asc, 24);
-        guard ok_sr else { return cfg, CodecError.InvalidHeader; }
-        guard sr_raw >= 7350 && sr_raw <= 96000 else { return cfg, CodecError.UnsupportedSampleRate; }
-        sample_rate = sr_raw;
-        sr_idx = aac_sr_to_index(sr_raw);
-    } else {
-        guard sf_idx < 13 else { return cfg, CodecError.UnsupportedSampleRate; }
-        sr_idx = sf_idx;
-        sample_rate = AAC_SAMPLE_RATES[sr_idx];
-    }
+    var core_sr_idx, core_sr, sr_err = aac_asc_read_sr(br, asc);
+    if !sr_err.ok() { return cfg, sr_err; }
 
     let ch_cfg, ok2 = br.read_u32(asc, 4);
     guard ok2 else { return cfg, CodecError.InvalidHeader; }
-    guard ch_cfg <= 2 else { return cfg, CodecError.UnsupportedChannelLayout; }
+    guard ch_cfg <= 6 else { return cfg, CodecError.UnsupportedChannelLayout; }
+
+    var ext_aot:    u32 = aot;
+    var ext_sr_idx: i64 = -1;
+    var ext_sr:     u32 = 0;
+    var sbr_pres:   i8  = -1;
+    var ps_pres:    i8  = -1;
+
+    if aot == AAC_AOT_SBR || aot == AAC_AOT_PS {
+        sbr_pres = 1;
+        if aot == AAC_AOT_PS {
+            ps_pres = 1;
+        }
+        let es_idx, es_hz, es_err = aac_asc_read_sr(br, asc);
+        if !es_err.ok() { return cfg, es_err; }
+        ext_sr_idx = es_idx;
+        ext_sr = es_hz;
+
+        let e_aot, ok_ea = aac_asc_read_aot(br, asc);
+        guard ok_ea else { return cfg, CodecError.InvalidHeader; }
+        guard e_aot == AAC_AOT_LC else { return cfg, CodecError.UnsupportedFormat; }
+        ext_aot = e_aot;
+    }
 
     // GASpecificConfig (ISO 14496-3 Section 4.4.1.1).
     let frame_len_flag, ok3 = br.read_u32(asc, 1);
@@ -415,28 +778,71 @@ fn aac_parse_audio_specific_config(asc: const u8[:]) -> AacAudioConfig, CodecErr
         let _, ok_cd = br.read_u32(asc, 14);
         guard ok_cd else { return cfg, CodecError.InvalidHeader; }
     }
-    let ext_flag, ok5 = br.read_u32(asc, 1);
-    guard ok5 else { return cfg, CodecError.InvalidHeader; }
+    var ext_flag: u32 = 0;
+    if br.bits_remaining(asc) >= 1 {
+        let ef, ok5 = br.read_u32(asc, 1);
+        guard ok5 else { return cfg, CodecError.InvalidHeader; }
+        ext_flag = ef;
+    } else if aot != AAC_AOT_SBR && aot != AAC_AOT_PS {
+        return cfg, CodecError.InvalidHeader;
+    }
     let _ = ext_flag;
 
     var channels: u8 = ch_cfg as! u8;
     if ch_cfg == 0 && br.bits_remaining(asc) >= 32 {
-        let pce_sr, pce_ch, pce_err = aac_parse_pce(br, asc);
+        let pce_sr, pce_ch, pce_err = aac_parse_pce_mapped(br, asc, cfg.pce_map[..]);
         if !pce_err.ok() {
             return cfg, pce_err;
         }
-        guard pce_ch >= 1 && pce_ch <= 2 else { return cfg, CodecError.UnsupportedChannelLayout; }
+        guard pce_ch >= 1 && pce_ch <= 6 else { return cfg, CodecError.UnsupportedChannelLayout; }
         channels = pce_ch;
-        sr_idx = pce_sr;
-        sample_rate = AAC_SAMPLE_RATES[sr_idx];
+        core_sr_idx = pce_sr;
+        core_sr = AAC_SAMPLE_RATES[core_sr_idx];
+        cfg.has_pce_map = true;
+    }
+
+    // Backward-compatible explicit SBR/PS sync extension (`0x2b7` / `0x548`).
+    if aot == AAC_AOT_LC && br.bits_remaining(asc) >= 16 {
+        let sync1, ok_s1 = br.read_u32(asc, 11);
+        if ok_s1 && sync1 == 0x2B7 {
+            let e_aot, ok_ea = aac_asc_read_aot(br, asc);
+            guard ok_ea else { return cfg, CodecError.InvalidHeader; }
+            if e_aot == AAC_AOT_SBR {
+                let sbr_f, ok_sf = br.read_u32(asc, 1);
+                guard ok_sf else { return cfg, CodecError.InvalidHeader; }
+                sbr_pres = sbr_f as! i8;
+                ext_aot = e_aot;
+                if sbr_f != 0 {
+                    let es_idx, es_hz, es_err = aac_asc_read_sr(br, asc);
+                    if !es_err.ok() { return cfg, es_err; }
+                    ext_sr_idx = es_idx;
+                    ext_sr = es_hz;
+                    if br.bits_remaining(asc) >= 12 {
+                        let sync2, ok_s2 = br.read_u32(asc, 11);
+                        if ok_s2 && sync2 == 0x548 {
+                            let ps_f, ok_pf = br.read_u32(asc, 1);
+                            guard ok_pf else { return cfg, CodecError.InvalidHeader; }
+                            ps_pres = ps_f as! i8;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     cfg.object_type = aot as! u8;
-    cfg.sr_idx = sr_idx;
-    cfg.sample_rate = sample_rate;
+    cfg.ext_aot = ext_aot as! u8;
+    cfg.core_sr_idx = core_sr_idx;
+    cfg.core_sample_rate = core_sr;
+    cfg.ext_sr_idx = ext_sr_idx;
+    cfg.ext_sample_rate = ext_sr;
+    cfg.sbr_present = sbr_pres;
+    cfg.ps_present = ps_pres;
+    cfg.sr_idx = core_sr_idx;
+    cfg.sample_rate = if sbr_pres == 1 && ext_sr > 0 { ext_sr } else { core_sr };
     cfg.channel_config = ch_cfg as! u8;
     cfg.channels = channels;
-    cfg.frame_length = AAC_FRAME_SAMPLES;
+    cfg.frame_length = if sbr_pres == 1 { AAC_SBR_FRAME_SAMPLES } else { AAC_FRAME_SAMPLES };
     return cfg, CodecError.None;
 }
 
@@ -451,16 +857,36 @@ fn init_raw_asc(dec: AacDecoder&, asc: const u8[:]) -> CodecError {
     if !err.ok() {
         return err;
     }
+    dec.sr_idx = cfg.core_sr_idx;
+    dec.core_sample_rate = cfg.core_sample_rate;
+    dec.sbr_sr_idx = cfg.ext_sr_idx;
+    dec.sbr_sample_rate = cfg.ext_sample_rate;
     dec.sample_rate = cfg.sample_rate;
-    dec.sr_idx = cfg.sr_idx;
-    dec.channels = cfg.channels;
+    dec.sbr_present = cfg.sbr_present == 1;
+    dec.sbr_explicit_off = cfg.sbr_present == 0;
+    dec.samples_per_frame = cfg.frame_length;
+    dec.raw_channels = cfg.channels;
+    dec.channels = if dec.downmix_stereo && cfg.channels > 2 { 2 } else { cfg.channels };
+    dec.has_asc_pce = cfg.has_pce_map;
+    if cfg.has_pce_map {
+        for c in 6 {
+            dec.ch_map[c] = cfg.pce_map[c];
+        }
+    } else {
+        aac_fill_ch_map(cfg.channel_config, dec.ch_map[..]);
+    }
     dec.is_adts = false;
     dec.initialized = true;
     return CodecError.None;
 }
 
-// Decodes one Huffman symbol using `AAC_HUFF_LUT` starting at `root_off` (7 bits/stage).
-inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u32, bool {
+// Decodes one Huffman symbol from `lut` starting at `root_off` (7 bits initial, up to 4 stages).
+inline fn aac_huff_decode_lut(
+    br:       BitReader&,
+    src:      const u8[:],
+    lut:      const u32[:],
+    root_off: i64,
+) -> u32, bool {
     var off = root_off;
     var w: i32 = 7;
     for _ in 4 {
@@ -469,8 +895,8 @@ inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u3
         }
         let peek = br.peek_u32(w) as i64;
         let idx = off + peek;
-        guard idx >= 0 && idx < AAC_HUFF_LUT.len else { return 0, false; }
-        let entry = AAC_HUFF_LUT[idx];
+        guard idx >= 0 && idx < lut.len else { return 0, false; }
+        let entry = lut[idx];
         if (entry & 0x80000000) == 0 {
             let clen = ((entry >> 24) & 0x0F) as! i32;
             guard br.bit_count >= clen else { return 0, false; }
@@ -483,6 +909,19 @@ inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u3
         off = entry & 0x00FFFFFF;
     }
     return 0, false;
+}
+
+// Decodes one Huffman symbol using `AAC_HUFF_LUT` starting at `root_off`.
+inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u32, bool {
+    return aac_huff_decode_lut(br, src, AAC_HUFF_LUT[..], root_off);
+}
+
+// Decodes one signed SBR delta symbol from codebook `cb_idx` (0..9).
+inline fn sbr_huff_decode(br: BitReader&, src: const u8[:], cb_idx: i64) -> i32, bool {
+    guard cb_idx >= 0 && cb_idx < 10 else { return 0, false; }
+    let raw, ok = aac_huff_decode_lut(br, src, SBR_HUFF_LUT[..], SBR_HUFF_ROOT[cb_idx]);
+    guard ok else { return 0, false; }
+    return (raw as i32) - 64, true;
 }
 
 // Reads an AAC codebook-11 escape magnitude (`1..1` prefix + `0` + `(n + 4)` bits -> `16..8191`).
@@ -1384,10 +1823,9 @@ checkfree fn aac_window_overlap_channel(
 ) {
     guard spec.len >= AAC_FRAME_SAMPLES && time_buf.len >= 2048 && overlap.len >= 1024 else { return; }
     guard work_re.len >= 512 && work_im.len >= 512 else { return; }
-    guard (nch == 1 && ch == 0 && out_pcm.len >= 1024) ||
-          (nch == 2 && (ch == 0 || ch == 1) && out_pcm.len >= 2048) else {
-        return;
-    }
+    guard nch >= 1 && nch <= AAC_MAX_CHANNELS && ch >= 0 && ch < nch else { return; }
+    let req_out = AAC_FRAME_SAMPLES * nch;
+    guard out_pcm.len >= req_out else { return; }
 
     let swin_prev = if prev_win_shape != 0 { AAC_KBD_128[..] } else { AAC_SINE_128[..] };
     let swin_cur = if cur_win_shape != 0 { AAC_KBD_128[..] } else { AAC_SINE_128[..] };
@@ -1457,19 +1895,14 @@ checkfree fn aac_window_overlap_channel(
     }
 
     if nch == 1 {
-        guard out_pcm.len >= 1024 else { return; }
         for i in 1024 {
             out_pcm[i] = overlap[i] + time_buf[i];
         }
-    } else if ch == 0 {
-        guard out_pcm.len >= 2048 else { return; }
-        for i in 1024 {
-            out_pcm[i * 2] = overlap[i] + time_buf[i];
-        }
     } else {
-        guard out_pcm.len >= 2048 else { return; }
         for i in 1024 {
-            out_pcm[i * 2 + 1] = overlap[i] + time_buf[i];
+            let dst_idx = i * nch + ch;
+            guard dst_idx >= 0 && dst_idx < out_pcm.len else { break; }
+            out_pcm[dst_idx] = overlap[i] + time_buf[i];
         }
     }
     for i in 1024 {
@@ -1477,75 +1910,1858 @@ checkfree fn aac_window_overlap_channel(
     }
 }
 
-// Applies pulse offsets for all decoded channels before synthesis (`aac_decode_rdb` transactional guard).
-fn aac_apply_frame_pulses(
-    sr_idx:   i64,
-    used_cpe: bool,
-    nch:      i64,
-    ics0:     const AacIcsState&,
-    ics1:     const AacIcsState&,
-    quant0:   i32[:],
-    quant1:   i32[:],
-) -> CodecError {
-    if used_cpe || nch >= 1 {
-        let p0 = aac_apply_pulse(sr_idx, ics0, quant0);
-        if !p0.ok() { return p0; }
+// Returns ITU-R BS.775 stereo downmix `(gain_l, gain_r)` for PCM channel `pcm_ch` in an `nch` layout.
+inline fn aac_downmix_gains(nch: i64, pcm_ch: i64) -> f32, f32 {
+    if pcm_ch == 0 { return 1.0, 0.0; }
+    if pcm_ch == 1 { return 0.0, 1.0; }
+    if pcm_ch == 2 { return AAC_DOWNMIX_INV_SQRT2, AAC_DOWNMIX_INV_SQRT2; }
+    if nch == 4 && pcm_ch == 3 {
+        return AAC_DOWNMIX_HALF, AAC_DOWNMIX_HALF;
     }
-    if used_cpe || nch >= 2 {
-        let p1 = aac_apply_pulse(sr_idx, ics1, quant1);
-        if !p1.ok() { return p1; }
+    if nch == 5 {
+        if pcm_ch == 3 { return AAC_DOWNMIX_INV_SQRT2, 0.0; }
+        if pcm_ch == 4 { return 0.0, AAC_DOWNMIX_INV_SQRT2; }
+    }
+    if nch == 6 {
+        if pcm_ch == 4 { return AAC_DOWNMIX_INV_SQRT2, 0.0; }
+        if pcm_ch == 5 { return 0.0, AAC_DOWNMIX_INV_SQRT2; }
+    }
+    return 0.0, 0.0;
+}
+
+// Accumulates a single-channel PCM block `ch_pcm[0..nsamp]` into stereo `out_pcm` (`checkfree`).
+checkfree fn aac_accum_downmix(
+    ch_pcm:  const f32[:],
+    out_pcm: f32[:],
+    nsamp:   i64,
+    gl:      f32,
+    gr:      f32,
+) {
+    if gl == 0.0 && gr == 0.0 {
+        return;
+    }
+    guard nsamp >= 0 && ch_pcm.len >= nsamp && nsamp <= out_pcm.len / 2 else { return; }
+    for i in nsamp {
+        let s = ch_pcm[i];
+        let o0 = i * 2;
+        let o1 = o0 + 1;
+        guard o0 >= 0 && o0 < out_pcm.len && o1 >= 0 && o1 < out_pcm.len else { break; }
+        out_pcm[o0] += s * gl;
+        out_pcm[o1] += s * gr;
+    }
+}
+
+// SBR freestanding math, CRC-10, header/table builder, and bitstream element parser (ISO/IEC 14496-3 Subpart 4).
+
+inline fn sbr_round_pos(x: f64) -> i32 {
+    if x <= 0.0 { return 0; }
+    return (x + 0.5) as! i32;
+}
+
+inline fn sbr_log2_f64(x: f64) -> f64 {
+    guard (x - x) == 0.0 && x > 0.0 else { return 0.0; }
+    var m = x;
+    var e: i32 = 0;
+    while m >= 2.0 {
+        m *= 0.5;
+        e += 1;
+    }
+    while m < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let ln_m = 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0 + t2 * (1.0 / 11.0 + t2 * (1.0 / 13.0)))))));
+    return e + ln_m * 1.4426950408889634;
+}
+
+inline fn sbr_pow2_f64(x: f64) -> f64 {
+    guard (x - x) == 0.0 else { return 0.0; }
+    if x <= -125.0 { return 0.0; }
+    if x >= 126.0 { return 1.0e37; }
+    var k = x as! i32;
+    if k > x { k -= 1; }
+    let f = x - k;
+    let p = 1.0 + f * (0.6931471805599453 + f * (0.24022650695910072 + f * (0.05550410866482158 + f * (0.009618129107628477 + f * (0.0013333558146428443 + f * (0.0001540353039338161 + f * 1.525273380405984e-05))))));
+    let scale: f64 = binary::f32_of_bits(((127 + k) << 23) as! u32);
+    return p * scale;
+}
+
+inline fn sbr_sort_i32(arr: i32[:], count: i64) {
+    guard count > 1 && count <= arr.len else { return; }
+    for i in 1..count {
+        let key = arr[i];
+        var j = i;
+        while j > 0 && arr[j - 1] > key {
+            arr[j] = arr[j - 1];
+            j -= 1;
+        }
+        arr[j] = key;
+    }
+}
+
+// Computes the 10-bit SBR CRC (`poly = 0x233`) over `bit_len` bits starting at `bit_off`.
+fn sbr_crc10(data: const u8[:], bit_off: i64, bit_len: i64) -> u16 {
+    guard bit_off >= 0 && bit_len >= 0 && bit_off + bit_len <= data.len * 8 else { return 0; }
+    var crc: u32 = 0;
+    for i in bit_len {
+        let pos = bit_off + i;
+        let b = ((data[pos >> 3] >> (7 - (pos & 7))) & 1) as u32;
+        let c = ((crc >> 9) & 1) ^ b;
+        crc = (crc << 1) & 0x3FF;
+        if c != 0 {
+            crc ^= 0x233;
+        }
+    }
+    return crc as! u16;
+}
+
+// Parses an SBR `sbr_header()` structure into `hdr`, returning `false` on EOF.
+fn sbr_parse_header(br: BitReader&, src: const u8[:]) -> AacSbrHeader, bool {
+    var hdr = AacSbrHeader {
+        amp_res:        1,
+        start_freq:     0,
+        stop_freq:      0,
+        xover_band:     0,
+        freq_scale:     2,
+        alter_scale:    1,
+        noise_bands:    2,
+        limiter_bands:  2,
+        limiter_gains:  2,
+        interp_freq:    1,
+        smoothing_mode: 1,
+    };
+    let amp_r, ok0 = br.read_u32(src, 1);
+    let sf, ok1 = br.read_u32(src, 4);
+    let st, ok2 = br.read_u32(src, 4);
+    let xo, ok3 = br.read_u32(src, 3);
+    let _res, ok4 = br.read_u32(src, 2);
+    let ex1, ok5 = br.read_u32(src, 1);
+    let ex2, ok6 = br.read_u32(src, 1);
+    guard ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 else { return hdr, false; }
+
+    hdr.amp_res = amp_r as! u8;
+    hdr.start_freq = sf as! u8;
+    hdr.stop_freq = st as! u8;
+    hdr.xover_band = xo as! u8;
+
+    if ex1 != 0 {
+        let fs, a0 = br.read_u32(src, 2);
+        let al, a1 = br.read_u32(src, 1);
+        let nb, a2 = br.read_u32(src, 2);
+        guard a0 && a1 && a2 else { return hdr, false; }
+        hdr.freq_scale = fs as! u8;
+        hdr.alter_scale = al as! u8;
+        hdr.noise_bands = nb as! u8;
+    }
+    if ex2 != 0 {
+        let lb, b0 = br.read_u32(src, 2);
+        let lg, b1 = br.read_u32(src, 2);
+        let it, b2 = br.read_u32(src, 1);
+        let sm, b3 = br.read_u32(src, 1);
+        guard b0 && b1 && b2 && b3 else { return hdr, false; }
+        hdr.limiter_bands = lb as! u8;
+        hdr.limiter_gains = lg as! u8;
+        hdr.interp_freq = it as! u8;
+        hdr.smoothing_mode = sm as! u8;
+    }
+    return hdr, true;
+}
+
+inline fn sbr_hdr_freq_changed(a: const AacSbrHeader&, b: const AacSbrHeader&) -> bool {
+    return a.start_freq != b.start_freq || a.stop_freq != b.stop_freq ||
+           a.xover_band != b.xover_band || a.freq_scale != b.freq_scale ||
+           a.alter_scale != b.alter_scale || a.noise_bands != b.noise_bands ||
+           a.limiter_bands != b.limiter_bands;
+}
+
+fn sbr_calc_k0_k2(
+    hdr:     const AacSbrHeader&,
+    sbr_fs:  u32,
+    scratch: AacSbrScratch&,
+) -> i32, i32, bool {
+    let fs: i64 = if sbr_fs >= 8000 { sbr_fs } else { 44100 };
+    var start_min: i32 = 0;
+    var row:       i64 = 0;
+    if fs < 27713 {
+        start_min = ((3000 * 128 + fs / 2) / fs) as! i32;
+        row = if fs < 18783 { 0 } else if fs < 23004 { 1 } else { 2 };
+    } else if fs < 55426 {
+        start_min = ((4000 * 128 + fs / 2) / fs) as! i32;
+        row = if fs < 37566 { 3 } else { 4 };
+    } else {
+        start_min = ((5000 * 128 + fs / 2) / fs) as! i32;
+        row = 5;
+    }
+    let sf_idx = hdr.start_freq as i64;
+    guard sf_idx >= 0 && sf_idx < 16 else { return 0, 0, false; }
+    let k0 = start_min + SBR_OFFSET[row * 16 + sf_idx];
+    guard k0 >= 1 && k0 <= 32 else { return 0, 0, false; }
+
+    let stop_hz: i64 = if fs < 27713 { 6000 } else if fs < 55426 { 8000 } else { 10000 };
+    let stop_min = ((stop_hz * 128 + fs / 2) / fs) as! i32;
+
+    var k2: i32 = 0;
+    if hdr.stop_freq == 14 {
+        k2 = k0 * 2;
+        if k2 > 64 { k2 = 64; }
+    } else if hdr.stop_freq == 15 {
+        k2 = k0 * 3;
+        if k2 > 64 { k2 = 64; }
+    } else {
+        guard hdr.stop_freq <= 13 && stop_min > 0 && stop_min <= 64 else { return 0, 0, false; }
+        let ratio_log = sbr_log2_f64(64.0 / stop_min);
+        var prev_s = stop_min;
+        for i in 1..14 {
+            let cur_s = if i == 13 {
+                64
+            } else {
+                sbr_round_pos(stop_min * sbr_pow2_f64(i * ratio_log / 13.0))
+            };
+            scratch.t_dk[i - 1] = cur_s - prev_s;
+            prev_s = cur_s;
+        }
+        sbr_sort_i32(scratch.t_dk[..], 13);
+        var acc = stop_min;
+        for i in hdr.stop_freq {
+            acc += scratch.t_dk[i];
+        }
+        k2 = if acc > 64 { 64 } else { acc };
+    }
+    guard k2 > k0 && k2 <= 64 && (k2 - k0) <= AAC_SBR_MAX_BANDS else { return 0, 0, false; }
+    return k0, k2, true;
+}
+
+fn sbr_calc_f_master(
+    hdr:     const AacSbrHeader&,
+    k0:      i32,
+    k2:      i32,
+    scratch: AacSbrScratch&,
+) -> i64, bool {
+    if hdr.freq_scale == 0 {
+        let dk: i32 = if hdr.alter_scale == 0 { 1 } else { 2 };
+        var num_bands: i64 = if hdr.alter_scale == 0 {
+            ((k2 - k0) / 2) * 2
+        } else {
+            sbr_round_pos((k2 - k0) / 4.0) * 2
+        };
+        guard num_bands >= 1 && num_bands <= 63 else { return 0, false; }
+        let k2_ach = k0 + (num_bands as! i32) * dk;
+        var k2_diff = k2 - k2_ach;
+        for k in num_bands {
+            scratch.t_v0[k] = dk;
+        }
+        if k2_diff != 0 {
+            let incr: i64 = if k2_diff > 0 { -1 } else { 1 };
+            var idx: i64 = if k2_diff > 0 { num_bands - 1 } else { 0 };
+            while k2_diff != 0 {
+                guard idx >= 0 && idx < num_bands else { return 0, false; }
+                scratch.t_v0[idx] -= incr as! i32;
+                guard scratch.t_v0[idx] > 0 else { return 0, false; }
+                idx += incr;
+                k2_diff += incr as! i32;
+            }
+        }
+        scratch.t_fm[0] = k0;
+        for k in num_bands {
+            scratch.t_fm[k + 1] = scratch.t_fm[k] + scratch.t_v0[k];
+        }
+        return num_bands, true;
+    }
+
+    var bands: f64 = 10.0;
+    if hdr.freq_scale == 1 { bands = 12.0; }
+    else if hdr.freq_scale == 3 { bands = 8.0; }
+    let warp: f64 = if hdr.alter_scale != 0 { 1.3 } else { 1.0 };
+    let two_regions = k2 > k0 * 2.2449;
+    let k1: i32 = if two_regions { k0 * 2 } else { k2 };
+
+    let nb0 = (sbr_round_pos(bands * sbr_log2_f64((k1 as f64) / k0) * 0.5) * 2) as i64;
+    guard nb0 >= 1 && nb0 <= 64 else { return 0, false; }
+    let log_r0 = sbr_log2_f64((k1 as f64) / k0);
+    var prev0 = k0;
+    for k in 1..nb0 + 1 {
+        let cur0 = if k == nb0 {
+            k1
+        } else {
+            sbr_round_pos(k0 * sbr_pow2_f64(k * log_r0 / nb0))
+        };
+        let d0 = cur0 - prev0;
+        guard d0 > 0 else { return 0, false; }
+        scratch.t_v0[k - 1] = d0;
+        prev0 = cur0;
+    }
+    sbr_sort_i32(scratch.t_v0[..], nb0);
+
+    var nb1: i64 = 0;
+    if two_regions {
+        nb1 = sbr_round_pos(bands * sbr_log2_f64((k2 as f64) / k1) / (2.0 * warp)) * 2;
+        guard nb1 >= 1 && nb0 + nb1 <= 64 else { return 0, false; }
+        let log_r1 = sbr_log2_f64((k2 as f64) / k1);
+        var prev1 = k1;
+        for k in 1..nb1 + 1 {
+            let cur1 = if k == nb1 {
+                k2
+            } else {
+                sbr_round_pos(k1 * sbr_pow2_f64(k * log_r1 / nb1))
+            };
+            let d1 = cur1 - prev1;
+            guard d1 > 0 else { return 0, false; }
+            scratch.t_v1[k - 1] = d1;
+            prev1 = cur1;
+        }
+        sbr_sort_i32(scratch.t_v1[..], nb1);
+        if scratch.t_v1[0] < scratch.t_v0[nb0 - 1] {
+            var chg = scratch.t_v0[nb0 - 1] - scratch.t_v1[0];
+            let max_chg = (scratch.t_v1[nb1 - 1] - scratch.t_v1[0]) / 2;
+            if chg > max_chg { chg = max_chg; }
+            scratch.t_v1[0] += chg;
+            scratch.t_v1[nb1 - 1] -= chg;
+            sbr_sort_i32(scratch.t_v1[..], nb1);
+        }
+    }
+
+    let n_master = nb0 + nb1;
+    guard n_master >= 1 && n_master <= 64 else { return 0, false; }
+    scratch.t_fm[0] = k0;
+    for k in nb0 {
+        scratch.t_fm[k + 1] = scratch.t_fm[k] + scratch.t_v0[k];
+    }
+    for k in nb1 {
+        scratch.t_fm[nb0 + k + 1] = scratch.t_fm[nb0 + k] + scratch.t_v1[k];
+    }
+    return n_master, true;
+}
+
+fn sbr_calc_patches(
+    k0:       i32,
+    kx:       i32,
+    k2:       i32,
+    n_master: i64,
+    scratch:  AacSbrScratch&,
+    tbls:     AacSbrTables&,
+) -> bool {
+    var msb = k0;
+    var sb = kx;
+    var p: i64 = 0;
+    var retried = false;
+    while sb < k2 {
+        guard p < 6 else { return false; }
+        var k = n_master;
+        var found = false;
+        var j_found:   i32 = sb;
+        var odd_found: i32 = 0;
+        while k > 0 {
+            let j = scratch.t_fm[k];
+            let odd = (j - 2 + k0) & 1;
+            if j <= k0 - 1 + msb - odd {
+                j_found = j;
+                odd_found = odd;
+                found = true;
+                break;
+            }
+            k -= 1;
+        }
+        if !found || j_found <= sb {
+            if !retried && msb != sb {
+                msb = sb;
+                retried = true;
+                continue;
+            }
+            return false;
+        }
+        let pn = j_found - sb;
+        let ps = k0 - odd_found - pn;
+        guard pn > 0 && ps >= 1 && ps + pn <= k0 else { return false; }
+        tbls.patch_num[p] = pn as! u8;
+        tbls.patch_start[p] = ps as! u8;
+        sb = j_found;
+        msb = sb;
+        p += 1;
+        retried = false;
+    }
+    guard p >= 1 && p <= 5 else { return false; }
+    tbls.num_patches = p as! u8;
+    return true;
+}
+
+fn sbr_calc_limiter_table(
+    hdr:     const AacSbrHeader&,
+    scratch: AacSbrScratch&,
+    tbls:    AacSbrTables&,
+) -> bool {
+    let nl = tbls.nl as i64;
+    if hdr.limiter_bands == 0 {
+        tbls.n_lim = 1;
+        tbls.f_lim[0] = tbls.fl[0];
+        tbls.f_lim[1] = tbls.fl[nl];
+        return true;
+    }
+
+    let lim_oct = SBR_LIM_BANDS_OCT[hdr.limiter_bands];
+    let np = tbls.num_patches as i64;
+    var pb_val: i32 = tbls.kx;
+    var npb:    i64 = 0;
+    for p in np {
+        pb_val += tbls.patch_num[p];
+        if p + 1 < np {
+            scratch.t_pb[npb] = pb_val;
+            npb += 1;
+        }
+    }
+
+    var cnt: i64 = 0;
+    for i in nl + 1 {
+        guard cnt < 32 else { return false; }
+        scratch.t_lim[cnt] = tbls.fl[i];
+        cnt += 1;
+    }
+    for i in npb {
+        guard cnt < 32 else { return false; }
+        scratch.t_lim[cnt] = scratch.t_pb[i];
+        cnt += 1;
+    }
+    sbr_sort_i32(scratch.t_lim[..], cnt);
+
+    var nr_lim = cnt - 1;
+    var k: i64 = 1;
+    while k <= nr_lim {
+        let a = scratch.t_lim[k - 1];
+        let b = scratch.t_lim[k];
+        if a == b {
+            for m in k..nr_lim {
+                scratch.t_lim[m] = scratch.t_lim[m + 1];
+            }
+            nr_lim -= 1;
+            continue;
+        }
+        let n_oct = aac_log2_f32((b as f32) / a);
+        if n_oct * lim_oct < 0.49 {
+            var b_is_pb = false;
+            var a_is_pb = false;
+            for i in npb {
+                if scratch.t_pb[i] == b { b_is_pb = true; }
+                if scratch.t_pb[i] == a { a_is_pb = true; }
+            }
+            if k < nr_lim && !b_is_pb {
+                for m in k..nr_lim {
+                    scratch.t_lim[m] = scratch.t_lim[m + 1];
+                }
+                nr_lim -= 1;
+                continue;
+            }
+            if k - 1 > 0 && !a_is_pb {
+                for m in (k - 1)..nr_lim {
+                    scratch.t_lim[m] = scratch.t_lim[m + 1];
+                }
+                nr_lim -= 1;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    guard nr_lim >= 1 && nr_lim < 32 else { return false; }
+    tbls.n_lim = nr_lim as! u8;
+    for i in nr_lim + 1 {
+        tbls.f_lim[i] = scratch.t_lim[i] as! u8;
+    }
+    return true;
+}
+
+// Builds `f_master`, `f_tablehigh`, `f_tablelow`, `f_tablenoise`, patch map, and `f_tablelim`.
+fn sbr_derive_tables(
+    hdr:     const AacSbrHeader&,
+    sbr_fs:  u32,
+    scratch: AacSbrScratch&,
+    tbls:    AacSbrTables&,
+) -> CodecError {
+    let k0, k2, ok_k = sbr_calc_k0_k2(hdr, sbr_fs, scratch);
+    guard ok_k else { return CodecError.CorruptedBitstream; }
+    let n_master, ok_m = sbr_calc_f_master(hdr, k0, k2, scratch);
+    guard ok_m else { return CodecError.CorruptedBitstream; }
+
+    let xover = hdr.xover_band as i64;
+    guard xover >= 0 && xover < n_master else { return CodecError.CorruptedBitstream; }
+    let nh = n_master - xover;
+    guard nh >= 1 && nh <= AAC_SBR_MAX_BANDS else { return CodecError.CorruptedBitstream; }
+
+    let kx = scratch.t_fm[xover];
+    let m_bands = k2 - kx;
+    guard kx >= 1 && kx <= 32 && m_bands >= 1 && m_bands <= AAC_SBR_MAX_BANDS else {
+        return CodecError.CorruptedBitstream;
+    }
+
+    tbls.k0 = k0 as! u8;
+    tbls.k2 = k2 as! u8;
+    tbls.kx = kx as! u8;
+    tbls.m_bands = m_bands as! u8;
+    tbls.nh = nh as! u8;
+    for i in nh + 1 {
+        tbls.fh[i] = scratch.t_fm[xover + i] as! u8;
+    }
+
+    let shift = nh & 1;
+    let nl = (nh >> 1) + shift;
+    guard nl >= 1 && nl <= 25 else { return CodecError.CorruptedBitstream; }
+    tbls.nl = nl as! u8;
+    tbls.fl[0] = tbls.fh[0];
+    for i in 1..nl + 1 {
+        tbls.fl[i] = tbls.fh[2 * i - shift];
+    }
+
+    var nq: i64 = 1;
+    if hdr.noise_bands > 0 {
+        let log_q = sbr_log2_f64((k2 as f64) / kx);
+        nq = sbr_round_pos(hdr.noise_bands * log_q);
+        if nq < 1 { nq = 1; }
+    }
+    guard nq >= 1 && nq <= AAC_SBR_MAX_Q && nq <= nl else { return CodecError.CorruptedBitstream; }
+    tbls.nq = nq as! u8;
+    tbls.f_noise[0] = tbls.fl[0];
+    var fl_idx: i64 = 0;
+    for k in 1..nq + 1 {
+        fl_idx += (nl - fl_idx) / (nq + 1 - k);
+        guard fl_idx <= nl else { return CodecError.CorruptedBitstream; }
+        tbls.f_noise[k] = tbls.fl[fl_idx];
+        guard tbls.f_noise[k] > tbls.f_noise[k - 1] else { return CodecError.CorruptedBitstream; }
+    }
+
+    guard sbr_calc_patches(k0, kx, k2, n_master, scratch, tbls) else {
+        return CodecError.CorruptedBitstream;
+    }
+    guard sbr_calc_limiter_table(hdr, scratch, tbls) else {
+        return CodecError.CorruptedBitstream;
     }
     return CodecError.None;
 }
 
-// Reconstructs and synthesizes one decoded SCE channel `ch` into `out_pcm` after pulses pass.
-fn aac_finish_channel(
-    dec:     AacDecoder&,
-    sr_idx:  i64,
-    ch:      i64,
-    nch:     i64,
-    out_pcm: f32[:],
-) {
-    let ov_off = ch * 1024;
-    if ch == 0 {
-        aac_requantize_channel(sr_idx, dec.ics0, dec.quant0[..], dec.spec0[..], dec.pns_rng);
-        aac_apply_tns(sr_idx, dec.ics0, dec.spec0[..]);
-        aac_window_overlap_channel(
-            dec.spec0[..], dec.ics0.window_seq, dec.ics0.window_shape, dec.prev_win_shape[0],
-            dec.work_re[..], dec.work_im[..], dec.time_buf[..],
-            dec.overlap[ov_off..ov_off + 1024], out_pcm, 0, nch,
-        );
-        dec.prev_win_shape[0] = dec.ics0.window_shape;
+inline fn sbr_ptr_bits(num_env: i64) -> i32 {
+    if num_env >= 4 { return 3; }
+    if num_env >= 2 { return 2; }
+    return 1;
+}
+
+// Parses `sbr_grid()` for one SBR channel and derives envelope/noise time borders (`t_e`, `t_q`).
+fn sbr_parse_grid(br: BitReader&, src: const u8[:], hdr: const AacSbrHeader&, grid: AacSbrGrid&) -> bool {
+    let fclass, ok_fc = br.read_u32(src, 2);
+    guard ok_fc else { return false; }
+    grid.frame_class = fclass as! u8;
+
+    var bs_ptr:  i64 = 0;
+    var num_env: i64 = 0;
+    if fclass == 0 {
+        let tmp, ok_t = br.read_u32(src, 2);
+        guard ok_t else { return false; }
+        num_env = 1 << tmp;
+        guard num_env >= 1 && num_env <= 4 else { return false; }
+        grid.amp_res = if num_env == 1 { 0 } else { hdr.amp_res };
+        let fres0, ok_fr = br.read_u32(src, 1);
+        guard ok_fr else { return false; }
+        grid.t_e[0] = 0;
+        for e in num_env {
+            grid.fres[e] = fres0 as! u8;
+            if e > 0 {
+                grid.t_e[e] = ((32 * e) / num_env) as! u8;
+            }
+        }
+        grid.t_e[num_env] = 32;
+        grid.l_a = -1;
+    } else if fclass == 1 {
+        let vb1, ok_v = br.read_u32(src, 2);
+        let nr1, ok_n = br.read_u32(src, 2);
+        guard ok_v && ok_n else { return false; }
+        num_env = (nr1 as i64) + 1;
+        guard num_env >= 1 && num_env <= 4 else { return false; }
+        grid.amp_res = hdr.amp_res;
+        grid.t_e[0] = 0;
+        var trail: i64 = 32 + 2 * (vb1 as i64);
+        grid.t_e[num_env] = trail as! u8;
+        for r in nr1 {
+            let rel, ok_r = br.read_u32(src, 2);
+            guard ok_r else { return false; }
+            trail -= 2 * ((rel as i64) + 1);
+            let idx = num_env - 1 - r;
+            guard trail > 0 && trail <= 38 && idx >= 1 && idx < num_env else { return false; }
+            grid.t_e[idx] = trail as! u8;
+        }
+        let pb = sbr_ptr_bits(num_env);
+        let ptr, ok_p = br.read_u32(src, pb);
+        guard ok_p else { return false; }
+        bs_ptr = ptr;
+        guard bs_ptr <= num_env + 1 else { return false; }
+        grid.l_a = if bs_ptr == 0 {
+            -1
+        } else if bs_ptr == 1 {
+            (num_env - 1) as! i8
+        } else {
+            (num_env + 1 - bs_ptr) as! i8
+        };
+        for r in num_env {
+            let fr, ok_f = br.read_u32(src, 1);
+            guard ok_f else { return false; }
+            grid.fres[num_env - 1 - r] = fr as! u8;
+        }
+    } else if fclass == 2 {
+        let vb0, ok_v = br.read_u32(src, 2);
+        let nr0, ok_n = br.read_u32(src, 2);
+        guard ok_v && ok_n else { return false; }
+        num_env = (nr0 as i64) + 1;
+        guard num_env >= 1 && num_env <= 4 else { return false; }
+        grid.amp_res = hdr.amp_res;
+        var lead: i64 = 2 * (vb0 as i64);
+        grid.t_e[0] = lead as! u8;
+        for r in nr0 {
+            let rel, ok_r = br.read_u32(src, 2);
+            guard ok_r else { return false; }
+            lead += 2 * ((rel as i64) + 1);
+            guard lead < 32 && (r as i64) + 1 < num_env else { return false; }
+            grid.t_e[(r as i64) + 1] = lead as! u8;
+        }
+        grid.t_e[num_env] = 32;
+        let pb = sbr_ptr_bits(num_env);
+        let ptr, ok_p = br.read_u32(src, pb);
+        guard ok_p else { return false; }
+        bs_ptr = ptr;
+        guard bs_ptr <= num_env + 1 else { return false; }
+        grid.l_a = if bs_ptr == 0 {
+            -1
+        } else if bs_ptr == 1 {
+            0
+        } else {
+            (bs_ptr - 1) as! i8
+        };
+        for e in num_env {
+            let fr, ok_f = br.read_u32(src, 1);
+            guard ok_f else { return false; }
+            grid.fres[e] = fr as! u8;
+        }
     } else {
-        aac_requantize_channel(sr_idx, dec.ics1, dec.quant1[..], dec.spec1[..], dec.pns_rng);
-        aac_apply_tns(sr_idx, dec.ics1, dec.spec1[..]);
-        aac_window_overlap_channel(
-            dec.spec1[..], dec.ics1.window_seq, dec.ics1.window_shape, dec.prev_win_shape[1],
-            dec.work_re[..], dec.work_im[..], dec.time_buf[..],
-            dec.overlap[ov_off..ov_off + 1024], out_pcm, 1, nch,
-        );
-        dec.prev_win_shape[1] = dec.ics1.window_shape;
+        let vb0, ok_v0 = br.read_u32(src, 2);
+        let vb1, ok_v1 = br.read_u32(src, 2);
+        let nr0, ok_n0 = br.read_u32(src, 2);
+        let nr1, ok_n1 = br.read_u32(src, 2);
+        guard ok_v0 && ok_v1 && ok_n0 && ok_n1 else { return false; }
+        num_env = (nr0 as i64) + nr1 + 1;
+        guard num_env >= 1 && num_env <= AAC_SBR_MAX_ENV else { return false; }
+        grid.amp_res = hdr.amp_res;
+        var lead:  i64 = 2 * (vb0 as i64);
+        var trail: i64 = 32 + 2 * (vb1 as i64);
+        grid.t_e[0] = lead as! u8;
+        grid.t_e[num_env] = trail as! u8;
+        for r in nr0 {
+            let rel, ok_r = br.read_u32(src, 2);
+            guard ok_r else { return false; }
+            lead += 2 * ((rel as i64) + 1);
+            guard lead < trail && (r as i64) + 1 < num_env else { return false; }
+            grid.t_e[(r as i64) + 1] = lead as! u8;
+        }
+        for r in nr1 {
+            let rel, ok_r = br.read_u32(src, 2);
+            guard ok_r else { return false; }
+            trail -= 2 * ((rel as i64) + 1);
+            let idx = num_env - 1 - r;
+            guard trail > lead && idx >= 1 && idx < num_env else { return false; }
+            grid.t_e[idx] = trail as! u8;
+        }
+        let pb = sbr_ptr_bits(num_env);
+        let ptr, ok_p = br.read_u32(src, pb);
+        guard ok_p else { return false; }
+        bs_ptr = ptr;
+        guard bs_ptr <= num_env + 1 else { return false; }
+        grid.l_a = if bs_ptr == 0 {
+            -1
+        } else if bs_ptr == 1 {
+            (num_env - 1) as! i8
+        } else {
+            (num_env + 1 - bs_ptr) as! i8
+        };
+        for e in num_env {
+            let fr, ok_f = br.read_u32(src, 1);
+            guard ok_f else { return false; }
+            grid.fres[e] = fr as! u8;
+        }
+    }
+
+    for e in 1..num_env + 1 {
+        guard grid.t_e[e] > grid.t_e[e - 1] && grid.t_e[e] <= 38 else { return false; }
+    }
+    guard grid.l_a < num_env else { return false; }
+
+    grid.num_env = num_env as! u8;
+    let n_q: i64 = if num_env > 1 { 2 } else { 1 };
+    grid.num_noise = n_q as! u8;
+    grid.t_q[0] = grid.t_e[0];
+    grid.t_q[n_q] = grid.t_e[num_env];
+    if n_q == 2 {
+        var mid: i64 = 1;
+        if fclass == 0 {
+            mid = num_env / 2;
+        } else if fclass == 2 {
+            mid = if bs_ptr == 0 {
+                1
+            } else if bs_ptr == 1 {
+                num_env - 1
+            } else {
+                bs_ptr - 1
+            };
+        } else {
+            mid = if bs_ptr == 0 || bs_ptr == 1 {
+                num_env - 1
+            } else {
+                num_env + 1 - bs_ptr
+            };
+        }
+        if mid < 1 { mid = 1; }
+        if mid >= num_env { mid = num_env - 1; }
+        grid.t_q[1] = grid.t_e[mid];
+        guard grid.t_q[1] > grid.t_q[0] && grid.t_q[2] > grid.t_q[1] else { return false; }
+    }
+    return true;
+}
+
+fn sbr_parse_dtdf(
+    br:   BitReader&,
+    src:  const u8[:],
+    grid: const AacSbrGrid&,
+    de:   u8[:],
+    dq:   u8[:],
+) -> bool {
+    let n_env = grid.num_env as i64;
+    let n_q = grid.num_noise as i64;
+    guard n_env <= de.len && n_q <= dq.len else { return false; }
+    for e in n_env {
+        let b, ok = br.read_u32(src, 1);
+        guard ok else { return false; }
+        de[e] = b as! u8;
+    }
+    for q in n_q {
+        let b, ok = br.read_u32(src, 1);
+        guard ok else { return false; }
+        dq[q] = b as! u8;
+    }
+    return true;
+}
+
+fn sbr_map_prev_e_idx(tbls: const AacSbrTables&, prev_fres: u8, cur_fres: u8, band: i64) -> i64 {
+    let nh = tbls.nh as i64;
+    let nl = tbls.nl as i64;
+    if prev_fres == cur_fres {
+        return band;
+    }
+    if prev_fres == 1 && cur_fres == 0 {
+        let target = tbls.fl[band];
+        for k in nh {
+            if tbls.fh[k] <= target && target < tbls.fh[k + 1] {
+                return k;
+            }
+        }
+        return nh - 1;
+    }
+    let target = tbls.fh[band];
+    for i in nl {
+        if tbls.fl[i] <= target && target < tbls.fl[i + 1] {
+            return i;
+        }
+    }
+    return nl - 1;
+}
+
+fn sbr_decode_env_chan(
+    br:      BitReader&,
+    src:     const u8[:],
+    grid:    const AacSbrGrid&,
+    tbls:    const AacSbrTables&,
+    de:      const u8[:],
+    is_bal:  bool,
+    reset:   bool,
+    prev_ch: const AacSbrChanState&,
+    e_raw:   i16[:],
+    last_e:  i16[:],
+    last_fr: u8&,
+) -> bool {
+    let n_env = grid.num_env as i64;
+    let amp_3db = grid.amp_res != 0;
+    let start_bits: i32 = if is_bal {
+        if amp_3db { 5 } else { 6 }
+    } else {
+        if amp_3db { 6 } else { 7 }
+    };
+    let shift: i32 = (if amp_3db { 1 } else { 0 }) + (if is_bal { 1 } else { 0 });
+    let max_val: i32 = if is_bal {
+        48 >> shift
+    } else {
+        if amp_3db { 63 } else { 127 }
+    };
+    let cb_base: i64 = if amp_3db {
+        if is_bal { 6 } else { 4 }
+    } else {
+        if is_bal { 2 } else { 0 }
+    };
+
+    var prev_fres: u8      = if reset || prev_ch.reset_flag { 1 } else { prev_ch.fres_prev };
+    var prev_vec:  i16[48] = [0; 48];
+    if !reset && !prev_ch.reset_flag {
+        let pn = if prev_fres != 0 { tbls.nh as i64 } else { tbls.nl as i64 };
+        for i in pn {
+            prev_vec[i] = prev_ch.e_prev[i];
+        }
+    }
+
+    for e in n_env {
+        let fres = grid.fres[e];
+        let nbands: i64 = if fres != 0 { tbls.nh } else { tbls.nl };
+        guard nbands >= 1 && nbands <= AAC_SBR_MAX_BANDS else { return false; }
+        let row_off = e * AAC_SBR_MAX_BANDS;
+
+        if de[e] == 0 {
+            let s0, ok_s = br.read_u32(src, start_bits);
+            guard ok_s else { return false; }
+            var acc = s0 as i32;
+            guard acc >= 0 && acc <= max_val else { return false; }
+            e_raw[row_off] = (acc << shift) as! i16;
+            prev_vec[0] = e_raw[row_off];
+            for k in 1..nbands {
+                let d, ok_d = sbr_huff_decode(br, src, cb_base + 1);
+                guard ok_d else { return false; }
+                acc += d;
+                guard acc >= 0 && acc <= max_val else { return false; }
+                let val_15 = (acc << shift) as! i16;
+                e_raw[row_off + k] = val_15;
+                prev_vec[k] = val_15;
+            }
+        } else {
+            if e == 0 && (reset || prev_ch.reset_flag) {
+                return false;
+            }
+            var cur_vec: i16[48] = [0; 48];
+            for k in nbands {
+                let d, ok_d = sbr_huff_decode(br, src, cb_base);
+                guard ok_d else { return false; }
+                let src_idx = sbr_map_prev_e_idx(tbls, prev_fres, fres, k);
+                let prev_scaled = (prev_vec[src_idx] as i32) >> shift;
+                let cur_raw = prev_scaled + d;
+                guard cur_raw >= 0 && cur_raw <= max_val else { return false; }
+                let val_15 = (cur_raw << shift) as! i16;
+                e_raw[row_off + k] = val_15;
+                cur_vec[k] = val_15;
+            }
+            for k in nbands {
+                prev_vec[k] = cur_vec[k];
+            }
+        }
+        prev_fres = fres;
+    }
+
+    last_fr = prev_fres;
+    for k in AAC_SBR_MAX_BANDS {
+        last_e[k] = prev_vec[k];
+    }
+    return true;
+}
+
+fn sbr_decode_noise_chan(
+    br:      BitReader&,
+    src:     const u8[:],
+    grid:    const AacSbrGrid&,
+    tbls:    const AacSbrTables&,
+    dq:      const u8[:],
+    is_bal:  bool,
+    reset:   bool,
+    prev_ch: const AacSbrChanState&,
+    q_raw:   i16[:],
+    last_q:  i16[:],
+) -> bool {
+    let n_q = grid.num_noise as i64;
+    let nq = tbls.nq as i64;
+    let shift:   i32 = if is_bal { 1 } else { 0 };
+    let max_val: i32 = if is_bal { 12 } else { 31 };
+    let cb:      i64 = if is_bal { 9 } else { 8 };
+
+    var prev_vec: i16[5] = [0; 5];
+    if !reset && !prev_ch.reset_flag {
+        for i in nq {
+            prev_vec[i] = prev_ch.q_prev[i];
+        }
+    }
+
+    for q_env in n_q {
+        let row_off = q_env * AAC_SBR_MAX_Q;
+        if dq[q_env] == 0 {
+            let s0, ok_s = br.read_u32(src, 5);
+            guard ok_s else { return false; }
+            var acc = s0 as i32;
+            guard acc >= 0 && acc <= max_val else { return false; }
+            q_raw[row_off] = (acc << shift) as! i16;
+            prev_vec[0] = q_raw[row_off];
+            for k in 1..nq {
+                let d, ok_d = sbr_huff_decode(br, src, cb);
+                guard ok_d else { return false; }
+                acc += d;
+                guard acc >= 0 && acc <= max_val else { return false; }
+                q_raw[row_off + k] = (acc << shift) as! i16;
+                prev_vec[k] = q_raw[row_off + k];
+            }
+        } else {
+            if q_env == 0 && (reset || prev_ch.reset_flag) {
+                return false;
+            }
+            for k in nq {
+                let d, ok_d = sbr_huff_decode(br, src, cb);
+                guard ok_d else { return false; }
+                let prev_scaled = (prev_vec[k] as i32) >> shift;
+                let cur_val = prev_scaled + d;
+                guard cur_val >= 0 && cur_val <= max_val else { return false; }
+                q_raw[row_off + k] = (cur_val << shift) as! i16;
+                prev_vec[k] = q_raw[row_off + k];
+            }
+        }
+    }
+
+    for k in AAC_SBR_MAX_Q {
+        last_q[k] = prev_vec[k];
+    }
+    return true;
+}
+
+fn sbr_dequant_work(
+    work:     AacSbrElemWork&,
+    scratch:  const AacSbrScratch&,
+    coupling: bool,
+) {
+    let tbls = work.tbls;
+    let n_ch: i64 = if work.is_cpe { 2 } else { 1 };
+    let nq = tbls.nq as i64;
+
+    if coupling {
+        let g0 = work.grid[0];
+        let n_env = g0.num_env as i64;
+        for e in n_env {
+            let nb: i64 = if g0.fres[e] != 0 { tbls.nh } else { tbls.nl };
+            let r0 = e * AAC_SBR_MAX_BANDS;
+            let r1 = 5 * AAC_SBR_MAX_BANDS + r0;
+            for k in nb {
+                let v0 = (scratch.e_raw[r0 + k] as f64) * 0.5;
+                let v1 = ((scratch.e_raw[r1 + k] as f64) - 24.0) * 0.5;
+                let e_base = 64.0 * sbr_pow2_f64(v0);
+                let bal_ratio = sbr_pow2_f64(-v1);
+                let denom = 1.0 + bal_ratio;
+                let e_left = (2.0 * e_base) / denom;
+                work.e_orig[r0 + k] = e_left as f32;
+                work.e_orig[r1 + k] = (e_left * bal_ratio) as f32;
+            }
+        }
+        let n_q = g0.num_noise as i64;
+        for q_env in n_q {
+            let r0 = q_env * AAC_SBR_MAX_Q;
+            let r1 = 2 * AAC_SBR_MAX_Q + r0;
+            for k in nq {
+                let q0 = 6.0 - (scratch.q_raw[r0 + k] as f64);
+                let q1 = (scratch.q_raw[r1 + k] as f64) - 12.0;
+                let q_base = sbr_pow2_f64(q0);
+                let bal_ratio = sbr_pow2_f64(-q1);
+                let q_left = (2.0 * q_base) / (1.0 + bal_ratio);
+                work.q_orig[r0 + k] = q_left as f32;
+                work.q_orig[r1 + k] = (q_left * bal_ratio) as f32;
+            }
+        }
+        return;
+    }
+
+    for ch in n_ch {
+        let gc = work.grid[ch];
+        let n_env = gc.num_env as i64;
+        for e in n_env {
+            let nb: i64 = if gc.fres[e] != 0 { tbls.nh } else { tbls.nl };
+            let r = (ch * 5 + e) * AAC_SBR_MAX_BANDS;
+            for k in nb {
+                let v = (scratch.e_raw[r + k] as f64) * 0.5;
+                work.e_orig[r + k] = (64.0 * sbr_pow2_f64(v)) as f32;
+            }
+        }
+        let n_q = gc.num_noise as i64;
+        for q_env in n_q {
+            let r = (ch * 2 + q_env) * AAC_SBR_MAX_Q;
+            for k in nq {
+                let qv = 6.0 - (scratch.q_raw[r + k] as f64);
+                work.q_orig[r + k] = sbr_pow2_f64(qv) as f32;
+            }
+        }
     }
 }
 
-// Decodes one `raw_data_block()` using `br` into `out_pcm` (`req_frames` >= 1024 per channel).
-// Preserves all cross-frame state on `dec` unless bitstream parsing, channel/size checks, and pulses all pass.
+fn sbr_skip_extended_data(br: BitReader&, src: const u8[:]) -> bool {
+    let ext_flag, ok_ef = br.read_u32(src, 1);
+    guard ok_ef else { return false; }
+    if ext_flag == 0 {
+        return true;
+    }
+    let cnt0, ok_c = br.read_u32(src, 4);
+    guard ok_c else { return false; }
+    var cnt: i64 = cnt0;
+    if cnt0 == 15 {
+        let esc, ok_e = br.read_u32(src, 8);
+        guard ok_e else { return false; }
+        cnt += esc;
+    }
+    guard br.bits_remaining(src) >= cnt * 8 else { return false; }
+    for _ in cnt {
+        let _, ok_b = br.read_u32(src, 8);
+        guard ok_b else { return false; }
+    }
+    return true;
+}
+
+// Parses one staged SBR element payload from `scratch.stage_buf[buf_off..buf_off + cnt]` into `scratch.work[slot]`.
+// Validates CRC-10 (`EXT_SBR_DATA_CRC`), header/tables, grids, envelopes, and noise before frame commit.
+fn sbr_parse_staged_work(
+    elem:            const AacSbrElemState&,
+    ch_arr:          const AacSbrChanState[:],
+    work:            AacSbrElemWork&,
+    scratch:         AacSbrScratch&,
+    slot:            i64,
+    elem_idx:        i64,
+    buf_off:         i64,
+    cnt:             i64,
+    sbr_fs:          u32,
+    ignore_prev_hdr: bool,
+) -> CodecError {
+    let payload = scratch.stage_buf[buf_off..buf_off + cnt];
+    var br = BitReader {};
+    let ext_type, ok_et = br.read_u32(payload, 4);
+    guard ok_et else { return CodecError.CorruptedBitstream; }
+
+    if ext_type == 0xE {
+        guard cnt >= 2 else { return CodecError.CorruptedBitstream; }
+        let crc_bs, ok_crc = br.read_u32(payload, 10);
+        guard ok_crc else { return CodecError.CorruptedBitstream; }
+        let crc_calc = sbr_crc10(payload, 14, cnt * 8 - 14);
+        guard (crc_bs as u16) == crc_calc else { return CodecError.ChecksumMismatch; }
+    } else if ext_type != 0xD {
+        return CodecError.CorruptedBitstream;
+    }
+
+    let hdr_flag, ok_hf = br.read_u32(payload, 1);
+    guard ok_hf else { return CodecError.CorruptedBitstream; }
+
+    work.used = true;
+    work.is_cpe = scratch.stage_cpe[slot];
+    work.ch_base = scratch.stage_ch[slot];
+    work.elem_idx = elem_idx as! u8;
+
+    var hdr_reset = false;
+    if hdr_flag != 0 {
+        let new_hdr, ok_h = sbr_parse_header(br, payload);
+        guard ok_h else { return CodecError.CorruptedBitstream; }
+        work.hdr = new_hdr;
+        work.has_new_hdr = true;
+        if ignore_prev_hdr || !elem.has_hdr || sbr_hdr_freq_changed(elem.hdr, new_hdr) {
+            hdr_reset = true;
+            let t_err = sbr_derive_tables(new_hdr, sbr_fs, scratch, work.tbls);
+            if !t_err.ok() { return t_err; }
+        } else {
+            work.tbls = elem.tbls;
+        }
+    } else {
+        guard !ignore_prev_hdr && elem.has_hdr else { return CodecError.CorruptedBitstream; }
+        work.has_new_hdr = false;
+        work.hdr = elem.hdr;
+        work.tbls = elem.tbls;
+    }
+
+    let bs_extra, ok_ex = br.read_u32(payload, 1);
+    guard ok_ex else { return CodecError.CorruptedBitstream; }
+    if bs_extra != 0 {
+        let _, ok_r = br.read_u32(payload, 4);
+        guard ok_r else { return CodecError.CorruptedBitstream; }
+    }
+
+    var coupling = false;
+    let n_ch: i64 = if work.is_cpe { 2 } else { 1 };
+    let ch_base = work.ch_base as i64;
+    guard ch_base >= 0 && ch_base + n_ch <= AAC_MAX_CHANNELS && ch_base + n_ch <= ch_arr.len else {
+        return CodecError.UnsupportedChannelLayout;
+    }
+
+    if work.is_cpe {
+        let c_bit, ok_cp = br.read_u32(payload, 1);
+        guard ok_cp else { return CodecError.CorruptedBitstream; }
+        coupling = c_bit != 0;
+        if bs_extra != 0 {
+            let _, ok_ex2 = br.read_u32(payload, 4);
+            guard ok_ex2 else { return CodecError.CorruptedBitstream; }
+        }
+        guard sbr_parse_grid(br, payload, work.hdr, work.grid[0]) else { return CodecError.CorruptedBitstream; }
+        if coupling {
+            work.grid[1] = work.grid[0];
+        } else {
+            guard sbr_parse_grid(br, payload, work.hdr, work.grid[1]) else { return CodecError.CorruptedBitstream; }
+        }
+    } else {
+        guard sbr_parse_grid(br, payload, work.hdr, work.grid[0]) else { return CodecError.CorruptedBitstream; }
+    }
+
+    for ch in n_ch {
+        let d_off_e = ch * AAC_SBR_MAX_ENV;
+        let d_off_q = ch * AAC_SBR_MAX_NOISE_ENV;
+        guard sbr_parse_dtdf(
+            br, payload, work.grid[ch],
+            scratch.de[d_off_e..d_off_e + AAC_SBR_MAX_ENV],
+            scratch.dq[d_off_q..d_off_q + AAC_SBR_MAX_NOISE_ENV],
+        ) else {
+            return CodecError.CorruptedBitstream;
+        }
+    }
+
+    let nq = work.tbls.nq as i64;
+    let invf_ch: i64 = if work.is_cpe && !coupling { 2 } else { 1 };
+    for ch in invf_ch {
+        for q in nq {
+            let inv, ok_iv = br.read_u32(payload, 2);
+            guard ok_iv else { return CodecError.CorruptedBitstream; }
+            work.invf[ch * AAC_SBR_MAX_Q + q] = inv as! u8;
+        }
+    }
+    if work.is_cpe && coupling {
+        for q in nq {
+            work.invf[AAC_SBR_MAX_Q + q] = work.invf[q];
+        }
+    }
+
+    let n_steps = n_ch * 2;
+    for s in n_steps {
+        let ch: i64 = if coupling { s >> 1 } else { if s >= n_ch { s - n_ch } else { s } };
+        let is_noise = if coupling { (s & 1) != 0 } else { s >= n_ch };
+        let is_bal = work.is_cpe && coupling && ch == 1;
+        if !is_noise {
+            let e_off = ch * 5 * AAC_SBR_MAX_BANDS;
+            let l_off = ch * AAC_SBR_MAX_BANDS;
+            let d_off = ch * AAC_SBR_MAX_ENV;
+            guard sbr_decode_env_chan(
+                br, payload, work.grid[ch], work.tbls,
+                scratch.de[d_off..d_off + AAC_SBR_MAX_ENV],
+                is_bal, hdr_reset, ch_arr[ch_base + ch],
+                scratch.e_raw[e_off..e_off + 5 * AAC_SBR_MAX_BANDS],
+                work.last_e[l_off..l_off + AAC_SBR_MAX_BANDS],
+                work.last_fres[ch],
+            ) else {
+                return CodecError.CorruptedBitstream;
+            }
+        } else {
+            let q_off = ch * 2 * AAC_SBR_MAX_Q;
+            let l_off = ch * AAC_SBR_MAX_Q;
+            let d_off = ch * AAC_SBR_MAX_NOISE_ENV;
+            guard sbr_decode_noise_chan(
+                br, payload, work.grid[ch], work.tbls,
+                scratch.dq[d_off..d_off + AAC_SBR_MAX_NOISE_ENV],
+                is_bal, hdr_reset, ch_arr[ch_base + ch],
+                scratch.q_raw[q_off..q_off + 2 * AAC_SBR_MAX_Q],
+                work.last_q[l_off..l_off + AAC_SBR_MAX_Q],
+            ) else {
+                return CodecError.CorruptedBitstream;
+            }
+        }
+    }
+
+    let nh = work.tbls.nh as i64;
+    for ch in n_ch {
+        let s_off = ch * AAC_SBR_MAX_BANDS;
+        let add_h, ok_ah = br.read_u32(payload, 1);
+        guard ok_ah else { return CodecError.CorruptedBitstream; }
+        for k in nh {
+            if add_h != 0 {
+                let bit, ok_b = br.read_u32(payload, 1);
+                guard ok_b else { return CodecError.CorruptedBitstream; }
+                work.sins[s_off + k] = bit as! u8;
+            } else {
+                work.sins[s_off + k] = 0;
+            }
+        }
+    }
+
+    guard sbr_skip_extended_data(br, payload) else { return CodecError.CorruptedBitstream; }
+    sbr_dequant_work(work, scratch, coupling);
+    return CodecError.None;
+}
+
+// Parses one staged SBR element payload from `scratch.stage_buf[buf_off..buf_off + cnt]` into `sbr.work[slot]`.
+// Validates CRC-10 (`EXT_SBR_DATA_CRC`), header/tables, grids, envelopes, and noise before frame commit.
+fn sbr_parse_staged_element(
+    sbr:             AacSbrState&,
+    slot:            i64,
+    buf_off:         i64,
+    cnt:             i64,
+    sbr_fs:          u32,
+    ignore_prev_hdr: bool,
+) -> CodecError {
+    guard slot >= 0 && slot < AAC_SBR_MAX_ELEM else { return CodecError.CorruptedBitstream; }
+    guard buf_off >= 0 && cnt >= 1 && buf_off + cnt <= 1536 else { return CodecError.CorruptedBitstream; }
+    let elem_idx = sbr.scratch.stage_elem[slot] as i64;
+    guard elem_idx >= 0 && elem_idx < AAC_SBR_MAX_ELEM else { return CodecError.CorruptedBitstream; }
+    return sbr_parse_staged_work(
+        sbr.elem[elem_idx], sbr.ch[..], sbr.work[slot], sbr.scratch,
+        slot, elem_idx, buf_off, cnt, sbr_fs, ignore_prev_hdr,
+    );
+}
+
+// Executes 32-band complex QMF analysis on `core_pcm[0..1023]`.
+// Restores `ch.x_low_tail` into slots `0..7`, writes `32` new slots at `8..39`, and saves `32..39` back to `x_low_tail`.
+fn sbr_qmf_analysis(ch: AacSbrChanState&, scratch: AacSbrScratch&, core_pcm: const f32[:]) {
+    guard core_pcm.len >= AAC_FRAME_SAMPLES else { return; }
+    for i in 256 {
+        scratch.x_low_re[i] = ch.x_low_tail_re[i];
+        scratch.x_low_im[i] = ch.x_low_tail_im[i];
+    }
+
+    for slot in 32 {
+        var i: i64 = 287;
+        while i >= 0 {
+            ch.x_ana[i + 32] = ch.x_ana[i];
+            i -= 1;
+        }
+        let pcm_off = slot * 32;
+        for j in 32 {
+            ch.x_ana[31 - j] = core_pcm[pcm_off + j] * AAC_SBR_ANA_SCALE;
+        }
+
+        for n in 64 {
+            var acc: f32 = 0.0;
+            for j in 5 {
+                let idx = n + 64 * j;
+                acc += ch.x_ana[idx] * SBR_QMF_C[2 * idx];
+            }
+            scratch.fft_in_re[n] = acc * SBR_QMF_ANA_COS[n];
+            scratch.fft_in_im[n] = acc * SBR_QMF_ANA_SIN[n];
+        }
+
+        sbr_ifft64(scratch.fft_in_re[..], scratch.fft_in_im[..], scratch.fft_out_re[..], scratch.fft_out_im[..]);
+
+        let dst = (8 + slot) * 32;
+        for k in 32 {
+            let fr = scratch.fft_out_re[k];
+            let fi = scratch.fft_out_im[k];
+            let pr = SBR_QMF_ANA_POST_RE[k];
+            let pi = SBR_QMF_ANA_POST_IM[k];
+            scratch.x_low_re[dst + k] = fr * pr + fi * pi;
+            scratch.x_low_im[dst + k] = fi * pr - fr * pi;
+        }
+    }
+
+    for i in 256 {
+        ch.x_low_tail_re[i] = scratch.x_low_re[1024 + i];
+        ch.x_low_tail_im[i] = scratch.x_low_im[1024 + i];
+    }
+}
+
+// Executes 64-band complex QMF synthesis across `32` time slots (`X_low[2..33][0..kx-1]` + `X_high[2..33][kx..k2-1]`),
+// outputting `2048` PCM samples into `out_pcm` at channel offset `pcm_ch` and stride `out_stride`.
+fn sbr_qmf_synthesis(
+    ch:         AacSbrChanState&,
+    scratch:    AacSbrScratch&,
+    kx:         i64,
+    k2:         i64,
+    out_pcm:    f32[:],
+    pcm_ch:     i64,
+    out_stride: i64,
+) {
+    guard kx >= 0 && kx <= 32 && k2 >= kx && k2 <= 64 else { return; }
+    guard pcm_ch >= 0 && out_stride >= 1 && pcm_ch < out_stride else { return; }
+    guard out_pcm.len >= AAC_SBR_FRAME_SAMPLES * out_stride else { return; }
+
+    for slot in 32 {
+        let low_off = (2 + slot) * 32;
+        let hi_off = (2 + slot) * 64;
+
+        // First half: `Ze = sbr_ifft64(X * (SYN_PRE_RE + i * SYN_PRE_IM))`.
+        for k in kx {
+            let xr = scratch.x_low_re[low_off + k];
+            let xi = scratch.x_low_im[low_off + k];
+            let pr = SBR_QMF_SYN_PRE_RE[k];
+            let pi = SBR_QMF_SYN_PRE_IM[k];
+            scratch.fft_in_re[k] = xr * pr - xi * pi;
+            scratch.fft_in_im[k] = xr * pi + xi * pr;
+        }
+        for k in kx..k2 {
+            let xr = scratch.x_high_re[hi_off + k];
+            let xi = scratch.x_high_im[hi_off + k];
+            let pr = SBR_QMF_SYN_PRE_RE[k];
+            let pi = SBR_QMF_SYN_PRE_IM[k];
+            scratch.fft_in_re[k] = xr * pr - xi * pi;
+            scratch.fft_in_im[k] = xr * pi + xi * pr;
+        }
+        for k in k2..64 {
+            scratch.fft_in_re[k] = 0.0;
+            scratch.fft_in_im[k] = 0.0;
+        }
+        sbr_ifft64(scratch.fft_in_re[..], scratch.fft_in_im[..], scratch.fft_out_re[..], scratch.fft_out_im[..]);
+
+        var i: i64 = 1151;
+        while i >= 0 {
+            ch.v_syn[i + 128] = ch.v_syn[i];
+            i -= 1;
+        }
+        for m in 64 {
+            let idx = 2 * m;
+            let zr = scratch.fft_out_re[m];
+            let zi = scratch.fft_out_im[m];
+            ch.v_syn[idx] = zr * SBR_QMF_SYN_POST_RE[idx] - zi * SBR_QMF_SYN_POST_IM[idx];
+        }
+
+        // Second half: `Zo = sbr_ifft64(X * (SYN_PRE_RE - i * SYN_PRE_IM))`.
+        for k in kx {
+            let xr = scratch.x_low_re[low_off + k];
+            let xi = scratch.x_low_im[low_off + k];
+            let pr = SBR_QMF_SYN_PRE_RE[k];
+            let pi = SBR_QMF_SYN_PRE_IM[k];
+            scratch.fft_in_re[k] = xr * pr + xi * pi;
+            scratch.fft_in_im[k] = xi * pr - xr * pi;
+        }
+        for k in kx..k2 {
+            let xr = scratch.x_high_re[hi_off + k];
+            let xi = scratch.x_high_im[hi_off + k];
+            let pr = SBR_QMF_SYN_PRE_RE[k];
+            let pi = SBR_QMF_SYN_PRE_IM[k];
+            scratch.fft_in_re[k] = xr * pr + xi * pi;
+            scratch.fft_in_im[k] = xi * pr - xr * pi;
+        }
+        for k in k2..64 {
+            scratch.fft_in_re[k] = 0.0;
+            scratch.fft_in_im[k] = 0.0;
+        }
+        sbr_ifft64(scratch.fft_in_re[..], scratch.fft_in_im[..], scratch.fft_out_re[..], scratch.fft_out_im[..]);
+
+        for m in 64 {
+            let io: i64 = if m == 0 { 127 } else { 2 * m - 1 };
+            let zr = scratch.fft_out_re[m];
+            let zi = scratch.fft_out_im[m];
+            ch.v_syn[io] = zr * SBR_QMF_SYN_POST_RE[io] - zi * SBR_QMF_SYN_POST_IM[io];
+        }
+
+        let out_base = slot * 64 * out_stride + pcm_ch;
+        for n in 64 {
+            var acc: f32 = 0.0;
+            for j in 5 {
+                let c_base = 128 * j;
+                let v_base = 256 * j;
+                acc += ch.v_syn[v_base + n] * SBR_QMF_C[c_base + n] +
+                       ch.v_syn[v_base + 192 + n] * SBR_QMF_C[c_base + 64 + n];
+            }
+            out_pcm[out_base + n * out_stride] = acc;
+        }
+    }
+}
+
+// Performs SBR HF generation (chirp smoothing, 2nd-order complex LPC, and subband patching)
+// into `scratch.x_high_re/im[2..39]`, preserving `2..2+t_e[0]-1` from `ch.y_tail`.
+fn sbr_hf_generation(
+    ch:       AacSbrChanState&,
+    scratch:  AacSbrScratch&,
+    tbls:     const AacSbrTables&,
+    grid:     const AacSbrGrid&,
+    invf_row: const u8[:],
+) {
+    let k0 = tbls.k0 as i64;
+    let kx = tbls.kx as i64;
+    let k2 = tbls.k2 as i64;
+    let nq = tbls.nq as i64;
+    let np = tbls.num_patches as i64;
+    let n_env = grid.num_env as i64;
+    guard k0 >= 1 && k0 <= 32 && kx >= 1 && kx <= 32 && k2 > kx && k2 <= 64 else { return; }
+    guard nq >= 1 && nq <= AAC_SBR_MAX_Q && invf_row.len >= nq else { return; }
+    guard n_env >= 1 && n_env <= AAC_SBR_MAX_ENV else { return; }
+
+    // Restores overlap slots `34..39` from previous frame into `X_high[2..7]`.
+    for s in 6 {
+        let src = s * 64;
+        let dst = (2 + s) * 64;
+        for k in 64 {
+            scratch.x_high_re[dst + k] = ch.y_tail_re[src + k];
+            scratch.x_high_im[dst + k] = ch.y_tail_im[src + k];
+        }
+    }
+
+    // Updates inverse filtering chirp factors (`bwArray`) with asymmetric temporal hysteresis.
+    for q in nq {
+        let mode = invf_row[q] as i64;
+        let new_bw: f32 = if mode >= 0 && mode < 4 { SBR_BW_NEW[mode] } else { 0.0 };
+        let prev_bw = ch.bw_prev[q];
+        var bw: f32 = if new_bw < prev_bw {
+            0.75 * new_bw + 0.25 * prev_bw
+        } else {
+            0.90625 * new_bw + 0.09375 * prev_bw
+        };
+        if bw < AAC_SBR_INVF_HYST_MIN { bw = 0.0; }
+        scratch.bw[q] = bw;
+        ch.bw_prev[q] = bw;
+    }
+
+    // Computes 2nd-order complex LPC coefficients (`a0`, `a1`) in `f64` for `k in 1..k0-1`.
+    scratch.a0_re[0] = 0.0;
+    scratch.a0_im[0] = 0.0;
+    scratch.a1_re[0] = 0.0;
+    scratch.a1_im[0] = 0.0;
+    for k in 1..k0 {
+        var p01_r: f64 = 0.0; var p01_i: f64 = 0.0;
+        var p02_r: f64 = 0.0; var p02_i: f64 = 0.0;
+        var p11:   f64 = 0.0;
+        var p12_r: f64 = 0.0; var p12_i: f64 = 0.0;
+        var p22:   f64 = 0.0;
+        for l in 2..40 {
+            let i0 = l * 32 + k;
+            let i1 = (l - 1) * 32 + k;
+            let i2 = (l - 2) * 32 + k;
+            let x0r: f64 = scratch.x_low_re[i0]; let x0i: f64 = scratch.x_low_im[i0];
+            let x1r: f64 = scratch.x_low_re[i1]; let x1i: f64 = scratch.x_low_im[i1];
+            let x2r: f64 = scratch.x_low_re[i2]; let x2i: f64 = scratch.x_low_im[i2];
+
+            p01_r += x0r * x1r + x0i * x1i;
+            p01_i += x0i * x1r - x0r * x1i;
+            p02_r += x0r * x2r + x0i * x2i;
+            p02_i += x0i * x2r - x0r * x2i;
+            p11 += x1r * x1r + x1i * x1i;
+            p12_r += x1r * x2r + x1i * x2i;
+            p12_i += x1i * x2r - x1r * x2i;
+            p22 += x2r * x2r + x2i * x2i;
+        }
+
+        let p12_sq = p12_r * p12_r + p12_i * p12_i;
+        let det = p11 * p22 * 1.000001 - p12_sq;
+        var a1r: f64 = 0.0;
+        var a1i: f64 = 0.0;
+        if det > 0.0 {
+            let num1_r = (p01_r * p12_r - p01_i * p12_i) - p02_r * p11;
+            let num1_i = (p01_r * p12_i + p01_i * p12_r) - p02_i * p11;
+            a1r = num1_r / det;
+            a1i = num1_i / det;
+        }
+        var a0r: f64 = 0.0;
+        var a0i: f64 = 0.0;
+        if p11 > 0.0 {
+            // `-((phi_01 + a1 * conj(phi_12)) / phi_11)`
+            let prod_r = a1r * p12_r + a1i * p12_i;
+            let prod_i = a1i * p12_r - a1r * p12_i;
+            a0r = -(p01_r + prod_r) / p11;
+            a0i = -(p01_i + prod_i) / p11;
+        }
+        let mag0 = a0r * a0r + a0i * a0i;
+        let mag1 = a1r * a1r + a1i * a1i;
+        if mag0 >= 16.0 || mag1 >= 16.0 {
+            a0r = 0.0; a0i = 0.0;
+            a1r = 0.0; a1i = 0.0;
+        }
+        scratch.a0_re[k] = a0r as f32;
+        scratch.a0_im[k] = a0i as f32;
+        scratch.a1_re[k] = a1r as f32;
+        scratch.a1_im[k] = a1i as f32;
+    }
+
+    let ts0: i64 = 2 + grid.t_e[0];
+    let ts1: i64 = 2 + grid.t_e[n_env];
+    guard ts0 >= 2 && ts1 >= ts0 && ts1 <= 40 else { return; }
+
+    var g_dst = kx;
+    for p in np {
+        let ps = tbls.patch_start[p] as i64;
+        let pn = tbls.patch_num[p] as i64;
+        for b in pn {
+            let src_k = ps + b;
+            let dst_k = g_dst + b;
+            guard src_k >= 1 && src_k < k0 && dst_k >= kx && dst_k < k2 else { continue; }
+
+            var bw: f32 = scratch.bw[nq - 1];
+            for q in nq {
+                if dst_k >= tbls.f_noise[q] && dst_k < tbls.f_noise[q + 1] {
+                    bw = scratch.bw[q];
+                    break;
+                }
+            }
+            let bw2 = bw * bw;
+            let c0r = scratch.a0_re[src_k] * bw;
+            let c0i = scratch.a0_im[src_k] * bw;
+            let c1r = scratch.a1_re[src_k] * bw2;
+            let c1i = scratch.a1_im[src_k] * bw2;
+
+            for l in ts0..ts1 {
+                let x0r = scratch.x_low_re[l * 32 + src_k];
+                let x0i = scratch.x_low_im[l * 32 + src_k];
+                let x1r = scratch.x_low_re[(l - 1) * 32 + src_k];
+                let x1i = scratch.x_low_im[(l - 1) * 32 + src_k];
+                let x2r = scratch.x_low_re[(l - 2) * 32 + src_k];
+                let x2i = scratch.x_low_im[(l - 2) * 32 + src_k];
+
+                let yr = x0r + (c0r * x1r - c0i * x1i) + (c1r * x2r - c1i * x2i);
+                let yi = x0i + (c0r * x1i + c0i * x1r) + (c1r * x2i + c1i * x2r);
+                scratch.x_high_re[l * 64 + dst_k] = yr;
+                scratch.x_high_im[l * 64 + dst_k] = yi;
+            }
+        }
+        g_dst += pn;
+    }
+}
+
+fn sbr_map_sinusoids(
+    ch:       const AacSbrChanState&,
+    scratch:  AacSbrScratch&,
+    tbls:     const AacSbrTables&,
+    grid:     const AacSbrGrid&,
+    sins_row: const u8[:],
+) {
+    for i in 240 {
+        scratch.s_m[i] = 0;
+    }
+    let n_env = grid.num_env as i64;
+    let kx = tbls.kx as i64;
+    let nh = tbls.nh as i64;
+    let l_a: i64 = grid.l_a;
+    guard n_env <= AAC_SBR_MAX_ENV && nh <= AAC_SBR_MAX_BANDS && sins_row.len >= nh else { return; }
+
+    for k in nh {
+        if sins_row[k] == 0 {
+            continue;
+        }
+        let mid: i64 = ((tbls.fh[k] as i64 + tbls.fh[k + 1]) >> 1) - kx;
+        guard mid >= 0 && mid < AAC_SBR_MAX_BANDS else { continue; }
+        for e in n_env {
+            let active = e >= l_a || ch.s_prev[k] != 0;
+            if active {
+                scratch.s_m[e * AAC_SBR_MAX_BANDS + mid] = 1;
+            }
+        }
+    }
+}
+
+fn sbr_find_noise_val(
+    tbls:   const AacSbrTables&,
+    grid:   const AacSbrGrid&,
+    e:      i64,
+    m_abs:  i64,
+    q_orig: const f32[:],
+) -> f32 {
+    let q_env: i64 = if grid.num_noise > 1 && grid.t_e[e] >= grid.t_q[1] { 1 } else { 0 };
+    let nq = tbls.nq as i64;
+    let row = q_env * AAC_SBR_MAX_Q;
+    for q in nq {
+        if m_abs >= tbls.f_noise[q] && m_abs < tbls.f_noise[q + 1] {
+            return q_orig[row + q];
+        }
+    }
+    return q_orig[row + nq - 1];
+}
+
+// Computes SBR envelope/noise/sine adjustment gains, applies limiter/boost and 5-tap temporal smoothing,
+// and assembles final HF subbands in `scratch.x_high_re/im[2..39]`.
+fn sbr_hf_adjustment(
+    ch:       AacSbrChanState&,
+    scratch:  AacSbrScratch&,
+    hdr:      const AacSbrHeader&,
+    tbls:     const AacSbrTables&,
+    grid:     const AacSbrGrid&,
+    e_orig:   const f32[:],
+    q_orig:   const f32[:],
+    sins_row: const u8[:],
+) {
+    let kx = tbls.kx as i64;
+    let k2 = tbls.k2 as i64;
+    let m_bands = tbls.m_bands as i64;
+    let n_env = grid.num_env as i64;
+    let l_a: i64 = grid.l_a;
+    guard m_bands >= 1 && m_bands <= AAC_SBR_MAX_BANDS && k2 == kx + m_bands else { return; }
+    guard n_env >= 1 && n_env <= AAC_SBR_MAX_ENV else { return; }
+
+    sbr_map_sinusoids(ch, scratch, tbls, grid, sins_row);
+
+    let lim_gain = SBR_LIM_GAINS[if hdr.limiter_gains < 4 { hdr.limiter_gains } else { 2 }];
+
+    for e in n_env {
+        let ts0: i64 = 2 + grid.t_e[e];
+        let ts1: i64 = 2 + grid.t_e[e + 1];
+        guard ts0 >= 2 && ts1 > ts0 && ts1 <= 40 else { continue; }
+        let n_slots: f32 = ts1 - ts0;
+        let fres = grid.fres[e];
+        let nb: i64 = if fres != 0 { tbls.nh } else { tbls.nl };
+        let sm_off = e * AAC_SBR_MAX_BANDS;
+        let eo_off = e * AAC_SBR_MAX_BANDS;
+
+        // 1. Estimate patched HF energy `E_curr`.
+        if hdr.interp_freq != 0 {
+            for m in m_bands {
+                let k_abs = kx + m;
+                var sum_e: f32 = 0.0;
+                for l in ts0..ts1 {
+                    let xr = scratch.x_high_re[l * 64 + k_abs];
+                    let xi = scratch.x_high_im[l * 64 + k_abs];
+                    sum_e += xr * xr + xi * xi;
+                }
+                scratch.e_curr[m] = sum_e / n_slots;
+            }
+        } else {
+            for j in nb {
+                let lo_m: i64 = (if fres != 0 { tbls.fh[j] } else { tbls.fl[j] }) - kx;
+                let hi_m: i64 = (if fres != 0 { tbls.fh[j + 1] } else { tbls.fl[j + 1] }) - kx;
+                guard lo_m >= 0 && hi_m > lo_m && hi_m <= m_bands else { continue; }
+                var sum_e: f32 = 0.0;
+                for m in lo_m..hi_m {
+                    let k_abs = kx + m;
+                    for l in ts0..ts1 {
+                        let xr = scratch.x_high_re[l * 64 + k_abs];
+                        let xi = scratch.x_high_im[l * 64 + k_abs];
+                        sum_e += xr * xr + xi * xi;
+                    }
+                }
+                let span: f32 = hi_m - lo_m;
+                let avg = sum_e / (n_slots * span);
+                for m in lo_m..hi_m {
+                    scratch.e_curr[m] = avg;
+                }
+            }
+        }
+
+        // 2. Compute un-limited gains (`G`, `Q_M`, `S_M`) and store per-subband reference energy `q_vec`.
+        let delta: i64 = if e == l_a || (e == 0 && ch.l_a_prev == 1) { 0 } else { 1 };
+        for j in nb {
+            let lo_m: i64 = (if fres != 0 { tbls.fh[j] } else { tbls.fl[j] }) - kx;
+            let hi_m: i64 = (if fres != 0 { tbls.fh[j + 1] } else { tbls.fl[j + 1] }) - kx;
+            guard lo_m >= 0 && hi_m > lo_m && hi_m <= m_bands else { continue; }
+            let e_ref = e_orig[eo_off + j];
+
+            var has_sine = false;
+            for m in lo_m..hi_m {
+                if scratch.s_m[sm_off + m] != 0 {
+                    has_sine = true;
+                    break;
+                }
+            }
+
+            for m in lo_m..hi_m {
+                scratch.q_vec[m] = e_ref;
+                let q_ref = sbr_find_noise_val(tbls, grid, e, kx + m, q_orig);
+                let den_q = 1.0 + q_ref;
+                let ec = scratch.e_curr[m] + 1.0;
+
+                if scratch.s_m[sm_off + m] != 0 {
+                    scratch.g_arr[m] = 0.0;
+                    scratch.q_arr[m] = 0.0;
+                    scratch.s_arr[m] = aac_sqrt_f32(e_ref / den_q);
+                } else if has_sine {
+                    scratch.g_arr[m] = aac_sqrt_f32((e_ref * q_ref) / (den_q * ec));
+                    scratch.q_arr[m] = aac_sqrt_f32((e_ref * q_ref) / den_q);
+                    scratch.s_arr[m] = 0.0;
+                } else if delta == 1 {
+                    scratch.g_arr[m] = aac_sqrt_f32(e_ref / (den_q * ec));
+                    scratch.q_arr[m] = aac_sqrt_f32((e_ref * q_ref) / den_q);
+                    scratch.s_arr[m] = 0.0;
+                } else {
+                    scratch.g_arr[m] = aac_sqrt_f32(e_ref / ec);
+                    scratch.q_arr[m] = 0.0;
+                    scratch.s_arr[m] = 0.0;
+                }
+            }
+        }
+
+        // 3. Apply gain limiter and boost compensation per limiter band.
+        let n_lim = tbls.n_lim as i64;
+        for lb in n_lim {
+            let f_lo: i64 = tbls.f_lim[lb];
+            let f_hi: i64 = tbls.f_lim[lb + 1];
+            let m_lo = f_lo - kx;
+            let m_hi = f_hi - kx;
+            guard m_lo >= 0 && m_hi > m_lo && m_hi <= m_bands else { continue; }
+
+            var sum_orig: f32 = 0.0;
+            var sum_curr: f32 = 0.0;
+            for m in m_lo..m_hi {
+                sum_orig += scratch.q_vec[m];
+                sum_curr += scratch.e_curr[m];
+            }
+            let g_max = aac_sqrt_f32((sum_orig + 1.0) / (sum_curr + 1.0)) * lim_gain;
+
+            var sum_app: f32 = 0.0;
+            for m in m_lo..m_hi {
+                let g0 = scratch.g_arr[m];
+                if g0 > g_max && g0 > 0.0 {
+                    scratch.q_arr[m] *= g_max / g0;
+                    scratch.g_arr[m] = g_max;
+                }
+                let gl = scratch.g_arr[m];
+                let ql = scratch.q_arr[m];
+                let sl = scratch.s_arr[m];
+                sum_app += scratch.e_curr[m] * gl * gl + ql * ql + sl * sl;
+            }
+            var g_boost = aac_sqrt_f32((sum_orig + 1.0) / (sum_app + 1.0));
+            if g_boost > AAC_SBR_GAIN_BOOST { g_boost = AAC_SBR_GAIN_BOOST; }
+            for m in m_lo..m_hi {
+                scratch.g_arr[m] *= g_boost;
+                scratch.q_arr[m] *= g_boost;
+                scratch.s_arr[m] *= g_boost;
+            }
+        }
+
+        // 4. Temporal gain smoothing (`h_smooth`) and additive noise/sinusoid assembly.
+        let smooth_on = hdr.smoothing_mode == 0 && delta == 1;
+        for l in ts0..ts1 {
+            if ch.reset_flag {
+                for j in 5 {
+                    let row = j * AAC_SBR_MAX_BANDS;
+                    for m in m_bands {
+                        ch.g_temp_hist[row + m] = scratch.g_arr[m];
+                        ch.q_temp_hist[row + m] = scratch.q_arr[m];
+                    }
+                }
+                ch.reset_flag = false;
+            } else {
+                var j: i64 = 4;
+                while j >= 1 {
+                    let dst_r = j * AAC_SBR_MAX_BANDS;
+                    let src_r = (j - 1) * AAC_SBR_MAX_BANDS;
+                    for m in m_bands {
+                        ch.g_temp_hist[dst_r + m] = ch.g_temp_hist[src_r + m];
+                        ch.q_temp_hist[dst_r + m] = ch.q_temp_hist[src_r + m];
+                    }
+                    j -= 1;
+                }
+                for m in m_bands {
+                    ch.g_temp_hist[m] = scratch.g_arr[m];
+                    ch.q_temp_hist[m] = scratch.q_arr[m];
+                }
+            }
+
+            let sp_idx = (ch.index_sine as i64) & 3;
+            let psi_re: f32 = if sp_idx == 0 { 1.0 } else if sp_idx == 2 { -1.0 } else { 0.0 };
+            let psi_im: f32 = if sp_idx == 1 { 1.0 } else if sp_idx == 3 { -1.0 } else { 0.0 };
+
+            for m in m_bands {
+                var g_use: f32 = scratch.g_arr[m];
+                var q_use: f32 = scratch.q_arr[m];
+                if smooth_on {
+                    g_use = 0.0;
+                    q_use = 0.0;
+                    for j in 5 {
+                        let hs = SBR_H_SMOOTH[j];
+                        let row = j * AAC_SBR_MAX_BANDS;
+                        g_use += ch.g_temp_hist[row + m] * hs;
+                        q_use += ch.q_temp_hist[row + m] * hs;
+                    }
+                }
+
+                ch.index_noise = (ch.index_noise + 1) & 511;
+                let n_idx = (ch.index_noise as i64) * 2;
+                let vr = SBR_NOISE_TAB[n_idx];
+                let vi = SBR_NOISE_TAB[n_idx + 1];
+
+                let k_abs = kx + m;
+                let x_idx = l * 64 + k_abs;
+                var yr = scratch.x_high_re[x_idx] * g_use + q_use * vr;
+                var yi = scratch.x_high_im[x_idx] * g_use + q_use * vi;
+                let sm_val = scratch.s_arr[m];
+                if sm_val != 0.0 {
+                    let rev: f32 = if (k_abs & 1) != 0 { -1.0 } else { 1.0 };
+                    yr += sm_val * psi_re;
+                    yi += sm_val * psi_im * rev;
+                }
+                scratch.x_high_re[x_idx] = yr;
+                scratch.x_high_im[x_idx] = yi;
+            }
+            ch.index_sine = ((sp_idx + 1) & 3) as! u8;
+        }
+    }
+}
+
+// Processes one core channel (`1024` samples) through the SBR QMF/HF pipeline (`2048` samples output).
+// Falls back to pure 32->64 QMF upsampling when `has_work == false` (e.g. LFE or AOT5 frame without FIL).
+fn sbr_process_channel(
+    ch:         AacSbrChanState&,
+    scratch:    AacSbrScratch&,
+    work:       const AacSbrElemWork&,
+    sub_idx:    i64,
+    has_work:   bool,
+    core_pcm:   const f32[:],
+    out_pcm:    f32[:],
+    pcm_ch:     i64,
+    out_stride: i64,
+) {
+    sbr_qmf_analysis(ch, scratch, core_pcm);
+
+    if has_work && sub_idx >= 0 && sub_idx < 2 {
+        let grid = work.grid[sub_idx];
+        let invf_off = sub_idx * AAC_SBR_MAX_Q;
+        let eo_off = sub_idx * 5 * AAC_SBR_MAX_BANDS;
+        let qo_off = sub_idx * 2 * AAC_SBR_MAX_Q;
+        let sins_off = sub_idx * AAC_SBR_MAX_BANDS;
+
+        sbr_hf_generation(
+            ch, scratch, work.tbls, grid,
+            work.invf[invf_off..invf_off + AAC_SBR_MAX_Q],
+        );
+        sbr_hf_adjustment(
+            ch, scratch, work.hdr, work.tbls, grid,
+            work.e_orig[eo_off..eo_off + 5 * AAC_SBR_MAX_BANDS],
+            work.q_orig[qo_off..qo_off + 2 * AAC_SBR_MAX_Q],
+            work.sins[sins_off..sins_off + AAC_SBR_MAX_BANDS],
+        );
+
+        for s in 6 {
+            let src = (34 + s) * 64;
+            let dst = s * 64;
+            for k in 64 {
+                ch.y_tail_re[dst + k] = scratch.x_high_re[src + k];
+                ch.y_tail_im[dst + k] = scratch.x_high_im[src + k];
+            }
+        }
+        let le_off = sub_idx * AAC_SBR_MAX_BANDS;
+        let lq_off = sub_idx * AAC_SBR_MAX_Q;
+        for k in AAC_SBR_MAX_BANDS {
+            ch.e_prev[k] = work.last_e[le_off + k];
+            ch.s_prev[k] = work.sins[sins_off + k];
+        }
+        for k in AAC_SBR_MAX_Q {
+            ch.q_prev[k] = work.last_q[lq_off + k];
+        }
+        ch.fres_prev = work.last_fres[sub_idx];
+        let la: i64 = grid.l_a;
+        let ne: i64 = grid.num_env;
+        ch.l_a_prev = if la >= 0 && la == ne - 1 { 1 } else { 0 };
+
+        sbr_qmf_synthesis(ch, scratch, work.tbls.kx, work.tbls.k2, out_pcm, pcm_ch, out_stride);
+        return;
+    }
+
+    for i in 384 {
+        ch.y_tail_re[i] = 0.0;
+        ch.y_tail_im[i] = 0.0;
+    }
+    sbr_qmf_synthesis(ch, scratch, 32, 32, out_pcm, pcm_ch, out_stride);
+}
+
+// Decodes one `raw_data_block()` using `br` into `out_pcm` (`rem_blocks * 1024` or `2048` frames per channel).
+// Preserves all cross-frame state on `dec` unless bitstream parsing, SBR CRC/syntax, channel/size checks, and pulses all pass.
 fn aac_decode_rdb(
     dec:             AacDecoder&,
     br:              BitReader&,
     src:             const u8[:],
     out_pcm:         f32[:],
     sr_idx_cfg:      i64,
+    ch_cfg_hint:     u8,
     channels_cfg:    u8,
-    req_frames:      i64,
+    rem_blocks:      i64,
     reset_on_commit: bool,
 ) -> CodecError {
-    var cur_sr_idx:      i64  = sr_idx_cfg;
-    var cur_channels:    u8   = channels_cfg;
-    var ch_decoded:      i64  = 0;
-    var used_cpe:        bool = false;
-    var common_win:      bool = false;
-    var ms_mask_present: u32  = 0;
+    var cur_sr_idx:        i64   = sr_idx_cfg;
+    var cur_channels:      u8    = channels_cfg;
+    var cur_ch_cfg:        u8    = ch_cfg_hint;
+    var ch_decoded:        i64   = 0;
+    var rng:               u32   = dec.pns_rng;
+    var has_pce_map:       bool  = false;
+    var pce_map:           u8[6] = [0, 1, 2, 3, 4, 5];
+    var last_elem_valid:   bool  = false;
+    var last_elem_claimed: bool  = false;
+    var last_is_cpe:       bool  = false;
+    var last_ch_base:      i64   = 0;
+    var last_elem_idx:     i64   = 0;
+    var next_elem_idx:     i64   = 0;
+    var n_staged:          i64   = 0;
+    var stage_off:         i64   = 0;
+    var ch_work_local:     i8[6] = [-1; 6];
+    var ch_sub_local:      u8[6] = [0; 6];
 
     loop {
         let id, ok_id = br.read_u32(src, 3);
@@ -1555,30 +3771,45 @@ fn aac_decode_rdb(
             break;
         }
 
-        if id == AAC_ID_SCE {
+        if id == AAC_ID_SCE || id == AAC_ID_LFE {
             guard ch_decoded < AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
             let _tag, ok_t = br.read_u32(src, 4);
             guard ok_t else { return CodecError.CorruptedBitstream; }
-            if ch_decoded == 0 {
-                let err = aac_decode_ics(br, src, cur_sr_idx, false, dec.ics0, dec.quant0[..]);
-                if !err.ok() { return err; }
+            let err = aac_decode_ics(br, src, cur_sr_idx, false, dec.ics0, dec.quant0[..]);
+            if !err.ok() { return err; }
+            let perr = aac_apply_pulse(cur_sr_idx, dec.ics0, dec.quant0[..]);
+            if !perr.ok() { return perr; }
+
+            let s_off = ch_decoded * AAC_FRAME_SAMPLES;
+            let sp = dec.chan_spec[s_off..s_off + AAC_FRAME_SAMPLES];
+            aac_requantize_channel(cur_sr_idx, dec.ics0, dec.quant0[..], sp, rng);
+            aac_apply_tns(cur_sr_idx, dec.ics0, sp);
+            dec.chan_wseq[ch_decoded] = dec.ics0.window_seq;
+            dec.chan_wshp[ch_decoded] = dec.ics0.window_shape;
+            dec.chan_is_lfe[ch_decoded] = id == AAC_ID_LFE;
+            if id == AAC_ID_SCE {
+                last_elem_valid = true;
+                last_elem_claimed = false;
+                last_is_cpe = false;
+                last_ch_base = ch_decoded;
+                last_elem_idx = next_elem_idx;
+                next_elem_idx += 1;
             } else {
-                let err = aac_decode_ics(br, src, cur_sr_idx, false, dec.ics1, dec.quant1[..]);
-                if !err.ok() { return err; }
+                last_elem_valid = false;
+                last_elem_claimed = false;
             }
             ch_decoded += 1;
         } else if id == AAC_ID_CPE {
-            guard ch_decoded == 0 else { return CodecError.UnsupportedChannelLayout; }
+            guard ch_decoded + 2 <= AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
             let _tag, ok_t = br.read_u32(src, 4);
             let cw, ok_cw = br.read_u32(src, 1);
             guard ok_t && ok_cw else { return CodecError.CorruptedBitstream; }
-            common_win = cw != 0;
-            ms_mask_present = 0;
+            let common_win = cw != 0;
+            var ms_mask_present: u32 = 0;
 
             if common_win {
                 let info_err = aac_parse_ics_info(br, src, cur_sr_idx, dec.ics0);
                 if !info_err.ok() { return info_err; }
-                // Copy shared ICS geometry/window shape into `ics1`.
                 dec.ics1.window_seq = dec.ics0.window_seq;
                 dec.ics1.window_shape = dec.ics0.window_shape;
                 dec.ics1.max_sfb = dec.ics0.max_sfb;
@@ -1614,8 +3845,42 @@ fn aac_decode_rdb(
             if !e0.ok() { return e0; }
             let e1 = aac_decode_ics(br, src, cur_sr_idx, common_win, dec.ics1, dec.quant1[..]);
             if !e1.ok() { return e1; }
-            used_cpe = true;
-            ch_decoded = 2;
+            let p0 = aac_apply_pulse(cur_sr_idx, dec.ics0, dec.quant0[..]);
+            if !p0.ok() { return p0; }
+            let p1 = aac_apply_pulse(cur_sr_idx, dec.ics1, dec.quant1[..]);
+            if !p1.ok() { return p1; }
+
+            let s0_off = ch_decoded * AAC_FRAME_SAMPLES;
+            let s1_off = (ch_decoded + 1) * AAC_FRAME_SAMPLES;
+            let sp0 = dec.chan_spec[s0_off..s0_off + AAC_FRAME_SAMPLES];
+            let sp1 = dec.chan_spec[s1_off..s1_off + AAC_FRAME_SAMPLES];
+
+            aac_requantize_channel(cur_sr_idx, dec.ics0, dec.quant0[..], sp0, rng);
+            aac_requantize_channel(cur_sr_idx, dec.ics1, dec.quant1[..], sp1, rng);
+            if common_win {
+                aac_apply_ms_and_pns_corr(
+                    cur_sr_idx, dec.ics0, dec.ics1, ms_mask_present, dec.ms_used[..], sp0, sp1,
+                );
+                aac_apply_intensity_stereo(
+                    cur_sr_idx, dec.ics1, ms_mask_present, dec.ms_used[..], sp0, sp1,
+                );
+            }
+            aac_apply_tns(cur_sr_idx, dec.ics0, sp0);
+            aac_apply_tns(cur_sr_idx, dec.ics1, sp1);
+
+            dec.chan_wseq[ch_decoded] = dec.ics0.window_seq;
+            dec.chan_wshp[ch_decoded] = dec.ics0.window_shape;
+            dec.chan_is_lfe[ch_decoded] = false;
+            dec.chan_wseq[ch_decoded + 1] = dec.ics1.window_seq;
+            dec.chan_wshp[ch_decoded + 1] = dec.ics1.window_shape;
+            dec.chan_is_lfe[ch_decoded + 1] = false;
+            last_elem_valid = true;
+            last_elem_claimed = false;
+            last_is_cpe = true;
+            last_ch_base = ch_decoded;
+            last_elem_idx = next_elem_idx;
+            next_elem_idx += 1;
+            ch_decoded += 2;
         } else if id == AAC_ID_DSE {
             let _tag, ok_t = br.read_u32(src, 4);
             let align_f, ok_a = br.read_u32(src, 1);
@@ -1635,9 +3900,10 @@ fn aac_decode_rdb(
                 guard ok_b else { return CodecError.CorruptedBitstream; }
             }
         } else if id == AAC_ID_PCE {
-            let pce_sr, pce_ch, pce_err = aac_parse_pce(br, src);
+            let pce_sr, pce_ch, pce_err = aac_parse_pce_mapped(br, src, pce_map[..]);
             if !pce_err.ok() { return pce_err; }
-            guard pce_ch >= 1 && pce_ch <= 2 else { return CodecError.UnsupportedChannelLayout; }
+            guard pce_ch >= 1 && pce_ch <= 6 else { return CodecError.UnsupportedChannelLayout; }
+            has_pce_map = true;
             if cur_channels == 0 {
                 cur_channels = pce_ch;
                 cur_sr_idx = pce_sr;
@@ -1649,11 +3915,44 @@ fn aac_decode_rdb(
             if cnt0 == 15 {
                 let esc, ok_e = br.read_u32(src, 8);
                 guard ok_e else { return CodecError.CorruptedBitstream; }
-                cnt += (esc as i64) - 1;
+                let esc_i: i64 = esc;
+                cnt += esc_i - 1;
             }
-            for _ in cnt {
-                let _, ok_b = br.read_u32(src, 8);
-                guard ok_b else { return CodecError.CorruptedBitstream; }
+            if cnt > 0 {
+                let b0, ok_b0 = br.read_u32(src, 8);
+                guard ok_b0 else { return CodecError.CorruptedBitstream; }
+                let ext_type = (b0 >> 4) & 0xF;
+                if (ext_type == 0xD || ext_type == 0xE) && !dec.sbr_explicit_off {
+                    guard last_elem_valid && !last_elem_claimed &&
+                          n_staged < AAC_SBR_MAX_ELEM && last_elem_idx < AAC_SBR_MAX_ELEM &&
+                          cnt <= AAC_SBR_MAX_FIL && stage_off + cnt <= 1536 else {
+                        return CodecError.CorruptedBitstream;
+                    }
+                    dec.sbr.scratch.stage_buf[stage_off] = b0 as! u8;
+                    for i in 1..cnt {
+                        let bi, ok_bi = br.read_u32(src, 8);
+                        guard ok_bi else { return CodecError.CorruptedBitstream; }
+                        dec.sbr.scratch.stage_buf[stage_off + i] = bi as! u8;
+                    }
+                    dec.sbr.scratch.stage_len[n_staged] = cnt as! u16;
+                    dec.sbr.scratch.stage_ch[n_staged] = last_ch_base as! u8;
+                    dec.sbr.scratch.stage_cpe[n_staged] = last_is_cpe;
+                    dec.sbr.scratch.stage_elem[n_staged] = last_elem_idx as! u8;
+                    ch_work_local[last_ch_base] = n_staged as! i8;
+                    ch_sub_local[last_ch_base] = 0;
+                    if last_is_cpe {
+                        ch_work_local[last_ch_base + 1] = n_staged as! i8;
+                        ch_sub_local[last_ch_base + 1] = 1;
+                    }
+                    last_elem_claimed = true;
+                    stage_off += cnt;
+                    n_staged += 1;
+                } else {
+                    for _ in 1..cnt {
+                        let _, ok_bi = br.read_u32(src, 8);
+                        guard ok_bi else { return CodecError.CorruptedBitstream; }
+                    }
+                }
             }
         } else {
             return CodecError.UnsupportedChannelLayout;
@@ -1665,54 +3964,136 @@ fn aac_decode_rdb(
     }
     let nch: i64 = if cur_channels > 0 { cur_channels } else { ch_decoded };
     guard ch_decoded == nch else { return CodecError.UnsupportedChannelLayout; }
-    guard out_pcm.len >= req_frames * nch else { return CodecError.OutputBufferTooSmall; }
 
-    let perr = aac_apply_frame_pulses(
-        cur_sr_idx, used_cpe, nch, dec.ics0, dec.ics1, dec.quant0[..], dec.quant1[..],
-    );
-    if !perr.ok() { return perr; }
+    let has_sbr_this_blk = !dec.sbr_explicit_off && (n_staged > 0 || (!reset_on_commit && dec.sbr_present));
+    if n_staged > 0 {
+        guard cur_sr_idx >= 0 && cur_sr_idx < 12 else { return CodecError.InvalidHeader; }
+        let sbr_fs_parse: u32 = if !reset_on_commit && dec.sbr_sample_rate > 0 {
+            dec.sbr_sample_rate
+        } else {
+            AAC_SAMPLE_RATES[cur_sr_idx] * 2
+        };
+        var parse_off: i64 = 0;
+        for s in n_staged {
+            let slen: i64 = dec.sbr.scratch.stage_len[s];
+            let serr = sbr_parse_staged_element(dec.sbr, s, parse_off, slen, sbr_fs_parse, reset_on_commit);
+            if !serr.ok() { return serr; }
+            parse_off += slen;
+        }
+    }
 
-    // Commit point: all parsing, output capacity, and pulse validations passed.
+    let out_ch:      i64 = if dec.downmix_stereo && nch > 2 { 2 } else { nch };
+    let out_samples: i64 = if has_sbr_this_blk { AAC_SBR_FRAME_SAMPLES } else { AAC_FRAME_SAMPLES };
+    let blk_req:     i64 = if rem_blocks > 0 { rem_blocks } else { 1 };
+    guard out_pcm.len >= blk_req * out_samples * out_ch else { return CodecError.OutputBufferTooSmall; }
+
+    // Commit point: all parsing, SBR validation, and output capacity checks passed.
     if reset_on_commit {
         dec.reset();
     }
+    dec.pns_rng = rng;
     dec.sr_idx = cur_sr_idx;
-    dec.sample_rate = AAC_SAMPLE_RATES[cur_sr_idx];
-    dec.channels = nch as! u8;
+    dec.core_sample_rate = AAC_SAMPLE_RATES[cur_sr_idx];
+    if has_sbr_this_blk {
+        dec.sbr_present = true;
+        if dec.sbr_sample_rate == 0 || reset_on_commit {
+            dec.sbr_sample_rate = dec.core_sample_rate * 2;
+            dec.sbr_sr_idx = aac_sr_to_index(dec.sbr_sample_rate);
+        }
+        dec.sample_rate = dec.sbr_sample_rate;
+        dec.samples_per_frame = AAC_SBR_FRAME_SAMPLES;
+        for s in n_staged {
+            let ei: i64 = dec.sbr.work[s].elem_idx;
+            if dec.sbr.work[s].has_new_hdr && ei >= 0 && ei < AAC_SBR_MAX_ELEM {
+                dec.sbr.elem[ei].has_hdr = true;
+                dec.sbr.elem[ei].hdr = dec.sbr.work[s].hdr;
+                dec.sbr.elem[ei].tbls = dec.sbr.work[s].tbls;
+            }
+        }
+        dec.sbr.scratch.stage_cnt = n_staged as! u8;
+        for c in 6 {
+            dec.sbr.scratch.ch_work[c] = ch_work_local[c];
+            dec.sbr.scratch.ch_sub[c] = ch_sub_local[c];
+        }
+    } else {
+        dec.sample_rate = dec.core_sample_rate;
+        dec.samples_per_frame = AAC_FRAME_SAMPLES;
+    }
+    dec.raw_channels = nch as! u8;
+    dec.channels = out_ch as! u8;
+    if has_pce_map {
+        for c in 6 {
+            dec.ch_map[c] = pce_map[c];
+        }
+        dec.has_asc_pce = false;
+    } else if cur_ch_cfg > 0 {
+        aac_fill_ch_map(cur_ch_cfg, dec.ch_map[..]);
+        dec.has_asc_pce = false;
+    } else if !dec.has_asc_pce && (reset_on_commit || dec.frames_seen == 0) {
+        aac_fill_ch_map(nch as! u8, dec.ch_map[..]);
+    }
 
-    if used_cpe {
-        aac_requantize_channel(dec.sr_idx, dec.ics0, dec.quant0[..], dec.spec0[..], dec.pns_rng);
-        aac_requantize_channel(dec.sr_idx, dec.ics1, dec.quant1[..], dec.spec1[..], dec.pns_rng);
-
-        if common_win {
-            aac_apply_ms_and_pns_corr(
-                dec.sr_idx, dec.ics0, dec.ics1, ms_mask_present, dec.ms_used[..],
-                dec.spec0[..], dec.spec1[..],
+    if out_ch != nch {
+        aac_zero_f32(out_pcm, out_samples * 2);
+        for c in nch {
+            let s_off = c * AAC_FRAME_SAMPLES;
+            let pcm_ch: i64 = dec.ch_map[c];
+            aac_window_overlap_channel(
+                dec.chan_spec[s_off..s_off + AAC_FRAME_SAMPLES],
+                dec.chan_wseq[c], dec.chan_wshp[c], dec.prev_win_shape[c],
+                dec.work_re[..], dec.work_im[..], dec.time_buf[..],
+                dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES],
+                dec.core_pcm[..], 0, 1,
             );
-            aac_apply_intensity_stereo(
-                dec.sr_idx, dec.ics1, ms_mask_present, dec.ms_used[..],
-                dec.spec0[..], dec.spec1[..],
+            dec.prev_win_shape[c] = dec.chan_wshp[c];
+            let gl, gr = aac_downmix_gains(nch, pcm_ch);
+            if has_sbr_this_blk {
+                let w_idx: i64 = dec.sbr.scratch.ch_work[c];
+                let sub_i: i64 = dec.sbr.scratch.ch_sub[c];
+                let has_w = w_idx >= 0 && w_idx < n_staged && !dec.chan_is_lfe[c];
+                let use_w = if has_w { w_idx } else { 0 };
+                sbr_process_channel(
+                    dec.sbr.ch[c], dec.sbr.scratch, dec.sbr.work[use_w],
+                    sub_i, has_w, dec.core_pcm[..], dec.time_buf[..], 0, 1,
+                );
+                aac_accum_downmix(dec.time_buf[..], out_pcm, AAC_SBR_FRAME_SAMPLES, gl, gr);
+            } else {
+                aac_accum_downmix(dec.core_pcm[..], out_pcm, AAC_FRAME_SAMPLES, gl, gr);
+            }
+        }
+    } else if has_sbr_this_blk {
+        for c in nch {
+            let s_off = c * AAC_FRAME_SAMPLES;
+            let pcm_ch: i64 = dec.ch_map[c];
+            aac_window_overlap_channel(
+                dec.chan_spec[s_off..s_off + AAC_FRAME_SAMPLES],
+                dec.chan_wseq[c], dec.chan_wshp[c], dec.prev_win_shape[c],
+                dec.work_re[..], dec.work_im[..], dec.time_buf[..],
+                dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES],
+                dec.core_pcm[..], 0, 1,
+            );
+            dec.prev_win_shape[c] = dec.chan_wshp[c];
+            let w_idx: i64 = dec.sbr.scratch.ch_work[c];
+            let sub_i: i64 = dec.sbr.scratch.ch_sub[c];
+            let has_w = w_idx >= 0 && w_idx < n_staged && !dec.chan_is_lfe[c];
+            let use_w = if has_w { w_idx } else { 0 };
+            sbr_process_channel(
+                dec.sbr.ch[c], dec.sbr.scratch, dec.sbr.work[use_w],
+                sub_i, has_w, dec.core_pcm[..], out_pcm, pcm_ch, out_ch,
             );
         }
-
-        aac_apply_tns(dec.sr_idx, dec.ics0, dec.spec0[..]);
-        aac_apply_tns(dec.sr_idx, dec.ics1, dec.spec1[..]);
-
-        aac_window_overlap_channel(
-            dec.spec0[..], dec.ics0.window_seq, dec.ics0.window_shape, dec.prev_win_shape[0],
-            dec.work_re[..], dec.work_im[..], dec.time_buf[..],
-            dec.overlap[0..1024], out_pcm, 0, nch,
-        );
-        aac_window_overlap_channel(
-            dec.spec1[..], dec.ics1.window_seq, dec.ics1.window_shape, dec.prev_win_shape[1],
-            dec.work_re[..], dec.work_im[..], dec.time_buf[..],
-            dec.overlap[1024..2048], out_pcm, 1, nch,
-        );
-        dec.prev_win_shape[0] = dec.ics0.window_shape;
-        dec.prev_win_shape[1] = dec.ics1.window_shape;
     } else {
-        for ch in ch_decoded {
-            aac_finish_channel(dec, dec.sr_idx, ch, nch, out_pcm);
+        for c in nch {
+            let s_off = c * AAC_FRAME_SAMPLES;
+            let pcm_ch: i64 = dec.ch_map[c];
+            aac_window_overlap_channel(
+                dec.chan_spec[s_off..s_off + AAC_FRAME_SAMPLES],
+                dec.chan_wseq[c], dec.chan_wshp[c], dec.prev_win_shape[c],
+                dec.work_re[..], dec.work_im[..], dec.time_buf[..],
+                dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES],
+                out_pcm, pcm_ch, out_ch,
+            );
+            dec.prev_win_shape[c] = dec.chan_wshp[c];
         }
     }
 
@@ -1720,7 +4101,7 @@ fn aac_decode_rdb(
     return CodecError.None;
 }
 
-// Decodes one raw AAC-LC `raw_data_block` access unit (e.g. MP4/M4A `mdat` sample) into interleaved `out_pcm`.
+// Decodes one raw AAC-LC / HE-AAC `raw_data_block` access unit (e.g. MP4/M4A `mdat` sample) into interleaved `out_pcm`.
 // Caller must have initialized `dec` via `dec.init_raw_asc(asc)` first.
 //
 // Example:
@@ -1728,27 +4109,28 @@ fn aac_decode_rdb(
 fn decode_raw_block(dec: AacDecoder&, frame: const u8[:], out_pcm: f32[:]) -> DecodeResult {
     guard dec.initialized else { return DecodeResult { err: CodecError.InvalidHeader }; }
     guard frame.len >= 1 else { return DecodeResult { err: CodecError.NeedMoreInput }; }
-    let dec_ch: i64 = dec.channels;
-    if dec_ch > 0 && out_pcm.len < AAC_FRAME_SAMPLES * dec_ch {
+    let out_ch: i64 = dec.channels;
+    let req_fr: i64 = dec.samples_per_frame;
+    if out_ch > 0 && out_pcm.len < req_fr * out_ch {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
 
     var br = BitReader {};
     let err = aac_decode_rdb(
-        dec, br, frame, out_pcm, dec.sr_idx, dec.channels, AAC_FRAME_SAMPLES, false,
+        dec, br, frame, out_pcm, dec.sr_idx, 0, dec.raw_channels, 1, false,
     );
     if !err.ok() {
         return DecodeResult { err: err };
     }
     return DecodeResult {
         bytes_consumed: frame.len,
-        frames_written: AAC_FRAME_SAMPLES,
+        frames_written: dec.samples_per_frame,
         err:            CodecError.None,
     };
 }
 
-// Parses and decodes one complete ADTS AAC-LC frame (1..4 raw data blocks) into interleaved `out_pcm`.
-// Updates stream configuration automatically only after frame validation succeeds.
+// Parses and decodes one complete ADTS AAC frame (1..4 raw data blocks) into interleaved `out_pcm`.
+// Updates stream configuration (including implicit SBR 2x rate) automatically only after frame validation succeeds.
 //
 // Example:
 //   let res = dec.decode_adts_frame(adts_bytes[off..], pcm_buf);
@@ -1761,16 +4143,22 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
         return DecodeResult { err: CodecError.NeedMoreInput };
     }
 
-    let need_reset = !dec.initialized || !dec.is_adts || dec.sample_rate != hdr.sample_rate ||
-                     (hdr.channels > 0 && dec.channels != hdr.channels);
-    let eff_ch: i64 = if hdr.channels > 0 {
+    let need_reset = !dec.initialized || !dec.is_adts || dec.core_sample_rate != hdr.sample_rate ||
+                     (hdr.channels > 0 && dec.raw_channels != hdr.channels);
+    let raw_eff: i64 = if hdr.channels > 0 {
         hdr.channels
     } else if !need_reset {
-        dec.channels
+        dec.raw_channels
     } else {
         0
     };
-    let min_req = if eff_ch > 0 { hdr.samples_per_frame * eff_ch } else { hdr.samples_per_frame };
+    let eff_ch: i64 = if raw_eff > 0 {
+        if dec.downmix_stereo && raw_eff > 2 { 2 } else { raw_eff }
+    } else {
+        0
+    };
+    let fr_per_blk: i64 = if !need_reset && dec.sbr_present && !dec.sbr_explicit_off { AAC_SBR_FRAME_SAMPLES } else { AAC_FRAME_SAMPLES };
+    let min_req = if eff_ch > 0 { hdr.num_raw_blocks * fr_per_blk * eff_ch } else { hdr.num_raw_blocks * fr_per_blk };
     if out_pcm.len < min_req {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
@@ -1781,15 +4169,20 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
         var total_frames: i64 = 0;
         for b in hdr.num_raw_blocks {
             let cur_sr_idx: i64 = if b == 0 { hdr.sr_idx } else { dec.sr_idx };
-            let cur_ch:     u8  = if b == 0 { hdr.channels } else { dec.channels };
-            let out_off:    i64 = if cur_ch > 0 { total_frames * cur_ch } else { 0 };
+            let cur_raw_ch: u8  = if b == 0 { hdr.channels } else { dec.raw_channels };
+            let cur_out_ch: i64 = if cur_raw_ch > 0 {
+                if dec.downmix_stereo && cur_raw_ch > 2 { 2 } else { cur_raw_ch }
+            } else {
+                0
+            };
+            let out_off: i64 = if cur_out_ch > 0 { total_frames * cur_out_ch } else { 0 };
             guard out_off <= out_pcm.len else {
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
-            let rem_frames = (hdr.num_raw_blocks - b) * AAC_FRAME_SAMPLES;
+            let rem_blks = hdr.num_raw_blocks - b;
             let rerr = aac_decode_rdb(
                 dec, br, frame_slice, out_pcm[out_off..],
-                cur_sr_idx, cur_ch, rem_frames, b == 0 && need_reset,
+                cur_sr_idx, hdr.channel_config, cur_raw_ch, rem_blks, b == 0 && need_reset,
             );
             if !rerr.ok() {
                 return DecodeResult { err: rerr };
@@ -1799,7 +4192,7 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
                 dec.initialized = true;
                 dec.last_header = hdr;
             }
-            total_frames += AAC_FRAME_SAMPLES;
+            total_frames += dec.samples_per_frame;
         }
         return DecodeResult {
             bytes_consumed: hdr.frame_bytes,
@@ -1829,16 +4222,21 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
     var total_frames: i64 = 0;
     for b in hdr.num_raw_blocks {
         let cur_sr_idx: i64 = if b == 0 { hdr.sr_idx } else { dec.sr_idx };
-        let cur_ch:     u8  = if b == 0 { hdr.channels } else { dec.channels };
-        let out_off:    i64 = if cur_ch > 0 { total_frames * cur_ch } else { 0 };
+        let cur_raw_ch: u8  = if b == 0 { hdr.channels } else { dec.raw_channels };
+        let cur_out_ch: i64 = if cur_raw_ch > 0 {
+            if dec.downmix_stereo && cur_raw_ch > 2 { 2 } else { cur_raw_ch }
+        } else {
+            0
+        };
+        let out_off: i64 = if cur_out_ch > 0 { total_frames * cur_out_ch } else { 0 };
         guard out_off <= out_pcm.len else {
             return DecodeResult { err: CodecError.OutputBufferTooSmall };
         }
-        let rem_frames = (hdr.num_raw_blocks - b) * AAC_FRAME_SAMPLES;
+        let rem_blks = hdr.num_raw_blocks - b;
         var br = BitReader {};
         let rerr = aac_decode_rdb(
             dec, br, frame_slice[blk_starts[b]..blk_ends[b]], out_pcm[out_off..],
-            cur_sr_idx, cur_ch, rem_frames, b == 0 && need_reset,
+            cur_sr_idx, hdr.channel_config, cur_raw_ch, rem_blks, b == 0 && need_reset,
         );
         if !rerr.ok() {
             return DecodeResult { err: rerr };
@@ -1848,7 +4246,7 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
             dec.initialized = true;
             dec.last_header = hdr;
         }
-        total_frames += AAC_FRAME_SAMPLES;
+        total_frames += dec.samples_per_frame;
     }
 
     return DecodeResult {

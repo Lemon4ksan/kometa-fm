@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Pure-Goose Xiph Vorbis I decoder (mono & stereo, blocksizes 64..4096, Floor 1, Residue 0/1/2).
+// Pure-Goose Xiph Vorbis I decoder (1..6 ch, blocksizes 64..4096, Floor 1, Residue 0/1/2).
 // Zero heap allocations, zero libm, freestanding `wasm32`-clean, UFCS method API.
 namespace kometa_codec;
 
@@ -11,7 +11,7 @@ import .ogg_packet;
 import .vorbis_tables;
 import .vorbis_codebook;
 
-const VORBIS_MAX_CHANNELS:   i64 = 2;
+const VORBIS_MAX_CHANNELS:   i64 = 6;
 const VORBIS_MAX_BLOCKSIZE:  i64 = 4096;
 const VORBIS_MAX_HALF_BLOCK: i64 = 2048;
 const VORBIS_MAX_FLOORS:     i64 = 64;
@@ -65,9 +65,9 @@ struct VorbisResidue {
 struct VorbisMapping {
     submaps:        i64    = 1,
     coupling_steps: i64    = 0,
-    magnitude:      u8[8]  = [0; 8],
-    angle:          u8[8]  = [0; 8],
-    mux:            u8[2]  = [0; 2],
+    magnitude:      u8[16] = [0; 16],
+    angle:          u8[16] = [0; 16],
+    mux:            u8[6]  = [0; 6],
     submap_floor:   u8[16] = [0; 16],
     submap_residue: u8[16] = [0; 16],
 }
@@ -105,21 +105,19 @@ struct OggVorbisDecoder {
     fft_im1:        f32[1024]         = [0.0; 1024],
     r4_tw1:         f32[2432]         = [0.0; 2432],
     bitrev1:        u16[1024]         = [0; 1024],
-    prev_right:     f32[4096]         = [0.0; 4096], // 2 ch x 2048
-    spec0:          f32[2048]         = [0.0; 2048],
-    spec1:          f32[2048]         = [0.0; 2048],
+    prev_right:     f32[12288]        = [0.0; 12288], // 6 ch x 2048
+    spec:           f32[12288]        = [0.0; 12288], // 6 ch x 2048
     work_re:        f32[1024]         = [0.0; 1024],
     work_im:        f32[1024]         = [0.0; 1024],
     cur_pcm:        f32[4096]         = [0.0; 4096],
-    res_classes:    u8[4096]          = [0; 4096],
+    res_classes:    u8[12288]         = [0; 12288],
     prev_n:         i64               = 0,
     has_prev:       bool              = false,
     headers_parsed: bool              = false,
 }
 
-// Resets packet reader, overlap-add history, and header state.
-fn reset(dec: OggVorbisDecoder&) {
-    dec.ogg.reset();
+// Resets codebook/header tables and overlap-add history without altering `dec.ogg`.
+fn vorbis_reset_codec_state(dec: OggVorbisDecoder&) {
     dec.books.reset();
     dec.floor_count = 0;
     dec.res_count = 0;
@@ -128,9 +126,15 @@ fn reset(dec: OggVorbisDecoder&) {
     dec.prev_n = 0;
     dec.has_prev = false;
     dec.headers_parsed = false;
-    for i in 4096 {
+    for i in 12288 {
         dec.prev_right[i] = 0.0;
     }
+}
+
+// Resets packet reader, overlap-add history, and header state.
+fn reset(dec: OggVorbisDecoder&) {
+    dec.ogg.reset();
+    vorbis_reset_codec_state(dec);
 }
 
 // Converts parsed Vorbis identification parameters to `AudioStreamInfo`.
@@ -298,6 +302,216 @@ fn vorbis_parse_residue(r: VorbisBitReader&, src: const u8[:], rtype: u8, res: V
     return CodecError.None;
 }
 
+// Parses Vorbis I identification (`p0`), optional comment (`p1`), and setup (`p2`) packets.
+fn vorbis_parse_setup_packets(
+    dec: OggVorbisDecoder&,
+    p0:  const u8[:],
+    p1:  const u8[:],
+    p2:  const u8[:],
+) -> CodecError {
+    guard p0.len >= 30 else { return CodecError.InvalidHeader; }
+    guard p0[0] == 1 && p0[1] == 'v' && p0[2] == 'o' && p0[3] == 'r' &&
+          p0[4] == 'b' && p0[5] == 'i' && p0[6] == 's' else {
+        return CodecError.InvalidMagic;
+    }
+    let version = codec_read_le_u32(p0, 7);
+    guard version == 0 else { return CodecError.UnsupportedFormat; }
+    let ch = p0[11];
+    let sr = codec_read_le_u32(p0, 12);
+    guard ch >= 1 && ch <= VORBIS_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
+    guard sr > 0 else { return CodecError.UnsupportedSampleRate; }
+
+    let bs0_exp = p0[28] & 0x0F;
+    let bs1_exp = (p0[28] >> 4) & 0x0F;
+    guard bs0_exp >= 6 && bs0_exp <= 12 && bs1_exp >= bs0_exp && bs1_exp <= 12 else {
+        return CodecError.UnsupportedBlockSize;
+    }
+    guard (p0[29] & 1) == 1 else { return CodecError.InvalidHeader; }
+
+    dec.info = VorbisInfo {
+        channels:    ch,
+        sample_rate: sr,
+        blocksize_0: (1 as i64) << bs0_exp,
+        blocksize_1: (1 as i64) << bs1_exp,
+    };
+
+    if p1.len > 0 {
+        guard p1.len >= 7 && p1[0] == 3 && p1[1] == 'v' && p1[2] == 'o' && p1[3] == 'r' &&
+              p1[4] == 'b' && p1[5] == 'i' && p1[6] == 's' else {
+            return CodecError.InvalidHeader;
+        }
+    }
+
+    guard p2.len >= 8 && p2[0] == 5 && p2[1] == 'v' && p2[2] == 'o' && p2[3] == 'r' &&
+          p2[4] == 'b' && p2[5] == 'i' && p2[6] == 's' else {
+        return CodecError.InvalidHeader;
+    }
+
+    var r = VorbisBitReader { byte_pos: 7, .. };
+
+    // Codebooks.
+    let cb_m1, ok_cb = r.read_bits(p2, 8);
+    guard ok_cb else { return CodecError.CorruptedBitstream; }
+    let cb_cnt: i64 = (cb_m1 as i64) + 1;
+    guard cb_cnt <= VORBIS_MAX_CODEBOOKS else { return CodecError.UnsupportedFormat; }
+    dec.books.count = cb_cnt;
+    for i in cb_cnt {
+        let cerr = vorbis_parse_codebook(r, p2, dec.books, i);
+        if !cerr.ok() {
+            return cerr;
+        }
+    }
+
+    // Time-domain transforms (reserved placeholders, must be 0).
+    let td_m1, ok_td = r.read_bits(p2, 6);
+    guard ok_td else { return CodecError.CorruptedBitstream; }
+    for _ in ((td_m1 as i64) + 1) {
+        let v, ok_v = r.read_bits(p2, 16);
+        guard ok_v && v == 0 else { return CodecError.InvalidHeader; }
+    }
+
+    // Floors (Floor 1).
+    let fl_m1, ok_fl = r.read_bits(p2, 6);
+    guard ok_fl else { return CodecError.CorruptedBitstream; }
+    let fl_cnt: i64 = (fl_m1 as i64) + 1;
+    guard fl_cnt <= VORBIS_MAX_FLOORS else { return CodecError.UnsupportedFormat; }
+    dec.floor_count = fl_cnt;
+    for i in fl_cnt {
+        let ftype, ok_ft = r.read_bits(p2, 16);
+        guard ok_ft else { return CodecError.CorruptedBitstream; }
+        guard ftype == 1 else { return CodecError.UnsupportedFormat; }
+        let ferr = vorbis_parse_floor1(r, p2, dec.floors[i]);
+        if !ferr.ok() {
+            return ferr;
+        }
+    }
+
+    // Residues (0, 1, 2).
+    let rs_m1, ok_rs = r.read_bits(p2, 6);
+    guard ok_rs else { return CodecError.CorruptedBitstream; }
+    let rs_cnt: i64 = (rs_m1 as i64) + 1;
+    guard rs_cnt <= VORBIS_MAX_RESIDUES else { return CodecError.UnsupportedFormat; }
+    dec.res_count = rs_cnt;
+    for i in rs_cnt {
+        let rtype, ok_rt = r.read_bits(p2, 16);
+        guard ok_rt && rtype <= 2 else { return CodecError.UnsupportedFormat; }
+        let rerr = vorbis_parse_residue(r, p2, rtype as! u8, dec.residues[i]);
+        if !rerr.ok() {
+            return rerr;
+        }
+    }
+
+    // Mappings.
+    let mp_m1, ok_mp = r.read_bits(p2, 6);
+    guard ok_mp else { return CodecError.CorruptedBitstream; }
+    let mp_cnt: i64 = (mp_m1 as i64) + 1;
+    guard mp_cnt <= VORBIS_MAX_MAPPINGS else { return CodecError.UnsupportedFormat; }
+    dec.map_count = mp_cnt;
+    let ch_bits = vorbis_ilog((dec.info.channels as i32) - 1);
+    for i in mp_cnt {
+        let mtype, ok_mt = r.read_bits(p2, 16);
+        guard ok_mt && mtype == 0 else { return CodecError.UnsupportedFormat; }
+        var mp = VorbisMapping { .. };
+        let has_sm, ok_sm = r.read_bits(p2, 1);
+        guard ok_sm else { return CodecError.CorruptedBitstream; }
+        if has_sm != 0 {
+            let sm, ok_s = r.read_bits(p2, 4);
+            guard ok_s else { return CodecError.CorruptedBitstream; }
+            mp.submaps = (sm as i64) + 1;
+        } else {
+            mp.submaps = 1;
+        }
+        let has_cp, ok_cp = r.read_bits(p2, 1);
+        guard ok_cp else { return CodecError.CorruptedBitstream; }
+        if has_cp != 0 {
+            let cs, ok_cs = r.read_bits(p2, 8);
+            guard ok_cs else { return CodecError.CorruptedBitstream; }
+            mp.coupling_steps = (cs as i64) + 1;
+            guard mp.coupling_steps <= 16 else { return CodecError.UnsupportedFormat; }
+            for k in mp.coupling_steps {
+                let mg, ok_mg = r.read_bits(p2, ch_bits);
+                let ag, ok_ag = r.read_bits(p2, ch_bits);
+                guard ok_mg && ok_ag && mg < dec.info.channels && ag < dec.info.channels && mg != ag else {
+                    return CodecError.InvalidHeader;
+                }
+                mp.magnitude[k] = mg as! u8;
+                mp.angle[k] = ag as! u8;
+            }
+        }
+        let resv, ok_rv = r.read_bits(p2, 2);
+        guard ok_rv && resv == 0 else { return CodecError.InvalidHeader; }
+        if mp.submaps > 1 {
+            for c in (dec.info.channels as i64) {
+                let mx, ok_mx = r.read_bits(p2, 4);
+                guard ok_mx && mx < mp.submaps else { return CodecError.InvalidHeader; }
+                mp.mux[c] = mx as! u8;
+            }
+        }
+        for s in mp.submaps {
+            let _, ok_t = r.read_bits(p2, 8);
+            let sf, ok_f = r.read_bits(p2, 8);
+            let sr, ok_r = r.read_bits(p2, 8);
+            guard ok_t && ok_f && ok_r else { return CodecError.CorruptedBitstream; }
+            guard sf < dec.floor_count && sr < dec.res_count else {
+                return CodecError.InvalidHeader;
+            }
+            mp.submap_floor[s] = sf as! u8;
+            mp.submap_residue[s] = sr as! u8;
+        }
+        dec.mappings[i] = mp;
+    }
+
+    // Modes.
+    let md_m1, ok_md = r.read_bits(p2, 6);
+    guard ok_md else { return CodecError.CorruptedBitstream; }
+    let md_cnt: i64 = (md_m1 as i64) + 1;
+    guard md_cnt <= VORBIS_MAX_MODES else { return CodecError.UnsupportedFormat; }
+    dec.mode_count = md_cnt;
+    for i in md_cnt {
+        let bf, ok_bf = r.read_bits(p2, 1);
+        let wt, ok_wt = r.read_bits(p2, 16);
+        let tt, ok_tt = r.read_bits(p2, 16);
+        let mm, ok_mm = r.read_bits(p2, 8);
+        guard ok_bf && ok_wt && ok_tt && ok_mm else { return CodecError.CorruptedBitstream; }
+        guard wt == 0 && tt == 0 && mm < dec.map_count else { return CodecError.InvalidHeader; }
+        dec.modes[i] = VorbisMode {
+            blockflag: bf as! u8,
+            mapping:   mm as! u8,
+        };
+    }
+
+    let framing, ok_fr = r.read_bits(p2, 1);
+    guard ok_fr && framing == 1 else { return CodecError.InvalidHeader; }
+
+    // Precompute windows and O(N log N) IMDCT twiddle + bit-reversal tables for both blocksizes.
+    vorbis_fill_window(dec.win0[..], dec.info.blocksize_0 >> 1);
+    vorbis_fill_window(dec.win1[..], dec.info.blocksize_1 >> 1);
+    vorbis_init_imdct_tables(dec.info.blocksize_0, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..]);
+    vorbis_init_imdct_tables(dec.info.blocksize_1, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..]);
+
+    dec.headers_parsed = true;
+    return CodecError.None;
+}
+
+// Initializes `OggVorbisDecoder` directly from raw `ident`, `comment`, and `setup` header packets
+// (e.g., extracted from Matroska/WebM `CodecPrivate` or MP4).
+//
+// Example:
+//   let err = dec.parse_header_packets(p0, p1, p2);
+fn parse_header_packets(
+    dec: OggVorbisDecoder&,
+    p0:  const u8[:],
+    p1:  const u8[:],
+    p2:  const u8[:],
+) -> CodecError {
+    dec.reset();
+    let err = vorbis_parse_setup_packets(dec, p0, p1, p2);
+    if !err.ok() {
+        dec.reset();
+    }
+    return err;
+}
+
 // Parses the 3 Vorbis Ogg headers (`ident`, `comment`, `setup`) and initializes IMDCT tables.
 //
 // Example:
@@ -311,32 +525,11 @@ fn parse_headers(dec: OggVorbisDecoder&, src: const u8[:]) -> CodecError {
     if !e1.ok() {
         return e1;
     }
-    guard pkt1.len >= 30 else { return CodecError.InvalidHeader; }
-    let p1 = dec.ogg.pkt_buf[..pkt1.len];
-    guard p1[0] == 1 && p1[1] == 'v' && p1[2] == 'o' && p1[3] == 'r' &&
-          p1[4] == 'b' && p1[5] == 'i' && p1[6] == 's' else {
-        return CodecError.InvalidMagic;
+    guard pkt1.len >= 30 && pkt1.len <= 64 else { return CodecError.InvalidHeader; }
+    var p0_buf: u8[64] = [0; 64];
+    for i in pkt1.len {
+        p0_buf[i] = dec.ogg.pkt_buf[i];
     }
-    let version = codec_read_le_u32(p1, 7);
-    guard version == 0 else { return CodecError.UnsupportedFormat; }
-    let ch = p1[11];
-    let sr = codec_read_le_u32(p1, 12);
-    guard ch == 1 || ch == 2 else { return CodecError.UnsupportedChannelLayout; }
-    guard sr > 0 else { return CodecError.UnsupportedSampleRate; }
-
-    let bs0_exp = p1[28] & 0x0F;
-    let bs1_exp = (p1[28] >> 4) & 0x0F;
-    guard bs0_exp >= 6 && bs0_exp <= 12 && bs1_exp >= bs0_exp && bs1_exp <= 12 else {
-        return CodecError.UnsupportedBlockSize;
-    }
-    guard (p1[29] & 1) == 1 else { return CodecError.InvalidHeader; }
-
-    dec.info = VorbisInfo {
-        channels:    ch,
-        sample_rate: sr,
-        blocksize_0: (1 as i64) << bs0_exp,
-        blocksize_1: (1 as i64) << bs1_exp,
-    };
 
     // Packet 2: Comment header (`0x03 "vorbis"`).
     let pkt2, e2 = dec.ogg.next_packet(src);
@@ -344,9 +537,9 @@ fn parse_headers(dec: OggVorbisDecoder&, src: const u8[:]) -> CodecError {
         return e2;
     }
     guard pkt2.len >= 7 else { return CodecError.InvalidHeader; }
-    let p2 = dec.ogg.pkt_buf[..pkt2.len];
-    guard p2[0] == 3 && p2[1] == 'v' && p2[2] == 'o' && p2[3] == 'r' &&
-          p2[4] == 'b' && p2[5] == 'i' && p2[6] == 's' else {
+    let p2_hdr = dec.ogg.pkt_buf[..7];
+    guard p2_hdr[0] == 3 && p2_hdr[1] == 'v' && p2_hdr[2] == 'o' && p2_hdr[3] == 'r' &&
+          p2_hdr[4] == 'b' && p2_hdr[5] == 'i' && p2_hdr[6] == 's' else {
         return CodecError.InvalidHeader;
     }
 
@@ -356,153 +549,14 @@ fn parse_headers(dec: OggVorbisDecoder&, src: const u8[:]) -> CodecError {
         return e3;
     }
     guard pkt3.len >= 8 else { return CodecError.InvalidHeader; }
-    let p3 = dec.ogg.pkt_buf[..pkt3.len];
-    guard p3[0] == 5 && p3[1] == 'v' && p3[2] == 'o' && p3[3] == 'r' &&
-          p3[4] == 'b' && p3[5] == 'i' && p3[6] == 's' else {
-        return CodecError.InvalidHeader;
+
+    let empty_p1: u8[0] = [];
+    let serr = vorbis_parse_setup_packets(dec, p0_buf[..pkt1.len], empty_p1[..], dec.ogg.pkt_buf[..pkt3.len]);
+    if !serr.ok() {
+        dec.reset();
+        return serr;
     }
-
-    var r = VorbisBitReader { byte_pos: 7, .. };
-
-    // Codebooks.
-    let cb_m1, ok_cb = r.read_bits(p3, 8);
-    guard ok_cb else { return CodecError.CorruptedBitstream; }
-    let cb_cnt: i64 = (cb_m1 as i64) + 1;
-    guard cb_cnt <= VORBIS_MAX_CODEBOOKS else { return CodecError.UnsupportedFormat; }
-    dec.books.count = cb_cnt;
-    for i in cb_cnt {
-        let cerr = vorbis_parse_codebook(r, p3, dec.books, i);
-        if !cerr.ok() {
-            return cerr;
-        }
-    }
-
-    // Time-domain transforms (reserved placeholders, must be 0).
-    let td_m1, ok_td = r.read_bits(p3, 6);
-    guard ok_td else { return CodecError.CorruptedBitstream; }
-    for _ in ((td_m1 as i64) + 1) {
-        let v, ok_v = r.read_bits(p3, 16);
-        guard ok_v && v == 0 else { return CodecError.InvalidHeader; }
-    }
-
-    // Floors (Floor 1).
-    let fl_m1, ok_fl = r.read_bits(p3, 6);
-    guard ok_fl else { return CodecError.CorruptedBitstream; }
-    let fl_cnt: i64 = (fl_m1 as i64) + 1;
-    guard fl_cnt <= VORBIS_MAX_FLOORS else { return CodecError.UnsupportedFormat; }
-    dec.floor_count = fl_cnt;
-    for i in fl_cnt {
-        let ftype, ok_ft = r.read_bits(p3, 16);
-        guard ok_ft else { return CodecError.CorruptedBitstream; }
-        guard ftype == 1 else { return CodecError.UnsupportedFormat; }
-        let ferr = vorbis_parse_floor1(r, p3, dec.floors[i]);
-        if !ferr.ok() {
-            return ferr;
-        }
-    }
-
-    // Residues (0, 1, 2).
-    let rs_m1, ok_rs = r.read_bits(p3, 6);
-    guard ok_rs else { return CodecError.CorruptedBitstream; }
-    let rs_cnt: i64 = (rs_m1 as i64) + 1;
-    guard rs_cnt <= VORBIS_MAX_RESIDUES else { return CodecError.UnsupportedFormat; }
-    dec.res_count = rs_cnt;
-    for i in rs_cnt {
-        let rtype, ok_rt = r.read_bits(p3, 16);
-        guard ok_rt && rtype <= 2 else { return CodecError.UnsupportedFormat; }
-        let rerr = vorbis_parse_residue(r, p3, rtype as! u8, dec.residues[i]);
-        if !rerr.ok() {
-            return rerr;
-        }
-    }
-
-    // Mappings.
-    let mp_m1, ok_mp = r.read_bits(p3, 6);
-    guard ok_mp else { return CodecError.CorruptedBitstream; }
-    let mp_cnt: i64 = (mp_m1 as i64) + 1;
-    guard mp_cnt <= VORBIS_MAX_MAPPINGS else { return CodecError.UnsupportedFormat; }
-    dec.map_count = mp_cnt;
-    let ch_bits = vorbis_ilog((dec.info.channels as i32) - 1);
-    for i in mp_cnt {
-        let mtype, ok_mt = r.read_bits(p3, 16);
-        guard ok_mt && mtype == 0 else { return CodecError.UnsupportedFormat; }
-        var mp = VorbisMapping { .. };
-        let has_sm, ok_sm = r.read_bits(p3, 1);
-        guard ok_sm else { return CodecError.CorruptedBitstream; }
-        if has_sm != 0 {
-            let sm, ok_s = r.read_bits(p3, 4);
-            guard ok_s else { return CodecError.CorruptedBitstream; }
-            mp.submaps = (sm as i64) + 1;
-        } else {
-            mp.submaps = 1;
-        }
-        let has_cp, ok_cp = r.read_bits(p3, 1);
-        guard ok_cp else { return CodecError.CorruptedBitstream; }
-        if has_cp != 0 {
-            let cs, ok_cs = r.read_bits(p3, 8);
-            guard ok_cs else { return CodecError.CorruptedBitstream; }
-            mp.coupling_steps = (cs as i64) + 1;
-            guard mp.coupling_steps <= 8 else { return CodecError.UnsupportedFormat; }
-            for k in mp.coupling_steps {
-                let mg, ok_mg = r.read_bits(p3, ch_bits);
-                let ag, ok_ag = r.read_bits(p3, ch_bits);
-                guard ok_mg && ok_ag && mg != ag else { return CodecError.InvalidHeader; }
-                mp.magnitude[k] = mg as! u8;
-                mp.angle[k] = ag as! u8;
-            }
-        }
-        let resv, ok_rv = r.read_bits(p3, 2);
-        guard ok_rv && resv == 0 else { return CodecError.InvalidHeader; }
-        if mp.submaps > 1 {
-            for c in (dec.info.channels as i64) {
-                let mx, ok_mx = r.read_bits(p3, 4);
-                guard ok_mx && mx < mp.submaps else { return CodecError.InvalidHeader; }
-                mp.mux[c] = mx as! u8;
-            }
-        }
-        for s in mp.submaps {
-            let _, ok_t = r.read_bits(p3, 8);
-            let sf, ok_f = r.read_bits(p3, 8);
-            let sr, ok_r = r.read_bits(p3, 8);
-            guard ok_t && ok_f && ok_r else { return CodecError.CorruptedBitstream; }
-            guard sf < dec.floor_count && sr < dec.res_count else {
-                return CodecError.InvalidHeader;
-            }
-            mp.submap_floor[s] = sf as! u8;
-            mp.submap_residue[s] = sr as! u8;
-        }
-        dec.mappings[i] = mp;
-    }
-
-    // Modes.
-    let md_m1, ok_md = r.read_bits(p3, 6);
-    guard ok_md else { return CodecError.CorruptedBitstream; }
-    let md_cnt: i64 = (md_m1 as i64) + 1;
-    guard md_cnt <= VORBIS_MAX_MODES else { return CodecError.UnsupportedFormat; }
-    dec.mode_count = md_cnt;
-    for i in md_cnt {
-        let bf, ok_bf = r.read_bits(p3, 1);
-        let wt, ok_wt = r.read_bits(p3, 16);
-        let tt, ok_tt = r.read_bits(p3, 16);
-        let mm, ok_mm = r.read_bits(p3, 8);
-        guard ok_bf && ok_wt && ok_tt && ok_mm else { return CodecError.CorruptedBitstream; }
-        guard wt == 0 && tt == 0 && mm < dec.map_count else { return CodecError.InvalidHeader; }
-        dec.modes[i] = VorbisMode {
-            blockflag: bf as! u8,
-            mapping:   mm as! u8,
-        };
-    }
-
-    let framing, ok_fr = r.read_bits(p3, 1);
-    guard ok_fr && framing == 1 else { return CodecError.InvalidHeader; }
-
-    // Precompute windows and O(N log N) IMDCT twiddle + bit-reversal tables for both blocksizes.
-    vorbis_fill_window(dec.win0[..], dec.info.blocksize_0 >> 1);
-    vorbis_fill_window(dec.win1[..], dec.info.blocksize_1 >> 1);
-    vorbis_init_imdct_tables(dec.info.blocksize_0, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..]);
-    vorbis_init_imdct_tables(dec.info.blocksize_1, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..]);
-
-    dec.headers_parsed = true;
+    dec.ogg.data_start_pos = dec.ogg.safe_discard_pos();
     return CodecError.None;
 }
 
@@ -722,21 +776,63 @@ checkfree fn vorbis_floor1_apply(f: const VorbisFloor1&, y_raw: const i32[:], ou
     }
 }
 
-// Decodes Vorbis Residue 0, 1, or 2 into channel spectral buffers `spec0` (and `spec1` for stereo).
+// Decodes one Residue 2 partition spanning `sub_ch >= 3` submap channels into `spec`.
+fn vorbis_decode_r2_multi_part(
+    r:       VorbisBitReader&,
+    src:     const u8[:],
+    pool:    const VorbisBookPool&,
+    bk:      i64,
+    off:     i64,
+    psize:   i64,
+    n:       i64,
+    sub_ch:  i64,
+    sub_chs: const i64[:],
+    spec:    f32[:],
+) -> bool {
+    guard bk >= 0 && bk < pool.count && sub_ch >= 1 && sub_ch <= sub_chs.len else { return false; }
+    let dim = pool.books[bk].dim;
+    guard dim >= 1 && dim <= 16 else { return false; }
+    var vq_tmp: f32[16] = [0.0; 16];
+    var v:      i64     = 0;
+    while v < psize {
+        if !vorbis_decode_vq(r, src, pool, bk, vq_tmp[..]) {
+            return false;
+        }
+        for d in dim {
+            if v >= psize {
+                break;
+            }
+            let flat = off + v;
+            let ch_loc = flat % sub_ch;
+            let s_idx = flat / sub_ch;
+            if s_idx < n {
+                let real_ch = sub_chs[ch_loc];
+                let dst_idx = real_ch * VORBIS_MAX_HALF_BLOCK + s_idx;
+                if dst_idx >= 0 && dst_idx < spec.len {
+                    spec[dst_idx] += vq_tmp[d];
+                }
+            }
+            v += 1;
+        }
+    }
+    return true;
+}
+
+// Decodes Vorbis Residue 0, 1, or 2 into channel spectral buffers inside `spec` (`ch * 2048`).
 fn vorbis_decode_residue(
     r:         VorbisBitReader&,
     src:       const u8[:],
     pool:      const VorbisBookPool&,
     res:       const VorbisResidue&,
     n:         i64,
-    ch_count:  i64,
+    sub_ch:    i64,
+    sub_chs:   const i64[:],
     no_decode: const bool[:],
     classes:   u8[:],
-    spec0:     f32[:],
-    spec1:     f32[:],
+    spec:      f32[:],
 ) {
     var all_skip = true;
-    for c in ch_count {
+    for c in sub_ch {
         if !no_decode[c] {
             all_skip = false;
         }
@@ -745,7 +841,7 @@ fn vorbis_decode_residue(
         return;
     }
 
-    let limit_max = if res.res_type == 2 { n * ch_count } else { n };
+    let limit_max = if res.res_type == 2 { n * sub_ch } else { n };
     let r_begin = min(res.begin, limit_max);
     let r_end = min(res.end, limit_max);
     let r_size = r_end - r_begin;
@@ -753,17 +849,15 @@ fn vorbis_decode_residue(
 
     let psize = res.partition_size;
     let parts = r_size / psize;
-    guard parts > 0 && parts <= 2048 else { return; }
+    let eff_ch: i64 = if res.res_type == 2 { 1 } else { sub_ch };
+    guard parts > 0 && eff_ch > 0 && eff_ch * parts <= classes.len else { return; }
 
     let classbook = res.classbook;
     guard classbook >= 0 && classbook < pool.count else { return; }
     let c_per_cw = pool.books[classbook].dim;
     guard c_per_cw >= 1 else { return; }
 
-    // Residue 2 packs all channels into a single interleaved vector; 0 & 1 decode per channel.
-    let eff_ch: i64 = if res.res_type == 2 { 1 } else { ch_count };
     var vq_tmp: f32[16] = [0.0; 16];
-
     let cls_cnt = res.classifications;
     let cls_recip = res.cls_recip;
     for pass in res.max_pass {
@@ -811,6 +905,8 @@ fn vorbis_decode_residue(
                     let off = r_begin + p_idx * psize;
 
                     if res.res_type == 0 {
+                        let real_ch = sub_chs[ch];
+                        let ch_base = real_ch * VORBIS_MAX_HALF_BLOCK;
                         let step = psize / dim;
                         for s in step {
                             if !vorbis_decode_vq(r, src, pool, bk, vq_tmp[..]) {
@@ -818,31 +914,46 @@ fn vorbis_decode_residue(
                             }
                             for d in dim {
                                 let idx = off + s + d * step;
-                                if idx < n {
-                                    if ch == 0 {
-                                        spec0[idx] += vq_tmp[d];
-                                    } else {
-                                        spec1[idx] += vq_tmp[d];
-                                    }
+                                if idx < n && ch_base + idx < spec.len {
+                                    spec[ch_base + idx] += vq_tmp[d];
                                 }
                             }
                         }
                     } else if res.res_type == 1 {
-                        if ch == 0 {
-                            if !vorbis_decode_r1_part(r, src, pool, bk, off, psize, n, spec0) {
-                                return;
-                            }
-                        } else {
-                            if !vorbis_decode_r1_part(r, src, pool, bk, off, psize, n, spec1) {
-                                return;
-                            }
+                        let ch_base = sub_chs[ch] * VORBIS_MAX_HALF_BLOCK;
+                        guard ch_base >= 0 && ch_base + VORBIS_MAX_HALF_BLOCK <= spec.len else { return; }
+                        if !vorbis_decode_r1_part(
+                            r, src, pool, bk, off, psize, n, spec[ch_base..ch_base + VORBIS_MAX_HALF_BLOCK],
+                        ) {
+                            return;
                         }
-                    } else if ch_count == 2 {
-                        if !vorbis_decode_r2_stereo_part(r, src, pool, bk, off, psize, n, spec0, spec1) {
+                    } else if sub_ch == 2 {
+                        let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
+                        let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
+                        guard sub_chs[0] != sub_chs[1]
+                            && b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len
+                            && b1 >= 0 && b1 + VORBIS_MAX_HALF_BLOCK <= spec.len else {
+                            return;
+                        }
+                        if !vorbis_decode_r2_stereo_part(
+                            r, src, pool, bk, off, psize, n,
+                            spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
+                            spec[b1..b1 + VORBIS_MAX_HALF_BLOCK],
+                        ) {
+                            return;
+                        }
+                    } else if sub_ch == 1 {
+                        let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
+                        guard b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len else { return; }
+                        if !vorbis_decode_r1_part(
+                            r, src, pool, bk, off, psize, n, spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
+                        ) {
                             return;
                         }
                     } else {
-                        if !vorbis_decode_r1_part(r, src, pool, bk, off, psize, n, spec0) {
+                        if !vorbis_decode_r2_multi_part(
+                            r, src, pool, bk, off, psize, n, sub_ch, sub_chs, spec,
+                        ) {
                             return;
                         }
                     }
@@ -943,7 +1054,22 @@ checkfree fn vorbis_uncouple(mag: f32[:], ang: f32[:], n2: i64) {
     }
 }
 
-// Checkfree overlap-add + right-half save for one Vorbis channel.
+// Maps Xiph Vorbis I Section 4.3.9 channel index to SMPTE PCM slot (`[FL, FR, C, LFE, RL, RR]`).
+inline fn vorbis_smpte_slot(ch: i64, nch: i64) -> i64 {
+    if nch == 3 || nch == 5 {
+        if ch == 1 { return 2; }
+        if ch == 2 { return 1; }
+    } else if nch == 6 {
+        if ch == 1 { return 2; }
+        if ch == 2 { return 1; }
+        if ch == 3 { return 4; }
+        if ch == 4 { return 5; }
+        if ch == 5 { return 3; }
+    }
+    return ch;
+}
+
+// Checkfree overlap-add + right-half save for one Vorbis channel (writing to interleaved slot `out_ch`).
 checkfree fn vorbis_overlap_add_ch(
     prev_right: f32[:],
     cur_pcm:    const f32[:],
@@ -952,13 +1078,13 @@ checkfree fn vorbis_overlap_add_ch(
     pn:         i64,
     cur_n:      i64,
     out_frames: i64,
-    ch:         i64,
+    out_ch:     i64,
     nch:        i64,
 ) {
     let n2 = cur_n >> 1;
     guard n2 >= 32 && n2 <= VORBIS_MAX_HALF_BLOCK && n2 * 2 == cur_n else { return; }
     guard prev_right.len >= VORBIS_MAX_HALF_BLOCK && cur_pcm.len >= cur_n else { return; }
-    guard (nch == 1 && ch == 0) || (nch == 2 && (ch == 0 || ch == 1)) else { return; }
+    guard nch >= 1 && nch <= VORBIS_MAX_CHANNELS && out_ch >= 0 && out_ch < nch else { return; }
     if has_prev {
         if pn == cur_n {
             if nch == 1 {
@@ -966,15 +1092,23 @@ checkfree fn vorbis_overlap_add_ch(
                 for i in n2 {
                     out_pcm[i] = prev_right[i] + cur_pcm[i];
                 }
-            } else {
+            } else if nch == 2 {
                 guard out_pcm.len >= n2 * 2 else { return; }
-                if ch == 0 {
+                if out_ch == 0 {
                     for i in n2 {
                         out_pcm[i * 2] = prev_right[i] + cur_pcm[i];
                     }
                 } else {
                     for i in n2 {
                         out_pcm[i * 2 + 1] = prev_right[i] + cur_pcm[i];
+                    }
+                }
+            } else {
+                guard out_pcm.len >= n2 * nch else { return; }
+                for i in n2 {
+                    let dst = i * nch + out_ch;
+                    if dst >= 0 && dst < out_pcm.len {
+                        out_pcm[dst] = prev_right[i] + cur_pcm[i];
                     }
                 }
             }
@@ -994,9 +1128,9 @@ checkfree fn vorbis_overlap_add_ch(
                 for i in p_half..out_frames {
                     out_pcm[i] = cur_s[i];
                 }
-            } else {
+            } else if nch == 2 {
                 guard out_pcm.len >= out_frames * 2 else { return; }
-                if ch == 0 {
+                if out_ch == 0 {
                     for i in p_half {
                         out_pcm[i * 2] = prev_right[i] + cur_s[i];
                     }
@@ -1009,6 +1143,20 @@ checkfree fn vorbis_overlap_add_ch(
                     }
                     for i in p_half..out_frames {
                         out_pcm[i * 2 + 1] = cur_s[i];
+                    }
+                }
+            } else {
+                guard out_pcm.len >= out_frames * nch else { return; }
+                for i in p_half {
+                    let dst = i * nch + out_ch;
+                    if dst >= 0 && dst < out_pcm.len {
+                        out_pcm[dst] = prev_right[i] + cur_s[i];
+                    }
+                }
+                for i in p_half..out_frames {
+                    let dst = i * nch + out_ch;
+                    if dst >= 0 && dst < out_pcm.len {
+                        out_pcm[dst] = cur_s[i];
                     }
                 }
             }
@@ -1028,13 +1176,13 @@ checkfree fn vorbis_overlap_add_ch(
                 for i in n2 {
                     out_mid[i] = prev_mid[i] + cur_pcm[i];
                 }
-            } else {
+            } else if nch == 2 {
                 let s_off = pad_len * 2;
                 let s_end = p_end * 2;
                 guard s_off >= 0 && s_off <= s_end && s_end <= out_pcm.len else { return; }
                 let out_mid = out_pcm[s_off..s_end];
                 guard out_mid.len >= n2 * 2 else { return; }
-                if ch == 0 {
+                if out_ch == 0 {
                     for i in pad_len {
                         out_pcm[i * 2] = prev_right[i];
                     }
@@ -1049,6 +1197,20 @@ checkfree fn vorbis_overlap_add_ch(
                         out_mid[i * 2 + 1] = prev_mid[i] + cur_pcm[i];
                     }
                 }
+            } else {
+                guard out_pcm.len >= p_end * nch else { return; }
+                for i in pad_len {
+                    let dst = i * nch + out_ch;
+                    if dst >= 0 && dst < out_pcm.len {
+                        out_pcm[dst] = prev_right[i];
+                    }
+                }
+                for i in n2 {
+                    let dst = (pad_len + i) * nch + out_ch;
+                    if dst >= 0 && dst < out_pcm.len {
+                        out_pcm[dst] = prev_mid[i] + cur_pcm[i];
+                    }
+                }
             }
         }
     }
@@ -1060,20 +1222,12 @@ checkfree fn vorbis_overlap_add_ch(
     }
 }
 
-// Decodes the next Ogg Vorbis audio packet into interleaved `f32` samples in `out_pcm`.
+// Decodes one raw Vorbis I audio packet `p` (from Ogg, WebM, or MP4) into interleaved `f32` samples.
 // The very first audio packet primes the overlap-add buffer and returns `frames_written: 0, err: None`.
-//
-// Example:
-//   let res = dec.decode_packet(ogg_bytes, pcm_buf);
-fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) -> DecodeResult {
     guard dec.headers_parsed else { return DecodeResult { err: CodecError.InvalidHeader }; }
-    let pkt, perr = dec.ogg.next_packet(src);
-    if !perr.ok() {
-        return DecodeResult { err: perr };
-    }
-    let p = dec.ogg.pkt_buf[..pkt.len];
-    guard pkt.len >= 1 else {
-        return DecodeResult { bytes_consumed: pkt.len, frames_written: 0, err: CodecError.None };
+    guard p.len >= 1 else {
+        return DecodeResult { bytes_consumed: p.len, frames_written: 0, err: CodecError.None };
     }
 
     var r = VorbisBitReader {};
@@ -1098,7 +1252,10 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
         next_win = nw;
     }
 
-    let nch:        i64 = dec.info.channels;
+    let nch: i64 = dec.info.channels;
+    guard nch >= 1 && nch <= VORBIS_MAX_CHANNELS else {
+        return DecodeResult { err: CodecError.UnsupportedChannelLayout };
+    }
     let out_frames: i64 = if dec.has_prev { (dec.prev_n >> 2) + (cur_n >> 2) } else { 0 };
     if out_frames > 0 && out_pcm.len < out_frames * nch {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
@@ -1107,12 +1264,13 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
     let mp = dec.mappings[mode.mapping];
 
     // Phase 1: Floor decode per channel.
-    var floor_y:   i32[130] = [0; 130]; // 2 ch x 65
-    var no_decode: bool[2]  = [false; 2];
+    var floor_y:   i32[390] = [0; 390]; // 6 ch x 65
+    var no_decode: bool[6]  = [false; 6];
     for ch in nch {
         let sm:     i64 = mp.mux[ch];
         let fl_idx: i64 = mp.submap_floor[sm];
-        let nz = vorbis_floor1_decode(r, p, dec.books, dec.floors[fl_idx], floor_y[ch * 65..ch * 65 + 65]);
+        let fy_off = ch * 65;
+        let nz = vorbis_floor1_decode(r, p, dec.books, dec.floors[fl_idx], floor_y[fy_off..fy_off + 65]);
         no_decode[ch] = !nz;
     }
 
@@ -1120,29 +1278,34 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
     for k in mp.coupling_steps {
         let m_ch: i64 = mp.magnitude[k];
         let a_ch: i64 = mp.angle[k];
-        if !no_decode[m_ch] || !no_decode[a_ch] {
+        if m_ch < nch && a_ch < nch && (!no_decode[m_ch] || !no_decode[a_ch]) {
             no_decode[m_ch] = false;
             no_decode[a_ch] = false;
         }
     }
 
-    // Phase 2: Residue decode per submap (zero only active `0..n2` slice in decoder scratch).
-    vorbis_zero_f32(dec.spec0[..], n2);
-    if nch > 1 {
-        vorbis_zero_f32(dec.spec1[..], n2);
+    // Phase 2: Residue decode per submap (zero only active `0..n2` slices in decoder scratch).
+    for ch in nch {
+        let off = ch * VORBIS_MAX_HALF_BLOCK;
+        vorbis_zero_f32(dec.spec[off..off + VORBIS_MAX_HALF_BLOCK], n2);
     }
     for sm in mp.submaps {
-        var sub_skip: bool[2] = [true; 2];
+        var sub_skip: bool[6] = [true; 6];
+        var sub_chs:  i64[6]  = [0; 6];
         var sub_ch:   i64     = 0;
         for ch in nch {
             if mp.mux[ch] == sm {
                 sub_skip[sub_ch] = no_decode[ch];
+                sub_chs[sub_ch] = ch;
                 sub_ch += 1;
             }
         }
         if sub_ch > 0 {
             let res_idx: i64 = mp.submap_residue[sm];
-            vorbis_decode_residue(r, p, dec.books, dec.residues[res_idx], n2, sub_ch, sub_skip[..], dec.res_classes[..], dec.spec0[..], dec.spec1[..]);
+            vorbis_decode_residue(
+                r, p, dec.books, dec.residues[res_idx], n2,
+                sub_ch, sub_chs[..], sub_skip[..], dec.res_classes[..], dec.spec[..],
+            );
         }
     }
 
@@ -1151,10 +1314,14 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
     while k >= 0 {
         let m_ch: i64 = mp.magnitude[k];
         let a_ch: i64 = mp.angle[k];
-        if m_ch == 0 && a_ch == 1 {
-            vorbis_uncouple(dec.spec0[..], dec.spec1[..], n2);
-        } else if m_ch == 1 && a_ch == 0 {
-            vorbis_uncouple(dec.spec1[..], dec.spec0[..], n2);
+        if m_ch != a_ch && m_ch < nch && a_ch < nch {
+            let m_off = m_ch * VORBIS_MAX_HALF_BLOCK;
+            let a_off = a_ch * VORBIS_MAX_HALF_BLOCK;
+            vorbis_uncouple(
+                dec.spec[m_off..m_off + VORBIS_MAX_HALF_BLOCK],
+                dec.spec[a_off..a_off + VORBIS_MAX_HALF_BLOCK],
+                n2,
+            );
         }
         k -= 1;
     }
@@ -1166,25 +1333,20 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
         if no_decode[ch] {
             vorbis_zero_f32(dec.cur_pcm[..], cur_n);
         } else {
-            if ch == 0 {
-                vorbis_floor1_apply(dec.floors[fl_idx], floor_y[0..65], dec.spec0[..], n2);
-                if mode.blockflag == 0 {
-                    vorbis_imdct(dec.spec0[..], cur_n, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
-                } else {
-                    vorbis_imdct(dec.spec0[..], cur_n, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
-                }
+            let sp_off = ch * VORBIS_MAX_HALF_BLOCK;
+            let fy_off = ch * 65;
+            let ch_spec = dec.spec[sp_off..sp_off + VORBIS_MAX_HALF_BLOCK];
+            vorbis_floor1_apply(dec.floors[fl_idx], floor_y[fy_off..fy_off + 65], ch_spec, n2);
+            if mode.blockflag == 0 {
+                vorbis_imdct(ch_spec, cur_n, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
             } else {
-                vorbis_floor1_apply(dec.floors[fl_idx], floor_y[65..130], dec.spec1[..], n2);
-                if mode.blockflag == 0 {
-                    vorbis_imdct(dec.spec1[..], cur_n, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
-                } else {
-                    vorbis_imdct(dec.spec1[..], cur_n, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
-                }
+                vorbis_imdct(ch_spec, cur_n, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
             }
             vorbis_apply_window(dec, dec.cur_pcm[..], mode.blockflag, prev_win, next_win);
         }
 
         let prev_off = ch * VORBIS_MAX_HALF_BLOCK;
+        let out_slot = vorbis_smpte_slot(ch, nch);
         vorbis_overlap_add_ch(
             dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK],
             dec.cur_pcm[..],
@@ -1193,7 +1355,7 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
             dec.prev_n,
             cur_n,
             out_frames,
-            ch,
+            out_slot,
             nch,
         );
     }
@@ -1201,8 +1363,39 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
     dec.prev_n = cur_n;
     dec.has_prev = true;
     return DecodeResult {
-        bytes_consumed: pkt.len,
+        bytes_consumed: p.len,
         frames_written: out_frames,
         err:            CodecError.None,
     };
+}
+
+// Decodes the next Ogg Vorbis audio packet into interleaved `f32` samples in `out_pcm`.
+// The very first audio packet primes the overlap-add buffer and returns `frames_written: 0, err: None`.
+//
+// Example:
+//   let res = dec.decode_packet(ogg_bytes, pcm_buf);
+fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+    guard dec.headers_parsed else { return DecodeResult { err: CodecError.InvalidHeader }; }
+    let pkt, perr = dec.ogg.next_packet(src);
+    if !perr.ok() {
+        return DecodeResult { err: perr };
+    }
+    return dec.decode_raw_packet(dec.ogg.pkt_buf[..pkt.len], out_pcm);
+}
+
+// Seeks inside an Ogg Vorbis stream to the Ogg page containing `target_frame`, resetting
+// overlap-add state transactionally and returning `(page_start_granule, err)`.
+//
+// Example:
+//   let start_gran, err = dec.seek_to_frame(ogg_bytes, 44100);
+fn seek_to_frame(dec: OggVorbisDecoder&, src: const u8[:], target_frame: u64) -> u64, CodecError {
+    guard dec.headers_parsed else { return 0, CodecError.InvalidHeader; }
+    let gran, err = ogg_seek_granule(dec.ogg, src, target_frame);
+    guard err.ok() else { return 0, err; }
+    dec.has_prev = false;
+    dec.prev_n = 0;
+    for i in (VORBIS_MAX_CHANNELS * VORBIS_MAX_HALF_BLOCK) {
+        dec.prev_right[i] = 0.0;
+    }
+    return gran, CodecError.None;
 }
