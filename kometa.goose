@@ -48,6 +48,7 @@ import dsp.nodes;
 import dsp.eq;
 import dsp.timestretch;
 import dsp.visualizer;
+import dsp.generator;
 
 import player.stream_pipeline;
 

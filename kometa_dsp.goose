@@ -16,6 +16,7 @@ import dsp.nodes;
 import dsp.eq;
 import dsp.timestretch;
 import dsp.visualizer;
+import dsp.generator;
 
 const DSP_VERSION: const u8[:] = "0.1.0";
 
