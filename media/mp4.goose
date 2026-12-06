@@ -1957,7 +1957,7 @@ fn mp4_open_fragment_cursor(seg: const u8[:], track: const Mp4AudioTrack&) -> Mp
     }, true;
 }
 
-checkfree fn mp4_table_advance_chunk(cur: Mp4SampleCursor&, src: const u8[:]) -> bool {
+checkfree fn mp4_table_advance_chunk_ext(cur: Mp4SampleCursor&, src: const u8[:], payload_extent: i64) -> bool {
     guard cur.chunk_idx < cur.stco_count else {
         return false;
     }
@@ -2012,7 +2012,7 @@ checkfree fn mp4_table_advance_chunk(cur: Mp4SampleCursor&, src: const u8[:]) ->
         }
         cur.cur_byte_offset = mp4_read_be_u32(src, off_pos);
     }
-    guard cur.cur_byte_offset >= 0 && cur.cur_byte_offset <= src.len else {
+    guard cur.cur_byte_offset >= 0 && cur.cur_byte_offset <= payload_extent else {
         return false;
     }
     return true;
@@ -2076,18 +2076,18 @@ checkfree fn mp4_table_next_duration(cur: Mp4SampleCursor&, src: const u8[:]) ->
     return cur.stts_delta, true;
 }
 
-checkfree fn mp4_step_table(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4Status {
+checkfree fn mp4_step_table_ext(cur: Mp4SampleCursor&, src: const u8[:], payload_extent: i64) -> Mp4Sample, Mp4Status {
     if cur.sample_idx >= cur.stsz_count {
         cur.done = true;
         return Mp4Sample { .. }, Mp4Status.End;
     }
     if cur.stsc_chunk_rem == 0 {
-        guard mp4_table_advance_chunk(cur, src) else {
+        guard mp4_table_advance_chunk_ext(cur, src, payload_extent) else {
             return Mp4Sample { .. }, Mp4Status.Invalid;
         }
     }
     let sz, ok_sz = mp4_table_read_size(cur, src);
-    guard ok_sz && sz >= 0 && sz <= src.len - cur.cur_byte_offset else {
+    guard ok_sz && sz >= 0 && sz <= payload_extent - cur.cur_byte_offset else {
         return Mp4Sample { .. }, Mp4Status.Invalid;
     }
     let dur, ok_dur = mp4_table_next_duration(cur, src);
@@ -2433,18 +2433,7 @@ fn mp4_step_fragment(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4S
     }
 }
 
-// Advances `cur` to the next audio sample in `src`, yielding a zero-copy
-// `Mp4Sample` byte span (`data.slice(src)`) and timing metadata.
-// Rolls `cur` back to its pre-call state on `NeedMore` or `Invalid`.
-//
-// Example:
-//   loop {
-//       let sample, st = cur.next(src);
-//       if st == kometa::Mp4Status.End { break; }
-//       guard st.ok() else { break; }
-//       let raw_frame = sample.slice(src);
-//   }
-fn next(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4Status {
+fn mp4_next_bounded(cur: Mp4SampleCursor&, src: const u8[:], payload_extent: i64) -> Mp4Sample, Mp4Status {
     let saved = cur;
     var committed = false;
     defer if !committed {
@@ -2457,7 +2446,7 @@ fn next(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4Status {
     }
 
     if cur.kind == Mp4CursorKind.Table {
-        let sample, st = mp4_step_table(cur, src);
+        let sample, st = mp4_step_table_ext(cur, src, payload_extent);
         if st == Mp4Status.Ok || st == Mp4Status.End {
             committed = true;
         }
@@ -2469,6 +2458,33 @@ fn next(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4Status {
         committed = true;
     }
     return sample, st;
+}
+
+// Advances `cur` to the next audio sample in `src`, yielding a zero-copy
+// `Mp4Sample` byte span (`data.slice(src)`) and timing metadata.
+// Rolls `cur` back to its pre-call state on `NeedMore` or `Invalid`.
+//
+// Example:
+//   loop {
+//       let sample, st = cur.next(src);
+//       if st == kometa::Mp4Status.End { break; }
+//       guard st.ok() else { break; }
+//       let raw_frame = sample.slice(src);
+//   }
+fn next(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4Status {
+    return mp4_next_bounded(cur, src, src.len);
+}
+
+// Advances `cur` using isolated `moov`/`stbl` table bytes `table_src` for a file of
+// total byte length `file_size`, returning file-offset spans in `[0, file_size]`.
+//
+// Example:
+//   let sample, st = kometa::mp4_next_sample_in_file(cur, moov_buf, file_size);
+fn mp4_next_sample_in_file(cur: Mp4SampleCursor&, table_src: const u8[:], file_size: i64) -> Mp4Sample, Mp4Status {
+    guard file_size >= 0 else {
+        return Mp4Sample { .. }, Mp4Status.Invalid;
+    }
+    return mp4_next_bounded(cur, table_src, file_size);
 }
 
 fn mp4_us_to_ticks(target_us: u64, timescale: u32) -> u64 {
@@ -2486,7 +2502,7 @@ fn mp4_us_to_ticks(target_us: u64, timescale: u32) -> u64 {
     return sec * ts + rem_ticks;
 }
 
-fn mp4_seek_table_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64) -> bool {
+fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64, payload_extent: i64) -> bool {
     if work.stsz_count == 0 {
         work.done = true;
         return true;
@@ -2639,7 +2655,7 @@ fn mp4_seek_table_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: 
             }
             work.cur_byte_offset = mp4_read_be_u32(src, off_pos);
         }
-        guard work.cur_byte_offset >= 0 && work.cur_byte_offset <= src.len else {
+        guard work.cur_byte_offset >= 0 && work.cur_byte_offset <= payload_extent else {
             return false;
         }
 
@@ -2648,12 +2664,16 @@ fn mp4_seek_table_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: 
         for j in 0..sic_i64 {
             work.sample_idx = chunk_start_sample + (j as! u32);
             let sz, ok_sz = mp4_table_read_size(work, src);
-            guard ok_sz && sz >= 0 && sz <= src.len - work.cur_byte_offset else {
+            guard ok_sz && sz >= 0 && sz <= payload_extent - work.cur_byte_offset else {
                 return false;
             }
             work.cur_byte_offset += sz;
         }
         work.sample_idx = target_sample_idx;
+        let target_sz, ok_target_sz = mp4_table_read_size(work, src);
+        guard ok_target_sz && target_sz >= 0 && target_sz <= payload_extent - work.cur_byte_offset else {
+            return false;
+        }
         located_chunk = true;
         break;
     }
@@ -2700,18 +2720,12 @@ fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_tick
     }
 }
 
-// Seeks `cur` to the MP4/fMP4 audio sample covering `target_us` using `stts`/`stsc`/`stco`/`co64`
-// for regular containers or `moof`/`traf`/`trun` timestamps for fragmented streams.
-// Rolls `cur` back on invalid tables or missing track timing.
-//
-// Example:
-//   assert(kometa::mp4_seek_time_us(cur, m4a_bytes, info, 25_000));
-//   let sample, st = cur.next(m4a_bytes);
-fn mp4_seek_time_us(
-    cur:       Mp4SampleCursor&,
-    src:       const u8[:],
-    info:      const Mp4ContainerInfo&,
-    target_us: u64,
+fn mp4_seek_time_us_ext(
+    cur:            Mp4SampleCursor&,
+    src:            const u8[:],
+    info:           const Mp4ContainerInfo&,
+    target_us:      u64,
+    payload_extent: i64,
 ) -> bool {
     let saved = cur;
     var committed = false;
@@ -2738,7 +2752,7 @@ fn mp4_seek_time_us(
     let target_ticks = if target_us == 0 { 0 } else { mp4_us_to_ticks(target_us, eff_ts) };
 
     if work.kind == Mp4CursorKind.Table {
-        guard mp4_seek_table_ticks(work, src, target_ticks) else {
+        guard mp4_seek_table_ticks_ext(work, src, target_ticks, payload_extent) else {
             return false;
         }
         cur = work;
@@ -2756,4 +2770,37 @@ fn mp4_seek_time_us(
     }
 
     return false;
+}
+
+// Seeks `cur` to the MP4/fMP4 audio sample covering `target_us` using `stts`/`stsc`/`stco`/`co64`
+// for regular containers or `moof`/`traf`/`trun` timestamps for fragmented streams.
+// Rolls `cur` back on invalid tables or missing track timing.
+//
+// Example:
+//   assert(kometa::mp4_seek_time_us(cur, m4a_bytes, info, 25_000));
+//   let sample, st = cur.next(m4a_bytes);
+fn mp4_seek_time_us(
+    cur:       Mp4SampleCursor&,
+    src:       const u8[:],
+    info:      const Mp4ContainerInfo&,
+    target_us: u64,
+) -> bool {
+    return mp4_seek_time_us_ext(cur, src, info, target_us, src.len);
+}
+
+// Seeks `cur` over isolated `moov`/`stbl` table bytes `table_src` with file length `file_size`.
+//
+// Example:
+//   assert(kometa::mp4_seek_time_us_in_file(cur, moov_buf, info, 43_000, file_size));
+fn mp4_seek_time_us_in_file(
+    cur:       Mp4SampleCursor&,
+    table_src: const u8[:],
+    info:      const Mp4ContainerInfo&,
+    target_us: u64,
+    file_size: i64,
+) -> bool {
+    guard file_size >= 0 else {
+        return false;
+    }
+    return mp4_seek_time_us_ext(cur, table_src, info, target_us, file_size);
 }

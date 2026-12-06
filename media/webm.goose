@@ -89,6 +89,10 @@ const WEBM_ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
 const WEBM_ID_CUE_TRACK:           u32 = 0xF7;
 const WEBM_ID_CUE_CLUSTER_POS:     u32 = 0xF1;
 
+const WEBM_ID_SEEK:     u32 = 0x4DBB;
+const WEBM_ID_SEEK_ID:  u32 = 0x53AB;
+const WEBM_ID_SEEK_POS: u32 = 0x53AC;
+
 // SimpleBlock / Block flags masks.
 const WEBM_BLOCK_FLAG_KEYFRAME:    u8 = 0x80;
 const WEBM_BLOCK_FLAG_INVISIBLE:   u8 = 0x08;
@@ -173,6 +177,7 @@ struct WebmContainerInfo {
     duration_ns:          u64            = 0,
     audio:                WebmAudioTrack = WebmAudioTrack { .. },
     first_cluster_offset: i64            = -1,
+    cues_seek_offset:     i64            = -1,
     cues_span:            WebmSpan       = WebmSpan { .. },
     has_ebml:             bool           = false,
     has_segment:          bool           = false,
@@ -1118,6 +1123,55 @@ fn webm_probe(src: const u8[:]) -> bool {
     return webm_parse_ebml_header(src, elem, info, max_id, max_sz);
 }
 
+fn webm_parse_seek_head(
+    src:    const u8[:],
+    elem:   WebmElement,
+    info:   WebmContainerInfo&,
+    max_id: i64,
+    max_sz: i64,
+) -> bool {
+    var p = elem.payload_start;
+    while p < elem.end {
+        let child, st = webm_next_element(src, p, elem.end, false, max_id, max_sz);
+        guard st.ok() else {
+            return false;
+        }
+        if child.id == WEBM_ID_SEEK {
+            var seek_id:  u64  = 0;
+            var has_id:   bool = false;
+            var seek_pos: u64  = 0;
+            var has_pos:  bool = false;
+            var sp = child.payload_start;
+            while sp < child.end {
+                let sub, st_sub = webm_next_element(src, sp, child.end, false, max_id, max_sz);
+                guard st_sub.ok() else { break; }
+                if sub.id == WEBM_ID_SEEK_ID {
+                    let v, ok = webm_read_uint(src, sub.payload_start, sub.end);
+                    if ok {
+                        seek_id = v;
+                        has_id = true;
+                    }
+                } else if sub.id == WEBM_ID_SEEK_POS {
+                    let v, ok = webm_read_uint(src, sub.payload_start, sub.end);
+                    if ok {
+                        seek_pos = v;
+                        has_pos = true;
+                    }
+                }
+                sp = sub.end;
+            }
+            if has_id && has_pos && seek_id == WEBM_ID_CUES && info.segment_data_start >= 0 && info.cues_seek_offset < 0 {
+                let max_rel: u64 = WEBM_MAX_I64_U64 - (info.segment_data_start as! u64);
+                if seek_pos <= max_rel {
+                    info.cues_seek_offset = info.segment_data_start + (seek_pos as! i64);
+                }
+            }
+        }
+        p = child.end;
+    }
+    return true;
+}
+
 // Parses EBML header, `Segment`, `Info`, `Tracks` (extracting audio `TrackEntry` metadata
 // and `CodecPrivate` spans for `A_OPUS` / `A_VORBIS` / `A_FLAC`), `Cues` span, and the first `Cluster` offset.
 // Supports both complete files and streaming/unknown-size `Segment` prefixes.
@@ -1203,6 +1257,10 @@ fn webm_parse(src: const u8[:]) -> WebmContainerInfo, WebmStatus {
             }
             guard webm_parse_tracks(src, child, info, max_id, max_sz) else {
                 return WebmContainerInfo { .. }, WebmStatus.Invalid;
+            }
+        } else if child.id == WEBM_ID_SEEK_HEAD {
+            if !child.is_unknown_size && decl_end <= scan_end {
+                let _ = webm_parse_seek_head(src, child, info, max_id, max_sz);
             }
         } else if child.id == WEBM_ID_CUES {
             if !child.is_unknown_size && decl_end <= scan_end {
@@ -1766,17 +1824,16 @@ fn next(cur: WebmClusterCursor&, src: const u8[:]) -> WebmSample, WebmStatus {
 
 // ---- Cues Index & Time-Based Seeking ---------------------------------------
 
-fn webm_find_cue_cluster_offset(
-    src:          const u8[:],
-    info:         const WebmContainerInfo&,
-    target_ticks: u64,
+fn webm_scan_cues_range(
+    src:                const u8[:],
+    cues_start:         i64,
+    cues_end:           i64,
+    segment_data_start: i64,
+    track_number:       u64,
+    target_ticks:       u64,
+    extent_end:         i64,
 ) -> i64, bool {
-    guard info.has_cues && info.cues_span.len() > 0 else {
-        return 0, false;
-    }
-    let cues_start = info.cues_span.start;
-    let cues_end = min(info.cues_span.end, src.len);
-    guard cues_start >= 0 && cues_end > cues_start else {
+    guard cues_start >= 0 && cues_end > cues_start && cues_end <= src.len && segment_data_start >= 0 else {
         return 0, false;
     }
 
@@ -1823,16 +1880,16 @@ fn webm_find_cue_cluster_offset(
                         }
                         tp = leaf.end;
                     }
-                    if has_cpos && (info.audio.track_number == 0 || ctrack == 0 || ctrack == info.audio.track_number) {
+                    if has_cpos && (track_number == 0 || ctrack == 0 || ctrack == track_number) {
                         let cpos_i64 = cpos as! i64;
-                        if cpos_i64 <= (WEBM_MAX_I64_U64 as! i64) - info.segment_data_start {
-                            matched_pos = info.segment_data_start + cpos_i64;
+                        if cpos_i64 <= (WEBM_MAX_I64_U64 as! i64) - segment_data_start {
+                            matched_pos = segment_data_start + cpos_i64;
                         }
                     }
                 }
                 cpp = sub.end;
             }
-            if has_time && matched_pos >= info.segment_data_start && matched_pos < src.len {
+            if has_time && matched_pos >= segment_data_start && matched_pos < extent_end {
                 if cue_time <= target_ticks {
                     best_off = matched_pos;
                     found = true;
@@ -1844,6 +1901,26 @@ fn webm_find_cue_cluster_offset(
         p = cp.end;
     }
 
+    return best_off, found;
+}
+
+fn webm_find_cue_cluster_offset(
+    src:          const u8[:],
+    info:         const WebmContainerInfo&,
+    target_ticks: u64,
+) -> i64, bool {
+    guard info.has_cues && info.cues_span.len() > 0 else {
+        return 0, false;
+    }
+    let best_off, found = webm_scan_cues_range(
+        src,
+        info.cues_span.start,
+        min(info.cues_span.end, src.len),
+        info.segment_data_start,
+        info.audio.track_number,
+        target_ticks,
+        src.len,
+    );
     guard found else {
         return 0, false;
     }
@@ -1852,6 +1929,39 @@ fn webm_find_cue_cluster_offset(
         return 0, false;
     }
     return best_off, true;
+}
+
+// Finds the absolute file offset `[segment_data_start, file_size)` of the WebM `Cluster` covering
+// `target_ticks` from an isolated `Cues` element or raw `CuePoint` payload buffer.
+//
+// Example:
+//   let cluster_off, ok = kometa::webm_find_cue_cluster_offset_in_file(cues_buf, 1, seg_start, 5000, file_size);
+fn webm_find_cue_cluster_offset_in_file(
+    cues_src:           const u8[:],
+    track_number:       u64,
+    segment_data_start: i64,
+    target_ticks:       u64,
+    file_size:          i64,
+) -> i64, bool {
+    guard file_size >= 0 && segment_data_start >= 0 && file_size > segment_data_start && cues_src.len > 0 else {
+        return 0, false;
+    }
+    var scan_start: i64 = 0;
+    var scan_end = cues_src.len;
+    let elem, st = webm_next_element(cues_src, 0, cues_src.len, false, 4, 8);
+    if st.ok() && elem.id == WEBM_ID_CUES {
+        scan_start = elem.payload_start;
+        scan_end = elem.end;
+    }
+    return webm_scan_cues_range(
+        cues_src,
+        scan_start,
+        scan_end,
+        segment_data_start,
+        track_number,
+        target_ticks,
+        file_size,
+    );
 }
 
 // Seeks `cur` to the WebM audio frame covering `target_ns` (using `Cues` index when
