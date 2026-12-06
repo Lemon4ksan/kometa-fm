@@ -15,8 +15,15 @@ const FFT_MAX_SIZE:  i64 = 2048;
 const FFT_MAX_HALF:  i64 = 1024;
 const FFT_MAX_BANDS: i64 = 128;
 
-const FFT_MIN_LOG2:      i64 = 6;
-const FFT_MAX_LOG2:      i64 = 11;
+const FFT_MIN_LOG2: i64 = 6;
+const FFT_MAX_LOG2: i64 = 11;
+
+// Full Web Audio AnalyserNode FFT size range (`[32, 32768]`) for root-owned wide analyzers.
+const FFT_WIDE_MIN_SIZE: i64 = 32;
+const FFT_WIDE_MAX_SIZE: i64 = 32768;
+const FFT_WIDE_MAX_HALF: i64 = 16384;
+const FFT_WIDE_MIN_LOG2: i64 = 5;
+const FFT_WIDE_MAX_LOG2: i64 = 15;
 const FFT_ZERO_F32:      f32 = 0.0;
 const FFT_ONE_F32:       f32 = 1.0;
 const FFT_DB_FLOOR:      f32 = -100.0;
@@ -53,6 +60,115 @@ struct FftWorkspace {
     mag_db: f32[1025] = [-120.0; 1025],
 }
 
+// Root-owned wide FFT plan covering Web Audio `AnalyserNode` sizes `[32, 32768]`
+// with zero data stacks (`0 data stacks + 0 global stacks`). Pass by `FftWidePlan&`.
+root struct FftWidePlan {
+    size:        i64           = 0,
+    log2_size:   i64           = 0,
+    window_kind: FftWindowKind = FftWindowKind.Hann,
+    initialized: bool          = false,
+    window:      f32[32768]    = [0.0; 32768],
+    twiddle_re:  f32[16384]    = [0.0; 16384],
+    twiddle_im:  f32[16384]    = [0.0; 16384],
+}
+
+// Root-owned wide FFT workspace paired with `FftWidePlan` (`[32, 32768]`).
+root struct FftWideWorkspace {
+    re:     f32[32768] = [0.0; 32768],
+    im:     f32[32768] = [0.0; 32768],
+    mag_db: f32[16385] = [-120.0; 16385],
+}
+
+inline fn fft_calc_log2_pow2(size: i64) -> i64 {
+    var log2_n: i64 = 0;
+    var tmp = size;
+    while tmp > 1 {
+        tmp >>= 1;
+        log2_n += 1;
+    }
+    return log2_n;
+}
+
+checkfree fn fft_fill_hann_window(dst: f32[:], size: i64) {
+    guard size >= 2 && size <= dst.len && (size & 1) == 0 else {
+        return;
+    }
+    let denom: f64 = size - 1;
+    let half = size >> 1;
+    for i in 0..half {
+        let phase: f64 = DSP_TAU * i / denom;
+        let v:     f32 = (0.5 * (1.0 - dsp_cos(phase))) as f32;
+        dst[i] = v;
+        let mirror = size - 1 - i;
+        if mirror >= 0 && mirror < dst.len {
+            dst[mirror] = v;
+        }
+    }
+    for i in size..dst.len {
+        dst[i] = FFT_ZERO_F32;
+    }
+}
+
+checkfree fn fft_fill_blackman_window(dst: f32[:], size: i64) {
+    guard size >= 2 && size <= dst.len && (size & 1) == 0 else {
+        return;
+    }
+    let n_f64: f64 = size;
+    let half = size >> 1;
+    dst[0] = FFT_ZERO_F32;
+    if half > 0 && half < dst.len {
+        dst[half] = FFT_ONE_F32;
+    }
+    for i in 1..half {
+        let phase: f64 = DSP_TAU * i / n_f64;
+        let cb:    f64 = dsp_cos(phase);
+        let c2b:   f64 = 2.0 * cb * cb - 1.0;
+        let bw:    f64 = FFT_BLACKMAN_A0 - FFT_BLACKMAN_A1 * cb + FFT_BLACKMAN_A2 * c2b;
+        let v:     f32 = (if bw > 0.0 { bw } else { 0.0 }) as f32;
+        dst[i] = v;
+        let mirror = size - i;
+        if mirror >= 0 && mirror < dst.len {
+            dst[mirror] = v;
+        }
+    }
+    for i in size..dst.len {
+        dst[i] = FFT_ZERO_F32;
+    }
+}
+
+checkfree fn fft_fill_twiddles(tw_re: f32[:], tw_im: f32[:], size: i64) {
+    let half = size >> 1;
+    let quarter = half >> 1;
+    guard size >= 4 && half > 0 && half <= tw_re.len && tw_im.len == tw_re.len else {
+        return;
+    }
+    let n_f64: f64 = size;
+    tw_re[0] = FFT_ONE_F32;
+    tw_im[0] = FFT_ZERO_F32;
+    if quarter >= 0 && quarter < tw_re.len {
+        tw_re[quarter] = FFT_ZERO_F32;
+        tw_im[quarter] = -FFT_ONE_F32;
+    }
+    for k in 1..quarter {
+        let angle: f64 = -DSP_TAU * k / n_f64;
+        let c:     f32 = dsp_cos(angle) as f32;
+        let s:     f32 = dsp_sin(angle) as f32;
+        if k < tw_re.len {
+            tw_re[k] = c;
+            tw_im[k] = s;
+        }
+        let mirror = half - k;
+        if mirror >= 0 && mirror < tw_re.len {
+            tw_re[mirror] = -c;
+            tw_im[mirror] = s;
+        }
+    }
+    for k in half..tw_re.len {
+        tw_re[k] = FFT_ZERO_F32;
+        tw_im[k] = FFT_ZERO_F32;
+    }
+}
+
 // Initializes an in-place Radix-2 FFT plan for `size` (power of two in `[64, 2048]`)
 // and selects the default analysis window (`Hann` or Web Audio `Blackman`).
 // Precomputes Hann, Blackman, and twiddle tables using freestanding math so per-frame
@@ -70,50 +186,68 @@ fn init(plan: FftPlan&, size: i64, window: FftWindowKind = FftWindowKind.Hann) -
         return false;
     }
 
-    var log2_n: i64 = 0;
-    var tmp = size;
-    while tmp > 1 {
-        tmp >>= 1;
-        log2_n += 1;
-    }
-
     plan.size = size;
-    plan.log2_size = log2_n;
+    plan.log2_size = fft_calc_log2_pow2(size);
     plan.window_kind = window;
 
-    let denom: f64 = size - 1;
-    let n_f64: f64 = size;
-    for i in 0..size {
-        let phase_h: f64 = DSP_TAU * i / denom;
-        plan.hann[i] = (0.5 * (1.0 - dsp_cos(phase_h))) as f32;
-
-        let phase_b: f64 = DSP_TAU * i / n_f64;
-        let cb:      f64 = dsp_cos(phase_b);
-        let c2b:     f64 = 2.0 * cb * cb - 1.0;
-        let bw:      f64 = FFT_BLACKMAN_A0 - FFT_BLACKMAN_A1 * cb + FFT_BLACKMAN_A2 * c2b;
-        plan.blackman[i] = (if bw > 0.0 { bw } else { 0.0 }) as f32;
-    }
-    for i in size..FFT_MAX_SIZE {
-        plan.hann[i] = FFT_ZERO_F32;
-        plan.blackman[i] = FFT_ZERO_F32;
-    }
-
-    let half = size >> 1;
-    for k in 0..half {
-        let angle: f64 = -DSP_TAU * k / n_f64;
-        plan.twiddle_re[k] = dsp_cos(angle) as f32;
-        plan.twiddle_im[k] = dsp_sin(angle) as f32;
-    }
-    for k in half..FFT_MAX_HALF {
-        plan.twiddle_re[k] = FFT_ZERO_F32;
-        plan.twiddle_im[k] = FFT_ZERO_F32;
-    }
+    fft_fill_hann_window(plan.hann, size);
+    fft_fill_blackman_window(plan.blackman, size);
+    fft_fill_twiddles(plan.twiddle_re, plan.twiddle_im, size);
     return true;
+}
+
+// Initializes a wide in-place Radix-2 FFT plan for `size` (power of two in `[32, 32768]`)
+// and selects the analysis window (`Hann` or Web Audio `Blackman`).
+//
+// Example:
+//   var plan = FftWidePlan {};
+//   assert(plan.init(32768, FftWindowKind.Blackman));
+fn init(plan: FftWidePlan&, size: i64, window: FftWindowKind = FftWindowKind.Hann) -> bool {
+    guard size >= FFT_WIDE_MIN_SIZE && size <= FFT_WIDE_MAX_SIZE && (size & (size - 1)) == 0 else {
+        plan.size = 0;
+        plan.log2_size = 0;
+        plan.window_kind = window;
+        plan.initialized = false;
+        return false;
+    }
+
+    if plan.initialized && plan.size == size && plan.window_kind == window {
+        return true;
+    }
+
+    let same_size = plan.initialized && plan.size == size;
+    plan.size = size;
+    plan.log2_size = fft_calc_log2_pow2(size);
+    plan.window_kind = window;
+
+    if window == FftWindowKind.Blackman {
+        fft_fill_blackman_window(plan.window, size);
+    } else {
+        fft_fill_hann_window(plan.window, size);
+    }
+    if !same_size {
+        fft_fill_twiddles(plan.twiddle_re, plan.twiddle_im, size);
+    }
+    plan.initialized = true;
+    return true;
+}
+
+// Resets a wide FFT workspace to zero time-domain samples and `-120 dB` magnitude history.
+fn reset(ws: FftWideWorkspace&) {
+    for &x in ws.re {
+        x = FFT_ZERO_F32;
+    }
+    for &x in ws.im {
+        x = FFT_ZERO_F32;
+    }
+    for &x in ws.mag_db {
+        x = -120.0;
+    }
 }
 
 // Performs in-place bit-reversal permutation on `re[0..n]` and `im[0..n]`.
 checkfree fn fft_bit_reverse(re: f32[:], im: f32[:], n: i64) {
-    guard n >= FFT_MIN_SIZE && n <= FFT_MAX_SIZE else {
+    guard n >= FFT_WIDE_MIN_SIZE && n <= FFT_WIDE_MAX_SIZE && (n & (n - 1)) == 0 else {
         return;
     }
     var j: i64 = 0;
@@ -135,9 +269,10 @@ checkfree fn fft_bit_reverse(re: f32[:], im: f32[:], n: i64) {
     }
 }
 
-// Executes one Radix-2 Cooley-Tukey decimation-in-time butterfly stage.
-checkfree fn fft_butterfly_stage(
-    plan:     const FftPlan&,
+// Executes one Radix-2 Cooley-Tukey decimation-in-time butterfly stage over raw slices.
+checkfree fn fft_butterfly_stage_slices(
+    tw_re:    const f32[:],
+    tw_im:    const f32[:],
     re:       f32[:],
     im:       f32[:],
     n:        i64,
@@ -145,7 +280,8 @@ checkfree fn fft_butterfly_stage(
     step:     i64,
 ) {
     let group_len = half_len << 1;
-    guard half_len > 0 && group_len > 0 && group_len <= n && step > 0 else {
+    let tw_cap = tw_re.len;
+    guard tw_cap > 0 && tw_im.len == tw_cap && half_len > 0 && group_len > 0 && group_len <= n && step > 0 else {
         return;
     }
     var base: i64 = 0;
@@ -154,9 +290,9 @@ checkfree fn fft_butterfly_stage(
         for k in 0..half_len {
             let idx0 = base + k;
             let idx1 = idx0 + half_len;
-            let tw = tw_idx % FFT_MAX_HALF;
-            let wr = plan.twiddle_re[tw];
-            let wi = plan.twiddle_im[tw];
+            let tw = tw_idx % tw_cap;
+            let wr = tw_re[tw];
+            let wi = tw_im[tw];
             if idx0 >= 0 && idx1 >= 0 && idx0 < re.len && idx0 < im.len && idx1 < re.len && idx1 < im.len {
                 let u_re = re[idx0];
                 let u_im = im[idx0];
@@ -175,21 +311,34 @@ checkfree fn fft_butterfly_stage(
     }
 }
 
-// Executes an in-place forward Radix-2 Cooley-Tukey FFT on `re[0..plan.size]` and `im[0..plan.size]`.
-// Uses precomputed twiddle tables with zero allocations and zero trigonometric calls.
-//
-// Example:
-//   var plan = FftPlan {};
-//   assert(plan.init(64));
-//   var ws = FftWorkspace {};
-//   ws.re[0] = 1.0;
-//   assert(plan.execute_inplace(ws.re, ws.im));
-checkfree fn execute_inplace(plan: const FftPlan&, re: f32[:], im: f32[:]) -> bool {
-    let n = plan.size;
-    guard n >= FFT_MIN_SIZE && n <= FFT_MAX_SIZE && (n & (n - 1)) == 0 else {
+// Executes one Radix-2 Cooley-Tukey decimation-in-time butterfly stage.
+checkfree fn fft_butterfly_stage(
+    plan:     const FftPlan&,
+    re:       f32[:],
+    im:       f32[:],
+    n:        i64,
+    half_len: i64,
+    step:     i64,
+) {
+    fft_butterfly_stage_slices(plan.twiddle_re[..], plan.twiddle_im[..], re, im, n, half_len, step);
+}
+
+checkfree fn fft_execute_slices(
+    re:       f32[:],
+    im:       f32[:],
+    tw_re:    const f32[:],
+    tw_im:    const f32[:],
+    n:        i64,
+    log2_n:   i64,
+    min_size: i64,
+    max_size: i64,
+    min_log2: i64,
+    max_log2: i64,
+) -> bool {
+    guard n >= min_size && n <= max_size && (n & (n - 1)) == 0 else {
         return false;
     }
-    guard plan.log2_size >= FFT_MIN_LOG2 && plan.log2_size <= FFT_MAX_LOG2 && (1 << plan.log2_size) == n else {
+    guard log2_n >= min_log2 && log2_n <= max_log2 && (1 << log2_n) == n else {
         return false;
     }
     guard re.len >= n && im.len >= n else {
@@ -200,12 +349,62 @@ checkfree fn execute_inplace(plan: const FftPlan&, re: f32[:], im: f32[:]) -> bo
 
     var half_len: i64 = 1;
     var step:     i64 = n >> 1;
-    for _ in 0..plan.log2_size {
-        fft_butterfly_stage(plan, re, im, n, half_len, step);
+    for _ in 0..log2_n {
+        fft_butterfly_stage_slices(tw_re, tw_im, re, im, n, half_len, step);
         half_len <<= 1;
         step >>= 1;
     }
     return true;
+}
+
+// Executes an in-place forward Radix-2 Cooley-Tukey FFT on `re[0..plan.size]` and `im[0..plan.size]`.
+// Uses precomputed twiddle tables with zero allocations and zero trigonometric calls.
+//
+// Example:
+//   var plan = FftPlan {};
+//   assert(plan.init(64));
+//   var ws = FftWorkspace {};
+//   ws.re[0] = 1.0;
+//   assert(plan.execute_inplace(ws.re, ws.im));
+checkfree fn execute_inplace(plan: const FftPlan&, re: f32[:], im: f32[:]) -> bool {
+    return fft_execute_slices(
+        re,
+        im,
+        plan.twiddle_re[..],
+        plan.twiddle_im[..],
+        plan.size,
+        plan.log2_size,
+        FFT_MIN_SIZE,
+        FFT_MAX_SIZE,
+        FFT_MIN_LOG2,
+        FFT_MAX_LOG2,
+    );
+}
+
+// Executes an in-place forward Radix-2 Cooley-Tukey FFT for `FftWidePlan` (`[32, 32768]`).
+//
+// Example:
+//   var plan = FftWidePlan {};
+//   assert(plan.init(4096));
+//   var ws = FftWideWorkspace {};
+//   ws.re[0] = 1.0;
+//   assert(plan.execute_inplace(ws.re, ws.im));
+checkfree fn execute_inplace(plan: const FftWidePlan&, re: f32[:], im: f32[:]) -> bool {
+    guard plan.initialized else {
+        return false;
+    }
+    return fft_execute_slices(
+        re,
+        im,
+        plan.twiddle_re[..],
+        plan.twiddle_im[..],
+        plan.size,
+        plan.log2_size,
+        FFT_WIDE_MIN_SIZE,
+        FFT_WIDE_MAX_SIZE,
+        FFT_WIDE_MIN_LOG2,
+        FFT_WIDE_MAX_LOG2,
+    );
 }
 
 inline fn fft_bin_to_db(re_val: f32, im_val: f32, norm_denom: f64, prev_db: f32, alpha: f32) -> f32 {
@@ -250,6 +449,52 @@ checkfree fn fft_fill_windowed(
     }
 }
 
+fn fft_analyze_slices(
+    re:           f32[:],
+    im:           f32[:],
+    mag_db:       f32[:],
+    tw_re:        const f32[:],
+    tw_im:        const f32[:],
+    win:          const f32[:],
+    n:            i64,
+    log2_n:       i64,
+    min_size:     i64,
+    max_size:     i64,
+    min_log2:     i64,
+    max_log2:     i64,
+    use_blackman: bool,
+    mono_pcm:     const f32[:],
+    smoothing:    f32,
+) -> i64, bool {
+    guard n >= min_size && n <= max_size && (n & (n - 1)) == 0 else {
+        return 0, false;
+    }
+    guard win.len >= n && re.len >= n && im.len >= n else {
+        return 0, false;
+    }
+    let half = n >> 1;
+    let bin_count = half + 1;
+    guard mag_db.len >= bin_count else {
+        return 0, false;
+    }
+
+    fft_fill_windowed(re, im, mono_pcm, win[0..n], n);
+    guard fft_execute_slices(re, im, tw_re, tw_im, n, log2_n, min_size, max_size, min_log2, max_log2) else {
+        return 0, false;
+    }
+
+    let win_gain: f64 = if use_blackman { FFT_BLACKMAN_A0 } else { 0.5 };
+    let dc_scale: f64 = n * win_gain;
+    let ac_scale: f64 = n * (win_gain * 0.5);
+    let alpha:    f32 = dsp_sanitize_f32(smoothing, FFT_ZERO_F32, FFT_MAX_SMOOTHING);
+
+    for k in 0..bin_count {
+        let scale = if k == 0 || k == half { dc_scale } else { ac_scale };
+        mag_db[k] = fft_bin_to_db(re[k], im[k], scale, mag_db[k], alpha);
+    }
+    return bin_count, true;
+}
+
 // Applies `plan.window_kind` windowing (`Hann` or Web Audio `Blackman`) to `mono_pcm`
 // (zero-padding if shorter, sanitizing non-finite samples), runs the forward in-place FFT,
 // and writes normalized dBFS magnitudes (`[-100.0, 0.0]`) into `ws.mag_db[0..plan.size/2 + 1]`
@@ -268,37 +513,64 @@ fn analyze_pcm(
     mono_pcm:  const f32[:],
     smoothing: f32 = 0.0,
 ) -> i64, bool {
-    let n = plan.size;
-    guard n >= FFT_MIN_SIZE && n <= FFT_MAX_SIZE && (n & (n - 1)) == 0 else {
-        return 0, false;
-    }
-    guard plan.log2_size >= FFT_MIN_LOG2 && plan.log2_size <= FFT_MAX_LOG2 && (1 << plan.log2_size) == n else {
-        return 0, false;
-    }
-
     let use_blackman = plan.window_kind == FftWindowKind.Blackman;
-    if use_blackman {
-        fft_fill_windowed(ws.re, ws.im, mono_pcm, plan.blackman[0..n], n);
-    } else {
-        fft_fill_windowed(ws.re, ws.im, mono_pcm, plan.hann[0..n], n);
-    }
+    let win = if use_blackman { plan.blackman[..] } else { plan.hann[..] };
+    return fft_analyze_slices(
+        ws.re[..],
+        ws.im[..],
+        ws.mag_db[..],
+        plan.twiddle_re[..],
+        plan.twiddle_im[..],
+        win,
+        plan.size,
+        plan.log2_size,
+        FFT_MIN_SIZE,
+        FFT_MAX_SIZE,
+        FFT_MIN_LOG2,
+        FFT_MAX_LOG2,
+        use_blackman,
+        mono_pcm,
+        smoothing,
+    );
+}
 
-    guard plan.execute_inplace(ws.re, ws.im) else {
+// Applies `plan.window_kind` windowing (`Hann` or Web Audio `Blackman`) to `mono_pcm`
+// across wide FFT sizes `[32, 32768]` and writes normalized dBFS magnitudes (`[-100.0, 0.0]`)
+// into `ws.mag_db[0..plan.size/2 + 1]` with optional temporal smoothing (`[0.0, 0.99]`).
+//
+// Example:
+//   var plan = FftWidePlan {};
+//   var ws = FftWideWorkspace {};
+//   assert(plan.init(4096, FftWindowKind.Blackman));
+//   var pcm: f32[4096] = [0.0; 4096];
+//   let bins, ok = plan.analyze_pcm(ws, pcm, 0.8);
+fn analyze_pcm(
+    plan:      const FftWidePlan&,
+    ws:        FftWideWorkspace&,
+    mono_pcm:  const f32[:],
+    smoothing: f32 = 0.0,
+) -> i64, bool {
+    guard plan.initialized else {
         return 0, false;
     }
-
-    let half = n >> 1;
-    let bin_count = half + 1;
-    let win_gain: f64 = if use_blackman { FFT_BLACKMAN_A0 } else { 0.5 };
-    let dc_scale: f64 = n * win_gain;
-    let ac_scale: f64 = n * (win_gain * 0.5);
-    let alpha:    f32 = dsp_sanitize_f32(smoothing, FFT_ZERO_F32, FFT_MAX_SMOOTHING);
-
-    for k in 0..bin_count {
-        let scale = if k == 0 || k == half { dc_scale } else { ac_scale };
-        ws.mag_db[k] = fft_bin_to_db(ws.re[k], ws.im[k], scale, ws.mag_db[k], alpha);
-    }
-    return bin_count, true;
+    let use_blackman = plan.window_kind == FftWindowKind.Blackman;
+    return fft_analyze_slices(
+        ws.re[..],
+        ws.im[..],
+        ws.mag_db[..],
+        plan.twiddle_re[..],
+        plan.twiddle_im[..],
+        plan.window[..],
+        plan.size,
+        plan.log2_size,
+        FFT_WIDE_MIN_SIZE,
+        FFT_WIDE_MAX_SIZE,
+        FFT_WIDE_MIN_LOG2,
+        FFT_WIDE_MAX_LOG2,
+        use_blackman,
+        mono_pcm,
+        smoothing,
+    );
 }
 
 // Converts frequency-bin magnitudes in dB (`mag_db`) to Web Audio `Uint8Array` bytes `[0..255]`,
