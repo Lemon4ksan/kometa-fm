@@ -13,6 +13,7 @@ import dsp.fft;
 import dsp.scope;
 import dsp.mixer;
 import dsp.nodes;
+import dsp.eq;
 
 const DSP_VERSION: const u8[:] = "0.1.0";
 

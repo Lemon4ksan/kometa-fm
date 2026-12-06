@@ -45,6 +45,7 @@ import dsp.fft;
 import dsp.scope;
 import dsp.mixer;
 import dsp.nodes;
+import dsp.eq;
 
 import player.stream_pipeline;
 
