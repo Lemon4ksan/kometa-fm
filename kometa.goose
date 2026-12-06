@@ -51,6 +51,7 @@ import dsp.visualizer;
 import dsp.generator;
 
 import player.stream_pipeline;
+import player.playlist;
 
 const VERSION: const u8[:] = "0.1.0";
 
