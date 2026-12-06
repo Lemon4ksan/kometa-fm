@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import shutil
 import struct
 import subprocess
@@ -70,9 +71,16 @@ def generate_pcm(path: Path, sample_rate: int, channels: int, duration_sec: floa
         if channels == 1:
             pack_into("<f", buf, offset, 0.5 * (l_val + r_val))
             offset += 4
-        else:
+        elif channels == 2:
             pack_into("<ff", buf, offset, l_val, r_val)
             offset += 8
+        else:
+            c_val = 0.5 * (l_val + r_val)
+            lfe_val = 0.25 * math.sin(two_pi * 60.0 * t) * env
+            ls_val = 0.7 * l_val
+            rs_val = 0.7 * r_val
+            pack_into("<ffffff", buf, offset, l_val, r_val, c_val, lfe_val, ls_val, rs_val)
+            offset += 24
 
     path.write_bytes(buf)
 
@@ -86,12 +94,17 @@ def generate_fixtures() -> dict[str, Path]:
     raw44 = DATA_DIR / "src_44100_stereo.f32"
     raw48_st = DATA_DIR / "src_48000_stereo.f32"
     raw48_mo = DATA_DIR / "src_48000_mono.f32"
+    raw48_51 = DATA_DIR / "src_48000_51.f32"
 
     if not raw44.exists():
         print(f"Generating deterministic {DURATION_SEC:.0f}s benchmark audio fixtures...")
         generate_pcm(raw44, 44100, 2, DURATION_SEC)
+    if not raw48_st.exists():
         generate_pcm(raw48_st, 48000, 2, DURATION_SEC)
+    if not raw48_mo.exists():
         generate_pcm(raw48_mo, 48000, 1, DURATION_SEC)
+    if not raw48_51.exists():
+        generate_pcm(raw48_51, 48000, 6, DURATION_SEC)
 
     targets: list[tuple[str, Path, list[str]]] = [
         (
@@ -222,6 +235,158 @@ def generate_fixtures() -> dict[str, Path]:
                 "voip",
             ],
         ),
+        (
+            "aac_adts_128k",
+            DATA_DIR / "bench_aac_adts_128k.aac",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-f",
+                "adts",
+            ],
+        ),
+        (
+            "aac_adts_51",
+            DATA_DIR / "bench_aac_adts_51.aac",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "6",
+                "-i",
+                str(raw48_51),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "320k",
+                "-f",
+                "adts",
+            ],
+        ),
+        (
+            "mp4_aac_lc",
+            DATA_DIR / "bench_mp4_aac_lc.m4a",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ],
+        ),
+        (
+            "mp4_opus",
+            DATA_DIR / "bench_mp4_opus.mp4",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                str(raw48_st),
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "128k",
+                "-application",
+                "audio",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ],
+        ),
+        (
+            "mp4_flac",
+            DATA_DIR / "bench_mp4_flac.mp4",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s16",
+                "-strict",
+                "experimental",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ],
+        ),
+        (
+            "webm_opus",
+            DATA_DIR / "bench_webm_opus.webm",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                str(raw48_st),
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "128k",
+                "-application",
+                "audio",
+                "-f",
+                "webm",
+            ],
+        ),
+        (
+            "webm_vorbis",
+            DATA_DIR / "bench_webm_vorbis.webm",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "libvorbis",
+                "-q:a",
+                "5",
+                "-f",
+                "webm",
+            ],
+        ),
     ]
 
     files: dict[str, Path] = {}
@@ -229,6 +394,7 @@ def generate_fixtures() -> dict[str, Path]:
         if not out_path.exists():
             run_ffmpeg([*args, str(out_path)])
         files[key] = out_path
+    files["pipeline_mp4_aac"] = files["mp4_aac_lc"]
     return files
 
 
@@ -260,26 +426,48 @@ def bench_ffmpeg_single_thread(path: Path, loops: int = BENCH_LOOPS) -> float:
     return time.perf_counter() - t0
 
 
-def parse_goose_bench_output(stdout: str) -> dict[str, tuple[float, float, float]]:
-    """Parses `BENCH <name> <audio_sec> <elapsed_ms> <msamples_per_sec>` lines."""
-    results: dict[str, tuple[float, float, float]] = {}
+def parse_goose_bench_output(
+    stdout: str,
+) -> tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]:
+    """Parses `BENCH` and `DSP_BENCH` metric lines from `codec_bench` stdout."""
+    codec_results: dict[str, tuple[float, float, float]] = {}
+    dsp_results: dict[str, tuple[float, float, float]] = {}
     for line in stdout.splitlines():
         parts = line.strip().split()
         if len(parts) >= 5 and parts[0] == "BENCH":
-            name = parts[1]
-            audio_sec = float(parts[2])
-            elapsed_ms = float(parts[3])
-            msamp_s = float(parts[4])
-            results[name] = (audio_sec, elapsed_ms, msamp_s)
-    return results
+            codec_results[parts[1]] = (float(parts[2]), float(parts[3]), float(parts[4]))
+        elif len(parts) >= 5 and parts[0] == "DSP_BENCH":
+            dsp_results[parts[1]] = (float(parts[2]), float(parts[3]), float(parts[4]))
+    return codec_results, dsp_results
+
+
+def build_bench_binary(bench_bin: Path) -> None:
+    """Builds `benches/codec_bench.goose` with `clutch` (falling back to `goose build`)."""
+    bench_bin.parent.mkdir(parents=True, exist_ok=True)
+    src = ROOT / "benches" / "codec_bench.goose"
+    env = os.environ.copy()
+    noavx = ROOT / "tools" / "gcc_noavx.cmd"
+    if os.name == "nt" and noavx.exists() and "GOOSE_CC" not in env:
+        env["GOOSE_CC"] = str(noavx)
+    builder = shutil.which("clutch")
+    cmd = (
+        [builder, "build", "-O2", "-o", str(bench_bin), str(src)]
+        if builder
+        else ["goose", "build", str(src), "-O2", "-o", str(bench_bin)]
+    )
+    print(f"[build] {' '.join(cmd)}")
+    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Generate fixtures and run kometa_codec benchmarks."
+        description="Generate fixtures and run kometa codec/container/DSP benchmarks."
     )
     parser.add_argument(
         "--fixtures-only", action="store_true", help="Only generate benches/data/ fixtures."
+    )
+    parser.add_argument(
+        "--build", action="store_true", help="Build benches/codec_bench.exe before running."
     )
     parser.add_argument(
         "--bench-bin", type=str, default="", help="Path to compiled codec_bench executable."
@@ -298,15 +486,14 @@ def main() -> int:
 
     files = generate_fixtures()
     for k, p in files.items():
-        print(f"  fixture {k:14s}: {p.stat().st_size:>9,d} bytes")
+        print(f"  fixture {k:16s}: {p.stat().st_size:>9,d} bytes")
 
     if args.fixtures_only:
         return 0
 
     bench_bin = Path(args.bench_bin) if args.bench_bin else (ROOT / "benches" / "codec_bench.exe")
-    if not bench_bin.exists():
-        print(f"error: compiled benchmark binary not found at {bench_bin}", file=sys.stderr)
-        return 1
+    if args.build or not bench_bin.exists():
+        build_bench_binary(bench_bin)
 
     proc = subprocess.run(
         [str(bench_bin), str(DATA_DIR), str(args.loops)],
@@ -314,21 +501,35 @@ def main() -> int:
         text=True,
         check=True,
     )
-    goose_res = parse_goose_bench_output(proc.stdout)
+    goose_res, dsp_res = parse_goose_bench_output(proc.stdout)
 
-    print("\n| Format | kometa_codec (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg |")
+    print("\n### Decode & Container Throughput\n")
+    print("| Format | kometa (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg |")
     print("| :--- | ---: | ---: | ---: | ---: |")
+    ff_cache: dict[Path, float] = {}
     for key, path in files.items():
         if key not in goose_res:
             continue
         audio_sec, elapsed_ms, msamp_s = goose_res[key]
         goose_xrt = audio_sec / max(elapsed_ms / 1000.0, 1e-9)
-        ff_sec = bench_ffmpeg_single_thread(path, args.loops)
+        if path not in ff_cache:
+            ff_cache[path] = bench_ffmpeg_single_thread(path, args.loops)
+        ff_sec = ff_cache[path]
         ff_xrt = audio_sec / max(ff_sec, 1e-9)
         ratio = (goose_xrt / ff_xrt) * 100.0 if ff_xrt > 0 else 0.0
         print(
             f"| `{key}` | {goose_xrt:,.1f}x RT | {msamp_s:,.2f} MS/s | {ff_xrt:,.1f}x RT | {ratio:,.1f}% |"
         )
+
+    if dsp_res:
+        print("\n### DSP & Spectral Analysis Throughput\n")
+        print("| Kernel | Audio (s) | Elapsed (ms) | kometa_dsp (x RT) | Throughput |")
+        print("| :--- | ---: | ---: | ---: | ---: |")
+        for name, (audio_sec, elapsed_ms, msamp_s) in dsp_res.items():
+            xrt = audio_sec / max(elapsed_ms / 1000.0, 1e-9)
+            print(
+                f"| `{name}` | {audio_sec:,.1f} | {elapsed_ms:,.2f} | {xrt:,.1f}x RT | {msamp_s:,.2f} MS/s |"
+            )
     return 0
 
 

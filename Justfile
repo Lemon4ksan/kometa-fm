@@ -88,3 +88,15 @@ license-fix:
 
 lint:
     ruff check tools/
+
+oracle *args:
+    python tools/diff_oracle.py {{ args }}
+
+oracle-debug *args:
+    python tools/diff_oracle.py --debug {{ args }}
+
+fuzz mode="debug" max_iters="2048" *args:
+    python tools/fuzz_kometa.py --mode "{{ mode }}" --max-iters "{{ max_iters }}" {{ args }}
+
+bench loops="100" *args:
+    python tools/bench_codecs.py --build --loops "{{ loops }}" {{ args }}

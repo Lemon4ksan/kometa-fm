@@ -1,0 +1,473 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Lemon4ksan
+
+"""24/7 hostile fuzz driver for pure-Goose `kometa` / `kometa_codec` demuxers,
+bitstream decoders, `AudioStreamPipeline`, HLS/M3U8, ICY/CP1251, and MIME probers.
+Requires zero external runtime tools (runs self-contained on remote laptop)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import pathlib
+import random
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+BIN_DIR = REPO_ROOT / "bin"
+DEFAULT_BATCH_SIZE = 64
+DEFAULT_TIMEOUT_S = 15.0
+MAX_INPUT_BYTES = 16384
+
+KIND_NAMES = {
+    0: "mp4",
+    1: "webm",
+    2: "aac",
+    3: "codec",
+    4: "pipeline",
+    5: "icy_m3u8",
+    6: "mime",
+}
+
+
+def target_path_for_mode(mode: str) -> pathlib.Path:
+    suffix = ".exe" if os.name == "nt" else ""
+    return BIN_DIR / f"fuzz_kometa_target_{mode}{suffix}"
+
+
+def build_env() -> dict[str, str]:
+    env = os.environ.copy()
+    if os.name == "nt":
+        wrapper = REPO_ROOT / "tools" / "gcc_noavx.cmd"
+        if wrapper.exists():
+            env["GOOSE_CC"] = str(wrapper)
+    return env
+
+
+def build_target(mode: str) -> pathlib.Path:
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    target = target_path_for_mode(mode)
+    flags = ["-O0", "--debug"] if mode == "debug" else ["-O2"]
+    cmd = ["goose", "build", *flags, "-o", str(target), "tools/fuzz_kometa_target.goose"]
+    print(f"[fuzz-build] {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=REPO_ROOT, env=build_env(), check=True)
+    return target
+
+
+def box(tag: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I", 8 + len(payload)) + tag + payload
+
+
+def full_box(tag: bytes, version_flags: int, payload: bytes) -> bytes:
+    return box(tag, struct.pack(">I", version_flags) + payload)
+
+
+def make_mp4_seed(codec_tag: bytes = b"mp4a") -> bytes:
+    if codec_tag == b"mp4a":
+        # ESDS with AudioSpecificConfig 44.1kHz stereo AAC-LC (0x12 0x10)
+        esds = full_box(
+            b"esds",
+            0,
+            bytes([0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xF4, 0x00, 0x05, 0x02, 0x12, 0x10, 0x06, 0x01, 0x02]),
+        )
+        sample_entry = box(b"mp4a", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 44100 << 16) + esds)
+    else:
+        dops = box(b"dOps", struct.pack(">BBHIHHB", 0, 2, 312, 48000, 0, 0, 0))
+        sample_entry = box(b"Opus", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 48000 << 16) + dops)
+
+    stsd = full_box(b"stsd", 0, struct.pack(">I", 1) + sample_entry)
+    stts = full_box(b"stts", 0, struct.pack(">III", 1, 1, 1024))
+    stsc = full_box(b"stsc", 0, struct.pack(">IIII", 1, 1, 1, 1))
+    stsz = full_box(b"stsz", 0, struct.pack(">III", 0, 1, 4))
+    mdat = box(b"mdat", b"\x21\x10\x04\x60")
+    stco_placeholder = full_box(b"stco", 0, struct.pack(">II", 1, 0))
+    stbl = box(b"stbl", stsd + stts + stsc + stsz + stco_placeholder)
+    minf = box(b"minf", stbl)
+    mdhd = full_box(b"mdhd", 0, struct.pack(">IIIIHH", 0, 0, 48000, 1024, 0x55C4, 0))
+    hdlr = full_box(b"hdlr", 0, struct.pack(">II", 0, 0x736F756E) + b"\x00" * 13 + b"Sound\x00")
+    mdia = box(b"mdia", mdhd + hdlr + minf)
+    tkhd = full_box(b"tkhd", 3, b"\x00" * 12 + struct.pack(">II", 1, 0) + struct.pack(">I", 1024) + b"\x00" * 52)
+    trak = box(b"trak", tkhd + mdia)
+    mvhd = full_box(b"mvhd", 0, struct.pack(">IIII", 0, 0, 48000, 1024) + b"\x00" * 80)
+    moov = box(b"moov", mvhd + trak)
+    ftyp = box(b"ftyp", b"M4A \x00\x00\x02\x00M4A mp42isom")
+    chunk_off = len(ftyp) + len(moov) + 8
+    raw = bytearray(ftyp + moov + mdat)
+    pos = len(ftyp) + len(moov) - 4
+    struct.pack_into(">I", raw, pos, chunk_off)
+    return bytes(raw)
+
+
+def make_fmp4_seed() -> bytes:
+    ftyp = box(b"ftyp", b"iso5\x00\x00\x02\x00iso5dash")
+    mvhd = full_box(b"mvhd", 0, struct.pack(">IIII", 0, 0, 48000, 0) + b"\x00" * 80)
+    trex = full_box(b"trex", 0, struct.pack(">IIIII", 1, 1, 960, 0, 0))
+    mvex = box(b"mvex", trex)
+    moov = box(b"moov", mvhd + mvex)
+    mfhd = full_box(b"mfhd", 0, struct.pack(">I", 1))
+    tfhd = full_box(b"tfhd", 0x020000, struct.pack(">I", 1))
+    tfdt = full_box(b"tfdt", 0x01000000, struct.pack(">Q", 0))
+    trun = full_box(b"trun", 0x000201, struct.pack(">IiI", 1, 64, 4))
+    traf = box(b"traf", tfhd + tfdt + trun)
+    moof = box(b"moof", mfhd + traf)
+    mdat = box(b"mdat", b"\xFC\xFF\xFE\x00")
+    return ftyp + moov + moof + mdat
+
+
+def ebml_elem(eid: bytes, data: bytes) -> bytes:
+    n = len(data)
+    if n < 0x7F:
+        sz = bytes([0x80 | n])
+    else:
+        sz = struct.pack(">H", 0x4000 | n)
+    return eid + sz + data
+
+
+def make_webm_seed() -> bytes:
+    hdr = ebml_elem(
+        b"\x1A\x45\xDF\xA3",
+        ebml_elem(b"\x42\x86", b"\x01")
+        + ebml_elem(b"\x42\x82", b"webm")
+        + ebml_elem(b"\x42\x87", b"\x02"),
+    )
+    opus_head = b"OpusHead\x01\x02\x38\x01" + struct.pack("<I", 48000) + b"\x00\x00\x00"
+    audio = ebml_elem(b"\xB5", struct.pack(">d", 48000.0)) + ebml_elem(b"\x9F", b"\x02")
+    tr_entry = (
+        ebml_elem(b"\xD7", b"\x01")
+        + ebml_elem(b"\x83", b"\x02")
+        + ebml_elem(b"\x86", b"A_OPUS")
+        + ebml_elem(b"\x63\xA2", opus_head)
+        + ebml_elem(b"\xE1", audio)
+    )
+    info = ebml_elem(b"\x2A\xD7\xB1", b"\x0F\x42\x40") + ebml_elem(b"\x44\x89", struct.pack(">f", 40.0))
+    tracks = ebml_elem(b"\x16\x54\xAE\x6B", tr_entry)
+    simple_block = b"\x81\x00\x00\x80\xFC\xFF\xFE\x00"
+    cluster = ebml_elem(b"\x1F\x43\xB6\x75", ebml_elem(b"\xE7", b"\x00") + ebml_elem(b"\xA3", simple_block))
+    cues = ebml_elem(b"\x1C\x53\xBB\x6B", ebml_elem(b"\xBB", ebml_elem(b"\xB3", b"\x00") + ebml_elem(b"\xB7", ebml_elem(b"\xF7", b"\x01") + ebml_elem(b"\xF1", b"\x00"))))
+    seg = ebml_elem(b"\x18\x53\x80\x67", ebml_elem(b"\x15\x49\xA9\x66", info) + tracks + cluster + cues)
+    return hdr + seg
+
+
+def make_wav_seed() -> bytes:
+    pcm = struct.pack("<hh", 1000, -1000) * 16
+    return struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", 36 + len(pcm), b"WAVE", b"fmt ", 16, 1, 2, 44100, 176400, 4, 16, b"data", len(pcm)) + pcm
+
+
+def make_flac_seed() -> bytes:
+    streaminfo = bytearray(34)
+    struct.pack_into(">HH", streaminfo, 0, 16, 16)
+    struct.pack_into(">I", streaminfo, 10, (44100 << 12) | (1 << 9) | (15 << 4))
+    return b"fLaC\x80\x00\x00\x22" + bytes(streaminfo) + b"\xFF\xF8\x69\x10\x00\x00"
+
+
+def make_mp3_seed() -> bytes:
+    # MPEG1 Layer3 128kbps 44.1kHz stereo frame header + 413 bytes padding
+    return b"\xFF\xFB\x90\x00" + (b"\x00" * 60) + b"Xing\x00\x00\x00\x03\x00\x00\x00\x01\x00\x00\x01\xA1" + (b"\x00" * 340)
+
+
+def ogg_crc32(data: bytes) -> int:
+    crc = 0
+    for b in data:
+        crc ^= b << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if (crc & 0x80000000) else (crc << 1) & 0xFFFFFFFF
+    return crc
+
+
+def make_ogg_page(serial: int, seq: int, bos_flag: int, granule: int, body: bytes) -> bytes:
+    hdr = bytearray(struct.pack("<4sBBQIII", b"OggS", 0, bos_flag, granule, serial, seq, 0) + struct.pack("BB", 1, len(body)))
+    page = bytearray(hdr) + bytearray(body)
+    struct.pack_into("<I", page, 22, ogg_crc32(bytes(page)))
+    return bytes(page)
+
+
+def make_ogg_opus_seed() -> bytes:
+    p0 = make_ogg_page(1, 0, 2, 0, b"OpusHead\x01\x02\x38\x01" + struct.pack("<I", 48000) + b"\x00\x00\x00")
+    p1 = make_ogg_page(1, 1, 0, 0, b"OpusTags\x04\x00\x00\x00test\x00\x00\x00\x00")
+    p2 = make_ogg_page(1, 2, 4, 960, b"\xFC\xFF\xFE\x00")
+    return p0 + p1 + p2
+
+
+def extract_goose_const_if_present(const_name: str) -> bytes | None:
+    aac_test = REPO_ROOT / "tests" / "codec_aac_test.goose"
+    if not aac_test.exists():
+        return None
+    text = aac_test.read_text(encoding="utf-8")
+    m = re.search(rf"const\s+{re.escape(const_name)}\s*:[^=]+=\s*\[(.*?)\];", text, re.DOTALL)
+    if not m:
+        return None
+    return bytes(int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1)))
+
+
+def make_adts_aac_seed() -> bytes:
+    # Minimal 7-byte ADTS frame header + SIL/END frame + second frame with SBR FIL tag
+    return bytes([0xFF, 0xF1, 0x50, 0x80, 0x02, 0x1F, 0xFC, 0x01, 0x40, 0x00, 0x20, 0xFF, 0xF1, 0x58, 0x40, 0x02, 0x3F, 0xFC, 0xDE, 0x03, 0x00, 0x00, 0xE0])
+
+
+def initial_corpus() -> list[tuple[int, bytes]]:
+    mp4_aac = make_mp4_seed(b"mp4a")
+    mp4_opus = make_mp4_seed(b"Opus")
+    fmp4 = make_fmp4_seed()
+    webm = make_webm_seed()
+    wav = make_wav_seed()
+    flac = make_flac_seed()
+    mp3 = make_mp3_seed()
+    ogg = make_ogg_opus_seed()
+    adts = make_adts_aac_seed()
+
+    # Prefixed raw ASC (len byte + ASC + RDB) for kind=2
+    raw_asc_aac = bytes([2, 0x12, 0x10]) + adts[7:11]
+    raw_asc_sbr = bytes([5, 0x2B, 0x92, 0x08, 0x00, 0x00]) + adts[7:]
+
+    icy = (b"\x00" * 16) + b"\x02StreamTitle='Live \xd2\xe5\xf1\xf2';StreamUrl='http://x';\x00" + mp3[:64]
+    m3u8 = b'#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI="init.mp4",BYTERANGE="512@0"\n#EXTINF:4.0,Track 1\nseg0.m4s\n#EXT-X-ENDLIST\n'
+    m3u8_master = b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS="mp4a.40.5"\nlow.m3u8\n'
+
+    corpus: list[tuple[int, bytes]] = [
+        (0, mp4_aac),
+        (0, mp4_opus),
+        (0, fmp4),
+        (1, webm),
+        (2, adts),
+        (2, raw_asc_aac),
+        (2, raw_asc_sbr),
+        (3, wav),
+        (3, flac),
+        (3, mp3),
+        (3, ogg),
+        (4, mp4_aac),
+        (4, fmp4),
+        (4, webm),
+        (4, ogg),
+        (4, adts),
+        (4, icy),
+        (5, icy),
+        (5, m3u8),
+        (5, m3u8_master),
+        (6, b'audio/mp4; codecs="mp4a.40.5"'),
+        (6, b'audio/webm; codecs="opus, vorbis"'),
+        (6, b'audio/ogg; codecs="flac"'),
+        (6, b"audio/aacp"),
+        (6, b'audio/mp4; codecs="ec-3, unknown"'),
+    ]
+
+    for cname in ("SBR_MONO_0D_ADTS", "SBR_ST_CRC_ADTS", "SBR_51_ADTS"):
+        vec = extract_goose_const_if_present(cname)
+        if vec:
+            corpus.append((2, vec[:MAX_INPUT_BYTES]))
+            corpus.append((3, vec[:MAX_INPUT_BYTES]))
+            corpus.append((4, vec[:MAX_INPUT_BYTES]))
+
+    data_dir = REPO_ROOT / "benches" / "data"
+    if data_dir.exists():
+        ext_map = {
+            ".m4a": [0, 4],
+            ".mp4": [0, 4],
+            ".webm": [1, 4],
+            ".mkv": [1, 4],
+            ".aac": [2, 3, 4],
+            ".wav": [3, 4],
+            ".flac": [3, 4],
+            ".mp3": [3, 4],
+            ".oga": [3, 4],
+            ".ogg": [3, 4],
+            ".opus": [3, 4],
+        }
+        for p in sorted(data_dir.rglob("*")):
+            if p.is_file() and p.suffix.lower() in ext_map:
+                raw = p.read_bytes()[:MAX_INPUT_BYTES]
+                for k in ext_map[p.suffix.lower()]:
+                    corpus.append((k, raw))
+
+    return corpus
+
+
+def mutate_payload(rng: random.Random, kind: int, base: bytes, corpus: list[tuple[int, bytes]]) -> bytes:
+    if not base:
+        return b"\x00\x01\x02\x03"
+    buf = bytearray(base[:MAX_INPUT_BYTES])
+    ops = rng.randint(1, 6)
+    for _ in range(ops):
+        choice = rng.randrange(7)
+        if choice == 0 and len(buf) > 0:
+            buf[rng.randrange(len(buf))] ^= 1 << rng.randrange(8)
+        elif choice == 1 and len(buf) > 0:
+            buf[rng.randrange(len(buf))] = rng.choice([0, 1, 0x7F, 0x80, 0xFF])
+        elif choice == 2 and len(buf) >= 4:
+            off = rng.randrange(len(buf) - 3)
+            val = rng.choice([0, 1, 4, 8, 255, 0x7FFF, 0xFFFF, 0x7FFFFFFF, 0xFFFFFFFF])
+            struct.pack_into(">I" if kind in (0, 1, 2) else "<I", buf, off, val)
+        elif choice == 3 and len(buf) > 4:
+            cut = rng.randrange(1, len(buf))
+            del buf[cut : min(len(buf), cut + rng.randint(1, 64))]
+        elif choice == 4 and len(buf) < MAX_INPUT_BYTES - 32:
+            ins = bytes(rng.randrange(256) for _ in range(rng.randint(1, 32)))
+            pos = rng.randrange(len(buf) + 1)
+            buf[pos:pos] = ins
+        elif choice == 5 and len(buf) < MAX_INPUT_BYTES - 32:
+            tokens = {
+                0: [b"moov", b"moof", b"mdat", b"trun", b"tfdt", b"dOps", b"dfLa", b"esds", b"stsz"],
+                1: [b"\x1A\x45\xDF\xA3", b"\x1F\x43\xB6\x75", b"\xA3", b"\xA0", b"A_OPUS", b"A_VORBIS"],
+                2: [b"\xFF\xF1", b"\xFF\xF9", b"\xD0", b"\xE0"],
+                3: [b"OggS", b"fLaC", b"OpusHead", b"\xFF\xFB", b"ID3"],
+                4: [b"StreamTitle='", b"OggS", b"moof", b"\xFF\xF1"],
+                5: [b"StreamTitle=", b"#EXTM3U\n", b"#EXT-X-MAP:", b"BYTERANGE=", b"\r\n"],
+                6: [b"; codecs=\"", b"mp4a.40.5", b"opus", b"flac", b"\""],
+            }
+            tok = rng.choice(tokens.get(kind, [b"\x00"]))
+            pos = rng.randrange(len(buf) + 1)
+            buf[pos:pos] = tok
+        elif choice == 6:
+            _, donor = rng.choice(corpus)
+            if len(donor) > 4 and len(buf) > 4:
+                d_lo = rng.randrange(len(donor) // 2)
+                d_hi = min(len(donor), d_lo + rng.randint(1, 128))
+                pos = rng.randrange(len(buf))
+                buf[pos:pos] = donor[d_lo:d_hi]
+    return bytes(buf[:MAX_INPUT_BYTES])
+
+
+def pack_batch(items: list[tuple[int, bytes]]) -> bytes:
+    parts = [struct.pack("<I", len(items))]
+    for kind, data in items:
+        parts.append(struct.pack("<BI", kind, len(data)))
+        parts.append(data)
+    return b"".join(parts)
+
+
+def run_batch(target: pathlib.Path, batch_path: pathlib.Path, items: list[tuple[int, bytes]], timeout_s: float) -> tuple[str, str]:
+    batch_path.write_bytes(pack_batch(items))
+    try:
+        proc = subprocess.run(
+            [str(target), str(batch_path)],
+            cwd=REPO_ROOT,
+            env=build_env(),
+            capture_output=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return "timeout", "batch timed out"
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+        return "crash", f"rc={proc.returncode} {msg}"
+    return "ok", ""
+
+
+def isolate_culprit(
+    target: pathlib.Path, batch_path: pathlib.Path, items: list[tuple[int, bytes]], timeout_s: float
+) -> tuple[str, tuple[int, bytes], str]:
+    lo = 0
+    hi = len(items)
+    last_kind = "crash"
+    last_msg = ""
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        res, msg = run_batch(target, batch_path, items[lo:mid], timeout_s)
+        if res != "ok":
+            last_kind = res
+            last_msg = msg
+            hi = mid
+        else:
+            lo = mid
+    res, msg = run_batch(target, batch_path, [items[lo]], timeout_s)
+    if res != "ok":
+        return res, items[lo], msg
+    return last_kind, items[lo], last_msg
+
+
+def save_artifact(crash_dir: pathlib.Path, kind_status: str, item: tuple[int, bytes]) -> pathlib.Path:
+    crash_dir.mkdir(parents=True, exist_ok=True)
+    tkind, data = item
+    framed = bytes([tkind]) + data
+    digest = hashlib.sha256(framed).hexdigest()[:12]
+    kname = KIND_NAMES.get(tkind, "unk")
+    prefix = "timeout" if kind_status == "timeout" else "crash"
+    out = crash_dir / f"{prefix}-{kname}-{digest}.bin"
+    out.write_bytes(framed)
+    return out
+
+
+def repro_single(target: pathlib.Path, crash_file: pathlib.Path, timeout_s: float) -> int:
+    raw = crash_file.read_bytes()
+    if len(raw) < 1:
+        print(f"Empty artifact: {crash_file}", file=sys.stderr)
+        return 2
+    kind = raw[0]
+    payload = raw[1:]
+    with tempfile.TemporaryDirectory() as td:
+        bp = pathlib.Path(td) / "repro.bin"
+        status, msg = run_batch(target, bp, [(kind, payload)], timeout_s)
+        print(f"[repro] file={crash_file} kind={KIND_NAMES.get(kind, kind)} len={len(payload)} -> {status} {msg}")
+        return 0 if status == "ok" else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="24/7 fuzzer harness for kometa-fm parsers and decoders.")
+    parser.add_argument("--max-iters", type=int, default=0, help="0 runs forever (24/7 mode).")
+    parser.add_argument("--seed", type=int, default=20261206)
+    parser.add_argument("--mode", choices=["debug", "release"], default="debug")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S)
+    parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--repro", type=str, default="", help="Reproduce a single saved crash/timeout artifact.")
+    args = parser.parse_args()
+
+    target = target_path_for_mode(args.mode) if args.skip_build else build_target(args.mode)
+    if args.repro:
+        return repro_single(target, pathlib.Path(args.repro), args.timeout)
+
+    rng = random.Random(args.seed)
+    corpus = initial_corpus()
+    crash_dir = pathlib.Path(os.environ.get("LAPTOP_CRASH_DIR", str(REPO_ROOT / "crashes")))
+
+    iters = 0
+    crashes = 0
+    timeouts = 0
+    started = time.monotonic()
+    last_log = started
+    print(f"[fuzz-start] mode={args.mode} seeds={len(corpus)} target={target}", flush=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        batch_path = pathlib.Path(td) / "batch.bin"
+        while args.max_iters == 0 or iters < args.max_iters:
+            n_items = args.batch_size if args.max_iters == 0 else min(args.batch_size, args.max_iters - iters)
+            items: list[tuple[int, bytes]] = []
+            for _ in range(n_items):
+                k, base = rng.choice(corpus)
+                if rng.randrange(12) == 0:
+                    items.append((k, base[:MAX_INPUT_BYTES]))
+                else:
+                    items.append((k, mutate_payload(rng, k, base, corpus)))
+
+            res, _ = run_batch(target, batch_path, items, args.timeout)
+            if res != "ok":
+                fkind_s, fitem, fmsg = isolate_culprit(target, batch_path, items, args.timeout)
+                if fkind_s == "timeout":
+                    timeouts += 1
+                else:
+                    crashes += 1
+                art = save_artifact(crash_dir, fkind_s, fitem)
+                print(f"[!] {fkind_s} ({fmsg}) saved: {art}", flush=True)
+            iters += n_items
+
+            now = time.monotonic()
+            if now - last_log >= 10.0 or (args.max_iters > 0 and iters >= args.max_iters):
+                dt = max(now - started, 1e-6)
+                print(
+                    f"[fuzz] mode={args.mode} iters={iters} rate={iters / dt:.1f}/s "
+                    f"crashes={crashes} timeouts={timeouts} elapsed={dt:.1f}s",
+                    flush=True,
+                )
+                last_log = now
+
+    return 0 if (crashes == 0 and timeouts == 0) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
