@@ -13,47 +13,55 @@ const MP4_LARGE_BOX_HEADER_SIZE: i64 = 16;
 const MP4_UUID_EXT_SIZE:         i64 = 16;
 const MP4_FULLBOX_HEADER_SIZE:   i64 = 4;
 const MP4_MAX_ASC_BYTES:         i64 = 64;
+const MP4_MAX_OPUS_HEAD_BYTES:   i64 = 64;
 const MP4_MAX_TREX_ENTRIES:      i64 = 8;
 const MP4_MAX_I64_U64:           u64 = 9_223_372_036_854_775_807;
+const MP4_MAX_U64:               u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const MP4_USEC_PER_SEC:          u64 = 1_000_000;
 
 // FourCC box type constants (big-endian u32).
-const MP4_BOX_FTYP: u32 = 0x66747970; // "ftyp"
-const MP4_BOX_STYP: u32 = 0x73747970; // "styp"
-const MP4_BOX_MOOV: u32 = 0x6D6F6F76; // "moov"
-const MP4_BOX_MVHD: u32 = 0x6D766864; // "mvhd"
-const MP4_BOX_TRAK: u32 = 0x7472616B; // "trak"
-const MP4_BOX_TKHD: u32 = 0x746B6864; // "tkhd"
-const MP4_BOX_MDIA: u32 = 0x6D646961; // "mdia"
-const MP4_BOX_MDHD: u32 = 0x6D646864; // "mdhd"
-const MP4_BOX_HDLR: u32 = 0x68646C72; // "hdlr"
-const MP4_BOX_MINF: u32 = 0x6D696E66; // "minf"
-const MP4_BOX_STBL: u32 = 0x7374626C; // "stbl"
-const MP4_BOX_STSD: u32 = 0x73747364; // "stsd"
-const MP4_BOX_MP4A: u32 = 0x6D703461; // "mp4a"
-const MP4_BOX_WAVE: u32 = 0x77617665; // "wave"
-const MP4_BOX_ESDS: u32 = 0x65736473; // "esds"
-const MP4_BOX_STTS: u32 = 0x73747473; // "stts"
-const MP4_BOX_STSC: u32 = 0x73747363; // "stsc"
-const MP4_BOX_STSZ: u32 = 0x7374737A; // "stsz"
-const MP4_BOX_STZ2: u32 = 0x73747A32; // "stz2"
-const MP4_BOX_STCO: u32 = 0x7374636F; // "stco"
-const MP4_BOX_CO64: u32 = 0x636F3634; // "co64"
-const MP4_BOX_MVEX: u32 = 0x6D766578; // "mvex"
-const MP4_BOX_TREX: u32 = 0x74726578; // "trex"
-const MP4_BOX_MOOF: u32 = 0x6D6F6F66; // "moof"
-const MP4_BOX_MFHD: u32 = 0x6D666864; // "mfhd"
-const MP4_BOX_TRAF: u32 = 0x74726166; // "traf"
-const MP4_BOX_TFHD: u32 = 0x74666864; // "tfhd"
-const MP4_BOX_TFDT: u32 = 0x74666474; // "tfdt"
-const MP4_BOX_TRUN: u32 = 0x7472756E; // "trun"
-const MP4_BOX_MDAT: u32 = 0x6D646174; // "mdat"
-const MP4_BOX_FREE: u32 = 0x66726565; // "free"
-const MP4_BOX_SKIP: u32 = 0x736B6970; // "skip"
-const MP4_BOX_UDTA: u32 = 0x75647461; // "udta"
-const MP4_BOX_META: u32 = 0x6D657461; // "meta"
-const MP4_BOX_SIDX: u32 = 0x73696478; // "sidx"
-const MP4_BOX_UUID: u32 = 0x75756964; // "uuid"
+const MP4_BOX_FTYP:    u32 = 0x66747970; // "ftyp"
+const MP4_BOX_STYP:    u32 = 0x73747970; // "styp"
+const MP4_BOX_MOOV:    u32 = 0x6D6F6F76; // "moov"
+const MP4_BOX_MVHD:    u32 = 0x6D766864; // "mvhd"
+const MP4_BOX_TRAK:    u32 = 0x7472616B; // "trak"
+const MP4_BOX_TKHD:    u32 = 0x746B6864; // "tkhd"
+const MP4_BOX_MDIA:    u32 = 0x6D646961; // "mdia"
+const MP4_BOX_MDHD:    u32 = 0x6D646864; // "mdhd"
+const MP4_BOX_HDLR:    u32 = 0x68646C72; // "hdlr"
+const MP4_BOX_MINF:    u32 = 0x6D696E66; // "minf"
+const MP4_BOX_STBL:    u32 = 0x7374626C; // "stbl"
+const MP4_BOX_STSD:    u32 = 0x73747364; // "stsd"
+const MP4_BOX_MP4A:    u32 = 0x6D703461; // "mp4a"
+const MP4_BOX_OPUS:    u32 = 0x4F707573; // "Opus"
+const MP4_BOX_DOPS:    u32 = 0x644F7073; // "dOps"
+const MP4_BOX_FLAC:    u32 = 0x664C6143; // "fLaC"
+const MP4_BOX_DFLA:    u32 = 0x64664C61; // "dfLa"
+const MP4_BOX_DOT_MP3: u32 = 0x2E6D7033; // ".mp3"
+const MP4_BOX_BTRT:    u32 = 0x62747274; // "btrt"
+const MP4_BOX_WAVE:    u32 = 0x77617665; // "wave"
+const MP4_BOX_ESDS:    u32 = 0x65736473; // "esds"
+const MP4_BOX_STTS:    u32 = 0x73747473; // "stts"
+const MP4_BOX_STSC:    u32 = 0x73747363; // "stsc"
+const MP4_BOX_STSZ:    u32 = 0x7374737A; // "stsz"
+const MP4_BOX_STZ2:    u32 = 0x73747A32; // "stz2"
+const MP4_BOX_STCO:    u32 = 0x7374636F; // "stco"
+const MP4_BOX_CO64:    u32 = 0x636F3634; // "co64"
+const MP4_BOX_MVEX:    u32 = 0x6D766578; // "mvex"
+const MP4_BOX_TREX:    u32 = 0x74726578; // "trex"
+const MP4_BOX_MOOF:    u32 = 0x6D6F6F66; // "moof"
+const MP4_BOX_MFHD:    u32 = 0x6D666864; // "mfhd"
+const MP4_BOX_TRAF:    u32 = 0x74726166; // "traf"
+const MP4_BOX_TFHD:    u32 = 0x74666864; // "tfhd"
+const MP4_BOX_TFDT:    u32 = 0x74666474; // "tfdt"
+const MP4_BOX_TRUN:    u32 = 0x7472756E; // "trun"
+const MP4_BOX_MDAT:    u32 = 0x6D646174; // "mdat"
+const MP4_BOX_FREE:    u32 = 0x66726565; // "free"
+const MP4_BOX_SKIP:    u32 = 0x736B6970; // "skip"
+const MP4_BOX_UDTA:    u32 = 0x75647461; // "udta"
+const MP4_BOX_META:    u32 = 0x6D657461; // "meta"
+const MP4_BOX_SIDX:    u32 = 0x73696478; // "sidx"
+const MP4_BOX_UUID:    u32 = 0x75756964; // "uuid"
 
 // Handler and common major/compatible brand constants.
 const MP4_HANDLER_SOUN: u32 = 0x736F756E; // "soun"
@@ -151,6 +159,37 @@ struct Mp4FtypInfo {
     valid:         bool = false,
 }
 
+// Identified audio codec carried by an ISO BMFF sound track.
+enum Mp4AudioCodec {
+    Unknown,
+    Aac,
+    Opus,
+    Flac,
+    Mp3,
+}
+
+// Location outcome produced by `mp4_probe_moov_location` for progressive / Range streaming.
+enum Mp4MoovLocation {
+    Unknown,
+    Found,
+    AfterMdat,
+    MoovTruncated,
+    NeedMore,
+    Invalid,
+}
+
+// `moov` / `mdat` layout probe result guiding Range requests when `mdat` precedes `moov`.
+struct Mp4MoovProbe {
+    location:           Mp4MoovLocation = Mp4MoovLocation.Unknown,
+    moov_offset:        i64             = -1,
+    moov_size:          i64             = 0,
+    mdat_offset:        i64             = -1,
+    mdat_size:          i64             = 0,
+    hint_offset:        i64             = 0,
+    hint_size:          i64             = 0,
+    mdat_precedes_moov: bool            = false,
+}
+
 // Parsed MPEG-4 AudioSpecificConfig plus raw `DecoderSpecificInfo` bytes.
 struct Mp4AudioSpecificConfig {
     object_type:         u8       = 0,
@@ -163,11 +202,38 @@ struct Mp4AudioSpecificConfig {
     valid:               bool     = false,
 }
 
-// Audio track metadata, ASC, `stbl` spans, and optional `mvex/trex` defaults.
+// Parsed ISO BMFF `dOps` box plus synthesized RFC 7845 `OpusHead` bytes.
+struct Mp4OpusConfig {
+    version:           u8       = 0,
+    channels:          u8       = 0,
+    pre_skip:          u16      = 0,
+    input_sample_rate: u32      = 0,
+    output_gain_q8:    i16      = 0,
+    mapping_family:    u8       = 0,
+    stream_count:      u8       = 0,
+    coupled_count:     u8       = 0,
+    opus_head_bytes:   u8[..64] = [],
+    valid:             bool     = false,
+}
+
+// Parsed ISO BMFF `dfLa` box exposing the 34-byte FLAC `STREAMINFO` span.
+struct Mp4FlacConfig {
+    min_block_size:  u16     = 0,
+    max_block_size:  u16     = 0,
+    sample_rate:     u32     = 0,
+    channels:        u8      = 0,
+    bits_per_sample: u8      = 0,
+    total_samples:   u64     = 0,
+    streaminfo_span: Mp4Span = Mp4Span { .. },
+    valid:           bool    = false,
+}
+
+// Audio track metadata, codec configs (`asc`/`dops`/`flac`), `stbl` spans, and optional `mvex/trex` defaults.
 struct Mp4AudioTrack {
     track_id:               u32                    = 0,
     timescale:              u32                    = 0,
     duration:               u64                    = 0,
+    codec:                  Mp4AudioCodec          = Mp4AudioCodec.Unknown,
     sample_entry_type:      u32                    = 0,
     object_type_indication: u8                     = 0,
     channels:               u8                     = 0,
@@ -175,6 +241,8 @@ struct Mp4AudioTrack {
     avg_bitrate:            u32                    = 0,
     max_bitrate:            u32                    = 0,
     asc:                    Mp4AudioSpecificConfig = Mp4AudioSpecificConfig { .. },
+    dops:                   Mp4OpusConfig          = Mp4OpusConfig { .. },
+    flac:                   Mp4FlacConfig          = Mp4FlacConfig { .. },
     stts_entries:           Mp4Span                = Mp4Span { .. },
     stts_count:             u32                    = 0,
     stsc_entries:           Mp4Span                = Mp4Span { .. },
@@ -347,9 +415,24 @@ fn bytes(asc: const Mp4AudioSpecificConfig&) -> const u8[:] {
     return asc.raw_bytes[..];
 }
 
+// Returns a zero-copy slice of the synthesized RFC 7845 `OpusHead` bytes from `dOps`.
+fn bytes(dops: const Mp4OpusConfig&) -> const u8[:] {
+    return dops.opus_head_bytes[..];
+}
+
 // Returns a zero-copy slice of the track's raw `AudioSpecificConfig` bytes.
 fn asc_bytes(track: const Mp4AudioTrack&) -> const u8[:] {
     return track.asc.raw_bytes[..];
+}
+
+// Returns a zero-copy slice of the synthesized RFC 7845 `OpusHead` bytes (`empty` if not Opus).
+fn opus_head_bytes(track: const Mp4AudioTrack&) -> const u8[:] {
+    return track.dops.opus_head_bytes[..];
+}
+
+// Returns a zero-copy slice of the 34-byte FLAC `STREAMINFO` inside `src` (`empty` if not FLAC).
+fn flac_streaminfo(track: const Mp4AudioTrack&, src: const u8[:]) -> const u8[:] {
+    return track.flac.streaminfo_span.slice(src);
 }
 
 // Returns true when `track` is an `mp4a` AAC track with a valid `AudioSpecificConfig`.
@@ -453,6 +536,80 @@ fn mp4_decode_f64_u32(buf: const u8[:], off: i64) -> u32 {
     return (mant >> shift) as! u32;
 }
 
+fn mp4_peek_box_header(
+    buf:           const u8[:],
+    pos:           i64,
+    container_end: i64,
+    is_top_level:  bool,
+) -> Mp4Box, i64, bool, Mp4Status {
+    let trunc_st = if is_top_level { Mp4Status.NeedMore } else { Mp4Status.Invalid };
+    guard pos >= 0 && container_end >= pos && container_end <= buf.len else {
+        return Mp4Box { .. }, 0, false, Mp4Status.Invalid;
+    }
+    if pos == container_end {
+        return Mp4Box { .. }, 0, false, Mp4Status.End;
+    }
+    let avail = container_end - pos;
+    guard avail >= MP4_BOX_HEADER_SIZE else {
+        return Mp4Box { .. }, 0, false, trunc_st;
+    }
+
+    let size32 = mp4_read_be_u32(buf, pos);
+    let box_type = mp4_read_be_u32(buf, pos + 4);
+    guard box_type != 0 else {
+        return Mp4Box { .. }, 0, false, Mp4Status.Invalid;
+    }
+
+    var header_size = MP4_BOX_HEADER_SIZE;
+    var box_size: i64 = 0;
+    var is_large = false;
+    var is_eof_sized = false;
+
+    if size32 == 1 {
+        is_large = true;
+        header_size = MP4_LARGE_BOX_HEADER_SIZE;
+        guard avail >= MP4_LARGE_BOX_HEADER_SIZE else {
+            return Mp4Box { .. }, 0, false, trunc_st;
+        }
+        let large = mp4_read_be_u64(buf, pos + MP4_BOX_HEADER_SIZE);
+        guard large >= (MP4_LARGE_BOX_HEADER_SIZE as! u64) && large <= MP4_MAX_I64_U64 else {
+            return Mp4Box { .. }, 0, false, Mp4Status.Invalid;
+        }
+        box_size = large as! i64;
+    } else if size32 == 0 {
+        guard is_top_level else {
+            return Mp4Box { .. }, 0, false, Mp4Status.Invalid;
+        }
+        is_eof_sized = true;
+        box_size = avail;
+    } else {
+        let s64: i64 = size32;
+        guard s64 >= MP4_BOX_HEADER_SIZE else {
+            return Mp4Box { .. }, 0, false, Mp4Status.Invalid;
+        }
+        box_size = s64;
+    }
+
+    var has_uuid = false;
+    if box_type == MP4_BOX_UUID {
+        has_uuid = true;
+        guard box_size >= header_size + MP4_UUID_EXT_SIZE else {
+            return Mp4Box { .. }, 0, false, Mp4Status.Invalid;
+        }
+        header_size += MP4_UUID_EXT_SIZE;
+    }
+
+    let clamped_end = if box_size <= avail { pos + box_size } else { container_end };
+    return Mp4Box {
+        box_type:      box_type,
+        offset:        pos,
+        payload_start: pos + header_size,
+        end:           clamped_end,
+        is_large:      is_large,
+        has_uuid:      has_uuid,
+    }, box_size, is_eof_sized, Mp4Status.Ok;
+}
+
 // Parses a single ISO BMFF box header at `pos`, bounded by `container_end`.
 // When `is_top_level` is true, truncated boxes return `NeedMore` and `size == 0`
 // extends to `container_end`; inside bounded parent boxes, truncation or
@@ -462,73 +619,16 @@ fn mp4_decode_f64_u32(buf: const u8[:], off: i64) -> u32 {
 //   let box, st = kometa::mp4_next_box(buf, 0, buf.len, true);
 //   if st.ok() && box.box_type == kometa::MP4_BOX_FTYP { ... }
 fn mp4_next_box(buf: const u8[:], pos: i64, container_end: i64, is_top_level: bool) -> Mp4Box, Mp4Status {
-    let trunc_st = if is_top_level { Mp4Status.NeedMore } else { Mp4Status.Invalid };
-    guard pos >= 0 && container_end >= pos && container_end <= buf.len else {
-        return Mp4Box { .. }, Mp4Status.Invalid;
-    }
-    if pos == container_end {
-        return Mp4Box { .. }, Mp4Status.End;
+    let box, box_size, _, st = mp4_peek_box_header(buf, pos, container_end, is_top_level);
+    if !st.ok() {
+        return Mp4Box { .. }, st;
     }
     let avail = container_end - pos;
-    guard avail >= MP4_BOX_HEADER_SIZE else {
-        return Mp4Box { .. }, trunc_st;
-    }
-
-    let size32 = mp4_read_be_u32(buf, pos);
-    let box_type = mp4_read_be_u32(buf, pos + 4);
-    guard box_type != 0 else {
-        return Mp4Box { .. }, Mp4Status.Invalid;
-    }
-
-    var header_size = MP4_BOX_HEADER_SIZE;
-    var box_size: i64 = 0;
-    var is_large = false;
-
-    if size32 == 1 {
-        is_large = true;
-        header_size = MP4_LARGE_BOX_HEADER_SIZE;
-        guard avail >= MP4_LARGE_BOX_HEADER_SIZE else {
-            return Mp4Box { .. }, trunc_st;
-        }
-        let large = mp4_read_be_u64(buf, pos + MP4_BOX_HEADER_SIZE);
-        guard large >= (MP4_LARGE_BOX_HEADER_SIZE as! u64) && large <= MP4_MAX_I64_U64 else {
-            return Mp4Box { .. }, Mp4Status.Invalid;
-        }
-        box_size = large as! i64;
-    } else if size32 == 0 {
-        guard is_top_level else {
-            return Mp4Box { .. }, Mp4Status.Invalid;
-        }
-        box_size = avail;
-    } else {
-        let s64: i64 = size32;
-        guard s64 >= MP4_BOX_HEADER_SIZE else {
-            return Mp4Box { .. }, Mp4Status.Invalid;
-        }
-        box_size = s64;
-    }
-
-    var has_uuid = false;
-    if box_type == MP4_BOX_UUID {
-        has_uuid = true;
-        guard box_size >= header_size + MP4_UUID_EXT_SIZE else {
-            return Mp4Box { .. }, Mp4Status.Invalid;
-        }
-        header_size += MP4_UUID_EXT_SIZE;
-    }
-
     guard box_size <= avail else {
+        let trunc_st = if is_top_level { Mp4Status.NeedMore } else { Mp4Status.Invalid };
         return Mp4Box { .. }, trunc_st;
     }
-
-    return Mp4Box {
-        box_type:      box_type,
-        offset:        pos,
-        payload_start: pos + header_size,
-        end:           pos + box_size,
-        is_large:      is_large,
-        has_uuid:      has_uuid,
-    }, Mp4Status.Ok;
+    return box, Mp4Status.Ok;
 }
 
 // Parses an `ftyp` or `styp` box payload into `Mp4FtypInfo`.
@@ -593,6 +693,134 @@ fn mp4_probe(src: const u8[:]) -> bool {
     return box.box_type == MP4_BOX_MOOV
         || box.box_type == MP4_BOX_MOOF
         || box.box_type == MP4_BOX_SIDX;
+}
+
+// Probes top-level ISO BMFF boxes in a prefix `src` to locate `moov` or report
+// the byte offset/size hint for HTTP Range requests when `mdat` precedes `moov`.
+//
+// Example:
+//   let probe = kometa::mp4_probe_moov_location(prefix_bytes);
+//   if probe.location == kometa::Mp4MoovLocation.AfterMdat {
+//       // fetch Range starting at probe.hint_offset
+//   }
+fn mp4_probe_moov_location(src: const u8[:]) -> Mp4MoovProbe {
+    guard src.len > 0 else {
+        return Mp4MoovProbe { location: Mp4MoovLocation.NeedMore, .. };
+    }
+    var pos: i64 = 0;
+    var has_mdat = false;
+    var mdat_off: i64 = -1;
+    var mdat_sz:  i64 = 0;
+
+    while pos < src.len {
+        let box, box_size, is_eof_sized, st = mp4_peek_box_header(src, pos, src.len, true);
+        if st == Mp4Status.End {
+            break;
+        }
+        if st == Mp4Status.NeedMore {
+            if has_mdat {
+                return Mp4MoovProbe {
+                    location:           Mp4MoovLocation.AfterMdat,
+                    mdat_offset:        mdat_off,
+                    mdat_size:          mdat_sz,
+                    hint_offset:        pos,
+                    mdat_precedes_moov: true,
+                    ..
+                };
+            }
+            return Mp4MoovProbe { location: Mp4MoovLocation.NeedMore, hint_offset: pos, .. };
+        }
+        if !st.ok() {
+            return Mp4MoovProbe { location: Mp4MoovLocation.Invalid, .. };
+        }
+
+        if box.box_type == MP4_BOX_MOOV {
+            if !is_eof_sized && box_size > src.len - pos {
+                return Mp4MoovProbe {
+                    location:           Mp4MoovLocation.MoovTruncated,
+                    moov_offset:        pos,
+                    moov_size:          box_size,
+                    mdat_offset:        mdat_off,
+                    mdat_size:          mdat_sz,
+                    hint_offset:        pos,
+                    hint_size:          box_size,
+                    mdat_precedes_moov: has_mdat,
+                };
+            }
+            return Mp4MoovProbe {
+                location:           Mp4MoovLocation.Found,
+                moov_offset:        pos,
+                moov_size:          box_size,
+                mdat_offset:        mdat_off,
+                mdat_size:          mdat_sz,
+                hint_offset:        pos,
+                hint_size:          box_size,
+                mdat_precedes_moov: has_mdat,
+            };
+        }
+
+        if box.box_type == MP4_BOX_MDAT {
+            has_mdat = true;
+            mdat_off = pos;
+            mdat_sz = box_size;
+            if is_eof_sized {
+                return Mp4MoovProbe {
+                    location:           Mp4MoovLocation.Invalid,
+                    mdat_offset:        mdat_off,
+                    mdat_size:          mdat_sz,
+                    mdat_precedes_moov: true,
+                    ..
+                };
+            }
+            if box_size > src.len - pos {
+                guard pos <= (MP4_MAX_I64_U64 as! i64) - box_size else {
+                    return Mp4MoovProbe { location: Mp4MoovLocation.Invalid, .. };
+                }
+                return Mp4MoovProbe {
+                    location:           Mp4MoovLocation.AfterMdat,
+                    mdat_offset:        mdat_off,
+                    mdat_size:          mdat_sz,
+                    hint_offset:        pos + box_size,
+                    hint_size:          0,
+                    mdat_precedes_moov: true,
+                    ..
+                };
+            }
+        } else {
+            if is_eof_sized {
+                return Mp4MoovProbe { location: Mp4MoovLocation.Invalid, .. };
+            }
+            if box_size > src.len - pos {
+                guard pos <= (MP4_MAX_I64_U64 as! i64) - box_size else {
+                    return Mp4MoovProbe { location: Mp4MoovLocation.Invalid, .. };
+                }
+                return Mp4MoovProbe {
+                    location:           if has_mdat { Mp4MoovLocation.AfterMdat } else { Mp4MoovLocation.NeedMore },
+                    mdat_offset:        mdat_off,
+                    mdat_size:          mdat_sz,
+                    hint_offset:        pos + box_size,
+                    hint_size:          0,
+                    mdat_precedes_moov: has_mdat,
+                    ..
+                };
+            }
+        }
+
+        pos += box_size;
+    }
+
+    if has_mdat {
+        return Mp4MoovProbe {
+            location:           Mp4MoovLocation.AfterMdat,
+            mdat_offset:        mdat_off,
+            mdat_size:          mdat_sz,
+            hint_offset:        pos,
+            hint_size:          0,
+            mdat_precedes_moov: true,
+            ..
+        };
+    }
+    return Mp4MoovProbe { location: Mp4MoovLocation.NeedMore, hint_offset: pos, .. };
 }
 
 // Reads `n` MSB-first bits (0..32) from `raw` starting at `bit_pos`.
@@ -768,9 +996,14 @@ fn mp4_parse_decoder_cfg_descr(
     guard start >= 0 && end <= src.len && end - start >= 13 else {
         return false;
     }
-    track.object_type_indication = src[start];
+    let oti = src[start];
+    track.object_type_indication = oti;
     track.max_bitrate = mp4_read_be_u32(src, start + 5);
     track.avg_bitrate = mp4_read_be_u32(src, start + 9);
+
+    if oti == MP4_OTI_MPEG1_AUDIO || oti == MP4_OTI_MPEG2_AUDIO {
+        track.codec = Mp4AudioCodec.Mp3;
+    }
 
     var p = start + 13;
     while p < end {
@@ -789,6 +1022,12 @@ fn mp4_parse_decoder_cfg_descr(
             }
             if asc.channels > 0 {
                 track.channels = asc.channels;
+            }
+            if oti == MP4_OTI_MPEG4_AUDIO
+                || oti == MP4_OTI_MPEG2_AAC_MAIN
+                || oti == MP4_OTI_MPEG2_AAC_LC
+                || oti == MP4_OTI_MPEG2_AAC_SSR {
+                track.codec = Mp4AudioCodec.Aac;
             }
             return true;
         }
@@ -883,7 +1122,179 @@ fn mp4_scan_wave_for_esds(src: const u8[:], start: i64, end: i64, track: Mp4Audi
     return true;
 }
 
-fn mp4_parse_mp4a_entry(src: const u8[:], entry: Mp4Box, track: Mp4AudioTrack&) -> bool {
+fn mp4_write_le_u16<B>(out: B&, v: u16) {
+    out.push((v & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+}
+
+fn mp4_write_le_u32<B>(out: B&, v: u32) {
+    out.push((v & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+    out.push(((v >> 16) & 0xFF) as! u8);
+    out.push(((v >> 24) & 0xFF) as! u8);
+}
+
+// Parses an ISO BMFF `dOps` box inside an `Opus` sample entry and synthesizes
+// RFC 7845 `OpusHead` bytes into `track.dops.opus_head_bytes`.
+fn mp4_parse_dops_box(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool {
+    let p_start = box.payload_start;
+    let p_len = box.end - p_start;
+    guard p_start >= 0 && box.end <= src.len && p_len >= 11 else {
+        return false;
+    }
+    let ver = src[p_start];
+    let ch = src[p_start + 1];
+    guard ver == 0 && ch >= 1 else {
+        return false;
+    }
+    let pre_skip = mp4_read_be_u16(src, p_start + 2);
+    let in_sr = mp4_read_be_u32(src, p_start + 4);
+    let gain_q8 = mp4_read_be_u16(src, p_start + 8) as! i16;
+    let map_fam = src[p_start + 10];
+
+    var sc: u8 = if map_fam == 0 { 1 } else { 0 };
+    var cc: u8 = if map_fam == 0 && ch == 2 { 1 } else { 0 };
+    let ch_i64: i64 = ch;
+    if map_fam != 0 {
+        guard p_len >= 13 + ch_i64 else {
+            return false;
+        }
+        sc = src[p_start + 11];
+        cc = src[p_start + 12];
+        guard sc >= 1 && cc <= sc else {
+            return false;
+        }
+    }
+
+    var cfg = Mp4OpusConfig {
+        version:           ver,
+        channels:          ch,
+        pre_skip:          pre_skip,
+        input_sample_rate: in_sr,
+        output_gain_q8:    gain_q8,
+        mapping_family:    map_fam,
+        stream_count:      sc,
+        coupled_count:     cc,
+        opus_head_bytes:   [],
+        valid:             true,
+    };
+
+    let head_len: i64 = if map_fam == 0 { 19 } else { 21 + ch_i64 };
+    guard head_len <= MP4_MAX_OPUS_HEAD_BYTES else {
+        return false;
+    }
+    cfg.opus_head_bytes.append("OpusHead");
+    cfg.opus_head_bytes.push(1);
+    cfg.opus_head_bytes.push(ch);
+    mp4_write_le_u16(cfg.opus_head_bytes, pre_skip);
+    mp4_write_le_u32(cfg.opus_head_bytes, in_sr);
+    mp4_write_le_u16(cfg.opus_head_bytes, gain_q8 as! u16);
+    cfg.opus_head_bytes.push(map_fam);
+    if map_fam != 0 {
+        cfg.opus_head_bytes.push(sc);
+        cfg.opus_head_bytes.push(cc);
+        for i in 0..ch_i64 {
+            cfg.opus_head_bytes.push(src[p_start + 13 + i]);
+        }
+    }
+
+    track.dops = cfg;
+    track.channels = ch;
+    track.sample_rate = 48000;
+    track.codec = Mp4AudioCodec.Opus;
+    return true;
+}
+
+// Parses an ISO BMFF `dfLa` FullBox inside an `fLaC` sample entry, extracting
+// the 34-byte FLAC `STREAMINFO` span and stream parameters.
+fn mp4_parse_dfla_box(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool {
+    let p_len = box.end - box.payload_start;
+    guard box.payload_start >= 0 && box.end <= src.len && p_len >= MP4_FULLBOX_HEADER_SIZE + 4 + 34 else {
+        return false;
+    }
+    var p = box.payload_start + MP4_FULLBOX_HEADER_SIZE;
+    var is_last = false;
+    var first_block = true;
+    var cfg = Mp4FlacConfig { .. };
+
+    while !is_last {
+        guard box.end - p >= 4 else {
+            return false;
+        }
+        let hdr0 = src[p];
+        is_last = (hdr0 & 0x80) != 0;
+        let btype: u8  = hdr0 & 0x7F;
+        let b1:    i64 = src[p + 1];
+        let b2:    i64 = src[p + 2];
+        let b3:    i64 = src[p + 3];
+        let blen:  i64 = (b1 << 16) | (b2 << 8) | b3;
+        p += 4;
+        guard blen >= 0 && blen <= box.end - p else {
+            return false;
+        }
+        if first_block {
+            guard btype == 0 && blen == 34 else {
+                return false;
+            }
+            let min_bs = mp4_read_be_u16(src, p);
+            let max_bs = mp4_read_be_u16(src, p + 2);
+            let sr0: u32 = src[p + 10];
+            let sr1: u32 = src[p + 11];
+            let sr2: u32 = src[p + 12];
+            let sr = (sr0 << 12) | (sr1 << 4) | (sr2 >> 4);
+            let ch_b = src[p + 12];
+            let bps_b = src[p + 13];
+            let ch:     u8  = ((ch_b >> 1) & 0x07) + 1;
+            let bps:    u8  = (((ch_b & 0x01) << 4) | (bps_b >> 4)) + 1;
+            let tot_hi: u64 = bps_b & 0x0F;
+            let tot_lo: u64 = mp4_read_be_u32(src, p + 14);
+            let total_samples = (tot_hi << 32) | tot_lo;
+            guard min_bs >= 16 && max_bs >= min_bs && sr > 0 else {
+                return false;
+            }
+            cfg = Mp4FlacConfig {
+                min_block_size:  min_bs,
+                max_block_size:  max_bs,
+                sample_rate:     sr,
+                channels:        ch,
+                bits_per_sample: bps,
+                total_samples:   total_samples,
+                streaminfo_span: Mp4Span { start: p, end: p + 34 },
+                valid:           true,
+            };
+            first_block = false;
+        } else if btype == 0 || btype == 127 {
+            return false;
+        }
+        p += blen;
+    }
+
+    guard cfg.valid else {
+        return false;
+    }
+    track.flac = cfg;
+    track.sample_rate = cfg.sample_rate;
+    track.channels = cfg.channels;
+    track.codec = Mp4AudioCodec.Flac;
+    return true;
+}
+
+fn mp4_parse_btrt_box(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool {
+    guard box.payload_start >= 0 && box.end <= src.len && box.end - box.payload_start >= 12 else {
+        return false;
+    }
+    let max_br = mp4_read_be_u32(src, box.payload_start + 4);
+    let avg_br = mp4_read_be_u32(src, box.payload_start + 8);
+    if track.max_bitrate == 0 {
+        track.max_bitrate = max_br;
+    }
+    if track.avg_bitrate == 0 {
+        track.avg_bitrate = avg_br;
+    }
+    return true;
+}
+
+fn mp4_parse_audio_sample_entry(src: const u8[:], entry: Mp4Box, track: Mp4AudioTrack&) -> bool {
     let p_start = entry.payload_start;
     let p_len = entry.end - p_start;
     guard p_len >= MP4_AUDIO_ENTRY_V0_LEN else {
@@ -927,8 +1338,30 @@ fn mp4_parse_mp4a_entry(src: const u8[:], entry: Mp4Box, track: Mp4AudioTrack&) 
             guard mp4_scan_wave_for_esds(src, child.payload_start, child.end, track) else {
                 return false;
             }
+        } else if child.box_type == MP4_BOX_DOPS {
+            guard mp4_parse_dops_box(src, child, track) else {
+                return false;
+            }
+        } else if child.box_type == MP4_BOX_DFLA {
+            guard mp4_parse_dfla_box(src, child, track) else {
+                return false;
+            }
+        } else if child.box_type == MP4_BOX_BTRT {
+            guard mp4_parse_btrt_box(src, child, track) else {
+                return false;
+            }
         }
         p = child.end;
+    }
+
+    if entry.box_type == MP4_BOX_OPUS {
+        return track.dops.valid;
+    }
+    if entry.box_type == MP4_BOX_FLAC {
+        return track.flac.valid;
+    }
+    if entry.box_type == MP4_BOX_DOT_MP3 {
+        track.codec = Mp4AudioCodec.Mp3;
     }
     return true;
 }
@@ -944,7 +1377,6 @@ fn mp4_parse_stsd(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool 
     }
 
     var p = box.payload_start + 8;
-    let count_i64: i64 = entry_count;
     for i in 0..count_i64 {
         let entry, st = mp4_next_box(src, p, box.end, false);
         guard st.ok() else {
@@ -952,8 +1384,11 @@ fn mp4_parse_stsd(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool 
         }
         if i == 0 {
             track.sample_entry_type = entry.box_type;
-            if entry.box_type == MP4_BOX_MP4A {
-                guard mp4_parse_mp4a_entry(src, entry, track) else {
+            if entry.box_type == MP4_BOX_MP4A
+                || entry.box_type == MP4_BOX_OPUS
+                || entry.box_type == MP4_BOX_FLAC
+                || entry.box_type == MP4_BOX_DOT_MP3 {
+                guard mp4_parse_audio_sample_entry(src, entry, track) else {
                     return false;
                 }
             }
@@ -1328,6 +1763,23 @@ fn mp4_apply_trex(trexs: const Mp4Trex[:], track: Mp4AudioTrack&) {
     }
 }
 
+fn mp4_track_priority(trk: const Mp4AudioTrack&) -> i64 {
+    var score: i64 = 0;
+    if trk.found {
+        score += 1;
+    }
+    if trk.codec != Mp4AudioCodec.Unknown {
+        score += 2;
+    }
+    if trk.asc.valid || trk.dops.valid || trk.flac.valid {
+        score += 4;
+    }
+    if trk.stsz_sample_count > 0 {
+        score += 8;
+    }
+    return score;
+}
+
 fn mp4_parse_moov(src: const u8[:], box: Mp4Box, info: Mp4ContainerInfo&) -> bool {
     var trexs: Mp4Trex[..8] = [];
     var p = box.payload_start;
@@ -1346,7 +1798,7 @@ fn mp4_parse_moov(src: const u8[:], box: Mp4Box, info: Mp4ContainerInfo&) -> boo
                 return false;
             }
             if is_snd {
-                if !info.audio.found || (!info.audio.asc.valid && trk.asc.valid) {
+                if !info.audio.found || mp4_track_priority(trk) > mp4_track_priority(info.audio) {
                     info.audio = trk;
                 }
             }
@@ -2017,4 +2469,291 @@ fn next(cur: Mp4SampleCursor&, src: const u8[:]) -> Mp4Sample, Mp4Status {
         committed = true;
     }
     return sample, st;
+}
+
+fn mp4_us_to_ticks(target_us: u64, timescale: u32) -> u64 {
+    guard timescale > 0 else {
+        return 0;
+    }
+    let ts: u64 = timescale;
+    let sec = target_us / MP4_USEC_PER_SEC;
+    let rem_us = target_us % MP4_USEC_PER_SEC;
+    let rem_ticks = (rem_us * ts) / MP4_USEC_PER_SEC;
+    let max_sec = (MP4_MAX_U64 - rem_ticks) / ts;
+    if sec > max_sec {
+        return MP4_MAX_U64;
+    }
+    return sec * ts + rem_ticks;
+}
+
+fn mp4_seek_table_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64) -> bool {
+    if work.stsz_count == 0 {
+        work.done = true;
+        return true;
+    }
+
+    var target_sample_idx: u32 = 0;
+    var found = false;
+    var cur_dts: u64 = 0;
+
+    if work.stts_count == 0 {
+        if target_ticks == 0 {
+            target_sample_idx = 0;
+            found = true;
+        }
+    } else {
+        let stts_cnt_i64: i64 = work.stts_count;
+        var s_idx: u32 = 0;
+        for i in 0..stts_cnt_i64 {
+            let off = work.stts_entries.start + i * 8;
+            guard off >= 0 && off <= work.stts_entries.end - 8 && off <= src.len - 8 else {
+                return false;
+            }
+            let cnt = mp4_read_be_u32(src, off);
+            let delta = mp4_read_be_u32(src, off + 4);
+            if cnt == 0 {
+                continue;
+            }
+            let rem_samples = work.stsz_count - s_idx;
+            let used_cnt = if cnt <= rem_samples { cnt } else { rem_samples };
+            if used_cnt == 0 {
+                break;
+            }
+            let u64_cnt:   u64 = used_cnt;
+            let u64_delta: u64 = delta;
+            if u64_delta == 0 {
+                if target_ticks == cur_dts {
+                    target_sample_idx = s_idx;
+                    work.dts = cur_dts;
+                    work.stts_idx = (i as! u32) + 1;
+                    work.stts_rem = cnt;
+                    work.stts_delta = 0;
+                    found = true;
+                    break;
+                }
+                s_idx += used_cnt;
+                continue;
+            }
+            let diff = target_ticks - cur_dts;
+            let in_run = diff / u64_delta;
+            if in_run < u64_cnt {
+                let off_run = in_run as! u32;
+                target_sample_idx = s_idx + off_run;
+                work.dts = cur_dts + in_run * u64_delta;
+                work.stts_idx = (i as! u32) + 1;
+                work.stts_rem = cnt - off_run;
+                work.stts_delta = delta;
+                found = true;
+                break;
+            }
+            cur_dts += u64_cnt * u64_delta;
+            s_idx += used_cnt;
+            if s_idx >= work.stsz_count {
+                break;
+            }
+        }
+    }
+
+    if !found || target_sample_idx >= work.stsz_count {
+        work.sample_idx = work.stsz_count;
+        work.dts = cur_dts;
+        work.done = true;
+        return true;
+    }
+
+    var rem_in_stsc: u64 = target_sample_idx;
+    let stsc_cnt_i64: i64 = work.stsc_count;
+    var located_chunk = false;
+
+    for i in 0..stsc_cnt_i64 {
+        let rec_off = work.stsc_entries.start + i * 12;
+        guard rec_off >= 0 && rec_off <= work.stsc_entries.end - 12 && rec_off <= src.len - 12 else {
+            return false;
+        }
+        let first_chunk = mp4_read_be_u32(src, rec_off);
+        let samples_pc = mp4_read_be_u32(src, rec_off + 4);
+        let desc_idx = mp4_read_be_u32(src, rec_off + 8);
+        guard first_chunk > 0 && samples_pc > 0 else {
+            return false;
+        }
+        if i == 0 && first_chunk != 1 {
+            return false;
+        }
+
+        var has_next_chunk = false;
+        var next_first_chunk: u32 = 0;
+        if i + 1 < stsc_cnt_i64 {
+            let next_off = rec_off + 12;
+            guard next_off <= work.stsc_entries.end - 12 && next_off <= src.len - 12 else {
+                return false;
+            }
+            next_first_chunk = mp4_read_be_u32(src, next_off);
+            guard next_first_chunk > first_chunk else {
+                return false;
+            }
+            has_next_chunk = true;
+        }
+
+        guard first_chunk <= work.stco_count else {
+            return false;
+        }
+        let max_end_chunk: u64 = (work.stco_count as u64) + 1;
+        let end_chunk: u64 = if has_next_chunk {
+            min(next_first_chunk as u64, max_end_chunk)
+        } else {
+            max_end_chunk
+        };
+        let chunks_in_run: u64 = end_chunk - first_chunk;
+        let run_samples:   u64 = chunks_in_run * samples_pc;
+
+        if rem_in_stsc >= run_samples {
+            rem_in_stsc -= run_samples;
+            continue;
+        }
+
+        let spc_u64: u64 = samples_pc;
+        let chunk_off_in_run = (rem_in_stsc / spc_u64) as! u32;
+        let sample_in_chunk = (rem_in_stsc % spc_u64) as! u32;
+        work.chunk_idx = first_chunk + chunk_off_in_run;
+        work.stsc_idx = i as! u32;
+        work.stsc_samples_pc = samples_pc;
+        work.stsc_desc_idx = desc_idx;
+        work.stsc_next_chunk = if i + 1 < stsc_cnt_i64 { next_first_chunk } else { 0 };
+        work.stsc_chunk_rem = samples_pc - sample_in_chunk;
+
+        let c_idx: i64 = work.chunk_idx - 1;
+        if work.stco_is_64 {
+            let off_pos = work.stco_entries.start + c_idx * 8;
+            guard off_pos >= 0 && off_pos <= work.stco_entries.end - 8 && off_pos <= src.len - 8 else {
+                return false;
+            }
+            let off_u64 = mp4_read_be_u64(src, off_pos);
+            guard off_u64 <= MP4_MAX_I64_U64 else {
+                return false;
+            }
+            work.cur_byte_offset = off_u64 as! i64;
+        } else {
+            let off_pos = work.stco_entries.start + c_idx * 4;
+            guard off_pos >= 0 && off_pos <= work.stco_entries.end - 4 && off_pos <= src.len - 4 else {
+                return false;
+            }
+            work.cur_byte_offset = mp4_read_be_u32(src, off_pos);
+        }
+        guard work.cur_byte_offset >= 0 && work.cur_byte_offset <= src.len else {
+            return false;
+        }
+
+        let chunk_start_sample = target_sample_idx - sample_in_chunk;
+        let sic_i64: i64 = sample_in_chunk;
+        for j in 0..sic_i64 {
+            work.sample_idx = chunk_start_sample + (j as! u32);
+            let sz, ok_sz = mp4_table_read_size(work, src);
+            guard ok_sz && sz >= 0 && sz <= src.len - work.cur_byte_offset else {
+                return false;
+            }
+            work.cur_byte_offset += sz;
+        }
+        work.sample_idx = target_sample_idx;
+        located_chunk = true;
+        break;
+    }
+
+    return located_chunk;
+}
+
+fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64) -> bool {
+    var best_cur = work;
+    var best_dts:     u64 = 0;
+    var best_end_dts: u64 = 0;
+    var has_best = false;
+
+    loop {
+        let prev = work;
+        let sample, st = mp4_step_fragment(work, src);
+        if st == Mp4Status.End {
+            if has_best && (target_ticks < best_end_dts || best_end_dts == best_dts) {
+                work = best_cur;
+            } else {
+                work.done = true;
+            }
+            return true;
+        }
+        guard st.ok() else {
+            return false;
+        }
+        if sample.dts <= target_ticks {
+            if !has_best || sample.dts > best_dts {
+                best_cur = prev;
+                best_dts = sample.dts;
+                let dur_u64: u64 = sample.duration;
+                best_end_dts = if dur_u64 <= MP4_MAX_U64 - sample.dts {
+                    sample.dts + dur_u64
+                } else {
+                    MP4_MAX_U64
+                };
+                has_best = true;
+            }
+        } else {
+            work = if has_best && target_ticks < best_end_dts { best_cur } else { prev };
+            return true;
+        }
+    }
+}
+
+// Seeks `cur` to the MP4/fMP4 audio sample covering `target_us` using `stts`/`stsc`/`stco`/`co64`
+// for regular containers or `moof`/`traf`/`trun` timestamps for fragmented streams.
+// Rolls `cur` back on invalid tables or missing track timing.
+//
+// Example:
+//   assert(kometa::mp4_seek_time_us(cur, m4a_bytes, info, 25_000));
+//   let sample, st = cur.next(m4a_bytes);
+fn mp4_seek_time_us(
+    cur:       Mp4SampleCursor&,
+    src:       const u8[:],
+    info:      const Mp4ContainerInfo&,
+    target_us: u64,
+) -> bool {
+    let saved = cur;
+    var committed = false;
+    defer if !committed {
+        cur = saved;
+    }
+
+    let was_frag = cur.kind == Mp4CursorKind.Fragment;
+    var work = Mp4SampleCursor { .. };
+    var ok_open = false;
+    if was_frag && !info.has_moof {
+        work, ok_open = mp4_open_fragment_cursor(src, info.audio);
+    } else {
+        work, ok_open = mp4_open_samples(src, info);
+    }
+    guard ok_open else {
+        return false;
+    }
+
+    let eff_ts = if work.timescale > 0 { work.timescale } else { info.movie_timescale };
+    if eff_ts == 0 && target_us > 0 {
+        return false;
+    }
+    let target_ticks = if target_us == 0 { 0 } else { mp4_us_to_ticks(target_us, eff_ts) };
+
+    if work.kind == Mp4CursorKind.Table {
+        guard mp4_seek_table_ticks(work, src, target_ticks) else {
+            return false;
+        }
+        cur = work;
+        committed = true;
+        return true;
+    }
+
+    if work.kind == Mp4CursorKind.Fragment {
+        guard mp4_seek_fragment_ticks(work, src, target_ticks) else {
+            return false;
+        }
+        cur = work;
+        committed = true;
+        return true;
+    }
+
+    return false;
 }
