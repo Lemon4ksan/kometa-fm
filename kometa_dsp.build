@@ -4,4 +4,4 @@
 // kometa_dsp freestanding audio DSP package build configuration sidecar.
 c_flags_cc = ["-mstackrealign"];
 c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,33554432"];
-exclude = ["scratch", "vendor", "tools", "docs", "web", "cli", "tests", "media", "server", "audio"];
+exclude = ["scratch", "vendor", "tools", "docs", "web", "cli", "tests", "media", "server", "audio", "player"];

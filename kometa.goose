@@ -13,6 +13,7 @@ import media.m3u8;
 import media.id3v2;
 import media.ogg;
 import media.mp4;
+import media.webm;
 
 import codec.types;
 import codec.bitreader;
@@ -43,6 +44,9 @@ import dsp.lufs;
 import dsp.fft;
 import dsp.scope;
 import dsp.mixer;
+import dsp.nodes;
+
+import player.stream_pipeline;
 
 const VERSION: const u8[:] = "0.1.0";
 
