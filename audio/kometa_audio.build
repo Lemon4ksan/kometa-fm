@@ -8,5 +8,5 @@ c_sources_windows = ["shim/audio_bridge.c"];
 c_sources_linux = ["shim/audio_bridge.c"];
 c_sources_macos = ["shim/audio_bridge.c"];
 c_libs_linux = ["dl", "pthread"];
-c_flags_cc = ["-std=c11", "-mstackrealign"];
+c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-mstackrealign"];
 c_flags_msvc = ["/std:c11"];

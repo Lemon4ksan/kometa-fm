@@ -127,11 +127,15 @@ fn test_audio_sink_null_backend_and_ufcs() {
     assert(sink.backend() == kometa_audio::AudioBackend.Null);
     assert(sink.capacity_frames == 8);
     assert(sink.queued_frames() == 0);
+    assert(sink.available_write() == 8);
+    assert(sink.played_frames() == 0);
+    assert(sink.native_driver_name() == "null");
     assert(!sink.is_paused());
 
     var pcm_a: f32[8] = [0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4];
     assert(sink.write_f32(pcm_a) == 4);
     assert(sink.queued_frames() == 4);
+    assert(sink.available_write() == 4);
 
     // Pause / resume preserves queued frames and accepts writes while paused.
     assert(sink.pause());
@@ -141,21 +145,40 @@ fn test_audio_sink_null_backend_and_ufcs() {
     // Only 4 frames fit in the 8-frame ring -> 2 frames overflow.
     assert(sink.write_f32(pcm_b) == 4);
     assert(sink.queued_frames() == 8);
+    assert(sink.available_write() == 0);
     assert(sink.overflow_frames() == 2);
+    // Drain fails cleanly while paused with pending audio.
+    assert(!sink.drain_pending());
 
     assert(sink.resume());
     assert(!sink.is_paused());
     assert(sink.resume());
     assert(sink.queued_frames() == 8);
 
-    // Drain via read_f32 and verify exact round-trip + underrun tracking.
+    // Drain via read_f32 and verify exact round-trip + underrun + played_frames tracking.
     var out_all: f32[20] = [0.0; 20];
     let drained = sink.read_f32(out_all);
     assert(drained == 8);
     assert(sink.queued_frames() == 0);
+    assert(sink.available_write() == 8);
+    assert(sink.played_frames() == 8);
     assert(sink.underrun_frames() == 2);
     assert(abs_f32(out_all[0] - 0.1) < 1e-6);
     assert(abs_f32(out_all[15] + 0.8) < 1e-6);
+
+    // flush discards pending frames without advancing played_frames.
+    assert(sink.write_f32(pcm_a) == 4);
+    assert(sink.queued_frames() == 4);
+    sink.flush();
+    assert(sink.queued_frames() == 0);
+    assert(sink.available_write() == 8);
+    assert(sink.played_frames() == 8);
+
+    // drain_pending consumes queued frames and advances played_frames on Null.
+    assert(sink.write_f32(pcm_a) == 4);
+    assert(sink.drain_pending());
+    assert(sink.queued_frames() == 0);
+    assert(sink.played_frames() == 12);
 
     // Multi-sink pooling & close cleanup.
     var sink2, ok2 = kometa_audio::audio_open(kometa_audio::AudioOutputConfig {
@@ -172,14 +195,20 @@ fn test_audio_sink_null_backend_and_ufcs() {
     // Re-opening an open sink replaces it cleanly without leaking.
     assert(sink2.open(cfg));
     assert(sink2.queued_frames() == 0);
+    assert(sink2.played_frames() == 0);
 
     sink.close();
     sink2.close();
     assert(!sink.is_open);
+    assert(sink.native_driver_name() == "closed");
     assert(sink.queued_frames() == 0);
+    assert(sink.played_frames() == 0);
+    assert(sink.available_write() == 0);
     assert(sink.write_f32(pcm_a) == 0);
+    assert(!sink.drain_pending());
     assert(!sink.pause());
     assert(!sink.resume());
+    sink.flush();
     sink.close();
 }
 
@@ -205,17 +234,39 @@ fn test_os_native_and_auto_fallback() {
     if os_ok {
         assert(os_sink.is_open);
         assert(os_sink.backend() == kometa_audio::AudioBackend.OsNative);
+        assert(os_sink.native_driver_name() != "null" && os_sink.native_driver_name() != "closed");
+        assert(os_sink.available_write() == 2048);
+        assert(os_sink.played_frames() == 0);
         assert(os_sink.pause());
         assert(os_sink.is_paused());
         let wrote = os_sink.write_f32(silence);
         assert(wrote == 256);
-        assert(os_sink.queued_frames() >= 0);
+        assert(os_sink.queued_frames() == 256);
         assert(os_sink.overflow_frames() == 0);
+        assert(!os_sink.drain_pending(20));
+
+        // Flush discards paused audio without crediting played_frames.
+        os_sink.flush();
+        assert(os_sink.queued_frames() == 0);
+        assert(os_sink.played_frames() == 0);
+        assert(os_sink.available_write() == 2048);
+
         assert(os_sink.resume());
         assert(!os_sink.is_paused());
+        assert(os_sink.write_f32(silence) == 256);
+        assert(os_sink.drain_pending(5000));
+        assert(os_sink.queued_frames() == 0);
+        assert(os_sink.played_frames() == 256);
+
+        assert(os_sink.write_f32(silence) == 256);
+        assert(os_sink.drain_pending(5000));
+        assert(os_sink.queued_frames() == 0);
+        assert(os_sink.played_frames() == 512);
+
         os_sink.close();
         assert(!os_sink.is_open);
         assert(os_sink.write_f32(silence) == 0);
+        assert(os_sink.played_frames() == 0);
     } else {
         assert(!os_sink.is_open);
         assert(os_sink.write_f32(silence) == 0);

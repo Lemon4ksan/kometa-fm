@@ -10,6 +10,7 @@ namespace kometa_audio;
 import std;
 import slice_pool;
 import .ring_buffer;
+import .mixer_bus;
 
 const KOMETA_AUDIO_VERSION: const u8[:] = "0.1.0";
 
@@ -44,11 +45,12 @@ struct AudioSink {
 type AudioDevice = AudioSink;
 
 struct NullSinkSlot {
-    active:     bool           = false,
-    generation: u32            = 1,
-    buf_offset: i64            = 0,
-    buf_len:    i64            = 0,
-    ring:       AudioRingState = AudioRingState { .. },
+    active:        bool           = false,
+    generation:    u32            = 1,
+    buf_offset:    i64            = 0,
+    buf_len:       i64            = 0,
+    played_frames: u64            = 0,
+    ring:          AudioRingState = AudioRingState { .. },
 }
 
 // Pooled backing storage for `AudioBackend.Null` sinks (`2` global stacks total).
@@ -71,6 +73,11 @@ extern fn native_audio_pause(handle: u64) -> i32 = "kometa_audio_native_pause";
 extern fn native_audio_resume(handle: u64) -> i32 = "kometa_audio_native_resume";
 extern fn native_audio_overflow_frames(handle: u64) -> u64 = "kometa_audio_native_overflow_frames";
 extern fn native_audio_underrun_frames(handle: u64) -> u64 = "kometa_audio_native_underrun_frames";
+extern fn native_audio_played_frames(handle: u64) -> u64 = "kometa_audio_native_played_frames";
+extern fn native_audio_available_write(handle: u64) -> i64 = "kometa_audio_native_available_write";
+extern fn native_audio_flush(handle: u64) = "kometa_audio_native_flush";
+extern fn native_audio_drain(handle: u64, timeout_ms: u32) -> i32 = "kometa_audio_native_drain";
+extern fn native_audio_backend_kind(handle: u64) -> i32 = "kometa_audio_native_backend_kind";
 
 // Returns the current semantic version string of kometa_audio.
 fn audio_version() -> const u8[:] {
@@ -129,6 +136,7 @@ fn null_slot_alloc(cap_frames: u32, channels: u8) -> i32, u32, bool {
         slot.generation = next_gen;
         slot.buf_offset = buf_off;
         slot.buf_len = total_samples;
+        slot.played_frames = 0;
         slot.ring = ring;
         g_null_active_cnt += 1;
         return found_idx as! i32, next_gen, true;
@@ -136,11 +144,12 @@ fn null_slot_alloc(cap_frames: u32, channels: u8) -> i32, u32, bool {
 
     let new_idx = g_null_slots.len;
     g_null_slots.push(NullSinkSlot {
-        active:     true,
-        generation: 1,
-        buf_offset: buf_off,
-        buf_len:    total_samples,
-        ring:       ring,
+        active:        true,
+        generation:    1,
+        buf_offset:    buf_off,
+        buf_len:       total_samples,
+        played_frames: 0,
+        ring:          ring,
     });
     g_null_active_cnt += 1;
     return new_idx as! i32, 1, true;
@@ -166,6 +175,7 @@ fn null_slot_free(slot_idx: i32, gen: u32) {
     slot.generation = next_gen;
     slot.buf_offset = 0;
     slot.buf_len = 0;
+    slot.played_frames = 0;
     slot.ring = AudioRingState { .. };
 
     if g_null_active_cnt > 0 {
@@ -281,7 +291,7 @@ fn write_f32(sink: AudioSink&, interleaved_pcm: const f32[:]) -> i64 {
 }
 
 // Pops queued interleaved `f32` PCM frames from an `AudioBackend.Null` sink into `out_pcm`.
-// Returns `0` for `AudioBackend.OsNative` sinks because OS playback threads drain them.
+// Advances `played_frames()` for `Null` sinks; returns `0` for `AudioBackend.OsNative`.
 fn read_f32(sink: AudioSink&, out_pcm: f32[:]) -> i64 {
     guard sink.is_open && sink.active_backend == AudioBackend.Null else { return 0; }
     let slot = null_slot_lookup(sink.null_slot, sink.null_gen);
@@ -289,7 +299,11 @@ fn read_f32(sink: AudioSink&, out_pcm: f32[:]) -> i64 {
     let off = slot.buf_offset;
     let end = off + slot.buf_len;
     guard off >= 0 && end <= g_null_samples.items.len else { return 0; }
-    return ring_state_pop_frames(slot.ring, g_null_samples.items[off..end], out_pcm);
+    let popped = ring_state_pop_frames(slot.ring, g_null_samples.items[off..end], out_pcm);
+    if popped > 0 {
+        slot.played_frames += popped as! u64;
+    }
+    return popped;
 }
 
 // Returns the number of frames currently queued in `sink` waiting to be drained or played.
@@ -301,6 +315,64 @@ fn queued_frames(sink: const AudioSink&) -> i64 {
         return ring_state_available_read(slot.ring);
     }
     return native_audio_queued_frames(sink.native_handle);
+}
+
+// Returns free capacity (in frames) currently writable into `sink`.
+fn available_write(sink: const AudioSink&) -> i64 {
+    guard sink.is_open else { return 0; }
+    if sink.active_backend == AudioBackend.Null {
+        let slot = null_slot_lookup(sink.null_slot, sink.null_gen);
+        guard slot else { return 0; }
+        return ring_state_available_write(slot.ring);
+    }
+    return native_audio_available_write(sink.native_handle);
+}
+
+// Returns cumulative frames that have actually finished playing (or been read/drained on `Null`).
+fn played_frames(sink: const AudioSink&) -> u64 {
+    guard sink.is_open else { return 0; }
+    if sink.active_backend == AudioBackend.Null {
+        let slot = null_slot_lookup(sink.null_slot, sink.null_gen);
+        guard slot else { return 0; }
+        return slot.played_frames;
+    }
+    return native_audio_played_frames(sink.native_handle);
+}
+
+// Discards all queued unplayed frames in `sink` without advancing `played_frames()`.
+fn flush(sink: AudioSink&) {
+    guard sink.is_open else { return; }
+    if sink.active_backend == AudioBackend.Null {
+        let slot = null_slot_lookup(sink.null_slot, sink.null_gen);
+        guard slot else { return; }
+        let _ = ring_state_flush(slot.ring);
+        return;
+    }
+    native_audio_flush(sink.native_handle);
+}
+
+// Waits for queued frames to finish playing on `OsNative`, or consumes and credits `played_frames()` on `Null`.
+// Returns `false` if `sink` is closed, paused with pending audio, or times out.
+fn drain_pending(sink: AudioSink&, timeout_ms: u32 = 5000) -> bool {
+    guard sink.is_open else { return false; }
+    if sink.active_backend == AudioBackend.Null {
+        let slot = null_slot_lookup(sink.null_slot, sink.null_gen);
+        guard slot else { return false; }
+        let avail = ring_state_available_read(slot.ring);
+        if avail == 0 {
+            return true;
+        }
+        guard !sink.paused else { return false; }
+        let drained = ring_state_flush(slot.ring);
+        if drained > 0 {
+            slot.played_frames += drained as! u64;
+        }
+        return true;
+    }
+    if sink.paused {
+        return native_audio_queued_frames(sink.native_handle) <= 0;
+    }
+    return native_audio_drain(sink.native_handle, timeout_ms) != 0;
 }
 
 // Pauses playback on `sink`, retaining any queued frames in the ring buffer.
@@ -367,4 +439,63 @@ inline fn backend(sink: const AudioSink&) -> AudioBackend {
 // Returns true while `sink` is open and paused.
 inline fn is_paused(sink: const AudioSink&) -> bool {
     return sink.is_open && sink.paused;
+}
+
+// Returns the active driver name (`"wasapi"`, `"winmm"`, `"audioqueue"`, `"pulse"`, `"alsa"`, `"null"`, or `"closed"`).
+fn native_driver_name(sink: const AudioSink&) -> const u8[:] {
+    if !sink.is_open {
+        return "closed";
+    }
+    if sink.active_backend == AudioBackend.Null {
+        return "null";
+    }
+    return match native_audio_backend_kind(sink.native_handle) {
+        1 => "wasapi",
+        2 => "winmm",
+        3 => "audioqueue",
+        4 => "pulse",
+        5 => "alsa",
+        _ => "unknown",
+    };
+}
+
+// Mixes up to `max_frames` stereo frames from `bus` into `sink` without overflowing `sink`.
+// Returns total stereo frames pushed to `sink`.
+//
+// Example:
+//   let pumped = bus.pump_to_sink(sink, 1024);
+fn pump_to_sink(
+    bus:        MixerBus&,
+    sink:       AudioSink&,
+    max_frames: i64 = MIXER_BUS_PUMP_CHUNK_FRAMES,
+) -> i64 {
+    guard bus.initialized && sink.is_open && !sink.paused && max_frames > 0 else {
+        return 0;
+    }
+    guard sink.config.sample_rate == bus.config.sample_rate && sink.config.channels == 2 else {
+        return 0;
+    }
+    let avail = sink.available_write();
+    guard avail > 0 else { return 0; }
+
+    var remaining = min(max_frames, avail);
+    var total_pumped: i64       = 0;
+    var chunk:        f32[2048] = [0.0; 2048];
+    while remaining > 0 {
+        let req = min(remaining, MIXER_BUS_PUMP_CHUNK_FRAMES);
+        let rendered = bus.render_mix(chunk[0..(req * 2)]);
+        if rendered <= 0 {
+            break;
+        }
+        let wrote = sink.write_f32(chunk[0..(rendered * 2)]);
+        if wrote <= 0 {
+            break;
+        }
+        total_pumped += wrote;
+        remaining -= wrote;
+        if wrote < rendered || rendered < req {
+            break;
+        }
+    }
+    return total_pumped;
 }

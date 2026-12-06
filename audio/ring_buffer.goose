@@ -18,6 +18,7 @@ const AUDIO_MAX_CHANNELS:          u8  = 8;
 const AUDIO_DEFAULT_BUFFER_FRAMES: u32 = 2048;
 const AUDIO_RING_MIN_FRAMES:       u32 = 2;
 const AUDIO_RING_MAX_FRAMES:       u32 = 1 << 20;
+const AUDIO_INV_SQRT2_F32:         f32 = 0.70710678;
 
 // Plain metadata and monotonic cursor state for an interleaved f32 SPSC ring buffer.
 struct AudioRingState {
@@ -204,6 +205,80 @@ fn ring_state_discard_frames(st: AudioRingState&, max_frames: i64) -> i64 {
     guard to_drop > 0 else { return 0; }
     st.read_cursor += to_drop as! u64;
     return to_drop;
+}
+
+// Discards all currently queued frames in `st` without counting underruns, returning frames discarded.
+fn ring_state_flush(st: AudioRingState&) -> i64 {
+    guard st.initialized else { return 0; }
+    let avail = ring_state_available_read(st);
+    if avail > 0 {
+        st.read_cursor += avail as! u64;
+    }
+    return avail;
+}
+
+// Returns `x` when finite (not NaN or +/-Inf), else `0.0`.
+inline fn ring_finite_or_zero(x: f32) -> f32 {
+    return if (x - x) == 0.0 { x } else { 0.0 };
+}
+
+// Reads one interleaved frame at `slot_idx` from `ring` (`ch` in `[1..8]`) and folds it to stereo `(l, r)`.
+// Non-finite samples are sanitized to `0.0`.
+checkfree fn ring_read_stereo_slot(
+    ring:     const f32[:],
+    slot_idx: i64,
+    ch:       i64,
+) -> f32, f32 {
+    guard ch >= 1 && slot_idx >= 0 else { return 0.0, 0.0; }
+    let off = slot_idx * ch;
+    guard off >= 0 else { return 0.0, 0.0; }
+    if ch == 1 {
+        guard off < ring.len else { return 0.0, 0.0; }
+        let m = ring_finite_or_zero(ring[off]);
+        return m, m;
+    }
+    let off1 = off + 1;
+    guard off < ring.len && off1 > off && off1 < ring.len else { return 0.0, 0.0; }
+    let l0 = ring_finite_or_zero(ring[off]);
+    let r0 = ring_finite_or_zero(ring[off1]);
+    if ch == 2 {
+        return l0, r0;
+    }
+    if ch == 3 {
+        guard off + 3 <= ring.len else { return l0, r0; }
+        let c = ring_finite_or_zero(ring[off + 2]) * AUDIO_INV_SQRT2_F32;
+        return l0 + c, r0 + c;
+    }
+    if ch == 4 {
+        guard off + 4 <= ring.len else { return l0, r0; }
+        let rl = ring_finite_or_zero(ring[off + 2]) * AUDIO_INV_SQRT2_F32;
+        let rr = ring_finite_or_zero(ring[off + 3]) * AUDIO_INV_SQRT2_F32;
+        return l0 + rl, r0 + rr;
+    }
+    if ch == 5 {
+        guard off + 5 <= ring.len else { return l0, r0; }
+        let c = ring_finite_or_zero(ring[off + 2]) * AUDIO_INV_SQRT2_F32;
+        let ls = ring_finite_or_zero(ring[off + 3]) * AUDIO_INV_SQRT2_F32;
+        let rs = ring_finite_or_zero(ring[off + 4]) * AUDIO_INV_SQRT2_F32;
+        return l0 + c + ls, r0 + c + rs;
+    }
+    guard off + 6 <= ring.len else { return l0, r0; }
+    let c = ring_finite_or_zero(ring[off + 2]) * AUDIO_INV_SQRT2_F32;
+    let ls = ring_finite_or_zero(ring[off + 4]) * AUDIO_INV_SQRT2_F32;
+    let rs = ring_finite_or_zero(ring[off + 5]) * AUDIO_INV_SQRT2_F32;
+    return l0 + c + ls, r0 + c + rs;
+}
+
+// Pops one frame from `(st, ring)` folded into sanitized stereo `(l, r)`.
+inline fn ring_state_pop_stereo_one(st: AudioRingState&, ring: const f32[:]) -> f32, f32, bool {
+    let avail = ring_state_available_read(st);
+    guard avail > 0 else { return 0.0, 0.0, false; }
+    let ch:       i64 = st.channels;
+    let mask_u64: u64 = st.mask;
+    let slot_idx = (st.read_cursor & mask_u64) as! i64;
+    let l, r = ring_read_stereo_slot(ring, slot_idx, ch);
+    st.read_cursor += 1;
+    return l, r, true;
 }
 
 // Initializes `rb` for `min_frames` (rounded up to a power of two) and `channels` interleaved channels.
