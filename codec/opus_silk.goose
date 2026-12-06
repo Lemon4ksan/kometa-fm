@@ -44,10 +44,12 @@ struct SilkChannelState {
 
 // Stateful zero-allocation RFC 6716 SILK decoder (mono & stereo).
 struct OpusSilkState {
-    ch:            SilkChannelState[2] = [SilkChannelState { .. }; 2],
-    prev_pred_q13: i32[2]              = [0; 2],
-    prev_mid_hist: f32[2]              = [0.0; 2],
-    last_fs_khz:   i64                 = 0,
+    ch:              SilkChannelState[2] = [SilkChannelState { .. }; 2],
+    prev_pred_q13:   i32[2]              = [0; 2],
+    prev_mid_hist:   f32[2]              = [0.0; 2],
+    last_fs_khz:     i64                 = 0,
+    prev_mode:       i32                 = -1,
+    prev_redundancy: bool                = false,
 }
 
 fn reset_silk_channel(c: SilkChannelState&) {
@@ -84,6 +86,8 @@ fn reset(st: OpusSilkState&) {
     st.prev_mid_hist[0] = 0.0;
     st.prev_mid_hist[1] = 0.0;
     st.last_fs_khz = 0;
+    st.prev_mode = -1;
+    st.prev_redundancy = false;
 }
 
 // Converts log-domain SILK gain index (0..63) to linear `f32` gain (`2^(idx/16)`-based RFC 6716 formula).
@@ -610,8 +614,9 @@ fn silk_decode_channel_frame(
     c.first_frame = false;
 
     // 4. Pitch lags & 5-tap LTP filter (for voiced frames).
-    var pitch_lags: i32[4]  = [0; 4];
-    var ltp_coef:   f32[20] = [0.0; 20]; // 4 subframes x 5 taps
+    var pitch_lags:    i32[4]  = [0; 4];
+    var ltp_coef:      f32[20] = [0.0; 20]; // 4 subframes x 5 taps
+    var ltp_scale_idx: i64     = 0;
     if sig_type == SILK_TYPE_VOICED {
         var lag_idx: i32 = 0;
         let decode_abs = !cond_code || c.ec_prev_signal_type != SILK_TYPE_VOICED;
@@ -700,9 +705,10 @@ fn silk_decode_channel_frame(
         }
 
         if !cond_code {
-            let _ = ec.ec_dec_icdf(pkt, SILK_LTP_SCALE_ICDF[..], 8);
+            ltp_scale_idx = ec.ec_dec_icdf(pkt, SILK_LTP_SCALE_ICDF[..], 8);
         }
     }
+    let ltp_scale: f32 = (SILK_LTP_SCALES_Q14[clamp(ltp_scale_idx, 0, 2)]) * (1.0 / 16384.0);
     c.ec_prev_signal_type = sig_type;
 
     // 5. Seed + shell/pulse excitation decoding.
@@ -727,17 +733,18 @@ fn silk_decode_channel_frame(
         let use_int = sf < 2;
 
         // RFC 6716 Section 4.2.7.9.2 (`silk/decode_core.c`): rewhiten `c.ltp_buf` from `c.out_buf`
-        // at subframe 0 (and again at subframe 2 when NLSF interpolation switches LPC filters).
+        // at subframe 0 (scaled by `LTP_scale` per `SILK_LTP_SCALES_Q14`) and at subframe 2 when NLSFs interpolate.
         if sig_type == SILK_TYPE_VOICED && (sf == 0 || (sf == 2 && interp_q2 < 4)) {
             let end_rw = hist_keep + sf_off;
             let start_rw = max(lpc_order, end_rw - pitch_lags[sf] - 4);
+            let rw_scale: f32 = if sf == 0 { ltp_scale } else { 1.0 };
             for n in start_rw..end_rw {
                 var w = c.out_buf[n];
                 for k in lpc_order {
                     let a = if use_int { lpc_int[k] } else { lpc_cur[k] };
                     w -= a * c.out_buf[n - 1 - k];
                 }
-                c.ltp_buf[n] = w;
+                c.ltp_buf[n] = w * rw_scale;
             }
         }
 

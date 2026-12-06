@@ -749,7 +749,9 @@ checkfree fn flac_restore_lpc(
         for idx in 8..block_size {
             let sum = s0 * c0 + s1 * c1 + s2 * c2 + s3 * c3 + s4 * c4 + s5 * c5 + s6 * c6 + s7 * c7;
             let cur = out[idx] + (sum >> shift);
-            out[idx] = cur as! i32;
+            // Truncate back to `i32` before shifting into `s0` (RFC 9639 wrapping) so corrupt inputs cannot grow `s0` unboundedly and overflow `i64`.
+            let s_cur = cur as! i32;
+            out[idx] = s_cur;
             s7 = s6;
             s6 = s5;
             s5 = s4;
@@ -757,7 +759,7 @@ checkfree fn flac_restore_lpc(
             s3 = s2;
             s2 = s1;
             s1 = s0;
-            s0 = cur;
+            s0 = s_cur;
         }
         return;
     }
@@ -804,7 +806,8 @@ checkfree fn flac_restore_lpc(
             let sum = s0 * c0 + s1 * c1 + s2 * c2 + s3 * c3 + s4 * c4 + s5 * c5
                 + s6 * c6 + s7 * c7 + s8 * c8 + s9 * c9 + s10 * c10 + s11 * c11;
             let cur = out[idx] + (sum >> shift);
-            out[idx] = cur as! i32;
+            let s_cur = cur as! i32;
+            out[idx] = s_cur;
             s11 = s10;
             s10 = s9;
             s9 = s8;
@@ -816,7 +819,7 @@ checkfree fn flac_restore_lpc(
             s3 = s2;
             s2 = s1;
             s1 = s0;
-            s0 = cur;
+            s0 = s_cur;
         }
         return;
     }

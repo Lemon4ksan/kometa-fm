@@ -275,6 +275,18 @@ inline fn opus_smpte_slot(out_ch: i64, vorbis_idx: i64) -> i64 {
     return vorbis_idx;
 }
 
+// Crossfades overlap tail/head (`in1` -> `in2`) with squared `CELT_WINDOW120` per `opus_decoder.c:smooth_fade`.
+fn opus_smooth_fade(in1: const f32[:], in2: const f32[:], out: f32[:], overlap: i64, channels: i64) {
+    for c in channels {
+        for i in overlap {
+            let w0 = CELT_WINDOW120[i];
+            let w = w0 * w0;
+            let idx = i * channels + c;
+            out[idx] = w * in2[idx] + (1.0 - w) * in1[idx];
+        }
+    }
+}
+
 // Decodes one individual Opus frame payload (SILK, Hybrid, or CELT) into `out_pcm`.
 fn opus_decode_single_frame(
     celt:    OpusCeltState&,
@@ -287,55 +299,120 @@ fn opus_decode_single_frame(
     let nsamp = toc.frame_size * out_ch;
     guard out_pcm.len >= nsamp else { return CodecError.OutputBufferTooSmall; }
 
+    let prev_mode = silk.prev_mode;
+    let prev_red = silk.prev_redundancy;
+
     if frame.len == 0 {
         for i in nsamp {
             out_pcm[i] = 0.0;
         }
+        silk.prev_mode = toc.mode;
+        silk.prev_redundancy = false;
         return CodecError.None;
     }
 
     var ec = OpusRangeDec {};
     ec.ec_init(frame);
 
-    if toc.mode == 0 {
-        // SILK-only.
-        return silk_decode_frame(silk, ec, frame, toc.fs_khz, toc.frame_ms, out_ch, toc.coded_ch, out_pcm);
-    }
-
     if toc.mode == 2 {
-        // CELT-only.
-        return celt_decode_frame(celt, ec, frame, toc.frame_size, out_ch, toc.coded_ch, 0, toc.celt_end, out_pcm);
+        // CELT-only: reset stale CELT state on non-redundant transitions from SILK/Hybrid.
+        if prev_mode >= 0 && prev_mode != 2 && !prev_red {
+            celt.reset();
+        }
+        let cerr = celt_decode_frame(celt, ec, frame, toc.frame_size, out_ch, toc.coded_ch, 0, toc.celt_end, out_pcm);
+        silk.prev_mode = 2;
+        silk.prev_redundancy = false;
+        return cerr;
     }
 
-    // Hybrid mode: SILK (bands 0..16, 16 kHz -> 48 kHz) + CELT (bands 17..end, 48 kHz) summed.
-    var silk_pcm: f32[1920] = [0.0; 1920];
-    var celt_pcm: f32[1920] = [0.0; 1920];
+    if prev_mode == 2 {
+        silk.reset();
+    }
 
-    let serr = silk_decode_frame(silk, ec, frame, 16, toc.frame_ms, out_ch, toc.coded_ch, silk_pcm[..]);
+    var silk_pcm: f32[1920] = [0.0; 1920];
+    let silk_fs: i64 = if toc.mode == 1 { 16 } else { toc.fs_khz };
+    let serr = if toc.mode == 1 {
+        silk_decode_frame(silk, ec, frame, silk_fs, toc.frame_ms, out_ch, toc.coded_ch, silk_pcm[..])
+    } else {
+        silk_decode_frame(silk, ec, frame, silk_fs, toc.frame_ms, out_ch, toc.coded_ch, out_pcm)
+    };
     if !serr.ok() {
         return serr;
     }
 
-    // RFC 6716 Section 4.2.6 / libopus `opus_decoder.c`: Hybrid frames carry an optional CELT redundancy flag.
+    // RFC 6716 Section 4.2.6 / libopus `opus_decoder.c`: optional trailing 5 ms CELT redundancy frame.
+    var main_len:         i64 = frame.len;
+    var redundancy:       i32 = 0;
+    var redundancy_bytes: i64 = 0;
+    var celt_to_silk:     i32 = 0;
     let total_bits: i32 = (ec.buf_len as! i32) * 8;
-    var redundancy: i32 = 0;
-    if ec.ec_tell() + 37 <= total_bits {
-        redundancy = ec.ec_dec_bit_logp(frame, 12);
-    }
-    if redundancy != 0 {
-        let celt_to_silk = ec.ec_dec_bit_logp(frame, 1);
-        let _ = celt_to_silk;
-        let _ = ec.ec_dec_uint(frame, 256);
+    if ec.ec_tell() + 17 + (if toc.mode == 1 { 20 } else { 0 }) <= total_bits {
+        redundancy = if toc.mode == 1 { ec.ec_dec_bit_logp(frame, 12) } else { 1 };
+        if redundancy != 0 {
+            celt_to_silk = ec.ec_dec_bit_logp(frame, 1);
+            if toc.mode == 1 {
+                redundancy_bytes = (ec.ec_dec_uint(frame, 256) as i64) + 2;
+            } else {
+                redundancy_bytes = main_len - ((ec.ec_tell() + 7) >> 3);
+            }
+            main_len -= redundancy_bytes;
+            if main_len < 0 || main_len * 8 < ec.ec_tell() || redundancy_bytes < 2 {
+                main_len = frame.len;
+                redundancy_bytes = 0;
+                redundancy = 0;
+            } else {
+                ec.buf_len = main_len;
+            }
+        }
     }
 
-    let cerr = celt_decode_frame(celt, ec, frame, toc.frame_size, out_ch, toc.coded_ch, 17, toc.celt_end, celt_pcm[..]);
-    if !cerr.ok() {
-        return cerr;
+    var red_pcm: f32[480] = [0.0; 480];
+    var red_ok = false;
+    if redundancy != 0 && celt_to_silk != 0 {
+        var red_ec = OpusRangeDec {};
+        let red_slice = frame[main_len..main_len + redundancy_bytes];
+        red_ec.ec_init(red_slice);
+        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm[..]);
+        red_ok = rerr.ok();
     }
 
-    for i in nsamp {
-        out_pcm[i] = silk_pcm[i] + celt_pcm[i];
+    if toc.mode == 1 {
+        if prev_mode >= 0 && toc.mode != prev_mode && !prev_red {
+            celt.reset();
+        }
+        var celt_pcm: f32[1920] = [0.0; 1920];
+        let main_slice = frame[..main_len];
+        let cerr = celt_decode_frame(
+            celt, ec, main_slice, toc.frame_size, out_ch, toc.coded_ch, 17, toc.celt_end, celt_pcm[..],
+        );
+        if !cerr.ok() {
+            return cerr;
+        }
+        for i in nsamp {
+            out_pcm[i] = silk_pcm[i] + celt_pcm[i];
+        }
     }
+
+    if redundancy != 0 && celt_to_silk == 0 && toc.frame_size >= 240 {
+        celt.reset();
+        var red_ec = OpusRangeDec {};
+        let red_slice = frame[main_len..main_len + redundancy_bytes];
+        red_ec.ec_init(red_slice);
+        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm[..]);
+        if rerr.ok() {
+            let tail = (toc.frame_size - 120) * out_ch;
+            opus_smooth_fade(out_pcm[tail..], red_pcm[120 * out_ch..], out_pcm[tail..], 120, out_ch);
+        }
+    }
+    if redundancy != 0 && celt_to_silk != 0 && red_ok && toc.frame_size >= 240 && (prev_mode != 0 || prev_red) {
+        for i in (120 * out_ch) {
+            out_pcm[i] = red_pcm[i];
+        }
+        opus_smooth_fade(red_pcm[120 * out_ch..], out_pcm[120 * out_ch..], out_pcm[120 * out_ch..], 120, out_ch);
+    }
+
+    silk.prev_mode = toc.mode;
+    silk.prev_redundancy = (redundancy != 0) && (celt_to_silk == 0);
     return CodecError.None;
 }
 
