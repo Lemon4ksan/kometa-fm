@@ -46,6 +46,7 @@ import dsp.scope;
 import dsp.mixer;
 import dsp.nodes;
 import dsp.eq;
+import dsp.timestretch;
 
 import player.stream_pipeline;
 
