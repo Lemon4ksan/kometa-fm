@@ -1,0 +1,13 @@
+[build]
+max_shard_mb = 4
+coalesce_kb = 64
+jobs = 0
+lto = "none"
+
+[toolchain]
+cc = "auto"
+cc_flags = ["-Wno-attributes"]
+
+[profile.dev]
+"*" = { opt = "O2" }
+"kometa*" = { opt = "O0", debug = true }

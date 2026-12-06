@@ -157,4 +157,13 @@ questions:
 - **`print` spacing in LIT tests**: `print(a, b)` concatenates without spaces;
   pass explicit `" "` separators.
 
+## Build & test acceleration (`clutch`)
+
+- `clutch.toml` configures sharded C compilation and `[profile.dev]` opt
+  rules (`"*"` `-O2`, `"kometa*"` `-O0` + debug), keeping Windows linker flags
+  out of `clutch.toml` for portability.
+- `tools/gcc_noavx.cmd` and `Justfile` auto-use `clutch` when available on
+  `PATH` or at `C:\dev\tools\bin\clutch.exe`; set `CLUTCH_DISABLE=1` to fall
+  back directly to `clang`/`gcc -mno-avx`.
+
 See [`.agents/AGENTS.md`](file:///.agents/AGENTS.md) for Part 2.
