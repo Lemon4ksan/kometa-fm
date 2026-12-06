@@ -163,16 +163,87 @@ fn test_apo_config_roundtrip_and_malformed() {
 
     // Malformed / out-of-Nyquist lines must fail closed and preserve existing state.
     assert(!r2.parse_apo_config("Filter 1: ON PK Fc 25000 Hz Gain 3 dB Q 1.0\n"));
+    assert(!r2.parse_apo_config("Filter 1: ON PK Fc 24000 Hz Gain 3 dB Q 1.0\n"));
     assert(!r2.parse_apo_config("Filter 1: ON BOGUS Fc 1000 Hz Gain 3 dB Q 1.0\n"));
+    assert(!r2.parse_apo_config("Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q -1.0\n"));
     assert(!r2.parse_apo_config("Filter 1: ON PK Fc 1000 Hz Gain 3 dB Q 0\n"));
     assert(!r2.parse_apo_config("Preamp: NaN dB\n"));
+    assert(!r2.parse_apo_config("Preamp: Inf dB\n"));
     assert(r2.band_count == 3);
     assert(approx_eq(r2.preamp_db, -4.5, 1e-3));
+
+    // Channel: L R maps cleanly to EqChannel.All.
+    assert(r2.parse_apo_config("Channel: L R\nFilter 1: ON PK Fc 500 Hz Gain 2 dB Q 1.0\n"));
+    assert(r2.bands[0].channel == kometa_dsp::EqChannel.All);
+}
+
+fn test_split_channel_eval_precision_low_sr_and_narrow_q() {
+    // 1. Split L/R independent +6 dB bands must report ~6 dB under EqChannel.All, not 12 dB.
+    var r = kometa_dsp::EqualizerRack { .. };
+    assert(r.init(48000.0, kometa_dsp::EqMode.Parametric));
+    assert(r.add_band(kometa_dsp::EqBand {
+        channel: kometa_dsp::EqChannel.Left,
+        kind:    kometa_dsp::BiquadKind.Peaking,
+        freq_hz: 1000.0,
+        q:       1.41421356,
+        gain_db: 6.0,
+        ..
+    }) == 0);
+    assert(r.add_band(kometa_dsp::EqBand {
+        channel: kometa_dsp::EqChannel.Right,
+        kind:    kometa_dsp::BiquadKind.Peaking,
+        freq_hz: 1000.0,
+        q:       1.41421356,
+        gain_db: 6.0,
+        ..
+    }) == 1);
+    let f1k: f32[1] = [1000.0];
+    var m1k: f32[1] = [0.0];
+    var p1k: f32[1] = [0.0];
+    let pk = r.eval_response(f1k[..], m1k[..], p1k[..]);
+    assert(approx_eq(m1k[0], 6.0, 0.1));
+    assert(approx_eq(pk, 6.0, 0.1));
+
+    // 2. Narrow high-Q boost between 64-pt grid steps must still be caught by recommended_preamp_db.
+    assert(r.init(48000.0, kometa_dsp::EqMode.Parametric));
+    assert(r.add_band(kometa_dsp::EqBand {
+        channel: kometa_dsp::EqChannel.All,
+        kind:    kometa_dsp::BiquadKind.Peaking,
+        freq_hz: 1137.0,
+        q:       30.0,
+        gain_db: 12.0,
+        ..
+    }) == 0);
+    assert(r.recommended_preamp_db() <= -11.5);
+
+    // 3. Roundtrip precision preserves Graphic31 Q (4.318) and near-Nyquist Fc (19999.996 @ 40 kHz).
+    assert(r.init(40000.0, kometa_dsp::EqMode.Parametric));
+    assert(r.add_band(kometa_dsp::EqBand {
+        kind:    kometa_dsp::BiquadKind.Peaking,
+        freq_hz: 19999.996,
+        q:       4.318,
+        gain_db: 3.0,
+        ..
+    }) == 0);
+    var txt: u8[1024] = [0; 1024];
+    let n, fmt_ok = r.format_apo_config(txt[..]);
+    assert(fmt_ok && n > 0);
+    var r_rt = kometa_dsp::EqualizerRack { .. };
+    assert(r_rt.init(40000.0, kometa_dsp::EqMode.Parametric));
+    assert(r_rt.parse_apo_config(txt[0..n]));
+    assert(approx_eq(r_rt.bands[0].q, 4.318, 0.0005));
+
+    // 4. Low sample rate (8000 Hz) Graphic31 preserves nominal ISO frequencies and disables >= 4000 Hz.
+    assert(r.init(8000.0, kometa_dsp::EqMode.Graphic31));
+    assert(approx_eq(r.bands[30].freq_hz, 20000.0, 0.1));
+    assert(!r.bands[30].enabled && !r.valid[30]);
+    assert(r.valid[0] && approx_eq(r.bands[0].freq_hz, 20.0, 0.1));
 }
 
 fn main() {
     test_modes_and_presets();
     test_parametric_response_and_processing();
     test_apo_config_roundtrip_and_malformed();
+    test_split_channel_eval_precision_low_sr_and_narrow_q();
     print("dsp eq tests ok\n");
 }

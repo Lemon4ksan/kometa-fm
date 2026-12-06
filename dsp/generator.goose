@@ -34,6 +34,7 @@ struct SignalGenerator {
     phase:       f64           = 0.0,
     sweep_pos:   i64           = 0,
     sweep_len:   i64           = 240000,
+    sweep_lo_hz: f64           = GEN_SWEEP_LO_HZ,
     sweep_k:     f64           = 0.0,
     rng:         u64           = GEN_DEFAULT_SEED,
     pink_b0:     f64           = 0.0,
@@ -76,9 +77,10 @@ fn init(
     g.freq_hz = freq_hz;
     g.amp = amp;
     let hi_hz = min(GEN_SWEEP_HI_HZ, 0.45 * sample_rate);
-    let lo_hz = min(freq_hz, hi_hz * 0.5);
+    let lo_hz = max(1.0, min(min(freq_hz, GEN_SWEEP_LO_HZ), hi_hz * 0.5));
+    g.sweep_lo_hz = lo_hz;
     g.sweep_len = max(1, (GEN_SWEEP_PERIOD_S * sample_rate) as! i64);
-    g.sweep_k = dsp_log2(hi_hz / max(1.0, lo_hz));
+    g.sweep_k = dsp_log2(hi_hz / lo_hz);
     g.reset(GEN_DEFAULT_SEED);
     return true;
 }
@@ -110,8 +112,7 @@ inline fn gen_next_sample(g: SignalGenerator&) -> f32 {
         },
         LogSweep => {
             let t = (g.sweep_pos as f64) / g.sweep_len;
-            let lo_hz = max(1.0, min(g.freq_hz, GEN_SWEEP_LO_HZ));
-            let inst_hz = lo_hz * dsp_exp2(g.sweep_k * t);
+            let inst_hz = g.sweep_lo_hz * dsp_exp2(g.sweep_k * t);
             v = dsp_sin(g.phase);
             g.phase += DSP_TAU * inst_hz / sr;
             if g.phase >= DSP_TAU {

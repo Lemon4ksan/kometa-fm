@@ -25,6 +25,12 @@ fn check_snapshot_bounds(s: const kometa_dsp::VisualizerSnapshot&) {
     assert(s.correlation >= -1.0001 && s.correlation <= 1.0001);
     assert(kometa_dsp::dsp_is_finite_f32(s.balance));
     assert(s.balance >= -1.0001 && s.balance <= 1.0001);
+    assert(kometa_dsp::dsp_is_finite_f32(s.l_peak_db) && s.l_peak_db >= -120.0 && s.l_peak_db <= 0.5);
+    assert(kometa_dsp::dsp_is_finite_f32(s.r_peak_db) && s.r_peak_db >= -120.0 && s.r_peak_db <= 0.5);
+    assert(kometa_dsp::dsp_is_finite_f32(s.l_rms_db) && s.l_rms_db >= -120.0 && s.l_rms_db <= 0.5);
+    assert(kometa_dsp::dsp_is_finite_f32(s.r_rms_db) && s.r_rms_db >= -120.0 && s.r_rms_db <= 0.5);
+    assert(kometa_dsp::dsp_is_finite_f32(s.l_hold_db) && s.l_hold_db + 1e-4 >= s.l_peak_db);
+    assert(kometa_dsp::dsp_is_finite_f32(s.r_hold_db) && s.r_hold_db + 1e-4 >= s.r_peak_db);
     for i in 0..s.scope_len {
         assert(kometa_dsp::dsp_is_finite_f32(s.scope_wave[i]));
         assert(s.scope_wave[i] >= -1.0 && s.scope_wave[i] <= 1.0);

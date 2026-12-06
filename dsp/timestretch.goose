@@ -193,17 +193,18 @@ fn ts_find_best_offset(ts: const TimeStretchStereo&, ideal: i64) -> i64 {
 
 checkfree fn ts_compact_input(ts: TimeStretchStereo&, drop: i64) {
     let len = ts.in_len;
-    guard drop > 0 && drop <= len && len <= ts.in_l.len && len <= ts.in_r.len else { return; }
-    let rem = len - drop;
+    guard drop > 0 && len > 0 && len <= ts.in_l.len && len <= ts.in_r.len else { return; }
+    let actual_drop = min(drop, len);
+    let rem = len - actual_drop;
     for i in 0..rem {
-        let src_i = drop + i;
+        let src_i = actual_drop + i;
         if src_i < len {
             ts.in_l[i] = ts.in_l[src_i];
             ts.in_r[i] = ts.in_r[src_i];
         }
     }
     ts.in_len = rem;
-    ts.frac_in_pos -= drop;
+    ts.frac_in_pos -= actual_drop;
     if ts.frac_in_pos < 0.0 {
         ts.frac_in_pos = 0.0;
     }

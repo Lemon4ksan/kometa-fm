@@ -146,6 +146,37 @@ fn test_pitch_preserving_rates_and_edge_cases() {
             off += c;
         }
     }
+
+    // Sustained streaming at 4.0x past TS_IN_CAP (12000 frames in 32- and 400-frame chunks) + DC / NaN / 44.1k.
+    let f4_400, hz4_400 = run_stretch_measure(4.0, 12000, 400);
+    assert(f4_400 > 1800 && f4_400 < 4500);
+    assert(approx_f64(hz4_400, 440.0, 25.0));
+
+    let f4_32, hz4_32 = run_stretch_measure(4.0, 12000, 32);
+    assert(f4_32 > 1800 && f4_32 < 4500);
+    assert(approx_f64(hz4_32, 440.0, 25.0));
+
+    assert(ts.init(44100, 4.0));
+    var zero: f32 = 0.0;
+    let qnan = zero / zero;
+    let pinf = 1.0 / zero;
+    var edge_in:  f32[64]   = [0.5; 64];
+    var edge_out: f32[1024] = [0.0; 1024];
+    edge_in[0] = qnan;
+    edge_in[1] = pinf;
+    for _ in 0..300 {
+        var off: i64 = 0;
+        while off < 32 {
+            let c, w = ts.process_stereo(edge_in[off * 2..64], edge_out[..]);
+            assert(c > 0 || w > 0);
+            if w > 0 {
+                check_bounded_finite(edge_out[..w * 2]);
+            }
+            off += c;
+        }
+        edge_in[0] = 0.5;
+        edge_in[1] = 0.5;
+    }
 }
 
 fn main() {

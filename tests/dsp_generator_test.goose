@@ -64,6 +64,15 @@ fn test_sine_and_sweep() {
     check_bounded_stereo(early[..]);
     check_bounded_stereo(late[..]);
     assert(count_zero_crossings(late[..], 4800) > count_zero_crossings(early[..], 4800) * 10);
+
+    // Default freq_hz = 1000.0 LogSweep must still sweep up into multi-kHz range (not cap at 400 Hz).
+    assert(g.init(kometa_dsp::GeneratorWave.LogSweep, 48000));
+    for _ in 0..45 {
+        g.fill_stereo(buf[..]);
+    }
+    g.fill_stereo(late[..]);
+    check_bounded_stereo(late[..]);
+    assert(count_zero_crossings(late[..], 4800) > 800);
 }
 
 fn test_noise_determinism() {

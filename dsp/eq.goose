@@ -132,12 +132,11 @@ fn eq_populate_iso(r: EqualizerRack&, freqs: const f64[:], q: f64) {
     r.band_count = n;
     for i in 0..n {
         let f = freqs[i];
-        let clamped_f = min(f, 0.45 * r.sample_rate);
         r.bands[i] = EqBand {
-            enabled: clamped_f > 0.0 && clamped_f < 0.5 * r.sample_rate,
+            enabled: f > 0.0 && f < 0.5 * r.sample_rate,
             channel: EqChannel.All,
             kind:    BiquadKind.Peaking,
-            freq_hz: clamped_f,
+            freq_hz: f,
             q:       q,
             gain_db: 0.0,
         };
@@ -349,16 +348,40 @@ fn eval_channel_response(
         }
         var total_db:    f64 = r.preamp_db;
         var total_phase: f64 = 0.0;
-        for b in 0..active {
-            if !r.valid[b] {
-                continue;
-            }
-            let bch = r.bands[b].channel;
-            let applies = channel == EqChannel.All || bch == EqChannel.All || bch == channel;
-            if applies {
+        if channel == EqChannel.All {
+            var l_db: f64 = r.preamp_db;
+            var r_db: f64 = r.preamp_db;
+            var l_ph: f64 = 0.0;
+            var r_ph: f64 = 0.0;
+            for b in 0..active {
+                if !r.valid[b] {
+                    continue;
+                }
                 let mag, ph = r.filters[b].coeffs.frequency_response(r.sample_rate, fh);
-                total_db += dsp_lin_to_db(mag);
-                total_phase += ph;
+                let db = dsp_lin_to_db(mag);
+                let bch = r.bands[b].channel;
+                if bch == EqChannel.All || bch == EqChannel.Left {
+                    l_db += db;
+                    l_ph += ph;
+                }
+                if bch == EqChannel.All || bch == EqChannel.Right {
+                    r_db += db;
+                    r_ph += ph;
+                }
+            }
+            total_db = max(l_db, r_db);
+            total_phase = if l_db >= r_db { l_ph } else { r_ph };
+        } else {
+            for b in 0..active {
+                if !r.valid[b] {
+                    continue;
+                }
+                let bch = r.bands[b].channel;
+                if bch == EqChannel.All || bch == channel {
+                    let mag, ph = r.filters[b].coeffs.frequency_response(r.sample_rate, fh);
+                    total_db += dsp_lin_to_db(mag);
+                    total_phase += ph;
+                }
             }
         }
         out_mag_db[i] = total_db as f32;
@@ -381,6 +404,25 @@ fn eval_response(
     return eval_channel_response(r, EqChannel.All, freqs_hz, out_mag_db, out_phase_rad);
 }
 
+fn eq_eval_lr_boost_at(r: const EqualizerRack&, active: i64, fh: f64) -> f64 {
+    var l_db: f64 = 0.0;
+    var r_db: f64 = 0.0;
+    for b in 0..active {
+        if !r.valid[b] {
+            continue;
+        }
+        let db = r.filters[b].coeffs.magnitude_db(r.sample_rate, fh);
+        let ch = r.bands[b].channel;
+        if ch == EqChannel.All || ch == EqChannel.Left {
+            l_db += db;
+        }
+        if ch == EqChannel.All || ch == EqChannel.Right {
+            r_db += db;
+        }
+    }
+    return max(l_db, r_db);
+}
+
 // Estimates the safe preamp offset (`<= 0.0` dB) needed so neither L nor R exceeds 0 dB peak gain.
 fn recommended_preamp_db(r: const EqualizerRack&) -> f64 {
     let active = clamp(r.band_count, 0, EQ_MAX_BANDS);
@@ -396,23 +438,14 @@ fn recommended_preamp_db(r: const EqualizerRack&) -> f64 {
     for i in 0..EQ_RESPONSE_GRID_N {
         let t:  f64 = (i as f64) / (EQ_RESPONSE_GRID_N - 1);
         let fh: f64 = dsp_exp2(log_lo + log_span * t);
-        var l_db: f64 = 0.0;
-        var r_db: f64 = 0.0;
-        for b in 0..active {
-            if !r.valid[b] {
-                continue;
-            }
-            let db = r.filters[b].coeffs.magnitude_db(r.sample_rate, fh);
-            let ch = r.bands[b].channel;
-            if ch == EqChannel.All || ch == EqChannel.Left {
-                l_db += db;
-            }
-            if ch == EqChannel.All || ch == EqChannel.Right {
-                r_db += db;
-            }
+        let b_db = eq_eval_lr_boost_at(r, active, fh);
+        if b_db > max_boost { max_boost = b_db; }
+    }
+    for b in 0..active {
+        if r.valid[b] {
+            let b_db = eq_eval_lr_boost_at(r, active, r.bands[b].freq_hz);
+            if b_db > max_boost { max_boost = b_db; }
         }
-        if l_db > max_boost { max_boost = l_db; }
-        if r_db > max_boost { max_boost = r_db; }
     }
     return clamp(-max_boost, EQ_MIN_PREAMP_DB, 0.0);
 }
@@ -683,21 +716,22 @@ fn eq_buf_write_u64(out: u8[:], pos: i64&, val: u64) -> bool {
     return true;
 }
 
-fn eq_buf_write_f64_2(out: u8[:], pos: i64&, val: f64) -> bool {
+fn eq_buf_write_f64_4(out: u8[:], pos: i64&, val: f64) -> bool {
     guard dsp_is_finite(val) else { return false; }
     var v = val;
     if v < 0.0 {
         guard eq_buf_write_bytes(out, pos, "-") else { return false; }
         v = -v;
     }
-    let scaled: u64 = (v * 100.0 + 0.5) as! u64;
-    let whole:  u64 = scaled / 100;
-    let frac:   u64 = scaled % 100;
+    v = min(v, 1e12);
+    let scaled: u64 = (v * 10000.0 + 0.5) as! u64;
+    let whole:  u64 = scaled / 10000;
+    let frac:   u64 = scaled % 10000;
     guard eq_buf_write_u64(out, pos, whole) else { return false; }
     guard eq_buf_write_bytes(out, pos, ".") else { return false; }
-    if frac < 10 {
-        guard eq_buf_write_bytes(out, pos, "0") else { return false; }
-    }
+    if frac < 1000 { guard eq_buf_write_bytes(out, pos, "0") else { return false; } }
+    if frac < 100 { guard eq_buf_write_bytes(out, pos, "0") else { return false; } }
+    if frac < 10 { guard eq_buf_write_bytes(out, pos, "0") else { return false; } }
     return eq_buf_write_u64(out, pos, frac);
 }
 
@@ -719,7 +753,7 @@ fn eq_kind_code(k: BiquadKind) -> const u8[:] {
 fn format_apo_config(r: const EqualizerRack&, out: u8[:]) -> i64, bool {
     var pos: i64 = 0;
     guard eq_buf_write_bytes(out, pos, "Preamp: ") else { return 0, false; }
-    guard eq_buf_write_f64_2(out, pos, r.preamp_db) else { return 0, false; }
+    guard eq_buf_write_f64_4(out, pos, r.preamp_db) else { return 0, false; }
     guard eq_buf_write_bytes(out, pos, " dB\n") else { return 0, false; }
 
     var cur_ch = EqChannel.All;
@@ -740,11 +774,11 @@ fn format_apo_config(r: const EqualizerRack&, out: u8[:]) -> i64, bool {
         guard eq_buf_write_bytes(out, pos, if b.enabled { ": ON " } else { ": OFF " }) else { return 0, false; }
         guard eq_buf_write_bytes(out, pos, eq_kind_code(b.kind)) else { return 0, false; }
         guard eq_buf_write_bytes(out, pos, " Fc ") else { return 0, false; }
-        guard eq_buf_write_f64_2(out, pos, b.freq_hz) else { return 0, false; }
+        guard eq_buf_write_f64_4(out, pos, b.freq_hz) else { return 0, false; }
         guard eq_buf_write_bytes(out, pos, " Hz Gain ") else { return 0, false; }
-        guard eq_buf_write_f64_2(out, pos, b.gain_db) else { return 0, false; }
+        guard eq_buf_write_f64_4(out, pos, b.gain_db) else { return 0, false; }
         guard eq_buf_write_bytes(out, pos, " dB Q ") else { return 0, false; }
-        guard eq_buf_write_f64_2(out, pos, b.q) else { return 0, false; }
+        guard eq_buf_write_f64_4(out, pos, b.q) else { return 0, false; }
         guard eq_buf_write_bytes(out, pos, "\n") else { return 0, false; }
     }
     return pos, true;
