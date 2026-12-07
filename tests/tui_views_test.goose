@@ -382,6 +382,19 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(find(out[..], "Graphic-10") >= 0);
     assert(find(out[..], "Peak:0.0dB") >= 0);
     assert(find(out[..], "⠶") < 0);
+
+    // Language-independent Kitty CSI-u base_layout_key shortcuts (e.g. non-Latin keys carrying Latin base_scalar)
+    var mloc = kometa_tui::TuiModel { .. };
+    seed_demo_model(mloc);
+    assert(!mloc.vu_analog && !mloc.zen_cassette);
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        // Send U+03B6 ('ζ', base 'z'), U+03A6 (Shift+'Φ', base 'v' + shift=2), U+03C9 ('ω', base 'q')
+        assert(loon_test::send(sess, "\x1b[950::122;1u\x1b[934::118;2u\x1b[969::113;1u"));
+        assert(kometa_tui::tui_run(sess, mloc, 15));
+        true
+    });
+    assert(mloc.zen_cassette);
+    assert(mloc.vu_analog);
 }
 
 fn main() {

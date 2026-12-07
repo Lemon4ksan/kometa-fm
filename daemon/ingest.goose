@@ -658,7 +658,10 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
         if scheme == IngestScheme.LocalFile {
             let mf, ok_m = core::mmap_file_open(cur_uri[..]);
             guard ok_m && mf.size > 0 else {
-                feeder_set_err(f, "Failed to open local file");
+                let tail_n = min(cur_uri.len, 64);
+                let tail = cur_uri[(cur_uri.len - tail_n)..];
+                let msg = str("Open failed: ", tail);
+                feeder_set_err(f, msg[..]);
                 return false;
             }
             f.mf = mf;

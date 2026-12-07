@@ -250,6 +250,29 @@ static int32_t l_win_mods(DWORD ctrl) {
          | ((ctrl & (RIGHT_CTRL_PRESSED | LEFT_CTRL_PRESSED)) ? 4 : 0);
 }
 
+static uint32_t l_win_base_latin(uint16_t vk, int shift) {
+    if (vk >= 'A' && vk <= 'Z') {
+        return shift ? (uint32_t)vk : (uint32_t)(vk + ('a' - 'A'));
+    }
+    if (!shift && vk >= '0' && vk <= '9') {
+        return (uint32_t)vk;
+    }
+    switch (vk) {
+        case 0xBA: return shift ? ':' : ';';
+        case 0xBB: return shift ? '+' : '=';
+        case 0xBC: return shift ? '<' : ',';
+        case 0xBD: return shift ? '_' : '-';
+        case 0xBE: return shift ? '>' : '.';
+        case 0xBF: return shift ? '?' : '/';
+        case 0xC0: return shift ? '~' : '`';
+        case 0xDB: return shift ? '{' : '[';
+        case 0xDC: return shift ? '|' : '\\';
+        case 0xDD: return shift ? '}' : ']';
+        case 0xDE: return shift ? '"' : '\'';
+        default: return 0;
+    }
+}
+
 static void l_win_emit_ext_key(const KEY_EVENT_RECORD *ke, int64_t param, uint8_t fin, uint8_t *dst, int64_t cap, int64_t *len) {
     int rep = ke->wRepeatCount;
     if (rep < 1) rep = 1;
@@ -266,38 +289,57 @@ static void l_win_emit_ext_key(const KEY_EVENT_RECORD *ke, int64_t param, uint8_
     }
 }
 
-static void l_win_handle_key(const KEY_EVENT_RECORD *ke, uint8_t *dst, int64_t cap, int64_t *len) {
-    if (!ke->bKeyDown && !g_win_ext) return;
+static uint32_t l_win_decode_code(const KEY_EVENT_RECORD *ke) {
     uint16_t unit = (uint16_t)ke->uChar.UnicodeChar;
     if (unit >= 0xD800 && unit <= 0xDBFF) {
-        if (g_win_surrogate != 0) l_push_utf8(dst, cap, len, 0xFFFDu);
+        if (g_win_surrogate != 0) return 0xFFFDu;
         g_win_surrogate = unit;
-        return;
+        return 0;
     }
     uint32_t code = unit;
     if (g_win_surrogate != 0) {
         if (unit >= 0xDC00 && unit <= 0xDFFF) {
             code = 0x10000u + (((uint32_t)g_win_surrogate - 0xD800u) << 10) + ((uint32_t)unit - 0xDC00u);
         } else {
-            l_push_utf8(dst, cap, len, 0xFFFDu);
+            code = 0xFFFDu;
         }
         g_win_surrogate = 0;
     } else if (unit >= 0xDC00 && unit <= 0xDFFF) {
         code = 0xFFFDu;
     }
+    return code;
+}
+
+static void l_win_handle_key(const KEY_EVENT_RECORD *ke, uint8_t *dst, int64_t cap, int64_t *len) {
+    if (!ke->bKeyDown && !g_win_ext) return;
+    uint32_t code = l_win_decode_code(ke);
     int rep = ke->wRepeatCount;
     if (rep < 1) rep = 1;
     if (rep > 256) rep = 256;
+    int mod_bits = l_win_mods(ke->dwControlKeyState);
+    uint32_t base = l_win_base_latin(ke->wVirtualKeyCode, (mod_bits & 1) != 0);
+
     if (code != 0) {
         if (g_win_ext) {
-            int mod = l_win_mods(ke->dwControlKeyState);
-            if ((mod & 4) != 0 && code >= 1 && code <= 26 && code != 8 && code != 9 && code != 13) {
+            if ((mod_bits & 4) != 0 && code >= 1 && code <= 26 && code != 8 && code != 9 && code != 13) {
                 code += ('a' - 1);
             }
             l_win_emit_ext_key(ke, (int64_t)code, 'u', dst, cap, len);
             return;
         }
+        if (code >= 0x80 && base >= 0x20 && base < 0x7F && base != code) {
+            for (int i = 0; i < rep; i++) {
+                l_buf_fmt(dst, cap, len, "\x1b[%u::%u;%du", (unsigned)code, (unsigned)base, mod_bits + 1);
+            }
+            return;
+        }
         for (int i = 0; i < rep; i++) l_push_utf8(dst, cap, len, code);
+        return;
+    }
+    if ((mod_bits & 6) != 0 && base >= 0x20 && base < 0x7F) {
+        for (int i = 0; i < rep; i++) {
+            l_buf_fmt(dst, cap, len, "\x1b[%u::%u;%du", (unsigned)base, (unsigned)base, mod_bits + 1);
+        }
         return;
     }
     uint8_t d = 0;
@@ -409,53 +451,64 @@ int64_t loon_backend_input(LoonMutSlice bytes, int32_t timeout_ms, int32_t *out_
         if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
             if (loon_backend_resize(out_w, out_h)) { *out_kind = LOON_IN_RESIZED; return 0; }
         } else if (rec.EventType == KEY_EVENT) {
-            l_win_handle_key(&rec.Event.KeyEvent, bytes.data, bytes.len, &len);
-            if (!g_win_ext && len > 0 && bytes.data[0] != 0x1B && rec.Event.KeyEvent.bKeyDown) {
-                uint16_t u0 = (uint16_t)rec.Event.KeyEvent.uChar.UnicodeChar;
-                DWORD m0 = rec.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
-                int can_start = (m0 == 0) && (u0 == '"' || u0 == '\'' || u0 == '\\' || u0 == '/' || u0 == '.' ||
-                                              (u0 >= 'a' && u0 <= 'z') || (u0 >= 'A' && u0 <= 'Z') || u0 >= 0x80);
-                if (can_start) {
-                    int burst = 1;
-                    int all_same = 1;
-                    for (int b = 0; b < 2048; b++) {
-                        DWORD avail = 0;
-                        if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) {
-                            if (WaitForSingleObject(g_win_in, 16) != WAIT_OBJECT_0) break;
-                            if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) break;
-                        }
-                        INPUT_RECORD nxt;
-                        DWORD pn = 0;
-                        if (!PeekConsoleInputW(g_win_in, &nxt, 1, &pn) || pn == 0) break;
-                        if (nxt.EventType == MENU_EVENT || (nxt.EventType == FOCUS_EVENT && !g_win_focus)) {
-                            (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
-                            continue;
-                        }
-                        if (nxt.EventType != KEY_EVENT) break;
-                        if (!nxt.Event.KeyEvent.bKeyDown) {
-                            (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
-                            continue;
-                        }
-                        uint16_t uk = (uint16_t)nxt.Event.KeyEvent.uChar.UnicodeChar;
-                        if (uk == 0 && l_win_is_modifier_vk(nxt.Event.KeyEvent.wVirtualKeyCode)) {
-                            (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
-                            continue;
-                        }
-                        DWORD mk = nxt.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
-                        int printable = (uk >= 0x20 && uk != 0x7F) || ((uk == '\r' || uk == '\n' || uk == '\t') && avail > 1);
-                        if (mk != 0 || !printable || len + 24 >= bytes.len) break;
-                        (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
-                        l_win_handle_key(&nxt.Event.KeyEvent, bytes.data, bytes.len, &len);
-                        if (uk != u0) all_same = 0;
-                        burst++;
+            uint16_t u0 = (uint16_t)rec.Event.KeyEvent.uChar.UnicodeChar;
+            DWORD m0 = rec.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
+            int can_start = !g_win_ext && rec.Event.KeyEvent.bKeyDown && (m0 == 0)
+                         && (u0 == '"' || u0 == '\'' || u0 == '\\' || u0 == '/' || u0 == '.' ||
+                             (u0 >= 'a' && u0 <= 'z') || (u0 >= 'A' && u0 <= 'Z') || u0 >= 0x80);
+            if (can_start) {
+                KEY_EVENT_RECORD small_recs[4];
+                small_recs[0] = rec.Event.KeyEvent;
+                int burst = 1;
+                int all_same = 1;
+                l_push_utf8(bytes.data, bytes.len, &len, (uint32_t)u0);
+                for (int b = 0; b < 2048; b++) {
+                    DWORD avail = 0;
+                    if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) {
+                        if (WaitForSingleObject(g_win_in, 16) != WAIT_OBJECT_0) break;
+                        if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) break;
                     }
-                    if (burst >= 4 && !all_same && len + 12 <= bytes.len) {
-                        memmove(bytes.data + 6, bytes.data, (size_t)len);
-                        memcpy(bytes.data, "\x1b[200~", 6);
-                        memcpy(bytes.data + 6 + len, "\x1b[201~", 6);
-                        len += 12;
+                    INPUT_RECORD nxt;
+                    DWORD pn = 0;
+                    if (!PeekConsoleInputW(g_win_in, &nxt, 1, &pn) || pn == 0) break;
+                    if (nxt.EventType == MENU_EVENT || (nxt.EventType == FOCUS_EVENT && !g_win_focus)) {
+                        (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                        continue;
+                    }
+                    if (nxt.EventType != KEY_EVENT) break;
+                    if (!nxt.Event.KeyEvent.bKeyDown) {
+                        (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                        continue;
+                    }
+                    uint16_t uk = (uint16_t)nxt.Event.KeyEvent.uChar.UnicodeChar;
+                    if (uk == 0 && l_win_is_modifier_vk(nxt.Event.KeyEvent.wVirtualKeyCode)) {
+                        (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                        continue;
+                    }
+                    DWORD mk = nxt.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
+                    int printable = (uk >= 0x20 && uk != 0x7F) || ((uk == '\r' || uk == '\n' || uk == '\t') && avail > 1);
+                    if (mk != 0 || !printable || len + 24 >= bytes.len) break;
+                    (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                    if (burst < 4) small_recs[burst] = nxt.Event.KeyEvent;
+                    uint32_t dc = l_win_decode_code(&nxt.Event.KeyEvent);
+                    if (dc != 0) l_push_utf8(bytes.data, bytes.len, &len, dc);
+                    if (uk != u0) all_same = 0;
+                    burst++;
+                }
+                if (burst >= 4 && !all_same && len + 12 <= bytes.len) {
+                    memmove(bytes.data + 6, bytes.data, (size_t)len);
+                    memcpy(bytes.data, "\x1b[200~", 6);
+                    memcpy(bytes.data + 6 + len, "\x1b[201~", 6);
+                    len += 12;
+                } else {
+                    len = 0;
+                    g_win_surrogate = 0;
+                    for (int k = 0; k < burst && k < 4; k++) {
+                        l_win_handle_key(&small_recs[k], bytes.data, bytes.len, &len);
                     }
                 }
+            } else {
+                l_win_handle_key(&rec.Event.KeyEvent, bytes.data, bytes.len, &len);
             }
         } else if (rec.EventType == MOUSE_EVENT) {
             l_win_handle_mouse(&rec.Event.MouseEvent, bytes.data, bytes.len, &len);

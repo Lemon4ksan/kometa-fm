@@ -9,11 +9,12 @@ enum KeyAction { Press, Repeat, Release }
 
 struct Modifiers { shift: bool = false, alt: bool = false, control: bool = false, super_key: bool = false }
 struct Key {
-    code:      KeyCode,
-    scalar:    i64       = 0,
-    number:    i32       = 0,
-    modifiers: Modifiers = Modifiers { .. },
-    action:    KeyAction = KeyAction.Press,
+    code:        KeyCode,
+    scalar:      i64       = 0,
+    base_scalar: i64       = 0,
+    number:      i32       = 0,
+    modifiers:   Modifiers = Modifiers { .. },
+    action:      KeyAction = KeyAction.Press,
 }
 
 enum MouseAction { Press, Release, Move, Scroll }
@@ -151,6 +152,7 @@ fn detail_csi_u(bytes: const u8[:]) -> Event {
     if key.code == KeyCode.Character {
         if text > 0 { key.scalar = text; }
         else if modifiers.shift && values[1] > 0 { key.scalar = values[1]; }
+        key.base_scalar = values[2];
     }
     return Event.Key { key };
 }
