@@ -221,6 +221,14 @@ fn storage_load_preset(
     return eq.parse_apo_config(raw[..]);
 }
 
+// Deletes `<data_dir>/presets/<name>.txt` if it exists and passes name sanitization.
+fn storage_delete_preset(data_dir: const u8[:], name: const u8[:]) -> bool {
+    var path: u8[>..] = [];
+    guard storage_preset_path(data_dir, name, path) else { return false; }
+    guard file_exists(path[..]) else { return false; }
+    return delete_file(path[..]);
+}
+
 // Lists valid `.txt` preset stems from `<data_dir>/presets/` into `out`.
 fn storage_list_presets(data_dir: const u8[:], out: kometa_ipc::DaemonPresetList&) -> bool {
     out = kometa_ipc::DaemonPresetList { .. };

@@ -224,6 +224,23 @@ fn test_hub_multi_client_sync_and_vis() {
     assert(got_v2);
     rt::ws_close(ws2);
 
+    // 4. POST /api/v1/presets rejects unknown action and deletes saved preset cleanly
+    let bad_preset_req = "POST /api/v1/presets HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 30\r\nConnection: close\r\n\r\n{\"action\":\"bad\",\"name\":\"Warm\"}";
+    assert(http_exchange_localhost(port, bad_preset_req, http_resp));
+    assert(find(http_resp[..], "HTTP/1.1 400") >= 0);
+
+    let save_p_req = "POST /api/v1/presets HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"action\":\"save\",\"name\":\"HubSaved\"}";
+    assert(http_exchange_localhost(port, save_p_req, http_resp));
+    assert(find(http_resp[..], "HTTP/1.1 200") >= 0);
+    daemon_pump_steps(eng, meta, 5, last_sent);
+
+    let del_p_req = "POST /api/v1/presets HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 37\r\nConnection: close\r\n\r\n{\"action\":\"delete\",\"name\":\"HubSaved\"}";
+    assert(http_exchange_localhost(port, del_p_req, http_resp));
+    assert(find(http_resp[..], "HTTP/1.1 200") >= 0);
+    daemon_pump_steps(eng, meta, 5, last_sent);
+    var plist = kometa_ipc::DaemonPresetList { .. };
+    assert(kometa_daemon::storage_list_presets(dir, plist) && plist.count == 0);
+
     assert(qput(kometa_ipc::HubStopMsg { stop: true }));
     assert(thread_wait(tid));
 }

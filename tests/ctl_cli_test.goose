@@ -50,7 +50,7 @@ fn test_parse_valid() {
     assert(parse_pair("rate", "1.25", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SetRate && near_f64(req.cmd.arg_f64, 1.25));
     assert(parse_pair("pitch", "on", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SetPitchPreserve && req.cmd.arg_bool);
     assert(parse_pair("pitch", "off", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SetPitchPreserve && !req.cmd.arg_bool);
-    assert(parse_pair("crossfade", "1500", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SetCrossfade && req.cmd.arg_i64 == 1500);
+    assert(parse_pair("crossfade", "1500", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SetCrossfade && req.cmd.arg_i64 == 1500 && req.cmd.arg_u8 == 255);
 
     assert(parse_pair("eq-preset", "Warm", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.EqLoadPreset);
     assert(kometa_ipc::ipc_text(req.cmd.text, req.cmd.text_len) == "Warm");
@@ -88,6 +88,8 @@ fn test_parse_errors() {
     assert(!parse_pair("eq-bypass", "maybe", req));
     let bad_port: const u8[:][3] = ["--port", "99999", "status"];
     assert(!kometa_ctl::parse_ctl_args(bad_port[..], req));
+    var too_long: u8[260] = ['x'; 260];
+    assert(!parse_pair("open", too_long[..], req));
 }
 
 fn pump_steps(eng: kometa_daemon::PlayerEngine&, meta: kometa_ipc::HubMetaMsg&, n: i64, last_sent: u64&) {

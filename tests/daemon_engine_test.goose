@@ -175,10 +175,70 @@ fn test_icy_head_normalization() {
     assert(raw[hdr_end..] == "ABCD");
 }
 
+fn test_phase3_regressions() {
+    let dir = str(".lit/cache/daemon_reg_test_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    // Crossfade curve must survive SetCrossfade with sentinel u8=255
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfadeCurve, arg_u8: 1, .. }));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
+        kind:    kometa_ipc::DaemonCmdKind.SetCrossfade,
+        arg_i64: 1500,
+        arg_u8:  255,
+        ..
+    }));
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.crossfade_ms == 1500 && snap.crossfade_curve == 1);
+
+    // EqSavePreset -> EqDeletePreset deletes preset and clears active_preset
+    var save_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSavePreset, .. };
+    kometa_ipc::ipc_set_text16(save_c.text, save_c.text_len, "TempCustom");
+    assert(eng.apply_cmd(save_c));
+    eng.export_snapshot(snap);
+    assert(kometa_ipc::ipc_text(snap.eq_preset, snap.eq_preset_len) == "TempCustom");
+
+    var del_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqDeletePreset, .. };
+    kometa_ipc::ipc_set_text16(del_c.text, del_c.text_len, "TempCustom");
+    assert(eng.apply_cmd(del_c));
+    eng.export_snapshot(snap);
+    assert(snap.eq_preset_len == 0);
+    assert(!eng.apply_cmd(del_c));
+
+    // QueueRemoveAt uses order index and updates queue state
+    var add0 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+    kometa_ipc::ipc_set_text16(add0.text, add0.text_len, "track0.wav");
+    assert(eng.apply_cmd(add0));
+    var add1 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+    kometa_ipc::ipc_set_text16(add1.text, add1.text_len, "track1.wav");
+    assert(eng.apply_cmd(add1));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueRemoveAt, arg_i64: 0, .. }));
+    eng.export_snapshot(snap);
+    assert(snap.queue_count == 1 && snap.queue_window_len == 1);
+    assert(kometa_ipc::ipc_text(snap.queue_items[0].uri, snap.queue_items[0].uri_len) == "track1.wav");
+
+    // HLS URL classification and relative segment resolution
+    var h:  u8[..128] = [];
+    var p:  u16       = 0;
+    var pa: u8[..256] = [];
+    assert(kometa_daemon::ingest_split_url("https://radio.test/live/master.m3u8?tok=1", h, p, pa) == kometa_daemon::IngestScheme.HlsPlaylist);
+    var resolved: u8[>..] = [];
+    assert(kometa_daemon::ingest_resolve_url("https://radio.test/live/master.m3u8?tok=1", "sub/seg0.aac", resolved));
+    assert(resolved[..] == "https://radio.test/live/sub/seg0.aac");
+    assert(kometa_daemon::ingest_resolve_url("https://radio.test/live/master.m3u8", "/init.mp4", resolved));
+    assert(resolved[..] == "https://radio.test/init.mp4");
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
     test_generator_eq_and_limiter();
     test_dual_deck_equal_power_crossfade();
+    test_phase3_regressions();
     print("daemon engine tests ok\n");
 }

@@ -209,6 +209,7 @@ fn parse_ctl_args(argv: const u8[:][:], out: CtlRequest&) -> bool {
         }
         out.cmd.kind = kometa_ipc::DaemonCmdKind.SetCrossfade;
         out.cmd.arg_i64 = ms;
+        out.cmd.arg_u8 = 255;
         return true;
     }
     if verb == "eq-preset" {
@@ -218,7 +219,7 @@ fn parse_ctl_args(argv: const u8[:][:], out: CtlRequest&) -> bool {
         return true;
     }
     if verb == "open" || verb == "add" {
-        guard arg1.len > 0 && arg1.len <= 512 else { return ctl_fail(out, "invalid track URI length"); }
+        guard arg1.len > 0 && arg1.len <= 256 else { return ctl_fail(out, "invalid track URI length"); }
         out.cmd.kind = if verb == "open" { kometa_ipc::DaemonCmdKind.QueueOpenUri } else { kometa_ipc::DaemonCmdKind.QueueAddUri };
         kometa_ipc::ipc_set_text16(out.cmd.text, out.cmd.text_len, arg1);
         return true;

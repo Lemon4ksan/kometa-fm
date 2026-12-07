@@ -119,6 +119,10 @@ fn test_presets_and_traversal_guard() {
     assert(!kometa_daemon::storage_is_valid_preset_name("sub\\bad"));
     assert(!kometa_daemon::storage_save_preset(dir, "../evil", eq));
     assert(!kometa_daemon::storage_load_preset(dir, "../evil", eq));
+    assert(!kometa_daemon::storage_delete_preset(dir, "../evil"));
+    assert(kometa_daemon::storage_delete_preset(dir, "Bass Heavy"));
+    assert(!kometa_daemon::storage_delete_preset(dir, "Bass Heavy"));
+    assert(kometa_daemon::storage_list_presets(dir, list) && list.count == 0);
 }
 
 fn main() {

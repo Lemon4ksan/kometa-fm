@@ -5,6 +5,7 @@
 namespace kometa_daemon;
 
 import std;
+import os;
 import kometa from "..";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
@@ -21,7 +22,8 @@ const INGEST_MMAP_READ_CAP: i64 = 65536;
 enum IngestScheme {
     LocalFile,
     HttpPlain,
-    HttpsOrHls,
+    HttpsStream,
+    HlsPlaylist,
 }
 
 fn ingest_ascii_lower(c: u8) -> u8 {
@@ -107,11 +109,19 @@ fn ingest_split_url(
     } else {
         let _ = out_path.try_set("/");
     }
-    let pview = out_path[..];
+    var pview = out_path[..];
+    var qpos: i64 = -1;
+    for ch, i in pview {
+        if ch == '?' { qpos = i; break; }
+    }
+    if qpos >= 0 { pview = pview[..qpos]; }
     let has_m3u = (pview.len >= 5 && ingest_eq_ci(pview[(pview.len - 5)..], ".m3u8"))
         || (pview.len >= 4 && ingest_eq_ci(pview[(pview.len - 4)..], ".m3u"));
-    if is_https || has_m3u {
-        return IngestScheme.HttpsOrHls;
+    if has_m3u {
+        return IngestScheme.HlsPlaylist;
+    }
+    if is_https {
+        return IngestScheme.HttpsStream;
     }
     return IngestScheme.HttpPlain;
 }
@@ -215,6 +225,7 @@ enum FeederKind {
     Mmap,
     TcpIcy,
     WingStream,
+    WingHls,
 }
 
 // Top-level deck owners (Goose disallows nested `root struct` fields inside structs).
@@ -232,6 +243,10 @@ var g_sig_a:    wcli::AbortSignal           = wcli::AbortSignal { .. };
 var g_sig_b:    wcli::AbortSignal           = wcli::AbortSignal { .. };
 var g_hdr_a:    u8[..8192]                  = [];
 var g_hdr_b:    u8[..8192]                  = [];
+var g_hls_a:    kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
+var g_hls_b:    kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
+var g_m3u8_a:   u8[..65536]                 = [];
+var g_m3u8_b:   u8[..65536]                 = [];
 
 inline fn feeder_ds(id: u8) -> kometa::DeckSource& { return if id == 0 { g_ds_a } else { g_ds_b }; }
 inline fn feeder_pipe(id: u8) -> kometa::AudioStreamPipeline& { return if id == 0 { g_pipe_a } else { g_pipe_b }; }
@@ -240,6 +255,8 @@ inline fn feeder_sess(id: u8) -> wcli::Client& { return if id == 0 { g_sess_a } 
 inline fn feeder_stream(id: u8) -> wcli::ResponseStream& { return if id == 0 { g_stream_a } else { g_stream_b }; }
 inline fn feeder_sig(id: u8) -> wcli::AbortSignal& { return if id == 0 { g_sig_a } else { g_sig_b }; }
 inline fn feeder_hdr(id: u8) -> u8[..8192]& { return if id == 0 { g_hdr_a } else { g_hdr_b }; }
+inline fn feeder_hls(id: u8) -> kometa::HlsPlaylistCursor& { return if id == 0 { g_hls_a } else { g_hls_b }; }
+inline fn feeder_m3u8_buf(id: u8) -> u8[..65536]& { return if id == 0 { g_m3u8_a } else { g_m3u8_b }; }
 
 // Unified chunked media feeder supporting MmapFile local seeking and non-blocking HTTP/ICY/HLS.
 struct DeckFeeder {
@@ -261,6 +278,7 @@ struct DeckFeeder {
     ready:           bool           = false,
     icy_title:       u8[128]        = [0; 128],
     icy_len:         u8             = 0,
+    hls_reload_ns:   i64            = 0,
 }
 
 fn feeder_push_req(dst: u8[:], len: i64&, s: const u8[:]) {
@@ -275,7 +293,7 @@ fn feeder_close(f: DeckFeeder&) {
         core::mmap_file_close(f.mf);
     } else if f.kind == FeederKind.TcpIcy {
         if f.sock_fd > 0 { net::tcp_close(f.sock_fd); }
-    } else if f.kind == FeederKind.WingStream {
+    } else if f.kind == FeederKind.WingStream || f.kind == FeederKind.WingHls {
         let strm .= feeder_stream(id);
         let sess .= feeder_sess(id);
         if strm.active {
@@ -294,7 +312,10 @@ fn feeder_close(f: DeckFeeder&) {
     f.ready = false;
     feeder_ds(id).reset(0, true);
     feeder_pipe(id).reset(kometa::StreamPipelineConfig { .. });
+    feeder_hls(id).reset();
+    feeder_m3u8_buf(id).clear();
     f.icy_len = 0;
+    f.hls_reload_ns = 0;
 }
 
 fn feeder_open_tcp_icy(
@@ -329,12 +350,11 @@ fn feeder_open_tcp_icy(
     return true;
 }
 
-fn feeder_open_wing(f: DeckFeeder&, uri: const u8[:], allow_local: bool) -> bool {
-    let id = f.slot_id;
+fn feeder_wing_open_stream(id: u8, url: const u8[:], allow_local: bool, read_ms: u32) -> bool {
     let cfg = wcli::Config {
         timeout_ms:                3000,
         connect_timeout_ms:        1500,
-        read_timeout_ms:           40,
+        read_timeout_ms:           read_ms,
         unlimited_response_stream: true,
         allow_loopback_ssrf:       allow_local,
         tls_min_version:           tls::TlsMinVersion.Tls12,
@@ -343,49 +363,257 @@ fn feeder_open_wing(f: DeckFeeder&, uri: const u8[:], allow_local: bool) -> bool
     let sess .= feeder_sess(id);
     let strm .= feeder_stream(id);
     let sig .= feeder_sig(id);
+    if strm.active {
+        wcli::close_response_stream(sess, strm);
+    }
     sess = wcli::new_client(cfg);
     var req = http::Request { .. };
-    guard req.url.try_set(uri) else { return false; }
+    guard req.url.try_set(url) else { return false; }
     sig = wcli::AbortSignal { .. };
     let err = wcli::open_response_stream(sess, req, sig, strm);
     guard http::ok(err) && strm.status_code >= 200 && strm.status_code < 300 else {
         if strm.active { wcli::close_response_stream(sess, strm); }
         return false;
     }
+    return true;
+}
+
+fn feeder_open_wing(f: DeckFeeder&, uri: const u8[:], allow_local: bool) -> bool {
+    let id = f.slot_id;
+    guard feeder_wing_open_stream(id, uri, allow_local, 40) else { return false; }
     f.kind = FeederKind.WingStream;
     feeder_pipe(id).reset();
     return true;
 }
 
+fn ingest_resolve_url(base: const u8[:], rel: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    let t = ingest_trim_ows(rel);
+    guard t.len > 0 else { return false; }
+    if ingest_starts_with_ci(t, "http://") || ingest_starts_with_ci(t, "https://") {
+        out.append(t);
+        return out.len <= 512;
+    }
+    var auth_start: i64 = 0;
+    for i in 0..max(0, base.len - 2) {
+        if base[i] == ':' && base[i + 1] == '/' && base[i + 2] == '/' {
+            auth_start = i + 3;
+            break;
+        }
+    }
+    guard auth_start > 0 else { return false; }
+    var path_start = base.len;
+    for i in auth_start..base.len {
+        if base[i] == '/' || base[i] == '?' {
+            path_start = i;
+            break;
+        }
+    }
+    var scan_end = base.len;
+    for i in path_start..base.len {
+        if base[i] == '?' {
+            scan_end = i;
+            break;
+        }
+    }
+    if t[0] == '/' {
+        out.append(base[..path_start]);
+        out.append(t);
+        return out.len <= 512;
+    }
+    var dir_end = path_start;
+    var j = scan_end - 1;
+    while j >= path_start {
+        if base[j] == '/' {
+            dir_end = j + 1;
+            break;
+        }
+        j -= 1;
+    }
+    out.append(base[..dir_end]);
+    if dir_end == path_start { out.push('/'); }
+    out.append(t);
+    return out.len <= 512;
+}
+
+fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[..65536]&) -> bool {
+    out.clear();
+    guard feeder_wing_open_stream(id, url, allow_local, 300) else { return false; }
+    let sess .= feeder_sess(id);
+    let strm .= feeder_stream(id);
+    let sig .= feeder_sig(id);
+    var tmp: u8[8192] = [0; 8192];
+    for _ in 64 {
+        let space = out.cap - out.len;
+        if space <= 0 { break; }
+        let want = min(space, 8192);
+        let n, rst = wcli::read_response_stream_chunk(sess, strm, tmp[..want], sig);
+        if n > 0 { let _ = out.try_append(tmp[..n]); }
+        if rst == wcli::ResponseStreamReadStatus.Eof { break; }
+        if rst == wcli::ResponseStreamReadStatus.Error || rst == wcli::ResponseStreamReadStatus.Aborted {
+            wcli::close_response_stream(sess, strm);
+            return false;
+        }
+    }
+    wcli::close_response_stream(sess, strm);
+    return out.len > 0;
+}
+
+fn feeder_hls_has_magic(src: const u8[:]) -> bool {
+    var i: i64 = 0;
+    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { i = 3; }
+    while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+    return src.len - i >= 7 && src[i..(i + 7)] == "#EXTM3U";
+}
+
+fn feeder_hls_advance_segment(f: DeckFeeder&, allow_reload: bool) -> bool {
+    let id = f.slot_id;
+    let hls .= feeder_hls(id);
+    let mbuf .= feeder_m3u8_buf(id);
+    let pipe .= feeder_pipe(id);
+    let base_url = f.uri[..f.uri_len];
+
+    var seg, st = hls.next_segment(mbuf[..]);
+    if st == kometa::HlsStepStatus.End {
+        if hls.end_list {
+            f.stream_eof = true;
+            pipe.mark_eos();
+            return true;
+        }
+        if !allow_reload { return false; }
+        let min_wait_ns = max(1_000_000_000, ((hls.target_duration_sec as i64) * 500_000_000));
+        if clock_ns() - f.hls_reload_ns < min_wait_ns {
+            return true;
+        }
+        guard feeder_fetch_small(id, base_url, f.allow_local, mbuf) else { return false; }
+        guard hls.begin_playlist(mbuf[..]) else { return false; }
+        f.hls_reload_ns = clock_ns();
+        seg, st = hls.next_segment(mbuf[..]);
+        if st == kometa::HlsStepStatus.End { return true; }
+    }
+    guard st == kometa::HlsStepStatus.Segment else { return false; }
+
+    var resolved: u8[>..] = [];
+    if seg.has_init_map && seg.init_changed && seg.init_uri.len > 0 {
+        guard ingest_resolve_url(base_url, seg.init_uri[..], resolved) else { return false; }
+        var init_buf: u8[..65536] = [];
+        guard feeder_fetch_small(id, resolved[..], f.allow_local, init_buf) else { return false; }
+        let _ = pipe.feed_bytes(init_buf[..]);
+    }
+    let seg_raw = seg.seg.uri.slice(mbuf[..]);
+    guard ingest_resolve_url(base_url, seg_raw, resolved) else { return false; }
+    return feeder_wing_open_stream(id, resolved[..], f.allow_local, 40);
+}
+
+fn feeder_open_hls_or_m3u(
+    f:            DeckFeeder&,
+    url:          const u8[:],
+    allow_local:  bool,
+    out_redirect: u8[>..]&,
+    is_redirect:  bool&,
+) -> bool {
+    is_redirect = false;
+    out_redirect.clear();
+    let id = f.slot_id;
+    let mbuf .= feeder_m3u8_buf(id);
+    guard feeder_fetch_small(id, url, allow_local, mbuf) else { return false; }
+
+    if !feeder_hls_has_magic(mbuf[..]) {
+        // Plain `.m3u` link list: pick first non-comment URL for caller to reopen.
+        var pos: i64 = 0;
+        let raw = mbuf[..];
+        while pos < raw.len {
+            var end = pos;
+            while end < raw.len && raw[end] != '\n' { end += 1; }
+            let line = ingest_trim_ows(raw[pos..end]);
+            pos = end + 1;
+            if line.len == 0 || line[0] == '#' { continue; }
+            guard ingest_resolve_url(url, line, out_redirect) else { return false; }
+            is_redirect = true;
+            return true;
+        }
+        return false;
+    }
+
+    let best_var, is_master = kometa::hls_pick_variant(mbuf[..], 0);
+    if is_master {
+        var var_url: u8[>..] = [];
+        guard ingest_resolve_url(url, best_var.uri.slice(mbuf[..]), var_url) else { return false; }
+        for i in var_url.len { f.uri[i] = var_url[i]; }
+        f.uri_len = var_url.len as! u16;
+        var var_host: u8[..128] = [];
+        var var_port: u16       = 0;
+        var var_path: u8[..256] = [];
+        let _ = ingest_split_url(var_url[..], var_host, var_port, var_path);
+        let var_local = ingest_is_local_host(var_host[..]);
+        guard allow_local || !var_local else { return false; }
+        guard feeder_fetch_small(id, var_url[..], allow_local && var_local, mbuf) else { return false; }
+    }
+
+    let hls .= feeder_hls(id);
+    hls.reset();
+    guard hls.begin_playlist(mbuf[..]) else { return false; }
+    f.kind = FeederKind.WingHls;
+    f.hls_reload_ns = clock_ns();
+    feeder_pipe(id).reset();
+    return feeder_hls_advance_segment(f, false);
+}
+
 // Opens a local path (via MmapFile) or HTTP/HTTPS/ICY/HLS URI into `f`.
 fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
     let id = f.slot_id;
-    feeder_close(f);
-    let dec .= feeder_dec(id);
-    dec.reset();
-    dec.downmix_stereo = true;
-    guard uri.len > 0 && uri.len <= 512 else { return false; }
-    for i in uri.len { f.uri[i] = uri[i]; }
-    f.uri_len = uri.len as! u16;
+    var cur_uri: u8[>..] = [];
+    cur_uri.append(uri);
+    var allow_initial = false;
 
-    var host: u8[..128] = [];
-    var port: u16       = 0;
-    var path: u8[..256] = [];
-    let scheme = ingest_split_url(uri, host, port, path);
-    f.allow_local = ingest_is_local_host(host[..]);
+    for iter in 4 {
+        feeder_close(f);
+        let dec .= feeder_dec(id);
+        dec.reset();
+        dec.downmix_stereo = true;
+        guard cur_uri.len > 0 && cur_uri.len <= 512 else { return false; }
+        for i in cur_uri.len { f.uri[i] = cur_uri[i]; }
+        f.uri_len = cur_uri.len as! u16;
 
-    if scheme == IngestScheme.LocalFile {
-        let mf, ok_m = core::mmap_file_open(uri);
-        guard ok_m && mf.size > 0 else { return false; }
-        f.mf = mf;
-        f.kind = FeederKind.Mmap;
-        feeder_ds(id).reset(mf.size as! i64, false);
-        return true;
+        var host: u8[..128] = [];
+        var port: u16       = 0;
+        var path: u8[..256] = [];
+        let scheme = ingest_split_url(cur_uri[..], host, port, path);
+        let is_local = ingest_is_local_host(host[..]);
+        if iter == 0 {
+            allow_initial = is_local;
+        } else if !allow_initial && is_local {
+            return false;
+        }
+        f.allow_local = allow_initial && is_local;
+
+        if scheme == IngestScheme.LocalFile {
+            let mf, ok_m = core::mmap_file_open(cur_uri[..]);
+            guard ok_m && mf.size > 0 else { return false; }
+            f.mf = mf;
+            f.kind = FeederKind.Mmap;
+            feeder_ds(id).reset(mf.size as! i64, false);
+            return true;
+        }
+        if scheme == IngestScheme.HttpPlain {
+            return feeder_open_tcp_icy(f, host[..], port, path[..], 0);
+        }
+        if scheme == IngestScheme.HlsPlaylist {
+            var next_uri: u8[>..] = [];
+            var is_red = false;
+            guard feeder_open_hls_or_m3u(f, cur_uri[..], f.allow_local, next_uri, is_red) else {
+                return false;
+            }
+            if is_red {
+                cur_uri.clear();
+                cur_uri.append(next_uri[..]);
+                continue;
+            }
+            return true;
+        }
+        return feeder_open_wing(f, cur_uri[..], f.allow_local);
     }
-    if scheme == IngestScheme.HttpPlain {
-        return feeder_open_tcp_icy(f, host[..], port, path[..], 0);
-    }
-    return feeder_open_wing(f, uri, f.allow_local);
+    return false;
 }
 
 fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
@@ -435,10 +663,10 @@ fn feeder_handle_tcp_redirect(f: DeckFeeder&, loc: const u8[:]) -> bool {
         return false;
     }
     let next_r: u8 = f.redirects + 1;
-    if scheme == IngestScheme.HttpsOrHls {
+    if scheme == IngestScheme.HlsPlaylist || scheme == IngestScheme.HttpsStream {
         net::tcp_close(f.sock_fd);
         f.sock_fd = -1;
-        return feeder_open_wing(f, loc, f.allow_local);
+        return feeder_open_uri(f, loc);
     }
     guard scheme == IngestScheme.HttpPlain else { return false; }
     net::tcp_close(f.sock_fd);
@@ -506,19 +734,31 @@ fn feeder_pump_tcp_icy(f: DeckFeeder&) {
 
 fn feeder_pump_wing(f: DeckFeeder&) {
     let id = f.slot_id;
+    let sess .= feeder_sess(id);
     let strm .= feeder_stream(id);
-    guard strm.active && !f.stream_eof && !f.stream_err else { return; }
     let pipe .= feeder_pipe(id);
+    guard !f.stream_eof && !f.stream_err else { return; }
+    if !strm.active {
+        if f.kind == FeederKind.WingHls {
+            if !feeder_hls_advance_segment(f, true) { f.stream_err = true; }
+        }
+        return;
+    }
     let avail = min(pipe.available_input(), 8192);
     guard avail > 0 else { return; }
     var tmp: u8[8192] = [0; 8192];
-    let n, rst = wcli::read_response_stream_chunk(feeder_sess(id), strm, tmp[..avail], feeder_sig(id));
+    let n, rst = wcli::read_response_stream_chunk(sess, strm, tmp[..avail], feeder_sig(id));
     if n > 0 {
         let _ = pipe.feed_bytes(tmp[..n]);
     }
     if rst == wcli::ResponseStreamReadStatus.Eof {
-        f.stream_eof = true;
-        pipe.mark_eos();
+        if f.kind == FeederKind.WingHls {
+            wcli::close_response_stream(sess, strm);
+            if !feeder_hls_advance_segment(f, true) { f.stream_err = true; }
+        } else {
+            f.stream_eof = true;
+            pipe.mark_eos();
+        }
     } else if rst == wcli::ResponseStreamReadStatus.Error || rst == wcli::ResponseStreamReadStatus.Aborted {
         f.stream_err = true;
     }
@@ -558,7 +798,7 @@ fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeRe
 
     if f.kind == FeederKind.TcpIcy {
         feeder_pump_tcp_icy(f);
-    } else if f.kind == FeederKind.WingStream {
+    } else if f.kind == FeederKind.WingStream || f.kind == FeederKind.WingHls {
         feeder_pump_wing(f);
     } else {
         return kometa_codec::DecodeResult { .. }, kometa::DeckSourceStatus.Eos;

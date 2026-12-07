@@ -47,6 +47,7 @@ struct DeckSlot {
     eos_marked:    bool                          = false,
     base_pos_ms:   u64                           = 0,
     fed_frames:    u64                           = 0,
+    ts_rate:       f64                           = 1.0,
 }
 
 inline fn engine_xfade_gains(alpha_in: f64, curve: u8) -> f32, f32 {
@@ -88,6 +89,7 @@ fn deck_slot_close(slot: DeckSlot&) {
     slot.sil_lead_done = false;
     slot.base_pos_ms = 0;
     slot.fed_frames = 0;
+    slot.ts_rate = 1.0;
     slot.lufs_gain = 1.0;
     slot.target_gain = 1.0;
 }
@@ -134,7 +136,9 @@ fn deck_slot_ensure_mixer(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bo
     slot.is_live = live;
     kometa_ipc::ipc_set_text8(slot.format_name, slot.format_len, engine_format_label(fmt));
 
-    let _ = slot.ts.init(sr, if cfg.pitch_preserve { cfg.playback_rate } else { 1.0 });
+    let ts_rate = if cfg.pitch_preserve { cfg.playback_rate } else { 1.0 };
+    slot.ts_rate = ts_rate;
+    let _ = slot.ts.init(sr, ts_rate);
     let meter, ok_lufs = kometa_dsp::lufs_init(sr, kometa_dsp::LUFS_DEFAULT_TARGET);
     if ok_lufs { slot.lufs = meter; }
     slot.lufs_gain = 1.0;
@@ -265,8 +269,10 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
             while in_off < fr {
                 let c, w = slot.ts.process_stereo(pcm_st[(in_off * 2)..(fr * 2)], pcm_ts[..]);
                 if w > 0 && slot.slot_opened {
-                    let pushed = g_bus.slot_write_f32(slot.slot_handle, pcm_ts[..(w * 2)]);
-                    slot.fed_frames += pushed as! u64;
+                    let _ = g_bus.slot_write_f32(slot.slot_handle, pcm_ts[..(w * 2)]);
+                }
+                if c > 0 {
+                    slot.fed_frames += c as! u64;
                 }
                 if c <= 0 && w <= 0 { break; }
                 in_off += c;
@@ -281,7 +287,8 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
 fn deck_slot_position_ms(slot: const DeckSlot&) -> u64 {
     guard slot.active && slot.sample_rate > 0 else { return 0; }
     let queued = if slot.slot_opened { g_bus.slot_queued_frames(slot.slot_handle) } else { 0 };
-    let played = if slot.fed_frames > (queued as! u64) { slot.fed_frames - (queued as! u64) } else { 0 };
+    let queued_src = (queued * slot.ts_rate + 0.5) as! u64;
+    let played = if slot.fed_frames > queued_src { slot.fed_frames - queued_src } else { 0 };
     return slot.base_pos_ms + (played * 1000) / slot.sample_rate;
 }
 
@@ -460,9 +467,11 @@ fn engine_open_at_index(eng: PlayerEngine&, q_idx: i64, start_playing: bool) -> 
 fn engine_sync_deck_rate(slot: DeckSlot&, cfg: const DaemonConfig&) {
     guard slot.active else { return; }
     if cfg.pitch_preserve {
+        slot.ts_rate = cfg.playback_rate;
         let _ = slot.ts.set_rate(cfg.playback_rate);
         if slot.slot_opened { let _ = g_bus.slot_set_playback_rate(slot.slot_handle, 1.0); }
     } else {
+        slot.ts_rate = 1.0;
         let _ = slot.ts.set_rate(1.0);
         if slot.slot_opened { let _ = g_bus.slot_set_playback_rate(slot.slot_handle, cfg.playback_rate); }
     }
@@ -736,6 +745,12 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
         guard ddir.len > 0 && storage_save_preset(ddir, nm, eng.eq) else { return false; }
         kometa_ipc::ipc_set_text8(eng.cfg.active_preset, eng.cfg.active_preset_len, nm);
+    } else if k == kometa_ipc::DaemonCmdKind.EqDeletePreset {
+        let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        guard ddir.len > 0 && storage_delete_preset(ddir, nm) else { return false; }
+        if kometa_ipc::ipc_text(eng.cfg.active_preset, eng.cfg.active_preset_len) == nm {
+            kometa_ipc::ipc_set_text8(eng.cfg.active_preset, eng.cfg.active_preset_len, "");
+        }
     } else {
         return false;
     }
@@ -836,7 +851,9 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     }
     if k == kometa_ipc::DaemonCmdKind.SetCrossfade {
         eng.cfg.crossfade_ms = clamp(cmd.arg_i64, 0, 12000) as! u32;
-        eng.cfg.crossfade_curve = clamp(cmd.arg_u8, 0, 1);
+        if cmd.arg_u8 <= 1 {
+            eng.cfg.crossfade_curve = cmd.arg_u8;
+        }
         eng.state_ver += 1;
         return true;
     }
@@ -873,13 +890,44 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.QueueRemoveAt {
-        guard g_queue.remove_at(cmd.arg_i64) else { return false; }
+        let pos = cmd.arg_i64;
+        let cur_pos = g_queue.cursor;
+        guard g_queue.remove_order_at(pos) else { return false; }
+        eng.cfg.current_idx = g_queue.cursor;
+        if g_queue.len == 0 {
+            deck_slot_close(eng.deck_a);
+            deck_slot_close(eng.deck_b);
+            eng.playing = false;
+            eng.paused = false;
+            eng.crossfading = false;
+            eng.next_preopened = false;
+        } else if pos == cur_pos {
+            let cur .= engine_cur_deck(eng);
+            if cur.active {
+                let _ = engine_open_at_index(eng, g_queue.cursor, eng.playing && !eng.paused);
+            }
+        } else {
+            let cur .= engine_cur_deck(eng);
+            if cur.active { cur.queue_idx = g_queue.cursor; }
+            if !eng.crossfading && eng.next_preopened {
+                deck_slot_close(engine_alt_deck(eng));
+                eng.next_preopened = false;
+            }
+        }
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
         eng.state_ver += 1;
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.QueueMove {
         guard g_queue.move(cmd.arg_i64, cmd.arg_i64_b) else { return false; }
+        eng.cfg.current_idx = g_queue.cursor;
+        let cur .= engine_cur_deck(eng);
+        if cur.active { cur.queue_idx = g_queue.cursor; }
+        if !eng.crossfading && eng.next_preopened {
+            deck_slot_close(engine_alt_deck(eng));
+            eng.next_preopened = false;
+        }
+        if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
         eng.state_ver += 1;
         return true;
     }
@@ -887,9 +935,12 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         deck_slot_close(eng.deck_a);
         deck_slot_close(eng.deck_b);
         g_queue.clear();
+        eng.cfg.current_idx = -1;
         eng.playing = false;
         eng.paused = false;
         eng.crossfading = false;
+        eng.next_preopened = false;
+        if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
         eng.state_ver += 1;
         return true;
     }

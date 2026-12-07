@@ -186,6 +186,7 @@ fn cmd_from_json(raw: const u8[:], out: DaemonCmd&) -> bool {
     var r = json::reader(raw);
     var scratch: u8[>..] = [];
     var has_cmd = false;
+    var u8_seen = false;
     json::each_member(r) { key =>
         if key == "cmd" {
             let s = json::read_string(r, scratch);
@@ -208,6 +209,7 @@ fn cmd_from_json(raw: const u8[:], out: DaemonCmd&) -> bool {
             out.arg_bool = json::read_bool(r);
         } else if key == "u8" {
             out.arg_u8 = clamp(json::read_int(r), 0, 255) as! u8;
+            u8_seen = true;
         } else if key == "u8_b" {
             out.arg_u8_b = clamp(json::read_int(r), 0, 255) as! u8;
         } else if key == "u8_c" {
@@ -219,6 +221,9 @@ fn cmd_from_json(raw: const u8[:], out: DaemonCmd&) -> bool {
             json::skip(r);
         }
     };
+    if out.kind == DaemonCmdKind.SetCrossfade && !u8_seen {
+        out.arg_u8 = 255;
+    }
     return json::finish(r) && has_cmd;
 }
 

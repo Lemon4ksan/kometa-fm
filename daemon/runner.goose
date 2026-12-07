@@ -62,7 +62,8 @@ fn daemon_step_once(
             || cmd.kind == kometa_ipc::DaemonCmdKind.EqSetMode
             || cmd.kind == kometa_ipc::DaemonCmdKind.EqResetFlat
             || cmd.kind == kometa_ipc::DaemonCmdKind.EqLoadPreset
-            || cmd.kind == kometa_ipc::DaemonCmdKind.EqSavePreset)
+            || cmd.kind == kometa_ipc::DaemonCmdKind.EqSavePreset
+            || cmd.kind == kometa_ipc::DaemonCmdKind.EqDeletePreset)
         {
             sidecar_dirty = true;
         }
@@ -112,6 +113,11 @@ fn daemon_run(
 
     let tid = thread_spawn(hub_worker, HubArgs { port: port });
     var meta = qget<kometa_ipc::HubMetaMsg>();
+    guard meta.ready && meta.port > 0 else {
+        let _ = thread_wait(tid);
+        eng.shutdown();
+        return false;
+    }
     let _ = kometa_ipc::lockfile_write(data_dir, kometa_ipc::proc_pid(), meta.port);
 
     var last_ver = eng.state_ver;

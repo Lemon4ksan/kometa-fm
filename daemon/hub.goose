@@ -51,7 +51,7 @@ fn hub_send_all(fd: i64, data: const u8[:]) -> bool {
             retries = 0;
         } else if sent == -2 {
             retries += 1;
-            guard retries < 32 else { return false; }
+            guard retries < 4 else { return false; }
             sleep_ms(1);
         } else {
             return false;
@@ -172,29 +172,31 @@ fn hub_parse_preset_post(body: const u8[:], out_cmd: kometa_ipc::DaemonCmd&) -> 
     out_cmd = kometa_ipc::DaemonCmd { .. };
     var r = json::reader(body);
     var scratch: u8[>..] = [];
-    var action_save = false;
-    var action_seen = false;
+    var kind = kometa_ipc::DaemonCmdKind.EqLoadPreset;
+    var bad_action = false;
     var name_seen = false;
     json::each_member(r) { key =>
         if key == "action" {
             let a = json::read_string(r, scratch);
-            action_save = (a == "save");
-            action_seen = (a == "save" || a == "load");
+            if a == "load" {
+                kind = kometa_ipc::DaemonCmdKind.EqLoadPreset;
+            } else if a == "save" {
+                kind = kometa_ipc::DaemonCmdKind.EqSavePreset;
+            } else if a == "delete" {
+                kind = kometa_ipc::DaemonCmdKind.EqDeletePreset;
+            } else {
+                bad_action = true;
+            }
         } else if key == "name" {
             let nm = json::read_string(r, scratch);
             kometa_ipc::ipc_set_text16(out_cmd.text, out_cmd.text_len, nm);
-            name_seen = nm.len > 0;
+            name_seen = nm.len > 0 && nm.len <= 64;
         } else {
             json::skip(r);
         }
     };
-    guard json::finish(r) && name_seen else { return false; }
-    let load_mode = !action_seen || !action_save;
-    out_cmd.kind = if load_mode {
-        kometa_ipc::DaemonCmdKind.EqLoadPreset
-    } else {
-        kometa_ipc::DaemonCmdKind.EqSavePreset
-    };
+    guard json::finish(r) && !bad_action && name_seen else { return false; }
+    out_cmd.kind = kind;
     return true;
 }
 
@@ -438,9 +440,15 @@ fn hub_pump_conn(
 
 // Thread actor running non-blocking HTTP/1.1 + WebSocket TopicTree hub on `127.0.0.1:<args.port>`.
 thread_fn hub_worker(args: HubArgs) {
-    guard net::tcp_init() else { return; }
+    if !net::tcp_init() {
+        let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: 0, ready: false });
+        return;
+    }
     let lfd = net::tcp_listen(HUB_LOOP_HOST, args.port, 64);
-    guard lfd > 0 else { return; }
+    if lfd <= 0 {
+        let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: 0, ready: false });
+        return;
+    }
     defer net::tcp_close(lfd);
 
     let bound_port = net::tcp_getsockname_port(lfd);
@@ -457,7 +465,7 @@ thread_fn hub_worker(args: HubArgs) {
     var last_vis_subs: i32     = -1;
 
     presets_json.append("{\"presets\":[]}");
-    let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: bound_port });
+    let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: bound_port, ready: true });
     defer {
         for i in HUB_MAX_CONNS {
             hub_close_conn(tree, conns[i]);
@@ -547,7 +555,7 @@ thread_fn hub_worker(args: HubArgs) {
 
         if sub_changed || vis_subs != last_vis_subs {
             last_vis_subs = vis_subs;
-            let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: vis_subs, port: bound_port });
+            let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: vis_subs, port: bound_port, ready: true });
         }
         sleep_ms(3);
     }

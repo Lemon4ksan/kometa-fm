@@ -90,8 +90,9 @@ struct DaemonApoUpload {
 
 // Hub -> Audio engine subscription telemetry message.
 struct HubMetaMsg {
-    vis_subscribers: i32 = 0,
-    port:            u16 = 0,
+    vis_subscribers: i32  = 0,
+    port:            u16  = 0,
+    ready:           bool = true,
 }
 
 // Engine/Test -> Hub shutdown trigger queued on its own type.
