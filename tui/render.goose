@@ -159,6 +159,15 @@ fn tui_fmt_fixed1(v: f64, out: u8[>..]&) {
     out.append(str(w, ".", f));
 }
 
+fn tui_fmt_meter_db(v: f64, floor_db: f64, out: u8[>..]&) {
+    if v <= floor_db {
+        out.clear();
+        out.append(" --.-");
+        return;
+    }
+    tui_fmt_fixed1(v, out);
+}
+
 fn tui_fmt_fixed2(v: f64, out: u8[>..]&) {
     out.clear();
     let neg = v < 0.0;
@@ -301,6 +310,8 @@ fn tui_draw_vu_col(px_x0: i32, px_w: i32, ph: i32, rms_db: f32, pk_db: f32, hold
                 loon::surface_set(g_vu_surface, px_x0 + dx, py, full_c);
             } else if dy < pk_h {
                 loon::surface_set(g_vu_surface, px_x0 + dx, py, dim_c);
+            } else if dy == 0 {
+                loon::surface_set(g_vu_surface, px_x0 + dx, py, loon::pixel(0x28324A));
             }
         }
     }
@@ -370,11 +381,11 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     var hr_s: u8[>..] = [];
     var lu_s: u8[>..] = [];
     var cr_s: u8[>..] = [];
-    tui_fmt_fixed1(v.l_peak_db, l_s);
-    tui_fmt_fixed1(v.r_peak_db, r_s);
-    tui_fmt_fixed1(v.l_hold_db, hl_s);
-    tui_fmt_fixed1(v.r_hold_db, hr_s);
-    tui_fmt_fixed1(v.lufs_s_db, lu_s);
+    tui_fmt_meter_db(v.l_peak_db, -99.5, l_s);
+    tui_fmt_meter_db(v.r_peak_db, -99.5, r_s);
+    tui_fmt_meter_db(v.l_hold_db, -99.5, hl_s);
+    tui_fmt_meter_db(v.r_hold_db, -99.5, hr_s);
+    tui_fmt_meter_db(v.lufs_s_db, -69.5, lu_s);
     tui_fmt_fixed2(v.correlation, cr_s);
 
     let cl = v.clip_l || m.clip_hold_l > 0;
@@ -401,26 +412,28 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         }
 
         loon::text(frame, box, box.x, box.y, " L  R", tui_dim_style());
-        let rx = box.x + 7;
-        var ry = box.y;
-        loon::text(frame, box, rx, ry, str("L ", l_s[..]), if cl { tui_clip_style() } else { tui_accent_style() });
-        ry += 1;
-        loon::text(frame, box, rx, ry, str("R ", r_s[..]), if cr { tui_clip_style() } else { tui_accent_style() });
-        ry += 1;
-        if ry < box.y + vu_rows + 1 {
-            loon::text(frame, box, rx, ry, "Hold:", tui_dim_style());
-            ry += 1;
+        let scale_x = box.x + 7;
+        let val_x = box.x + 11;
+        loon::text(frame, box, val_x, box.y, if cl || cr { "!CLIP!" } else { "dBFS" }, if cl || cr { tui_clip_style() } else { tui_dim_style() });
+
+        // Align ruler ticks directly with bar rows (`box.y + 1` = 0 dB .. `box.y + vu_rows` = -60 dB).
+        loon::text(frame, box, scale_x, box.y + 1, "0  ", tui_dim_style());
+        if vu_rows >= 9 {
+            loon::text(frame, box, scale_x, box.y + 1 + vu_rows / 3, "-20", tui_dim_style());
+            loon::text(frame, box, scale_x, box.y + 1 + (2 * vu_rows) / 3, "-40", tui_dim_style());
         }
-        if ry < box.y + vu_rows + 1 {
-            loon::text(frame, box, rx, ry, str(hl_s[..], "/", hr_s[..]), tui_cream_style());
-            ry += 1;
+        loon::text(frame, box, scale_x, box.y + vu_rows, "-60", tui_dim_style());
+
+        loon::text(frame, box, val_x, box.y + 1, str("L ", l_s[..]), if cl { tui_clip_style() } else { tui_accent_style() });
+        if vu_rows >= 2 {
+            loon::text(frame, box, val_x, box.y + 2, str("R ", r_s[..]), if cr { tui_clip_style() } else { tui_accent_style() });
         }
-        if ry < box.y + vu_rows + 1 {
-            loon::text(frame, box, rx, ry, if cl || cr { "!CLIP!" } else { " 0dBFS" }, if cl || cr { tui_clip_style() } else { tui_dim_style() });
-            ry += 1;
+        if vu_rows >= 5 {
+            loon::text(frame, box, val_x, box.y + 4, "Hold", tui_dim_style());
+            loon::text(frame, box, val_x, box.y + 5, str("L ", hl_s[..]), if cl { tui_clip_style() } else { tui_cream_style() });
         }
-        if ry + 1 < box.y + vu_rows + 1 {
-            loon::text(frame, box, rx, box.y + vu_rows, "-60dB", tui_dim_style());
+        if vu_rows >= 7 {
+            loon::text(frame, box, val_x, box.y + 6, str("R ", hr_s[..]), if cr { tui_clip_style() } else { tui_cream_style() });
         }
         y = box.y + 1 + vu_rows;
     }
@@ -455,7 +468,7 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
     if y < box.y + box.height {
         let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
-        loon::text(frame, box, box.x, y, str("Tap:", tap, " [V]"), tui_dim_style());
+        loon::text(frame, box, box.x, y, str("Tap:", tap, " [v]"), tui_dim_style());
         y += 1;
     }
     if y < box.y + box.height {

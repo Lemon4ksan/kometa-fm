@@ -427,6 +427,72 @@ fn test_step3_dvr_clip_rec_and_cue_swap() {
     assert(kometa_ipc::ipc_text(snap.title, snap.title_len) == "cue_b.wav");
 }
 
+fn write_test_flac_4608_24bit(path: const u8[:], frame_count: i64) {
+    var out: u8[>..] = [];
+    out.append("fLaC");
+    // STREAMINFO (34 bytes, last=1): min/max block = 4608, 44100 Hz, 2 ch, 24 bps.
+    out.push(0x80);
+    out.push(0x00);
+    out.push(0x00);
+    out.push(34);
+    out.push(0x12);
+    out.push(0x00);
+    out.push(0x12);
+    out.push(0x00);
+    for _ in 6 { out.push(0); }
+    let packed_hdr: u32 = ((44100 as u32) << 12) | ((1 as u32) << 9) | ((23 as u32) << 4);
+    binary::write_u32be(out, packed_hdr);
+    let total_samples = (frame_count * 4608) as! u32;
+    binary::write_u32be(out, total_samples);
+    for _ in 16 { out.push(0); }
+
+    for f in frame_count {
+        let f_start = out.len;
+        // 0xFF 0xF8: sync; 0x59: bs_code=5 (4608) | sr_code=9 (44100 Hz); 0x1C: 2ch | 24-bit
+        out.push(0xFF);
+        out.push(0xF8);
+        out.push(0x59);
+        out.push(0x1C);
+        out.push((f & 0x7F) as! u8);
+        out.push(kometa_codec::flac_crc8(out[f_start..out.len]));
+        // Two CONSTANT 24-bit subframes (~-18 dBFS non-silent sample 1_000_000 = 0x0F4240).
+        for _ in 2 {
+            out.push(0x00);
+            out.push(0x0F);
+            out.push(0x42);
+            out.push(0x40);
+        }
+        let crc16 = kometa_codec::flac_crc16(out[f_start..out.len]);
+        out.push(((crc16 >> 8) & 0xFF) as! u8);
+        out.push((crc16 & 0xFF) as! u8);
+    }
+    assert(write_file_atomic(path, out[..]));
+}
+
+fn test_flac_4608_24bit_playback() {
+    let dir = str(".lit/cache/daemon_flac4608_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    let flac_path = str(dir[..], "/track_4608_24b.flac");
+    write_test_flac_4608_24bit(flac_path[..], 12);
+
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(oc.text, oc.text_len, flac_path[..]);
+    assert(eng.apply_cmd(oc));
+
+    let played = pump_engine(eng, 40, 20);
+    assert(played > 0);
+
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.playing && !snap.paused);
+    assert(snap.sample_rate == 44100 && snap.channels == 2);
+    assert(snap.duration_ms > 1000 && snap.position_ms > 0);
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -436,5 +502,6 @@ fn main() {
     test_step1_reconnect_ssrf_and_trim();
     test_step2_probe_resume_and_gapless();
     test_step3_dvr_clip_rec_and_cue_swap();
+    test_flac_4608_24bit_playback();
     print("daemon engine tests ok\n");
 }

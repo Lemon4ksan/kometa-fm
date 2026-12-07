@@ -10,15 +10,18 @@ import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
 
-const ENGINE_SAMPLE_RATE:      u32 = 48000;
-const ENGINE_SINK_BUF_FRAMES:  u32 = 4096;
-const ENGINE_SLOT_RING_FRAMES: u32 = 32768;
-const ENGINE_XFADE_RAMP_FR:    i64 = 128;
-const ENGINE_PREOPEN_LEAD_MS:  u64 = 350;
+const ENGINE_SAMPLE_RATE:       u32 = 48000;
+const ENGINE_SINK_BUF_FRAMES:   u32 = 4096;
+const ENGINE_SLOT_RING_FRAMES:  u32 = 65536;
+const ENGINE_PUMP_MIN_FREE_FR:  i64 = 24576;
+const ENGINE_PUMP_STEREO_CHUNK: i64 = 4096;
+const ENGINE_XFADE_RAMP_FR:     i64 = 128;
+const ENGINE_PREOPEN_LEAD_MS:   u64 = 350;
 
-// Top-level MixerBus and PlaylistQueue owners (Goose forbids nested `root struct` fields).
-var g_bus:   kometa_audio::MixerBus = kometa_audio::MixerBus { .. };
-var g_queue: kometa::PlaylistQueue  = kometa::PlaylistQueue { .. };
+// Top-level MixerBus, PlaylistQueue, and decode scratch owners (Goose forbids nested `root struct` fields).
+var g_bus:          kometa_audio::MixerBus                        = kometa_audio::MixerBus { .. };
+var g_queue:        kometa::PlaylistQueue                         = kometa::PlaylistQueue { .. };
+var g_pump_pcm_raw: f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
 
 // One physical playback deck owning decode handles, WSOLA time-stretch, and LUFS metering.
 struct DeckSlot {
@@ -224,16 +227,25 @@ fn deck_is_below_thresh(stereo: const f32[:], frames: i64, thresh_lin: f32) -> b
 fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
     guard slot.active && !slot.eof_decoded else { return; }
     let dec .= feeder_dec(slot.feeder.slot_id);
-    var pcm_raw: f32[8192] = [0.0; 8192];
-    var pcm_st:  f32[8192] = [0.0; 8192];
-    var pcm_ts:  f32[8192] = [0.0; 8192];
+    let ds .= feeder_ds(slot.feeder.slot_id);
+    var pcm_st: f32[ENGINE_PUMP_STEREO_CHUNK * 2] = [0.0; ENGINE_PUMP_STEREO_CHUNK * 2];
+    var pcm_ts: f32[ENGINE_PUMP_STEREO_CHUNK * 4] = [0.0; ENGINE_PUMP_STEREO_CHUNK * 4];
     let trim_lin: f32 = kometa_dsp::dsp_db_to_lin(cfg.silence_trim_db) as f32;
 
     for _ in 8 {
-        if slot.slot_opened && g_bus.slot_available_write(slot.slot_handle) < 2048 {
+        if slot.slot_opened && g_bus.slot_available_write(slot.slot_handle) < ENGINE_PUMP_MIN_FREE_FR {
             break;
         }
-        let res, st = feeder_decode_step(slot.feeder, pcm_raw[..]);
+        let is_wav = slot.feeder.kind == FeederKind.Mmap
+            && ds.ready
+            && ds.track_info.format == kometa_codec::AudioFormat.Wav;
+        let wav_ch = max(1, slot.channels as i64);
+        let raw_cap = if is_wav {
+            min(kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32, ENGINE_PUMP_STEREO_CHUNK * wav_ch)
+        } else {
+            kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32
+        };
+        let res, st = feeder_decode_step(slot.feeder, g_pump_pcm_raw[..raw_cap]);
         if st == kometa::DeckSourceStatus.Eos || st == kometa::DeckSourceStatus.Error {
             slot.eof_decoded = true;
             if slot.slot_opened && !slot.eos_marked {
@@ -249,50 +261,68 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
         }
         if st != kometa::DeckSourceStatus.PcmFrame || res.frames_written <= 0 {
             if st == kometa::DeckSourceStatus.NeedRead { break; }
+            if !res.err.ok() && res.err != kometa_codec::CodecError.NeedMoreInput {
+                feeder_set_err(slot.feeder, "Decode output buffer error");
+                slot.eof_decoded = true;
+                if slot.slot_opened && !slot.eos_marked {
+                    let _ = g_bus.slot_mark_eos(slot.slot_handle);
+                    slot.eos_marked = true;
+                }
+                break;
+            }
             continue;
         }
 
         let src_ch = if dec.downmix_stereo && slot.channels > 2 { 2 } else { slot.channels };
-        let fr = deck_to_stereo(pcm_raw[..], src_ch, res.frames_written, pcm_st[..]);
-        guard fr > 0 else { continue; }
+        let src_ch_i = max(1, src_ch as i64);
+        var done_fr: i64 = 0;
+        while done_fr < res.frames_written {
+            let chunk_fr = min(ENGINE_PUMP_STEREO_CHUNK, res.frames_written - done_fr);
+            let s0 = done_fr * src_ch_i;
+            let s1 = (done_fr + chunk_fr) * src_ch_i;
+            done_fr += chunk_fr;
+            guard s1 <= g_pump_pcm_raw.len else { break; }
+            let fr = deck_to_stereo(g_pump_pcm_raw[s0..s1], src_ch, chunk_fr, pcm_st[..]);
+            guard fr > 0 else { continue; }
 
-        if cfg.silence_trim && !slot.sil_lead_done {
-            if deck_is_below_thresh(pcm_st[..], fr, trim_lin) {
-                slot.base_pos_ms += ((fr * 1000) / max(1, slot.sample_rate as! i64)) as! u64;
-                continue;
-            }
-            slot.sil_lead_done = true;
-        }
-
-        let rd = slot.lufs.feed_stereo(pcm_st[..(fr * 2)]);
-        if cfg.lufs_norm {
-            let cur_lufs = if rd.short_term_lufs > -65.0 { rd.short_term_lufs } else { rd.momentary_lufs };
-            if cur_lufs > -65.0 {
-                let db_corr = clamp(kometa_dsp::LUFS_DEFAULT_TARGET - cur_lufs, -12.0, 8.0);
-                let tgt = clamp(kometa_dsp::dsp_db_to_lin(db_corr), 0.25, 2.5);
-                slot.lufs_gain = (slot.lufs_gain * 0.90 + tgt * 0.10) as f32;
-            }
-        } else {
-            slot.lufs_gain = 1.0;
-        }
-
-        if cfg.pitch_preserve && cfg.playback_rate != 1.0 {
-            let _ = slot.ts.set_rate(cfg.playback_rate);
-            var in_off: i64 = 0;
-            while in_off < fr {
-                let c, w = slot.ts.process_stereo(pcm_st[(in_off * 2)..(fr * 2)], pcm_ts[..]);
-                if w > 0 && slot.slot_opened {
-                    let _ = g_bus.slot_write_f32(slot.slot_handle, pcm_ts[..(w * 2)]);
+            if cfg.silence_trim && !slot.sil_lead_done {
+                if deck_is_below_thresh(pcm_st[..], fr, trim_lin) {
+                    slot.base_pos_ms += ((fr * 1000) / max(1, slot.sample_rate as! i64)) as! u64;
+                    continue;
                 }
-                if c > 0 {
-                    slot.fed_frames += c as! u64;
-                }
-                if c <= 0 && w <= 0 { break; }
-                in_off += c;
+                slot.sil_lead_done = true;
             }
-        } else if slot.slot_opened {
-            let pushed = g_bus.slot_write_f32(slot.slot_handle, pcm_st[..(fr * 2)]);
-            slot.fed_frames += pushed as! u64;
+
+            let rd = slot.lufs.feed_stereo(pcm_st[..(fr * 2)]);
+            if cfg.lufs_norm {
+                let cur_lufs = if rd.short_term_lufs > -65.0 { rd.short_term_lufs } else { rd.momentary_lufs };
+                if cur_lufs > -65.0 {
+                    let db_corr = clamp(kometa_dsp::LUFS_DEFAULT_TARGET - cur_lufs, -12.0, 8.0);
+                    let tgt = clamp(kometa_dsp::dsp_db_to_lin(db_corr), 0.25, 2.5);
+                    slot.lufs_gain = (slot.lufs_gain * 0.90 + tgt * 0.10) as f32;
+                }
+            } else {
+                slot.lufs_gain = 1.0;
+            }
+
+            if cfg.pitch_preserve && cfg.playback_rate != 1.0 {
+                let _ = slot.ts.set_rate(cfg.playback_rate);
+                var in_off: i64 = 0;
+                while in_off < fr {
+                    let c, w = slot.ts.process_stereo(pcm_st[(in_off * 2)..(fr * 2)], pcm_ts[..]);
+                    if w > 0 && slot.slot_opened {
+                        let _ = g_bus.slot_write_f32(slot.slot_handle, pcm_ts[..(w * 2)]);
+                    }
+                    if c > 0 {
+                        slot.fed_frames += c as! u64;
+                    }
+                    if c <= 0 && w <= 0 { break; }
+                    in_off += c;
+                }
+            } else if slot.slot_opened {
+                let pushed = g_bus.slot_write_f32(slot.slot_handle, pcm_st[..(fr * 2)]);
+                slot.fed_frames += pushed as! u64;
+            }
         }
     }
 }

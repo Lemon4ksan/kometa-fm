@@ -276,7 +276,7 @@ fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     var rate_s: u8[>..] = [];
     tui_fmt_mmss(pos_ms, pos_s);
     tui_fmt_mmss(s.duration_ms, dur_s);
-    tui_fmt_fixed1(m.vis.lufs_s_db, lu_s);
+    tui_fmt_meter_db(m.vis.lufs_s_db, -69.5, lu_s);
     tui_fmt_fixed2(s.playback_rate, rate_s);
     let pct = (frac * 100.0 + 0.5) as! i64;
     let state_s = if !s.playing { "STOP" } else if s.paused { "PAUSE" } else { "PLAY" };
@@ -362,11 +362,11 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
     var hr_s: u8[>..] = [];
     var lu_s: u8[>..] = [];
     var cr_s: u8[>..] = [];
-    tui_fmt_fixed1(v.l_peak_db, lp_s);
-    tui_fmt_fixed1(v.r_peak_db, rp_s);
-    tui_fmt_fixed1(v.l_hold_db, hl_s);
-    tui_fmt_fixed1(v.r_hold_db, hr_s);
-    tui_fmt_fixed1(v.lufs_s_db, lu_s);
+    tui_fmt_meter_db(v.l_peak_db, -99.5, lp_s);
+    tui_fmt_meter_db(v.r_peak_db, -99.5, rp_s);
+    tui_fmt_meter_db(v.l_hold_db, -99.5, hl_s);
+    tui_fmt_meter_db(v.r_hold_db, -99.5, hr_s);
+    tui_fmt_meter_db(v.lufs_s_db, -69.5, lu_s);
     tui_fmt_fixed2(v.correlation, cr_s);
     let cl = if v.clip_l || m.clip_hold_l > 0 { " CLIP-L" } else { "" };
     let cr = if v.clip_r || m.clip_hold_r > 0 { " CLIP-R" } else { "" };

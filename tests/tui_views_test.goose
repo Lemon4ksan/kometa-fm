@@ -97,10 +97,25 @@ fn test_responsive_renders() {
     kometa_tui::tui_paint(m, f_wide);
     loon::snapshot(f_wide, out);
     assert(find(out[..], "Meters") >= 0);
-    assert(find(out[..], "LUFS-S") >= 0);
-    assert(find(out[..], "Post-EQ") >= 0);
+    assert(find(out[..], "LUFS-S -15.2 dB") >= 0);
+    assert(find(out[..], "L -6.0") >= 0);
+    assert(find(out[..], "Tap:Post-EQ [v]") >= 0);
     assert(find(out[..], "NORM:OFF") >= 0);
+    assert(find(out[..], "dBFS") >= 0);
+    assert(find(out[..], "-60") >= 0);
+    assert(find(out[..], "-120.0") < 0);
     assert(find(out[..], "0dB") >= 0);
+
+    // Stopped/silent state renders "--.-" instead of "-120.0" or "-70.0 dB"
+    m.snap.playing = false;
+    m.vis = kometa_ipc::DaemonVisPacket { .. };
+    assert(loon::begin(f_wide, 110, 32));
+    kometa_tui::tui_paint(m, f_wide);
+    loon::snapshot(f_wide, out);
+    assert(find(out[..], "LUFS-S  --.- dB") >= 0);
+    assert(find(out[..], "-120.0") < 0);
+    m.snap.playing = true;
+    seed_demo_model(m);
     assert(find(out[..], "[Warm]") >= 0);
 
     // Analog VU dial mode renders Soviet scale ticks cleanly

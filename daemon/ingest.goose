@@ -666,7 +666,7 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
             }
             f.mf = mf;
             f.kind = FeederKind.Mmap;
-            feeder_ds(id).reset(mf.size as! i64, false);
+            feeder_ds(id).reset(mf.size as! i64, true);
             return true;
         }
         if scheme == IngestScheme.HttpPlain {
