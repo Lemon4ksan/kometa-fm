@@ -249,8 +249,8 @@ fn test_pack_input_1408_layout() {
     seed_plugin_test_model(m);
     let pal = kometa_tui::tui_theme_get(0).palette;
     let chrome = kometa_tui::tui_theme_get(0).chrome;
-    var buf: u8[>..] = [];
-    kometa_tui::vis_plugin_pack_input(m.vis, true, 2.5, 16.0, chrome, pal, buf);
+    var buf: u8[1408] = [0; 1408];
+    kometa_tui::vis_plugin_pack_input(m.vis, true, 2.5, 16.0, chrome, pal, buf[..]);
     assert(buf.len == 1408);
     var rd = binary::reader(buf[..]);
     let magic, ok0 = binary::read_u32le(rd);
@@ -403,6 +403,49 @@ fn test_ui_empty_fault_cycling_and_cap() {
     kometa_tui::tui_paint(m, f);
     loon::snapshot(f, out);
     assert(find(out[..], "Max 4 active WASM") >= 0);
+
+    // Regression: when leaves 1..4 hold the 4 active slots and leaf 0 switches to WasmPlugin,
+    // leaves 1..4 retain their existing instances with zero eviction/re-compile and leaf 0 gets the cap.
+    kometa_tui::vis_layout_apply_preset(m.vis_layout, kometa_tui::VisLayoutPreset.Grid3x2);
+    let lcnt_dom = kometa_tui::vis_layout_collect_leaves(m.vis_layout, leaves);
+    assert(lcnt_dom == 6);
+    for i in 1..5 {
+        let li = leaves[i] as i64;
+        m.vis_layout.nodes[li].widget = kometa_tui::VisWidgetKind.WasmPlugin;
+        m.vis_layout.nodes[li].plugin_idx = 0;
+    }
+    kometa_tui::vis_plugin_free_all(kometa_tui::g_wasm_pool);
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    assert(kometa_tui::g_wasm_pool.load_count == 4);
+    for i in 4 {
+        assert(kometa_tui::g_wasm_pool.slots[i].loaded);
+        assert(kometa_tui::g_wasm_pool.slots[i].pane_id == leaves[i + 1]);
+    }
+
+    // Switch lower-index leaf 0 to WasmPlugin: must NOT cascade-evict or re-compile leaves 1..4
+    let l_zero: i64 = leaves[0];
+    m.vis_layout.nodes[l_zero].widget = kometa_tui::VisWidgetKind.WasmPlugin;
+    m.vis_layout.nodes[l_zero].plugin_idx = 0;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(kometa_tui::g_wasm_pool.load_count == 4);
+    for i in 4 {
+        assert(kometa_tui::g_wasm_pool.slots[i].loaded);
+        assert(kometa_tui::g_wasm_pool.slots[i].pane_id == leaves[i + 1]);
+    }
+    assert(find(out[..], "Max 4 active WASM") >= 0);
+
+    // Switch leaf 4 off WasmPlugin: leaf 0 reuses only leaf 4's stale slot; leaves 1..3 keep theirs
+    m.vis_layout.nodes[leaves[4]].widget = kometa_tui::VisWidgetKind.SpecBars;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    assert(kometa_tui::g_wasm_pool.load_count == 5);
+    assert(kometa_tui::g_wasm_pool.slots[3].pane_id == l_zero);
+    for i in 3 {
+        assert(kometa_tui::g_wasm_pool.slots[i].pane_id == leaves[i + 1]);
+    }
 
     // Cycle plugin_idx with ')' and '(' in active WasmPlugin pane
     kometa_tui::vis_layout_apply_preset(m.vis_layout, kometa_tui::VisLayoutPreset.Solo1x1);

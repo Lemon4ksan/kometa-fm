@@ -80,6 +80,7 @@ root struct WasmSlotPool {
     router_ready: bool                      = false,
     use_seq:      u64                       = 0,
     frame_seq:    u64                       = 0,
+    load_count:   u64                       = 0,
 }
 var g_wasm_reg:    WasmPluginRegistry = WasmPluginRegistry { .. };
 var g_wasm_pool:   WasmSlotPool       = WasmSlotPool { .. };
@@ -388,11 +389,23 @@ inline fn vis_plugin_finite_f32(v: f32, fallback: f32) -> f32 {
     return if kometa_dsp::dsp_is_finite_f32(v) { v } else { fallback };
 }
 
-// Serializes `vis` and active theme into the 1,408-byte little-endian `VisPluginInput` struct.
+checkfree inline fn vis_put_u32le(dst: u8[:], off: i64, v: u32) {
+    guard off >= 0 && off <= dst.len - 4 else { return; }
+    dst[off] = (v & 0xFF) as u8;
+    dst[off + 1] = ((v >> 8) & 0xFF) as u8;
+    dst[off + 2] = ((v >> 16) & 0xFF) as u8;
+    dst[off + 3] = ((v >> 24) & 0xFF) as u8;
+}
+
+checkfree inline fn vis_put_f32le(dst: u8[:], off: i64, v: f32) {
+    vis_put_u32le(dst, off, binary::bits_of_f32(v));
+}
+
+// Serializes `vis` and active theme into a 1,408-byte little-endian `VisPluginInput` slice.
 //
 // Example:
-//   vis_plugin_pack_input(m.vis, true, 1.0, 16.0, chrome, pal, buf);
-//   assert(buf.len == 1408);
+//   var buf: u8[1408] = [0; 1408];
+//   vis_plugin_pack_input(m.vis, true, 1.0, 16.0, chrome, pal, buf[..]);
 fn vis_plugin_pack_input(
     vis:      const kometa_ipc::DaemonVisPacket&,
     playing:  bool,
@@ -400,19 +413,19 @@ fn vis_plugin_pack_input(
     dt_ms:    f32,
     chrome:   const ChromeTheme&,
     pal:      const VisPalette&,
-    out:      u8[>..]&,
+    out:      u8[:],
 ) {
-    out.clear();
+    guard out.len >= VIS_PLUGIN_INPUT_SIZE else { return; }
     let bc = clamp(vis.band_count as i64, 0, 64) as! u32;
     let sc = clamp(vis.scope_len as i64, 0, 64) as! u32;
-    binary::write_u32le(out, VIS_PLUGIN_INPUT_MAGIC);
-    binary::write_u32le(out, VIS_PLUGIN_INPUT_VERSION);
-    binary::write_f32le(out, vis_plugin_finite_f32(time_sec, 0.0));
-    binary::write_f32le(out, vis_plugin_finite_f32(dt_ms, 0.0));
-    binary::write_u32le(out, if playing { 1 } else { 0 });
-    binary::write_u32le(out, bc);
-    binary::write_u32le(out, sc);
-    binary::write_u32le(out, 0);
+    vis_put_u32le(out, 0, VIS_PLUGIN_INPUT_MAGIC);
+    vis_put_u32le(out, 4, VIS_PLUGIN_INPUT_VERSION);
+    vis_put_f32le(out, 8, vis_plugin_finite_f32(time_sec, 0.0));
+    vis_put_f32le(out, 12, vis_plugin_finite_f32(dt_ms, 0.0));
+    vis_put_u32le(out, 16, if playing { 1 } else { 0 });
+    vis_put_u32le(out, 20, bc);
+    vis_put_u32le(out, 24, sc);
+    vis_put_u32le(out, 28, 0);
 
     var has_lr = false;
     for i in 64 {
@@ -422,36 +435,34 @@ fn vis_plugin_pack_input(
         }
     }
     for i in 64 {
-        let q = if has_lr { vis.levels_l_q[i] } else { vis.levels_q[i] };
-        binary::write_f32le(out, (q / 255.0) as f32);
+        let ql = if has_lr { vis.levels_l_q[i] } else { vis.levels_q[i] };
+        let qr = if has_lr { vis.levels_r_q[i] } else { vis.levels_q[i] };
+        vis_put_f32le(out, 32 + i * 4, (ql / 255.0) as f32);
+        vis_put_f32le(out, 288 + i * 4, (qr / 255.0) as f32);
+        vis_put_f32le(out, 544 + i * 4, (vis.peaks_q[i] / 255.0) as f32);
+        vis_put_f32le(out, 800 + i * 4, clamp((vis.scope_q[i] as f32) / 127.0, -1.0, 1.0));
+        vis_put_f32le(out, 1056 + i * 4, clamp((vis.scope_r_q[i] as f32) / 127.0, -1.0, 1.0));
     }
-    for i in 64 {
-        let q = if has_lr { vis.levels_r_q[i] } else { vis.levels_q[i] };
-        binary::write_f32le(out, (q / 255.0) as f32);
-    }
-    for i in 64 { binary::write_f32le(out, (vis.peaks_q[i] / 255.0) as f32); }
-    for i in 64 { binary::write_f32le(out, clamp((vis.scope_q[i] as f32) / 127.0, -1.0, 1.0)); }
-    for i in 64 { binary::write_f32le(out, clamp((vis.scope_r_q[i] as f32) / 127.0, -1.0, 1.0)); }
 
-    binary::write_f32le(out, vis_plugin_finite_f32(vis.l_rms_db, -120.0));
-    binary::write_f32le(out, vis_plugin_finite_f32(vis.r_rms_db, -120.0));
-    binary::write_f32le(out, vis_plugin_finite_f32(vis.lufs_s_db, -120.0));
-    binary::write_f32le(out, clamp(vis_plugin_finite_f32(vis.correlation, 0.0), -1.0, 1.0));
-    binary::write_f32le(out, clamp(vis_plugin_finite_f32(vis.balance, 0.0), -1.0, 1.0));
-    binary::write_f32le(out, (vis.bass_energy / 255.0) as f32);
-    binary::write_f32le(out, (vis.mid_energy / 255.0) as f32);
-    binary::write_f32le(out, (vis.high_energy / 255.0) as f32);
-    binary::write_f32le(out, (vis.beat_pulse / 255.0) as f32);
-    for _ in 6 { binary::write_f32le(out, 0.0); }
+    vis_put_f32le(out, 1312, vis_plugin_finite_f32(vis.l_rms_db, -120.0));
+    vis_put_f32le(out, 1316, vis_plugin_finite_f32(vis.r_rms_db, -120.0));
+    vis_put_f32le(out, 1320, vis_plugin_finite_f32(vis.lufs_s_db, -120.0));
+    vis_put_f32le(out, 1324, clamp(vis_plugin_finite_f32(vis.correlation, 0.0), -1.0, 1.0));
+    vis_put_f32le(out, 1328, clamp(vis_plugin_finite_f32(vis.balance, 0.0), -1.0, 1.0));
+    vis_put_f32le(out, 1332, (vis.bass_energy / 255.0) as f32);
+    vis_put_f32le(out, 1336, (vis.mid_energy / 255.0) as f32);
+    vis_put_f32le(out, 1340, (vis.high_energy / 255.0) as f32);
+    vis_put_f32le(out, 1344, (vis.beat_pulse / 255.0) as f32);
+    for i in 6 { vis_put_f32le(out, 1348 + i * 4, 0.0); }
 
     let bg_px = tui_theme_surface_bg(chrome);
-    binary::write_u32le(out, vis_plugin_pack_px_rgba(bg_px));
+    vis_put_u32le(out, 1372, vis_plugin_pack_px_rgba(bg_px));
     for i in 6 {
         let px = tui_theme_sample(pal, (i * 1.0) / 5.0, pal.color_mode);
-        binary::write_u32le(out, vis_plugin_pack_px_rgba(px));
+        vis_put_u32le(out, 1376 + i * 4, vis_plugin_pack_px_rgba(px));
     }
-    binary::write_u32le(out, vis_plugin_pack_px_rgba(loon::pixel(pal.peak_rgb)));
-    binary::write_u32le(out, vis_plugin_pack_px_rgba(loon::pixel(pal.trail_rgb)));
+    vis_put_u32le(out, 1400, vis_plugin_pack_px_rgba(loon::pixel(pal.peak_rgb)));
+    vis_put_u32le(out, 1404, vis_plugin_pack_px_rgba(loon::pixel(pal.trail_rgb)));
 }
 
 fn vis_plugin_set_fault(slot: WasmSlotMeta&, msg: const u8[:]) {
@@ -503,10 +514,27 @@ fn vis_plugin_free_all(pool: WasmSlotPool&) {
     pool.router_ready = false;
     pool.use_seq = 0;
     pool.frame_seq = 0;
+    pool.load_count = 0;
 }
 
-fn vis_plugin_begin_frame(pool: WasmSlotPool&) {
+// Advances the frame stamp and pre-marks slots owned by currently visible `WasmPlugin` leaves
+// so earlier leaves cannot cascade-evict higher-index active leaves within the same frame.
+fn vis_plugin_begin_frame(pool: WasmSlotPool&, layout: const VisLayoutState&) {
     pool.frame_seq += 1;
+    let cur_frame = pool.frame_seq;
+    for i in VIS_MAX_NODES {
+        if layout.nodes[i].kind != VisNodeKind.Leaf { continue; }
+        if layout.nodes[i].widget != VisWidgetKind.WasmPlugin { continue; }
+        let r = layout.leaf_rects[i];
+        if r.width <= 0 || r.height <= 0 { continue; }
+        if layout.solo_zoom && (i as! i8) != layout.active_leaf { continue; }
+        for k in VIS_PLUGIN_MAX_ACTIVE {
+            let s .= pool.slots[k];
+            if s.pane_id == i && (s.loaded || s.faulted) {
+                s.last_frame = cur_frame;
+            }
+        }
+    }
 }
 
 fn vis_plugin_acquire_slot(pool: WasmSlotPool&, pane_id: i64, plugin_idx: i16) -> i64, bool {
@@ -639,6 +667,7 @@ fn vis_plugin_load_arenas(
 }
 fn vis_plugin_render_arenas(
     slot:       WasmSlotMeta&,
+    load_count: u64&,
     router:     gosling::HostRouter&,
     mod:        gosling::Module&,
     jit:        gosling::JitModule&,
@@ -664,6 +693,7 @@ fn vis_plugin_render_arenas(
         slot.fb_ptr = 0;
         slot.fb_w = 0;
         slot.fb_h = 0;
+        load_count += 1;
         guard vis_plugin_load_arenas(slot, router, mod, jit, inst, bindings, reg, plugin_idx) else { return false; }
     }
 
@@ -688,8 +718,8 @@ fn vis_plugin_render_arenas(
         slot.fb_h = h;
     }
 
-    var in_buf: u8[>..] = [];
-    vis_plugin_pack_input(vis, playing, time_sec, dt_ms, chrome, pal, in_buf);
+    var in_buf: u8[1408] = [0; 1408];
+    vis_plugin_pack_input(vis, playing, time_sec, dt_ms, chrome, pal, in_buf[..]);
     guard gosling::guest_write_bytes(inst, slot.input_ptr, in_buf[..]) else {
         vis_plugin_set_fault(slot, "input write OOB");
         return false;
@@ -766,24 +796,24 @@ fn vis_plugin_render_slot(
     }
     if slot_idx == 0 {
         return vis_plugin_render_arenas(
-            pool.slots[0], pool.router, g_wasm_mod_0, g_wasm_jit_0, g_wasm_inst_0, pool.b0,
+            pool.slots[0], pool.load_count, pool.router, g_wasm_mod_0, g_wasm_jit_0, g_wasm_inst_0, pool.b0,
             reg, plugin_idx, w, h, dt_ms, time_sec, vis, playing, chrome, pal, out_surf,
         );
     }
     if slot_idx == 1 {
         return vis_plugin_render_arenas(
-            pool.slots[1], pool.router, g_wasm_mod_1, g_wasm_jit_1, g_wasm_inst_1, pool.b1,
+            pool.slots[1], pool.load_count, pool.router, g_wasm_mod_1, g_wasm_jit_1, g_wasm_inst_1, pool.b1,
             reg, plugin_idx, w, h, dt_ms, time_sec, vis, playing, chrome, pal, out_surf,
         );
     }
     if slot_idx == 2 {
         return vis_plugin_render_arenas(
-            pool.slots[2], pool.router, g_wasm_mod_2, g_wasm_jit_2, g_wasm_inst_2, pool.b2,
+            pool.slots[2], pool.load_count, pool.router, g_wasm_mod_2, g_wasm_jit_2, g_wasm_inst_2, pool.b2,
             reg, plugin_idx, w, h, dt_ms, time_sec, vis, playing, chrome, pal, out_surf,
         );
     }
     return vis_plugin_render_arenas(
-        pool.slots[3], pool.router, g_wasm_mod_3, g_wasm_jit_3, g_wasm_inst_3, pool.b3,
+        pool.slots[3], pool.load_count, pool.router, g_wasm_mod_3, g_wasm_jit_3, g_wasm_inst_3, pool.b3,
         reg, plugin_idx, w, h, dt_ms, time_sec, vis, playing, chrome, pal, out_surf,
     );
 }
