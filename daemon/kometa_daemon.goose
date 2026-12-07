@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Background headless kometa-d audio player daemon subsystems.
+namespace kometa_daemon;
+
+import std;
+import os;
+import json;
+import kometa from "..";
+import kometa_audio from "../audio";
+import kometa_ipc from "../ipc";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+
+import .storage;
