@@ -151,6 +151,17 @@ fn test_ballistics_clipping_and_nan_safety() {
     v.step(16.0, snap);
     check_snapshot_bounds(snap);
 
+    // Single-sample full-scale spike must trigger both clip_l and 0 dBFS Hold immediately (no 8 ms lag).
+    var v_sp = kometa_dsp::VisualizerEngine { .. };
+    assert(v_sp.init(kometa_dsp::VisualizerConfig { band_count: 16, .. }));
+    var sp_pcm: f32[4096] = [0.0; 4096];
+    sp_pcm[200] = 1.0;
+    v_sp.feed_stereo(sp_pcm[..], 48000);
+    v_sp.step(16.0, snap);
+    check_snapshot_bounds(snap);
+    assert(snap.clip_l && !snap.clip_r);
+    assert(snap.l_hold_db >= -0.05);
+
     // Extreme band_count = 1 and 128 + dt_ms = 0.
     assert(v.set_config(kometa_dsp::VisualizerConfig { band_count: 1, .. }));
     v.step(0.0, snap);

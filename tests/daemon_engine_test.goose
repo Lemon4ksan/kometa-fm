@@ -107,6 +107,19 @@ fn test_generator_eq_and_limiter() {
     var vis = kometa_ipc::DaemonVisPacket { .. };
     eng.export_vis(vis);
     assert(vis.playing && vis.l_peak_db > -60.0 && vis.l_peak_db <= 0.1);
+    assert(!vis.clip_l && !vis.clip_r && vis.lim_active);
+
+    // With limiter disabled, the same +24 dB boost clips and clears lim_active.
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
+        kind:     kometa_ipc::DaemonCmdKind.SetLimiter,
+        arg_bool: false,
+        ..
+    }));
+    let _ = eng.sink.drain_pending(0);
+    let _ = pump_engine(eng, 4, 16);
+    eng.export_vis(vis);
+    assert(vis.clip_l && vis.clip_r && !vis.lim_active);
+    assert(vis.l_hold_db >= -0.05 && vis.r_hold_db >= -0.05);
 }
 
 fn test_dual_deck_equal_power_crossfade() {
@@ -513,7 +526,7 @@ fn test_eq_mode_preserve_and_flatten() {
 
     // Restore gain, load Warm (switches to Graphic-10), cycle back to Parametric -> original band survives.
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
-        kind: kometa_ipc::DaemonCmdKind.EqSetBand, arg_i64: 0, arg_bool: true,
+        kind:     kometa_ipc::DaemonCmdKind.EqSetBand, arg_i64: 0, arg_bool: true,
         arg_u8_b: 0, arg_u8_c: 5, arg_f64: 220.0, arg_f32: 1.2, arg_f64_b: 5.0, ..
     }));
     var warm_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };

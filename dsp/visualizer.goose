@@ -312,6 +312,8 @@ fn step(v: VisualizerEngine&, dt_ms: f32, out: VisualizerSnapshot&) {
     }
 
     // 2. Stereo Peak, RMS, Phase Correlation & M/S Balance.
+    var hold_in_l: f32 = v.l_peak_sm;
+    var hold_in_r: f32 = v.r_peak_sm;
     if v.acc_frames > 0 {
         let l_pk = dsp_lin_to_db(v.acc_l_peak) as f32;
         let r_pk = dsp_lin_to_db(v.acc_r_peak) as f32;
@@ -326,6 +328,8 @@ fn step(v: VisualizerEngine&, dt_ms: f32, out: VisualizerSnapshot&) {
         v.r_peak_sm += (r_pk - v.r_peak_sm) * (if r_pk >= v.r_peak_sm { m_atk } else { m_dec });
         v.l_rms_sm += (l_rms_db - v.l_rms_sm) * (if l_rms_db >= v.l_rms_sm { m_atk } else { m_dec });
         v.r_rms_sm += (r_rms_db - v.r_rms_sm) * (if r_rms_db >= v.r_rms_sm { m_atk } else { m_dec });
+        hold_in_l = max(l_pk, v.l_peak_sm);
+        hold_in_r = max(r_pk, v.r_peak_sm);
 
         let energy_prod = dsp_sqrt(v.acc_l_sq * v.acc_r_sq);
         let corr: f32 = if energy_prod > VIS_CORR_EPS {
@@ -361,10 +365,12 @@ fn step(v: VisualizerEngine&, dt_ms: f32, out: VisualizerSnapshot&) {
         v.r_peak_sm += (VIS_DB_FLOOR - v.r_peak_sm) * m_dec;
         v.l_rms_sm += (VIS_DB_FLOOR - v.l_rms_sm) * m_dec;
         v.r_rms_sm += (VIS_DB_FLOOR - v.r_rms_sm) * m_dec;
+        hold_in_l = v.l_peak_sm;
+        hold_in_r = v.r_peak_sm;
     }
 
-    vis_step_peak_hold_db(v.l_peak_sm, v.l_hold_db, v.l_hold_ms, v.cfg.peak_hold_duration_ms, dt);
-    vis_step_peak_hold_db(v.r_peak_sm, v.r_hold_db, v.r_hold_ms, v.cfg.peak_hold_duration_ms, dt);
+    vis_step_peak_hold_db(hold_in_l, v.l_hold_db, v.l_hold_ms, v.cfg.peak_hold_duration_ms, dt);
+    vis_step_peak_hold_db(hold_in_r, v.r_hold_db, v.r_hold_ms, v.cfg.peak_hold_duration_ms, dt);
 
     out.l_peak_db = v.l_peak_sm;
     out.r_peak_db = v.r_peak_sm;

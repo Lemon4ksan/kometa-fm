@@ -212,6 +212,7 @@ struct DaemonVisPacket {
     balance:     f32    = 0.0,
     clip_l:      bool   = false,
     clip_r:      bool   = false,
+    lim_active:  bool   = false,
     position_ms: u64    = 0,
     duration_ms: u64    = 0,
     band_count:  u8     = 64,

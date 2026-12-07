@@ -79,6 +79,7 @@ fn test_vis1_roundtrip_and_guards() {
         balance:     -0.05,
         clip_l:      false,
         clip_r:      true,
+        lim_active:  true,
         position_ms: 12345,
         duration_ms: 65432,
         band_count:  64,
@@ -101,7 +102,7 @@ fn test_vis1_roundtrip_and_guards() {
     var out = kometa_ipc::DaemonVisPacket { .. };
     assert(kometa_ipc::vis_decode(raw[..], out));
     assert(out.seq == 17 && out.playing && !out.paused && out.crossfading);
-    assert(out.clip_r && !out.clip_l && out.position_ms == 12345 && out.duration_ms == 65432);
+    assert(out.clip_r && !out.clip_l && out.lim_active && out.position_ms == 12345 && out.duration_ms == 65432);
     assert(out.levels_q[10] == pkt.levels_q[10] && out.peaks_q[10] == pkt.peaks_q[10]);
     assert(out.scope_q[15] == pkt.scope_q[15] && out.gonio_y[7] == pkt.gonio_y[7]);
 

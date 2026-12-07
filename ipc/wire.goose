@@ -88,7 +88,8 @@ fn vis_encode(pkt: const DaemonVisPacket&, out: u8[>..]&) -> bool {
         | (if pkt.paused { 2 } else { 0 })
         | (if pkt.crossfading { 4 } else { 0 })
         | (if pkt.clip_l { 8 } else { 0 })
-        | (if pkt.clip_r { 16 } else { 0 });
+        | (if pkt.clip_r { 16 } else { 0 })
+        | (if pkt.lim_active { 32 } else { 0 });
     binary::write_u8(out, flags);
     let n_bands = clamp(pkt.band_count as i64, 0, VIS_BAND_CAP);
     let n_scope = clamp(pkt.scope_len as i64, 0, VIS_SCOPE_CAP);
@@ -138,6 +139,7 @@ fn vis_decode(raw: const u8[:], out: DaemonVisPacket&) -> bool {
     out.crossfading = (flags & 4) != 0;
     out.clip_l = (flags & 8) != 0;
     out.clip_r = (flags & 16) != 0;
+    out.lim_active = (flags & 32) != 0;
     out.band_count = n_b;
     out.scope_len = n_s;
     out.gonio_len = n_g;

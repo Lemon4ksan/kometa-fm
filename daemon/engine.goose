@@ -10,13 +10,15 @@ import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
 
-const ENGINE_SAMPLE_RATE:       u32 = 48000;
-const ENGINE_SINK_BUF_FRAMES:   u32 = 16384;
-const ENGINE_SLOT_RING_FRAMES:  u32 = 65536;
-const ENGINE_PUMP_MIN_FREE_FR:  i64 = 24576;
-const ENGINE_PUMP_STEREO_CHUNK: i64 = 4096;
-const ENGINE_XFADE_RAMP_FR:     i64 = 128;
-const ENGINE_PREOPEN_LEAD_MS:   u64 = 350;
+const ENGINE_SAMPLE_RATE:        u32 = 48000;
+const ENGINE_SINK_BUF_FRAMES:    u32 = 16384;
+const ENGINE_SLOT_RING_FRAMES:   u32 = 65536;
+const ENGINE_PUMP_MIN_FREE_FR:   i64 = 24576;
+const ENGINE_PUMP_STEREO_CHUNK:  i64 = 4096;
+const ENGINE_XFADE_RAMP_FR:      i64 = 128;
+const ENGINE_PREOPEN_LEAD_MS:    u64 = 350;
+const ENGINE_LIMITER_KNEE_START: f32 = 0.96;
+const ENGINE_LIMITER_HEADROOM:   f32 = 0.0285;
 
 // Top-level MixerBus, PlaylistQueue, and decode scratch owners (Goose forbids nested `root struct` fields).
 var g_bus:          kometa_audio::MixerBus                        = kometa_audio::MixerBus { .. };
@@ -367,6 +369,7 @@ struct PlayerEngine {
     pos_persist_acc_ms: i64                            = 0,
     dvr:                DvrRecorder                    = DvrRecorder { .. },
     deck_b_cued:        bool                           = false,
+    limiter_active:     bool                           = false,
     initialized:        bool                           = false,
 }
 
@@ -697,6 +700,15 @@ fn engine_step_playback_flags(eng: PlayerEngine&, dt_ms: i64) {
     }
 }
 
+inline fn engine_soft_ceil_sample(x: f32) -> f32, bool {
+    if !kometa_dsp::dsp_is_finite_f32(x) { return 0.0, false; }
+    let ax = if x < 0.0 { -x } else { x };
+    if ax <= ENGINE_LIMITER_KNEE_START { return x, false; }
+    let excess = ax - ENGINE_LIMITER_KNEE_START;
+    let mag = ENGINE_LIMITER_KNEE_START + ENGINE_LIMITER_HEADROOM * (excess / (excess + ENGINE_LIMITER_HEADROOM));
+    return (if x < 0.0 { -mag } else { mag }), true;
+}
+
 fn engine_mix_write_chunk(eng: PlayerEngine&, max_fr: i64) -> i64 {
     guard max_fr > 0 && max_fr <= 2048 else { return 0; }
     var mix_buf: f32[4096] = [0.0; 4096];
@@ -715,6 +727,15 @@ fn engine_mix_write_chunk(eng: PlayerEngine&, max_fr: i64) -> i64 {
     eng.eq.process_stereo(view);
     if eng.cfg.limiter_enabled {
         eng.limiter.process_stereo(view);
+        var ceil_hit = false;
+        for i in view.len {
+            let s, hit = engine_soft_ceil_sample(view[i]);
+            view[i] = s;
+            if hit { ceil_hit = true; }
+        }
+        eng.limiter_active = (eng.limiter.reduction() < -0.1) || ceil_hit;
+    } else {
+        eng.limiter_active = false;
     }
     if !eng.cfg.vis_tap_pre_eq {
         eng.vis.feed_stereo(view, ENGINE_SAMPLE_RATE);
@@ -753,6 +774,9 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
         eng.state_ver += 1;
     }
 
+    if !eng.playing || eng.paused {
+        eng.limiter_active = false;
+    }
     var total_out: i64 = 0;
     if eng.sink.active_backend == kometa_audio::AudioBackend.Null {
         let want_fr = clamp((ENGINE_SAMPLE_RATE * max(1, dt_ms)) / 1000, 128, 2048);
@@ -1153,7 +1177,12 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     if k == kometa_ipc::DaemonCmdKind.SetCrossfadeCurve { eng.cfg.crossfade_curve = clamp(cmd.arg_u8, 0, 1); eng.state_ver += 1; return true; }
     if k == kometa_ipc::DaemonCmdKind.SetSilenceTrim { eng.cfg.silence_trim = cmd.arg_bool; eng.state_ver += 1; return true; }
     if k == kometa_ipc::DaemonCmdKind.SetLufsNorm { eng.cfg.lufs_norm = cmd.arg_bool; eng.state_ver += 1; return true; }
-    if k == kometa_ipc::DaemonCmdKind.SetLimiter { eng.cfg.limiter_enabled = cmd.arg_bool; eng.state_ver += 1; return true; }
+    if k == kometa_ipc::DaemonCmdKind.SetLimiter {
+        eng.cfg.limiter_enabled = cmd.arg_bool;
+        if !cmd.arg_bool { eng.limiter_active = false; }
+        eng.state_ver += 1;
+        return true;
+    }
     if k == kometa_ipc::DaemonCmdKind.SetVisTapPreEq { eng.cfg.vis_tap_pre_eq = cmd.arg_bool; eng.state_ver += 1; return true; }
     if k == kometa_ipc::DaemonCmdKind.SetRepeat {
         eng.cfg.repeat_mode = clamp(cmd.arg_u8, 0, 2);
@@ -1435,6 +1464,7 @@ fn export_vis(eng: const PlayerEngine&, out: kometa_ipc::DaemonVisPacket&) {
     out.balance = v.balance;
     out.clip_l = v.clip_l;
     out.clip_r = v.clip_r;
+    out.lim_active = eng.limiter_active;
     if eng.active_deck == 0 {
         export_vis_deck(eng.deck_a, out);
     } else {
