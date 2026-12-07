@@ -234,11 +234,59 @@ fn test_phase3_regressions() {
     assert(resolved[..] == "https://radio.test/init.mp4");
 }
 
+fn test_step1_reconnect_ssrf_and_trim() {
+    assert(kometa_daemon::ingest_is_local_host("127.0.0.1"));
+    assert(kometa_daemon::ingest_is_local_host("[::1]"));
+    assert(kometa_daemon::ingest_is_local_host("172.16.0.5"));
+    assert(kometa_daemon::ingest_is_local_host("172.31.255.1"));
+    assert(!kometa_daemon::ingest_is_local_host("172.32.0.1"));
+    assert(kometa_daemon::ingest_is_local_host("100.64.1.2"));
+    assert(!kometa_daemon::ingest_is_local_host("100.128.0.1"));
+    assert(kometa_daemon::ingest_is_local_host("169.254.10.20"));
+    assert(kometa_daemon::ingest_is_local_host("fe80::1"));
+    assert(!kometa_daemon::ingest_is_local_host("8.8.8.8"));
+
+    var s = kometa_ipc::DaemonStateSnapshot { reconnecting: true, .. };
+    kometa_ipc::ipc_set_text8(s.last_error, s.last_error_len, "Stream dropped (retry 1/5)");
+    var js: u8[>..] = [];
+    assert(kometa_ipc::snapshot_to_json(s, js));
+    var s2 = kometa_ipc::DaemonStateSnapshot { .. };
+    assert(kometa_ipc::snapshot_from_json(js[..], s2));
+    assert(s2.reconnecting && kometa_ipc::ipc_text(s2.last_error, s2.last_error_len) == "Stream dropped (retry 1/5)");
+
+    // Stream reconnect scheduling recovers until retry budget exhausts
+    var f = kometa_daemon::DeckFeeder { kind: kometa_daemon::FeederKind.TcpIcy, .. };
+    kometa_ipc::ipc_set_text16(f.uri, f.uri_len, "http://radio.invalid/live.mp3");
+    assert(kometa_daemon::feeder_schedule_retry(f, "Disconnect"));
+    assert(f.reconnecting && f.reconnect_attempts == 1 && f.next_retry_ns > 0);
+    f.reconnect_attempts = kometa_daemon::INGEST_MAX_RECONNECTS;
+    assert(!kometa_daemon::feeder_schedule_retry(f, "Disconnect"));
+    assert(!f.reconnecting);
+
+    // Silence trim advances base_pos_ms across silent leading chunk so timer does not lag
+    let dir = str(".lit/cache/daemon_trim_test_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    let wav_s = str(dir[..], "/sil.wav");
+    write_test_wav_i16(wav_s[..], 48000, 96000, 0);
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetSilenceTrim, arg_bool: true, .. }));
+    var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(oc.text, oc.text_len, wav_s[..]);
+    assert(eng.apply_cmd(oc));
+    let _ = pump_engine(eng, 4, 10);
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.position_ms > 0);
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
     test_generator_eq_and_limiter();
     test_dual_deck_equal_power_crossfade();
     test_phase3_regressions();
+    test_step1_reconnect_ssrf_and_trim();
     print("daemon engine tests ok\n");
 }

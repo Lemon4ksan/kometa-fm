@@ -110,6 +110,10 @@ fn ctl_format_status(snap: const kometa_ipc::DaemonStateSnapshot&, out: u8[>..]&
     out.append(str(" | vol=", vol_pct, "% | rate=", rate_w, "."));
     if rate_f < 10 { out.push('0'); }
     out.append(str(rate_f, "x | eq=", eq_lbl));
+    if snap.reconnecting { out.append(" | RECONN"); }
+    if snap.last_error_len > 0 {
+        out.append(str(" | err=", kometa_ipc::ipc_text(snap.last_error, snap.last_error_len)));
+    }
 }
 
 // Executes a parsed `CtlRequest` against `kometa-d` over loopback HTTP/1.1.

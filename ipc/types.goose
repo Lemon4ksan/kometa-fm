@@ -178,6 +178,9 @@ struct DaemonStateSnapshot {
     queue_window_start: i64                = 0,
     queue_window_len:   i64                = 0,
     queue_items:        QueueEntryView[16] = [QueueEntryView { .. }; 16],
+    reconnecting:       bool               = false,
+    last_error:         u8[96]             = [0; 96],
+    last_error_len:     u8                 = 0,
 }
 
 // Compact quantized visualizer telemetry packet streamed over WS `/ws` on `vis` topic.

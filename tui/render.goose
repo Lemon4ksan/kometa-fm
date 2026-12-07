@@ -214,7 +214,7 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
 
     let title = tui_track_display_name(s);
     let fmt = if s.format_len > 0 { kometa_ipc::ipc_text(s.format_name, s.format_len) } else { "PCM" };
-    let conn_tag = if m.offline_mode { " [OFFLINE]" } else if !m.connected { " [RECONN]" } else { "" };
+    let conn_tag = if m.offline_mode { " [OFFLINE]" } else if !m.connected || s.reconnecting { " [RECONN]" } else { "" };
 
     var x_cur = area.x;
     if area.width >= 52 {
@@ -516,12 +516,18 @@ fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
             QueueSources => "1-3 Tab | Space Play | -/+ Vol | Tab Pane | Enter Open | J/K Move | z Tape | ? Help | q Quit",
         }
     };
-    let status = if m.status_len > 0 { kometa_ipc::ipc_text(m.status_msg, m.status_len) } else { "" };
+    let err_txt = if m.snap.last_error_len > 0 { kometa_ipc::ipc_text(m.snap.last_error, m.snap.last_error_len) } else { "" };
+    let status = if m.status_len > 0 { kometa_ipc::ipc_text(m.status_msg, m.status_len) } else { err_txt };
+    let status_st = if m.status_len == 0 && err_txt.len > 0 {
+        tui_bar_fg(if m.snap.reconnecting { 0xFB923C } else { 0xFB7185 }, true)
+    } else {
+        tui_bar_fg(0x22D3EE, true)
+    };
     if status.len > 0 && area.width > 40 {
         let sw = min(area.width / 3, status.len as i32);
         let hw = max(0, area.width - sw - 2);
         loon::text(frame, loon::Rect { area.x, area.y, hw, 1 }, area.x, area.y, hints, tui_bar_fg(0x94A3B8));
-        loon::text(frame, loon::Rect { area.x + area.width - sw, area.y, sw, 1 }, area.x + area.width - sw, area.y, status, tui_bar_fg(0x22D3EE, true));
+        loon::text(frame, loon::Rect { area.x + area.width - sw, area.y, sw, 1 }, area.x + area.width - sw, area.y, status, status_st);
     } else {
         loon::text(frame, area, area.x, area.y, hints, tui_bar_fg(0x94A3B8));
     }

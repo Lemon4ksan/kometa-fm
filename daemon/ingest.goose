@@ -7,6 +7,7 @@ namespace kometa_daemon;
 import std;
 import os;
 import kometa from "..";
+import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 namespace core = wing_core;
@@ -15,9 +16,10 @@ namespace http = wing_http;
 namespace wcli = wing_client;
 namespace tls = wing_tls;
 
-const INGEST_CHUNK_BYTES:   i64 = 16384;
-const INGEST_HDR_CAP:       i64 = 8192;
-const INGEST_MMAP_READ_CAP: i64 = 65536;
+const INGEST_CHUNK_BYTES:    i64 = 16384;
+const INGEST_HDR_CAP:        i64 = 8192;
+const INGEST_MMAP_READ_CAP:  i64 = 65536;
+const INGEST_MAX_RECONNECTS: u8  = 5;
 
 enum IngestScheme {
     LocalFile,
@@ -210,13 +212,36 @@ fn ingest_parse_http_head(
     return true, true;
 }
 
-fn ingest_is_local_host(host: const u8[:]) -> bool {
-    if ingest_eq_ci(host, "localhost") || host == "127.0.0.1" || host == "::1" {
+fn ingest_parse_dotted_octet2(host: const u8[:], prefix: const u8[:]) -> u64, bool {
+    guard host.len > prefix.len && host[..prefix.len] == prefix else { return 0, false; }
+    var end = prefix.len;
+    while end < host.len && host[end] != '.' { end += 1; }
+    guard end < host.len else { return 0, false; }
+    return ingest_parse_u64(host[prefix.len..end]);
+}
+
+fn ingest_is_local_host(raw_host: const u8[:]) -> bool {
+    var host = raw_host;
+    if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
+        host = host[1..(host.len - 1)];
+    }
+    if ingest_eq_ci(host, "localhost") || host == "127.0.0.1" || host == "::1" || host == "::" || host == "0.0.0.0" {
         return true;
     }
-    if host.len >= 3 && host[..3] == "10." { return true; }
-    if host.len >= 4 && host[..4] == "127." { return true; }
-    if host.len >= 8 && host[..8] == "192.168." { return true; }
+    if (host.len >= 2 && host[..2] == "0.")
+        || (host.len >= 3 && host[..3] == "10.")
+        || (host.len >= 4 && host[..4] == "127.")
+        || (host.len >= 8 && (host[..8] == "192.168." || host[..8] == "169.254."))
+    {
+        return true;
+    }
+    let oct2, ok172 = ingest_parse_dotted_octet2(host, "172.");
+    if ok172 && oct2 >= 16 && oct2 <= 31 { return true; }
+    let cg2, ok100 = ingest_parse_dotted_octet2(host, "100.");
+    if ok100 && cg2 >= 64 && cg2 <= 127 { return true; }
+    if ingest_starts_with_ci(host, "fc") || ingest_starts_with_ci(host, "fd") || ingest_starts_with_ci(host, "fe80:") {
+        return true;
+    }
     return false;
 }
 
@@ -260,25 +285,55 @@ inline fn feeder_m3u8_buf(id: u8) -> u8[..65536]& { return if id == 0 { g_m3u8_a
 
 // Unified chunked media feeder supporting MmapFile local seeking and non-blocking HTTP/ICY/HLS.
 struct DeckFeeder {
-    slot_id:         u8             = 0,
-    kind:            FeederKind     = FeederKind.None,
-    uri:             u8[512]        = [0; 512],
-    uri_len:         u16            = 0,
-    allow_local:     bool           = false,
-    mf:              core::MmapFile = core::MmapFile { .. },
-    sock_fd:         i64            = -1,
-    connect_pending: bool           = false,
-    hdr_done:        bool           = false,
-    req_buf:         u8[1024]       = [0; 1024],
-    req_len:         i64            = 0,
-    req_off:         i64            = 0,
-    redirects:       u8             = 0,
-    stream_eof:      bool           = false,
-    stream_err:      bool           = false,
-    ready:           bool           = false,
-    icy_title:       u8[128]        = [0; 128],
-    icy_len:         u8             = 0,
-    hls_reload_ns:   i64            = 0,
+    slot_id:            u8             = 0,
+    kind:               FeederKind     = FeederKind.None,
+    uri:                u8[512]        = [0; 512],
+    uri_len:            u16            = 0,
+    allow_local:        bool           = false,
+    mf:                 core::MmapFile = core::MmapFile { .. },
+    sock_fd:            i64            = -1,
+    connect_pending:    bool           = false,
+    hdr_done:           bool           = false,
+    req_buf:            u8[1024]       = [0; 1024],
+    req_len:            i64            = 0,
+    req_off:            i64            = 0,
+    redirects:          u8             = 0,
+    stream_eof:         bool           = false,
+    stream_err:         bool           = false,
+    ready:              bool           = false,
+    icy_title:          u8[128]        = [0; 128],
+    icy_len:            u8             = 0,
+    hls_reload_ns:      i64            = 0,
+    reconnect_attempts: u8             = 0,
+    next_retry_ns:      i64            = 0,
+    reconnecting:       bool           = false,
+    last_err:           u8[96]         = [0; 96],
+    last_err_len:       u8             = 0,
+}
+
+fn feeder_set_err(f: DeckFeeder&, msg: const u8[:]) {
+    kometa_ipc::ipc_set_text8(f.last_err, f.last_err_len, msg);
+}
+
+fn feeder_is_live_net(f: const DeckFeeder&) -> bool {
+    if f.kind == FeederKind.TcpIcy || f.kind == FeederKind.WingStream { return true; }
+    return f.kind == FeederKind.WingHls && !feeder_hls(f.slot_id).end_list;
+}
+
+fn feeder_schedule_retry(f: DeckFeeder&, reason: const u8[:]) -> bool {
+    if f.reconnect_attempts >= INGEST_MAX_RECONNECTS {
+        f.reconnecting = false;
+        f.next_retry_ns = 0;
+        feeder_set_err(f, str(reason, " (retries exhausted)"));
+        return false;
+    }
+    f.reconnect_attempts += 1;
+    let shift = min(4, (f.reconnect_attempts as i64) - 1);
+    let backoff_ns: i64 = (500_000_000 << shift);
+    f.next_retry_ns = clock_ns() + backoff_ns;
+    f.reconnecting = true;
+    feeder_set_err(f, str(reason, " (retry ", f.reconnect_attempts, "/", INGEST_MAX_RECONNECTS, ")"));
+    return true;
 }
 
 fn feeder_push_req(dst: u8[:], len: i64&, s: const u8[:]) {
@@ -559,8 +614,9 @@ fn feeder_open_hls_or_m3u(
     return feeder_hls_advance_segment(f, false);
 }
 
-// Opens a local path (via MmapFile) or HTTP/HTTPS/ICY/HLS URI into `f`.
-fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
+fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) -> bool {
+    let saved_attempts: u8 = if reset_retry { 0 } else { f.reconnect_attempts };
+    let saved_reconn = !reset_retry && f.reconnecting;
     let id = f.slot_id;
     var cur_uri: u8[>..] = [];
     cur_uri.append(uri);
@@ -568,10 +624,19 @@ fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
 
     for iter in 4 {
         feeder_close(f);
+        f.reconnect_attempts = saved_attempts;
+        f.reconnecting = saved_reconn;
+        if reset_retry {
+            f.next_retry_ns = 0;
+            f.last_err_len = 0;
+        }
         let dec .= feeder_dec(id);
         dec.reset();
         dec.downmix_stereo = true;
-        guard cur_uri.len > 0 && cur_uri.len <= 512 else { return false; }
+        guard cur_uri.len > 0 && cur_uri.len <= 512 else {
+            feeder_set_err(f, "Invalid media URI");
+            return false;
+        }
         for i in cur_uri.len { f.uri[i] = cur_uri[i]; }
         f.uri_len = cur_uri.len as! u16;
 
@@ -583,25 +648,32 @@ fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
         if iter == 0 {
             allow_initial = is_local;
         } else if !allow_initial && is_local {
+            feeder_set_err(f, "SSRF blocked local redirect");
             return false;
         }
         f.allow_local = allow_initial && is_local;
 
         if scheme == IngestScheme.LocalFile {
             let mf, ok_m = core::mmap_file_open(cur_uri[..]);
-            guard ok_m && mf.size > 0 else { return false; }
+            guard ok_m && mf.size > 0 else {
+                feeder_set_err(f, "Failed to open local file");
+                return false;
+            }
             f.mf = mf;
             f.kind = FeederKind.Mmap;
             feeder_ds(id).reset(mf.size as! i64, false);
             return true;
         }
         if scheme == IngestScheme.HttpPlain {
-            return feeder_open_tcp_icy(f, host[..], port, path[..], 0);
+            if feeder_open_tcp_icy(f, host[..], port, path[..], 0) { return true; }
+            feeder_set_err(f, "Stream connect failed");
+            return false;
         }
         if scheme == IngestScheme.HlsPlaylist {
             var next_uri: u8[>..] = [];
             var is_red = false;
             guard feeder_open_hls_or_m3u(f, cur_uri[..], f.allow_local, next_uri, is_red) else {
+                feeder_set_err(f, "HLS playlist open failed");
                 return false;
             }
             if is_red {
@@ -611,9 +683,17 @@ fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
             }
             return true;
         }
-        return feeder_open_wing(f, cur_uri[..], f.allow_local);
+        if feeder_open_wing(f, cur_uri[..], f.allow_local) { return true; }
+        feeder_set_err(f, "HTTPS stream open failed");
+        return false;
     }
+    feeder_set_err(f, "Too many redirects");
     return false;
+}
+
+// Opens a local path (via MmapFile) or HTTP/HTTPS/ICY/HLS URI into `f`.
+fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
+    return feeder_open_uri_inner(f, uri, true);
 }
 
 fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
@@ -679,13 +759,13 @@ fn feeder_pump_tcp_icy(f: DeckFeeder&) {
     if f.connect_pending {
         let cst = net::tcp_connect_poll(f.sock_fd);
         if cst == 0 { return; }
-        if cst < 0 { f.stream_err = true; return; }
+        if cst < 0 { feeder_set_err(f, "TCP connect failed"); f.stream_err = true; return; }
         f.connect_pending = false;
     }
     if f.req_off < f.req_len {
         let sent = net::tcp_send(f.sock_fd, f.req_buf[f.req_off..f.req_len]);
         if sent > 0 { f.req_off += sent; }
-        else if sent < 0 { f.stream_err = true; return; }
+        else if sent < 0 { feeder_set_err(f, "TCP send failed"); f.stream_err = true; return; }
     }
     guard f.req_off >= f.req_len else { return; }
 
@@ -697,7 +777,7 @@ fn feeder_pump_tcp_icy(f: DeckFeeder&) {
         if room <= 0 { break; }
         let n = net::tcp_recv_nonblocking_slice(f.sock_fd, tmp[..room]);
         if n == -2 { break; }
-        if n < 0 { f.stream_err = true; break; }
+        if n < 0 { feeder_set_err(f, "Stream read error"); f.stream_err = true; break; }
         if n == 0 {
             f.stream_eof = true;
             pipe.mark_eos();
@@ -713,12 +793,19 @@ fn feeder_pump_tcp_icy(f: DeckFeeder&) {
             var loc_len: u16     = 0;
             let done, ok = ingest_parse_http_head(hdr_buf[..], hdr_end, metaint, is_icy, status, loc, loc_len);
             if done {
-                guard ok else { f.stream_err = true; break; }
+                guard ok else { feeder_set_err(f, "Invalid stream header"); f.stream_err = true; break; }
                 if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
-                    if !feeder_handle_tcp_redirect(f, loc[..loc_len]) { f.stream_err = true; }
+                    if !feeder_handle_tcp_redirect(f, loc[..loc_len]) {
+                        feeder_set_err(f, "Stream redirect blocked/failed");
+                        f.stream_err = true;
+                    }
                     break;
                 }
-                guard status >= 200 && status < 300 else { f.stream_err = true; break; }
+                guard status >= 200 && status < 300 else {
+                    feeder_set_err(f, str("Stream HTTP ", status));
+                    f.stream_err = true;
+                    break;
+                }
                 f.hdr_done = true;
                 if metaint > 0 { let _ = pipe.set_icy_metaint(metaint); }
                 if hdr_end < hdr_buf.len {
@@ -760,12 +847,34 @@ fn feeder_pump_wing(f: DeckFeeder&) {
             pipe.mark_eos();
         }
     } else if rst == wcli::ResponseStreamReadStatus.Error || rst == wcli::ResponseStreamReadStatus.Aborted {
+        feeder_set_err(f, "Stream read error");
         f.stream_err = true;
     }
 }
 
+fn feeder_try_recover_stream(f: DeckFeeder&, default_reason: const u8[:]) -> kometa_codec::DecodeResult, kometa::DeckSourceStatus {
+    let reason = if f.last_err_len > 0 { f.last_err[..f.last_err_len] } else { default_reason };
+    if feeder_is_live_net(f) && feeder_schedule_retry(f, reason) {
+        return kometa_codec::DecodeResult { .. }, kometa::DeckSourceStatus.NeedRead;
+    }
+    if f.last_err_len == 0 { feeder_set_err(f, default_reason); }
+    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream, .. }, kometa::DeckSourceStatus.Error;
+}
+
 // Advances stream/mmap ingest and decodes up to one PCM chunk into `out_pcm`.
 fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult, kometa::DeckSourceStatus {
+    if f.next_retry_ns > 0 {
+        if clock_ns() < f.next_retry_ns {
+            return kometa_codec::DecodeResult { .. }, kometa::DeckSourceStatus.NeedRead;
+        }
+        f.next_retry_ns = 0;
+        var saved_uri: u8[..512] = [];
+        for i in clamp(f.uri_len as i64, 0, 512) { let _ = saved_uri.try_push(f.uri[i]); }
+        if !feeder_open_uri_inner(f, saved_uri[..], false) {
+            return feeder_try_recover_stream(f, "Reconnect dial failed");
+        }
+    }
+
     let id = f.slot_id;
     let dec .= feeder_dec(id);
     let ds .= feeder_ds(id);
@@ -774,6 +883,7 @@ fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeRe
     if f.kind == FeederKind.Mmap {
         let st_p = feeder_pump_mmap_read(f);
         if st_p == kometa::DeckSourceStatus.Error {
+            feeder_set_err(f, "Local file read error");
             return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream, .. }, st_p;
         }
         if st_p == kometa::DeckSourceStatus.Eos {
@@ -805,7 +915,7 @@ fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeRe
     }
 
     if f.stream_err {
-        return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream, .. }, kometa::DeckSourceStatus.Error;
+        return feeder_try_recover_stream(f, "Stream error");
     }
     let meta, has_meta = pipe.take_meta_update();
     if has_meta && meta.has_title {
@@ -816,12 +926,20 @@ fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeRe
     let res = pipe.decode_step(dec, out_pcm);
     if dec.ready { f.ready = true; }
     if res.frames_written > 0 {
+        f.reconnect_attempts = 0;
+        f.reconnecting = false;
+        f.next_retry_ns = 0;
+        f.last_err_len = 0;
         return res, kometa::DeckSourceStatus.PcmFrame;
     }
     if f.stream_eof && pipe.buffered_bytes() == 0 {
+        if feeder_is_live_net(f) {
+            return feeder_try_recover_stream(f, "Stream disconnected");
+        }
         return res, kometa::DeckSourceStatus.Eos;
     }
     if !res.err.ok() && res.err != kometa_codec::CodecError.NeedMoreInput {
+        feeder_set_err(f, "Stream decode error");
         return res, kometa::DeckSourceStatus.Error;
     }
     return res, kometa::DeckSourceStatus.NeedRead;

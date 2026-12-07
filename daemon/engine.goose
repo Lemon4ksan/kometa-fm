@@ -136,6 +136,13 @@ fn deck_slot_ensure_mixer(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bo
     slot.is_live = live;
     kometa_ipc::ipc_set_text8(slot.format_name, slot.format_len, engine_format_label(fmt));
 
+    if !live && dur > 0 && slot.queue_idx >= 0 && slot.queue_idx < g_queue.len {
+        let item_idx = g_queue.order[slot.queue_idx];
+        if item_idx >= 0 && item_idx < g_queue.len && g_queue.items[item_idx].duration_ms == 0 {
+            g_queue.items[item_idx].duration_ms = dur;
+        }
+    }
+
     let ts_rate = if cfg.pitch_preserve { cfg.playback_rate } else { 1.0 };
     slot.ts_rate = ts_rate;
     let _ = slot.ts.init(sr, ts_rate);
@@ -251,14 +258,20 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
 
         if cfg.silence_trim && !slot.sil_lead_done {
             if deck_is_below_thresh(pcm_st[..], fr, trim_lin) {
+                slot.base_pos_ms += ((fr * 1000) / max(1, slot.sample_rate as! i64)) as! u64;
                 continue;
             }
             slot.sil_lead_done = true;
         }
 
         let rd = slot.lufs.feed_stereo(pcm_st[..(fr * 2)]);
-        if cfg.lufs_norm && rd.momentary_lufs > -65.0 {
-            slot.lufs_gain = clamp(kometa_dsp::dsp_db_to_lin(rd.recommended_gain_db), 0.25, 2.5) as f32;
+        if cfg.lufs_norm {
+            let cur_lufs = if rd.short_term_lufs > -65.0 { rd.short_term_lufs } else { rd.momentary_lufs };
+            if cur_lufs > -65.0 {
+                let db_corr = clamp(kometa_dsp::LUFS_DEFAULT_TARGET - cur_lufs, -12.0, 8.0);
+                let tgt = clamp(kometa_dsp::dsp_db_to_lin(db_corr), 0.25, 2.5);
+                slot.lufs_gain = (slot.lufs_gain * 0.90 + tgt * 0.10) as f32;
+            }
         } else {
             slot.lufs_gain = 1.0;
         }
@@ -294,31 +307,34 @@ fn deck_slot_position_ms(slot: const DeckSlot&) -> u64 {
 
 // Complete headless audio daemon state orchestrating dual decks, DSP rack, visualizer, and sink.
 struct PlayerEngine {
-    deck_a:           DeckSlot                       = DeckSlot { .. },
-    deck_b:           DeckSlot                       = DeckSlot { .. },
-    sink:             kometa_audio::AudioSink        = kometa_audio::AudioSink { .. },
-    eq:               kometa_dsp::EqualizerRack      = kometa_dsp::EqualizerRack { .. },
-    limiter:          kometa_dsp::CompressorStereo   = kometa_dsp::CompressorStereo { .. },
-    vis:              kometa_dsp::VisualizerEngine   = kometa_dsp::VisualizerEngine { .. },
-    gen:              kometa_dsp::SignalGenerator    = kometa_dsp::SignalGenerator { .. },
-    cfg:              DaemonConfig                   = DaemonConfig { .. },
-    data_dir:         u8[512]                        = [0; 512],
-    data_dir_len:     u16                            = 0,
-    active_deck:      u8                             = 0,
-    crossfading:      bool                           = false,
-    xfade_elapsed_ms: f64                            = 0.0,
-    xfade_dur_ms:     f64                            = 0.0,
-    next_preopened:   bool                           = false,
-    playing:          bool                           = false,
-    paused:           bool                           = false,
-    gen_active:       bool                           = false,
-    gen_kind:         u8                             = 0,
-    gen_freq_hz:      f64                            = 1000.0,
-    gen_gain_db:      f64                            = -12.0,
-    state_ver:        u64                            = 1,
-    vis_seq:          u64                            = 0,
-    last_vis:         kometa_dsp::VisualizerSnapshot = kometa_dsp::VisualizerSnapshot { .. },
-    initialized:      bool                           = false,
+    deck_a:            DeckSlot                       = DeckSlot { .. },
+    deck_b:            DeckSlot                       = DeckSlot { .. },
+    sink:              kometa_audio::AudioSink        = kometa_audio::AudioSink { .. },
+    eq:                kometa_dsp::EqualizerRack      = kometa_dsp::EqualizerRack { .. },
+    limiter:           kometa_dsp::CompressorStereo   = kometa_dsp::CompressorStereo { .. },
+    vis:               kometa_dsp::VisualizerEngine   = kometa_dsp::VisualizerEngine { .. },
+    gen:               kometa_dsp::SignalGenerator    = kometa_dsp::SignalGenerator { .. },
+    cfg:               DaemonConfig                   = DaemonConfig { .. },
+    data_dir:          u8[512]                        = [0; 512],
+    data_dir_len:      u16                            = 0,
+    active_deck:       u8                             = 0,
+    crossfading:       bool                           = false,
+    xfade_elapsed_ms:  f64                            = 0.0,
+    xfade_dur_ms:      f64                            = 0.0,
+    next_preopened:    bool                           = false,
+    playing:           bool                           = false,
+    paused:            bool                           = false,
+    gen_active:        bool                           = false,
+    gen_kind:          u8                             = 0,
+    gen_freq_hz:       f64                            = 1000.0,
+    gen_gain_db:       f64                            = -12.0,
+    state_ver:         u64                            = 1,
+    vis_seq:           u64                            = 0,
+    last_vis:          kometa_dsp::VisualizerSnapshot = kometa_dsp::VisualizerSnapshot { .. },
+    last_error:        u8[96]                         = [0; 96],
+    last_error_len:    u8                             = 0,
+    last_reconnecting: bool                           = false,
+    initialized:       bool                           = false,
 }
 
 // Initializes persistence, MixerBus, AudioSink, EqualizerRack, Limiter, and VisualizerEngine.
@@ -459,6 +475,18 @@ fn engine_open_at_index(eng: PlayerEngine&, q_idx: i64, start_playing: bool) -> 
         eng.cfg.current_idx = q_idx;
         eng.cfg.current_pos_ms = 0;
         eng.gen_active = false;
+        eng.last_error_len = 0;
+        eng.last_reconnecting = false;
+    } else {
+        eng.playing = false;
+        eng.paused = false;
+        let err_s = if eng.deck_a.feeder.last_err_len > 0 {
+            eng.deck_a.feeder.last_err[..eng.deck_a.feeder.last_err_len]
+        } else {
+            "Failed to open media"
+        };
+        kometa_ipc::ipc_set_text8(eng.last_error, eng.last_error_len, err_s);
+        eng.last_reconnecting = false;
     }
     eng.state_ver += 1;
     return ok;
@@ -571,6 +599,20 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     deck_slot_pump(eng.deck_a, eng.cfg, eng.playing && !eng.paused);
     deck_slot_pump(eng.deck_b, eng.cfg, eng.playing && !eng.paused);
     engine_step_playback_flags(eng, dt_ms);
+
+    let act .= engine_cur_deck(eng);
+    if act.feeder.reconnecting != eng.last_reconnecting {
+        eng.last_reconnecting = act.feeder.reconnecting;
+        if act.feeder.reconnecting && act.feeder.last_err_len > 0 {
+            kometa_ipc::ipc_set_text8(eng.last_error, eng.last_error_len, act.feeder.last_err[..act.feeder.last_err_len]);
+        } else if !act.feeder.reconnecting && act.feeder.last_err_len == 0 {
+            eng.last_error_len = 0;
+        }
+        eng.state_ver += 1;
+    } else if act.eof_decoded && act.feeder.last_err_len > 0 && eng.last_error_len == 0 {
+        kometa_ipc::ipc_set_text8(eng.last_error, eng.last_error_len, act.feeder.last_err[..act.feeder.last_err_len]);
+        eng.state_ver += 1;
+    }
 
     let want_fr = clamp((ENGINE_SAMPLE_RATE * max(1, dt_ms)) / 1000, 128, 2048);
     let sink_free = eng.sink.available_write();
@@ -1068,6 +1110,8 @@ fn export_snapshot(eng: const PlayerEngine&, out: kometa_ipc::DaemonStateSnapsho
         out.queue_items[i].duration_ms = item.duration_ms;
         out.queue_items[i].is_stream = item.is_stream;
     }
+    out.reconnecting = eng.last_reconnecting;
+    kometa_ipc::ipc_set_text8(out.last_error, out.last_error_len, eng.last_error[..eng.last_error_len]);
 }
 
 fn export_vis_deck(cur: const DeckSlot&, out: kometa_ipc::DaemonVisPacket&) {

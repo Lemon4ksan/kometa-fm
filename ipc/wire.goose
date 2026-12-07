@@ -301,7 +301,10 @@ fn snapshot_to_json(snap: const DaemonStateSnapshot&, out: u8[>..]&) -> bool {
         json_kv_bool(out, true, "s", it.is_stream);
         out.push('}');
     }
-    out.append("]}");
+    out.push(']');
+    if snap.reconnecting { json_kv_bool(out, true, "reconn", true); }
+    if snap.last_error_len > 0 { json_kv_str(out, true, "err", ipc_text(snap.last_error, snap.last_error_len)); }
+    out.push('}');
     return true;
 }
 
@@ -406,7 +409,9 @@ fn snapshot_from_json(raw: const u8[:], out: DaemonStateSnapshot&) -> bool {
                     out.queue_window_len += 1;
                 }
             };
-        } else {
+        } else if key == "reconn" { out.reconnecting = json::read_bool(r); }
+        else if key == "err" { ipc_set_text8(out.last_error, out.last_error_len, json::read_string(r, scratch)); }
+        else {
             json::skip(r);
         }
     };
