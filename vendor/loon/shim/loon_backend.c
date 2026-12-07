@@ -405,6 +405,45 @@ int64_t loon_backend_input(LoonMutSlice bytes, int32_t timeout_ms, int32_t *out_
             if (loon_backend_resize(out_w, out_h)) { *out_kind = LOON_IN_RESIZED; return 0; }
         } else if (rec.EventType == KEY_EVENT) {
             l_win_handle_key(&rec.Event.KeyEvent, bytes.data, bytes.len, &len);
+            if (!g_win_ext && len > 0 && bytes.data[0] != 0x1B && rec.Event.KeyEvent.bKeyDown) {
+                uint16_t u0 = (uint16_t)rec.Event.KeyEvent.uChar.UnicodeChar;
+                DWORD m0 = rec.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
+                int can_start = (m0 == 0) && (u0 == '"' || u0 == '\'' || u0 == '\\' || u0 == '/' || u0 == '.' ||
+                                              (u0 >= 'a' && u0 <= 'z') || (u0 >= 'A' && u0 <= 'Z') || u0 >= 0x80);
+                if (can_start) {
+                    int burst = 1;
+                    int all_same = 1;
+                    for (int b = 0; b < 2048; b++) {
+                        DWORD avail = 0;
+                        if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) {
+                            if (WaitForSingleObject(g_win_in, 8) != WAIT_OBJECT_0) break;
+                            if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) break;
+                        }
+                        INPUT_RECORD nxt;
+                        DWORD pn = 0;
+                        if (!PeekConsoleInputW(g_win_in, &nxt, 1, &pn) || pn == 0) break;
+                        if (nxt.EventType != KEY_EVENT) break;
+                        if (!nxt.Event.KeyEvent.bKeyDown) {
+                            (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                            continue;
+                        }
+                        uint16_t uk = (uint16_t)nxt.Event.KeyEvent.uChar.UnicodeChar;
+                        DWORD mk = nxt.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
+                        int printable = (uk >= 0x20 && uk != 0x7F) || ((uk == '\r' || uk == '\n' || uk == '\t') && avail > 1);
+                        if (mk != 0 || !printable || len + 24 >= bytes.len) break;
+                        (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                        l_win_handle_key(&nxt.Event.KeyEvent, bytes.data, bytes.len, &len);
+                        if (uk != u0) all_same = 0;
+                        burst++;
+                    }
+                    if (burst >= 4 && !all_same && len + 12 <= bytes.len) {
+                        memmove(bytes.data + 6, bytes.data, (size_t)len);
+                        memcpy(bytes.data, "\x1b[200~", 6);
+                        memcpy(bytes.data + 6 + len, "\x1b[201~", 6);
+                        len += 12;
+                    }
+                }
+            }
         } else if (rec.EventType == MOUSE_EVENT) {
             l_win_handle_mouse(&rec.Event.MouseEvent, bytes.data, bytes.len, &len);
         } else if (rec.EventType == FOCUS_EVENT && g_win_focus) {
