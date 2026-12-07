@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Pure-Goose reactive UI state model and local EQ frequency-response cache for `kometa-tui`.
+// Note: No nested `root struct` fields and no module-level non-flat globals here so
+// `tui/client.goose`'s `thread_fn` stays cleanly isolated.
+namespace kometa_tui;
+
+import std;
+import loon from "../vendor/loon";
+import kometa_dsp from "..";
+import kometa_ipc from "../ipc";
+
+const TUI_EQ_CURVE_POINTS: i64 = 128;
+
+enum TuiScreen {
+    EqAnalysis,
+    Visualizer,
+    QueueSources,
+}
+
+enum EqSubFocus {
+    BandEdit,
+    Presets,
+    ApoImport,
+}
+
+enum QueueSubFocus {
+    QueueList,
+    FileBrowser,
+    UrlInput,
+    DspGen,
+}
+
+struct TuiModel {
+    screen:          TuiScreen                       = TuiScreen.EqAnalysis,
+    eq_focus:        EqSubFocus                      = EqSubFocus.BandEdit,
+    q_focus:         QueueSubFocus                   = QueueSubFocus.QueueList,
+    show_presets:    bool                            = false,
+    show_apo_drawer: bool                            = false,
+    selected_band:   i64                             = 0,
+    fader_scroll:    i64                             = 0,
+    selected_gen:    i64                             = 0,
+    eq_table:        loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
+    q_table:         loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
+    preset_list:     loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
+    port:            u16                             = 0,
+    connected:       bool                            = false,
+    offline_mode:    bool                            = false,
+    rec_cmds:        kometa_ipc::DaemonCmd[16]       = [kometa_ipc::DaemonCmd { .. }; 16],
+    rec_count:       i64                             = 0,
+    snap:            kometa_ipc::DaemonStateSnapshot = kometa_ipc::DaemonStateSnapshot { .. },
+    vis:             kometa_ipc::DaemonVisPacket     = kometa_ipc::DaemonVisPacket { .. },
+    presets:         kometa_ipc::DaemonPresetList    = kometa_ipc::DaemonPresetList { .. },
+    local_eq:        kometa_dsp::EqualizerRack       = kometa_dsp::EqualizerRack { .. },
+    log_freqs:       f32[128]                        = [0.0; 128],
+    mag_db:          f32[128]                        = [0.0; 128],
+    phase_rad:       f32[128]                        = [0.0; 128],
+    peak_gain_db:    f64                             = 0.0,
+    status_msg:      u8[128]                         = [0; 128],
+    status_len:      u8                              = 0,
+    tick_count:      u64                             = 0,
+}
+
+fn tui_u8_to_eq_mode(v: u8) -> kometa_dsp::EqMode {
+    if v == 1 { return kometa_dsp::EqMode.Graphic10; }
+    if v == 2 { return kometa_dsp::EqMode.Graphic15; }
+    if v == 3 { return kometa_dsp::EqMode.Graphic31; }
+    return kometa_dsp::EqMode.Parametric;
+}
+
+fn tui_u8_to_biquad(v: u8) -> kometa_dsp::BiquadKind {
+    if v == 0 { return kometa_dsp::BiquadKind.Lowpass; }
+    if v == 1 { return kometa_dsp::BiquadKind.Highpass; }
+    if v == 2 { return kometa_dsp::BiquadKind.Bandpass; }
+    if v == 3 { return kometa_dsp::BiquadKind.LowShelf; }
+    if v == 4 { return kometa_dsp::BiquadKind.HighShelf; }
+    if v == 6 { return kometa_dsp::BiquadKind.Notch; }
+    if v == 7 { return kometa_dsp::BiquadKind.Allpass; }
+    return kometa_dsp::BiquadKind.Peaking;
+}
+
+fn tui_biquad_to_u8(k: kometa_dsp::BiquadKind) -> u8 {
+    return match k {
+        Lowpass => 0, Highpass => 1, Bandpass => 2, LowShelf => 3,
+        HighShelf => 4, Peaking => 5, Notch => 6, Allpass => 7,
+    };
+}
+
+fn model_recompute_curve(m: TuiModel&) {
+    m.peak_gain_db = m.local_eq.eval_response(m.log_freqs[..], m.mag_db[..], m.phase_rad[..]);
+}
+
+// Initializes `m` with a 128-point log frequency axis [20 Hz .. 20 kHz] and flat 48 kHz EQ rack.
+fn model_init(m: TuiModel&) {
+    m = TuiModel { .. };
+    for i in TUI_EQ_CURVE_POINTS {
+        let t = i / ((TUI_EQ_CURVE_POINTS - 1) as f64);
+        m.log_freqs[i] = (20.0 * kometa_dsp::dsp_pow10(t * 3.0)) as f32;
+    }
+    m.local_eq.init(48000);
+    model_recompute_curve(m);
+}
+
+fn model_set_status(m: TuiModel&, msg: const u8[:]) {
+    kometa_ipc::ipc_set_text8(m.status_msg, m.status_len, msg);
+}
+
+fn model_record_cmd(m: TuiModel&, cmd: const kometa_ipc::DaemonCmd&) {
+    let idx = m.rec_count % 16;
+    m.rec_cmds[idx] = cmd;
+    m.rec_count += 1;
+}
+
+// Synchronizes `m.snap` and rebuilds `m.local_eq` + 128-point composite magnitude/phase curve.
+fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) {
+    m.snap = s;
+    let sr = if s.sample_rate >= 8000 { s.sample_rate } else { 48000 };
+    m.local_eq.sample_rate = sr;
+    m.local_eq.set_mode(tui_u8_to_eq_mode(s.eq_mode));
+    m.local_eq.set_bypass(s.eq_bypass);
+    m.local_eq.set_preamp(s.eq_preamp_db);
+
+    let bc = clamp(s.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
+    m.local_eq.band_count = bc;
+    for i in bc {
+        let b = s.eq_bands[i];
+        let ch = if b.channel == 1 {
+            kometa_dsp::EqChannel.Left
+        } else if b.channel == 2 {
+            kometa_dsp::EqChannel.Right
+        } else {
+            kometa_dsp::EqChannel.All
+        };
+        let _ = m.local_eq.set_band(i, kometa_dsp::EqBand {
+            enabled: b.enabled,
+            channel: ch,
+            kind:    tui_u8_to_biquad(b.kind),
+            freq_hz: b.freq_hz,
+            q:       b.q,
+            gain_db: b.gain_db,
+        });
+    }
+    model_recompute_curve(m);
+
+    if bc > 0 {
+        m.selected_band = clamp(m.selected_band, 0, bc - 1);
+    } else {
+        m.selected_band = 0;
+    }
+    m.eq_table.row = m.selected_band;
+    if s.queue_window_len > 0 {
+        m.q_table.row = clamp(m.q_table.row, 0, s.queue_window_len - 1);
+    } else {
+        m.q_table.row = 0;
+    }
+}
