@@ -139,6 +139,16 @@ fn test_flat_in_mode_and_parametric_preservation() {
     assert(r.mode == kometa_dsp::EqMode.Parametric && r.band_count == 2);
     assert(approx_eq(r.preamp_db, 0.0, 1e-6));
     assert(approx_eq(r.bands[0].gain_db, 0.0, 1e-6));
+
+    // parse_apo_config clears stale saved Parametric snapshot before subsequent Graphic roundtrips.
+    var r_apo = kometa_dsp::EqualizerRack { .. };
+    assert(r_apo.init(48000.0, kometa_dsp::EqMode.Parametric));
+    assert(r_apo.add_band(kometa_dsp::EqBand { freq_hz: 111.0, gain_db: 3.0, .. }) == 0);
+    r_apo.set_mode(kometa_dsp::EqMode.Graphic10);
+    assert(r_apo.parse_apo_config("Preamp: -1.0 dB\nFilter 1: ON PK Fc 777 Hz Gain 2.5 dB Q 1.5\n"));
+    r_apo.set_mode(kometa_dsp::EqMode.Graphic10);
+    r_apo.set_mode(kometa_dsp::EqMode.Parametric);
+    assert(r_apo.band_count == 1 && approx_eq(r_apo.bands[0].freq_hz, 777.0, 1e-3));
 }
 
 fn test_parametric_response_and_processing() {

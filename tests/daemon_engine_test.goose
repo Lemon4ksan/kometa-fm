@@ -545,6 +545,16 @@ fn test_eq_mode_preserve_and_flatten() {
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqResetFlat, .. }));
     eng.export_snapshot(snap);
     assert(snap.eq_mode == 0 && snap.eq_band_count == 1 && snap.eq_bands[0].gain_db == 0.0);
+
+    // apply_apo_text from Warm Graphic-10 fails closed on invalid text and clears preset/mode on valid import.
+    assert(eng.apply_cmd(warm_c));
+    assert(!eng.apply_apo_text("Filter 1: ON BOGUS Fc 1000 Hz Gain 2 dB\n", true));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 1 && kometa_ipc::ipc_text(snap.eq_preset, snap.eq_preset_len) == "Warm");
+    assert(eng.apply_apo_text("Preamp: -1.0 dB\nFilter 1: ON PK Fc 650 Hz Gain 2.0 dB Q 1.2\n", true));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 0 && eng.cfg.eq_mode == 0);
+    assert(snap.eq_preset_len == 0 && eng.cfg.active_preset_len == 0);
 }
 
 fn main() {

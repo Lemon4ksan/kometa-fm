@@ -496,15 +496,15 @@ fn shutdown(eng: PlayerEngine&) {
 
 // Applies Equalizer APO `.txt` lines onto `eng.eq` and persists if `data_dir` is set.
 fn apply_apo_text(eng: PlayerEngine&, txt: const u8[:], reset_first: bool) -> bool {
-    if reset_first {
-        let m = eng.eq.mode;
-        let _ = eng.eq.init(ENGINE_SAMPLE_RATE as f64, m);
-    }
+    let prev_bypass = eng.eq.bypass;
     guard eng.eq.parse_apo_config(txt) else { return false; }
-    let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
-    if ddir.len > 0 {
-        let _ = storage_save_eq(ddir, eng.eq);
+    if !reset_first {
+        eng.eq.set_bypass(prev_bypass);
     }
+    eng.cfg.eq_mode = engine_eq_mode_to_u8(eng.eq.mode);
+    eng.cfg.active_preset_len = 0;
+    engine_apply_auto_preamp(eng);
+    engine_persist_eq_and_state(eng);
     eng.state_ver += 1;
     return true;
 }

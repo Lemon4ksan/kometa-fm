@@ -340,6 +340,7 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         if key.modifiers.control && ch == 's' {
             let txt = g_apo_editor.value[..];
             if txt.len > 0 && m.local_eq.parse_apo_config(txt) {
+                m.snap.eq_preset_len = 0;
                 tui_sync_auto_preamp_local(m);
                 model_recompute_curve(m);
                 tui_sync_snap_bands_from_local(m);

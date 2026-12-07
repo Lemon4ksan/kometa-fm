@@ -226,16 +226,22 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(find(gout[..], "1.2k") >= 0);
     assert(find(gout[..], "1.6k") >= 0);
 
-    // Multi-line APO paste + Ctrl+S, AutoPreamp ('a'), Phase toggle ('h'), Preamp ('u'), Queue/Crossfade/Mouse
+    // Multi-line APO paste + Ctrl+S clears active preset, then AutoPreamp ('a'), Phase ('h'), Preamp ('U')
     m.rec_count = 0;
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        assert(loon_test::send(sess, "A\x1b[200~Preamp: -1.5 dB\nFilter: ON PK Fc 500 Hz Gain 3.0 dB Q 1.2\x1b[201~\x13ahUq"));
+        assert(loon_test::send(sess, "A\x1b[200~Preamp: -1.5 dB\nFilter: ON PK Fc 500 Hz Gain 3.0 dB Q 1.2\x1b[201~\x13q"));
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
     assert(m.snap.eq_mode == 0);
     assert(m.snap.eq_band_count == 1);
+    assert(m.snap.eq_preset_len == 0);
     assert(m.snap.eq_bands[0].freq_hz > 499.0 && m.snap.eq_bands[0].freq_hz < 501.0);
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "ahUq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
     assert(m.show_phase);
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetAutoPreamp));
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetPreamp));
@@ -461,6 +467,26 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(find(out[..], "[EQ:ON]") < 0 && find(out[..], "EQ:ON") >= 0);
     assert(find(out[..], "LIM:ACT") >= 0);
     mloc.vis.lim_active = false;
+
+    // During clip hold after transient decays, !CLIP! & Hold stay red while calm L -8.4 stays unhighlighted.
+    mloc.vu_analog = false;
+    mloc.clip_hold_l = 18;
+    mloc.vis.clip_l = false;
+    mloc.vis.clip_r = false;
+    mloc.vis.l_peak_db = -8.4;
+    mloc.vis.l_hold_db = 0.0;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(mloc, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "!CLIP!") >= 0);
+    let c_badge, ok_cb = loon::cell_at(f, 110, 4);
+    let c_cur_l, ok_cl = loon::cell_at(f, 110, 5);
+    let c_hold_l, ok_hl = loon::cell_at(f, 110, 9);
+    let clip_bg = loon::rgb(0xE11D48);
+    assert(ok_cb && ok_cl && ok_hl);
+    assert(c_badge.style.bg == clip_bg && c_hold_l.style.bg == clip_bg);
+    assert(c_cur_l.style.bg != clip_bg);
+    mloc.clip_hold_l = 0;
 
     // First-open Quick Guide renders q vs Ctrl+Q explanation, marks .tui_welcomed once, and Ctrl+Q emits DaemonCmdKind.Quit
     let wdir = str(".lit/cache/tui_welcome_", kometa_ipc::proc_pid());
