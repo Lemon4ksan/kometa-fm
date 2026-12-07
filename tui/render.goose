@@ -58,6 +58,7 @@ fn tui_widgets_init() {
     g_num_editor.caret = 0;
     g_picker_ready = tui_open_cwd_picker();
     tui_theme_ensure_init();
+    vis_plugin_free_all(g_wasm_pool);
 }
 
 fn tui_draw_num_editor(frame: loon::Frame&, rect: loon::Rect, m: const TuiModel&) {

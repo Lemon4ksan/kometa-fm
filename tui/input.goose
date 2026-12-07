@@ -727,7 +727,12 @@ fn tui_open_vis_picker(m: TuiModel&, tab: u8) {
     } else if m.vis_picker_tab == 2 {
         m.vis_picker_sel = clamp(m.active_theme, 0, max(0, g_theme_reg.count - 1));
     } else {
-        m.vis_picker_sel = vis_widget_to_i64(m.vis_layout.nodes[al].widget);
+        let cur_n = m.vis_layout.nodes[al];
+        if cur_n.widget == VisWidgetKind.WasmPlugin && cur_n.plugin_idx >= 0 && cur_n.plugin_idx < g_wasm_reg.count {
+            m.vis_picker_sel = VIS_WIDGET_COUNT + cur_n.plugin_idx;
+        } else {
+            m.vis_picker_sel = vis_widget_to_i64(cur_n.widget);
+        }
     }
 }
 
@@ -736,9 +741,17 @@ fn tui_apply_vis_picker_sel(m: TuiModel&) {
     let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
     let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
     if m.vis_picker_tab == 0 {
-        m.vis_layout.nodes[al].widget = vis_widget_from_i64(sel);
-        m.vis_layout.dirty_save = true;
-        model_set_status(m, str("Widget: ", vis_widget_title(m.vis_layout.nodes[al].widget)));
+        if sel < VIS_WIDGET_COUNT {
+            m.vis_layout.nodes[al].widget = vis_widget_from_i64(sel);
+            m.vis_layout.dirty_save = true;
+            model_set_status(m, str("Widget: ", vis_widget_title(m.vis_layout.nodes[al].widget)));
+        } else {
+            let pidx = sel - VIS_WIDGET_COUNT;
+            m.vis_layout.nodes[al].widget = VisWidgetKind.WasmPlugin;
+            m.vis_layout.nodes[al].plugin_idx = pidx as! i16;
+            m.vis_layout.dirty_save = true;
+            model_set_status(m, str("WASM: ", vis_plugin_entry_name(g_wasm_reg.entries[pidx])));
+        }
     } else if m.vis_picker_tab == 1 {
         let p = vis_preset_from_i64(sel);
         vis_layout_apply_preset(m.vis_layout, p);
@@ -902,6 +915,23 @@ fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::L
                 m.vis_layout.nodes[al].zoom_gain = (m.vis_layout.nodes[al].zoom_gain + 1) % 4;
                 m.vis_layout.dirty_save = true;
                 model_set_status(m, str("Pane zoom #", m.vis_layout.nodes[al].zoom_gain));
+                return loon_terminal::LoopAction.Draw;
+            }
+        }
+        if ch == '(' || ch == ')' || key.code == loon_terminal::KeyCode.PageUp || key.code == loon_terminal::KeyCode.PageDown {
+            let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+            if m.vis_layout.nodes[al].kind == VisNodeKind.Leaf && m.vis_layout.nodes[al].widget == VisWidgetKind.WasmPlugin {
+                let delta: i64 = if ch == '(' || key.code == loon_terminal::KeyCode.PageUp { -1 } else { 1 };
+                if g_wasm_reg.count > 0 {
+                    let cnt = g_wasm_reg.count;
+                    let cur = m.vis_layout.nodes[al].plugin_idx as i64;
+                    let next = ((cur + delta) % cnt + cnt) % cnt;
+                    m.vis_layout.nodes[al].plugin_idx = next as! i16;
+                    m.vis_layout.dirty_save = true;
+                    model_set_status(m, str("WASM: ", vis_plugin_entry_name(g_wasm_reg.entries[next])));
+                } else {
+                    model_set_status(m, "No .wasm plugins in plugins/");
+                }
                 return loon_terminal::LoopAction.Draw;
             }
         }

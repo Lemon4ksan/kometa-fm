@@ -825,18 +825,95 @@ fn tui_draw_reactive_art(
     loon::render_surface(frame, box, g_vis_surface, loon::SurfaceMode.HalfBlock);
 }
 
-// Placeholders for Task 5/6 WASM Plugins and MilkDrop Shader slots.
+fn tui_vis_surface_mode(surface_mode: u8) -> loon::SurfaceMode {
+    if surface_mode == 1 { return loon::SurfaceMode.Quadrant; }
+    if surface_mode == 2 { return loon::SurfaceMode.Sextant; }
+    if surface_mode == 3 { return loon::SurfaceMode.Octant; }
+    if surface_mode >= 4 { return loon::SurfaceMode.Braille; }
+    return loon::SurfaceMode.HalfBlock;
+}
+
+fn tui_draw_wasm_plugin(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    pane_idx:  i64,
+    is_active: bool,
+) {
+    if g_wasm_reg.count <= 0 {
+        let box = tui_vis_panel(frame, area, " WASM Plugin ", is_active, false);
+        guard box.width >= 6 && box.height >= 1 else { return; }
+        let msg = if box.width >= 30 {
+            "No .wasm plugins in plugins/"
+        } else if box.width >= 16 {
+            "No .wasm plugins"
+        } else {
+            "No wasm"
+        };
+        let tx = box.x + max(0, (box.width - (msg.len as i32)) / 2);
+        let ty = box.y + box.height / 2;
+        loon::text(frame, box, tx, ty, msg, tui_dim_style());
+        return;
+    }
+    let cnt = g_wasm_reg.count;
+    let pidx = ((node.plugin_idx % cnt) + cnt) % cnt;
+    let p_name = vis_plugin_entry_name(g_wasm_reg.entries[pidx]);
+    let title = str(" WASM: ", p_name, " ");
+    let box = tui_vis_panel(frame, area, title[..], is_active, false);
+    guard box.width >= 4 && box.height >= 1 else { return; }
+
+    let slot_idx, ok_slot = vis_plugin_acquire_slot(g_wasm_pool, pane_idx, pidx as! i16);
+    if !ok_slot {
+        let busy = if box.width >= 26 { "Max 4 active WASM panes" } else { "4/4 WASM busy" };
+        let tx = box.x + max(0, (box.width - (busy.len as i32)) / 2);
+        loon::text(frame, box, tx, box.y + box.height / 2, busy, tui_warn_style());
+        return;
+    }
+
+    let slot .= g_wasm_pool.slots[slot_idx];
+    var dt_ms: f32 = 0.0;
+    if slot.last_tick == 0 {
+        dt_ms = 33.333;
+        slot.last_tick = max(1, m.tick_count);
+    } else if m.tick_count > slot.last_tick {
+        dt_ms = clamp((m.tick_count - slot.last_tick) as f32 * 33.333, 1.0, 250.0);
+        slot.last_tick = m.tick_count;
+    }
+    slot.time_sec += dt_ms * 0.001;
+
+    let smode = tui_vis_surface_mode(node.surface_mode);
+    let sw, sh = loon::surface_size_for(box, smode);
+    let playing = m.snap.playing && !m.snap.paused;
+    let ok_r = vis_plugin_render_slot(
+        g_wasm_pool, g_wasm_reg, slot_idx, pidx as! i16, max(1, sw), max(1, sh),
+        dt_ms, slot.time_sec, m.vis, playing, g_ui_theme.chrome, pal, g_vis_surface,
+    );
+    if !ok_r {
+        let err = if slot.fault_len > 0 { kometa_ipc::ipc_text(slot.fault_msg[..], slot.fault_len) } else { "fault" };
+        let msg = str("WASM FAULT: ", err);
+        let tx = box.x + max(0, (box.width - (msg.len as i32)) / 2);
+        let ty = box.y + box.height / 2;
+        loon::text(frame, box, tx, ty, msg[..], tui_clip_style());
+        if box.height >= 3 && box.width >= 24 {
+            let hint = "Press ( ) or [w] Pick";
+            let hx = box.x + max(0, (box.width - (hint.len as i32)) / 2);
+            loon::text(frame, box, hx, min(box.y + box.height - 1, ty + 1), hint, tui_dim_style());
+        }
+        return;
+    }
+    loon::render_surface(frame, box, g_vis_surface, smode);
+}
+
+// Placeholder for Task 6 MilkDrop Shader slots.
 fn tui_draw_slot_placeholder(
     frame:     loon::Frame&,
     area:      loon::Rect,
     node:      const VisSplitNode&,
     is_active: bool,
 ) {
-    let title = if node.widget == VisWidgetKind.WasmPlugin {
-        str(" WASM Plugin #", node.plugin_idx + 1, " ")
-    } else {
-        str(" MilkDrop Shader #", node.milk_idx + 1, " ")
-    };
+    let title = str(" MilkDrop Shader #", node.milk_idx + 1, " ");
     let box = tui_vis_panel(frame, area, title[..], is_active, false);
     guard box.width >= 6 && box.height >= 1 else { return; }
     let msg = if box.width >= 26 { "[w] Picker | [m] Cycle" } else { "[w] Pick" };
@@ -845,13 +922,14 @@ fn tui_draw_slot_placeholder(
     loon::text(frame, box, tx, ty, msg, tui_dim_style());
 }
 
-// Dispatches rendering for all 15 built-in Visualizer widgets plus WASM/MilkDrop slot placeholders.
+// Dispatches rendering for all 15 built-in Visualizer widgets, WASM plugins, and MilkDrop slot placeholders.
 fn tui_draw_vis_widget(
     frame:     loon::Frame&,
     area:      loon::Rect,
     node:      const VisSplitNode&,
     m:         TuiModel&,
     is_active: bool,
+    pane_idx:  i64 = 0,
 ) {
     guard area.width > 0 && area.height > 0 else { return; }
     tui_theme_sync_ui(m);
@@ -872,7 +950,7 @@ fn tui_draw_vis_widget(
         LoudnessHist => { tui_draw_loudness_hist(frame, area, m, pal, is_active); },
         ReactiveArt => { tui_draw_reactive_art(frame, area, node, m, pal, is_active); },
         TapeDeck => { tui_draw_tape_deck(frame, area, m, false, is_active, pal); },
-        WasmPlugin => { tui_draw_slot_placeholder(frame, area, node, is_active); },
+        WasmPlugin => { tui_draw_wasm_plugin(frame, area, node, m, pal, pane_idx, is_active); },
         MilkDropSlot => { tui_draw_slot_placeholder(frame, area, node, is_active); },
     }
 }
@@ -881,7 +959,7 @@ fn tui_vis_picker_count(tab: u8) -> i64 {
     tui_theme_ensure_init();
     if tab == 1 { return VIS_PRESET_COUNT; }
     if tab == 2 { return clamp(g_theme_reg.count, 1, TUI_THEME_CAP); }
-    return VIS_WIDGET_COUNT;
+    return VIS_WIDGET_COUNT + clamp(g_wasm_reg.count, 0, VIS_PLUGIN_MAX_FILES);
 }
 
 // Draws the centered 3-tab Picker modal (`0=Widget`, `1=Layout`, `2=Theme`) opened by `w` or `T`.
@@ -921,23 +999,33 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
     for r in min(list_h, total - offset) {
         let idx = offset + r;
         let is_cur = if m.vis_picker_tab == 0 {
-            idx == vis_widget_to_i64(cur_node.widget)
+            if idx < VIS_WIDGET_COUNT {
+                idx == vis_widget_to_i64(cur_node.widget)
+            } else {
+                cur_node.widget == VisWidgetKind.WasmPlugin && (idx - VIS_WIDGET_COUNT) == cur_node.plugin_idx
+            }
         } else if m.vis_picker_tab == 1 {
             idx == vis_preset_to_i64(m.vis_layout.preset)
         } else {
             idx == m.active_theme
         };
         let is_ovr = (m.vis_picker_tab == 2) && (idx == cur_node.palette_ovr);
-        let nm = if m.vis_picker_tab == 0 {
-            vis_widget_title(vis_widget_from_i64(idx))
+        var nm: u8[>..] = [];
+        if m.vis_picker_tab == 0 {
+            if idx < VIS_WIDGET_COUNT {
+                nm.append(vis_widget_title(vis_widget_from_i64(idx)));
+            } else {
+                nm.append("WASM: ");
+                nm.append(vis_plugin_entry_name(g_wasm_reg.entries[idx - VIS_WIDGET_COUNT]));
+            }
         } else if m.vis_picker_tab == 1 {
-            vis_preset_name(vis_preset_from_i64(idx))
+            nm.append(vis_preset_name(vis_preset_from_i64(idx)));
         } else {
-            tui_theme_get_name(idx)
-        };
+            nm.append(tui_theme_get_name(idx));
+        }
         let mark = if idx == sel { "> " } else { "  " };
         let tag = if is_cur && is_ovr { " [Active+Pane]" } else if is_cur { " [Active]" } else if is_ovr { " [Pane Ovr]" } else { "" };
-        let line = str(mark, nm, tag);
+        let line = str(mark, nm[..], tag);
         let st = if idx == sel { g_ui_styles.sel_row } else if is_cur || is_ovr { g_ui_styles.surface_warn } else { tui_surface_style() };
         let row_r = loon::Rect { box.x, box.y + 1 + (r as i32), box.width, 1 };
         loon::fill(frame, row_r, st);

@@ -9,6 +9,7 @@ import kometa_dsp from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import gosling from "github.com/anser-web/gosling@v0.1.0";
 import kometa_tui from ".";
 
 fn parse_u16_cli(s: const u8[:]) -> u16, bool {
@@ -82,6 +83,8 @@ fn main() {
         if base[base.len - 1] != '/' && base[base.len - 1] != '\\' { base.push('/'); }
         let themes_dir = str(base[..], "themes");
         let _ = kometa_tui::tui_theme_load_dir(kometa_tui::g_theme_reg, themes_dir[..]);
+        let plugins_dir = str(base[..], "plugins");
+        let _ = kometa_tui::vis_plugin_scan_dir(kometa_tui::g_wasm_reg, plugins_dir[..]);
         let cfg = str(base[..], "tui_vis.json");
         if cfg.len <= 256 {
             for ci in cfg.len { model.vis_cfg_path[ci] = cfg[ci]; }
@@ -91,6 +94,7 @@ fn main() {
             }
         }
     }
+    defer kometa_tui::vis_plugin_free_all(kometa_tui::g_wasm_pool);
 
     var opts = loon_native::options();
     opts.input = loon::InputModes {

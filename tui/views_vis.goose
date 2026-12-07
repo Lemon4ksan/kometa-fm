@@ -250,13 +250,14 @@ fn tui_draw_vis_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
     vis_layout_compute_rects(m.vis_layout, deck_area);
     let leaf_count = vis_layout_count_leaves(m.vis_layout);
+    vis_plugin_begin_frame(g_wasm_pool);
     for i in VIS_MAX_NODES {
         if m.vis_layout.nodes[i].kind != VisNodeKind.Leaf { continue; }
         let r = m.vis_layout.leaf_rects[i];
         if r.width <= 0 || r.height <= 0 { continue; }
         if m.vis_layout.solo_zoom && (i as! i8) != m.vis_layout.active_leaf { continue; }
         let is_active = leaf_count > 1 && !m.vis_layout.solo_zoom && (i as! i8) == m.vis_layout.active_leaf;
-        tui_draw_vis_widget(frame, r, m.vis_layout.nodes[i], m, is_active);
+        tui_draw_vis_widget(frame, r, m.vis_layout.nodes[i], m, is_active, i);
     }
     if has_tel && tel_area.height >= 1 {
         tui_draw_vis_telemetry(frame, tel_area, m);
