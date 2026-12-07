@@ -103,10 +103,43 @@ checkfree fn push_stereo_downmix(sb: ScopeBuffer&, interleaved_pcm: const f32[:]
     sb.filled = cur_filled + min(frames, room);
 }
 
+// Splits interleaved stereo PCM `(L, R)` into separate Left and Right oscilloscope ring buffers.
+// Each channel is sanitized to `[-1.0, 1.0]`; a trailing unpaired sample is ignored.
+//
+// Example:
+//     var sb_l = kometa_dsp::ScopeBuffer { .. };
+//     var sb_r = kometa_dsp::ScopeBuffer { .. };
+//     let stereo: f32[4] = [0.8, -0.2, -0.4, 0.4];
+//     sb_l.push_stereo_split(sb_r, stereo);
+checkfree fn push_stereo_split(sb_l: ScopeBuffer&, sb_r: ScopeBuffer&, interleaved_pcm: const f32[:]) {
+    let frames = interleaved_pcm.len / 2;
+    guard frames > 0 && frames * 2 <= interleaved_pcm.len else { return; }
+    var pos_l = sb_l.write_pos % SCOPE_RING_CAP;
+    var pos_r = sb_r.write_pos % SCOPE_RING_CAP;
+    for f in 0..frames {
+        let si = f * 2;
+        sb_l.samples[pos_l % SCOPE_RING_CAP] = dsp_sanitize_f32(interleaved_pcm[si], SCOPE_SAMPLE_MIN, SCOPE_SAMPLE_MAX);
+        sb_r.samples[pos_r % SCOPE_RING_CAP] = dsp_sanitize_f32(interleaved_pcm[si + 1], SCOPE_SAMPLE_MIN, SCOPE_SAMPLE_MAX);
+        pos_l = (pos_l + 1) & SCOPE_RING_MASK;
+        pos_r = (pos_r + 1) & SCOPE_RING_MASK;
+    }
+    sb_l.write_pos = pos_l;
+    sb_r.write_pos = pos_r;
+    let filled_l = clamp(sb_l.filled, 0, SCOPE_RING_CAP);
+    let filled_r = clamp(sb_r.filled, 0, SCOPE_RING_CAP);
+    sb_l.filled = filled_l + min(frames, SCOPE_RING_CAP - filled_l);
+    sb_r.filled = filled_r + min(frames, SCOPE_RING_CAP - filled_r);
+}
+
 // Searches backwards in `[1 .. newest_start]` for the most recent rising zero-crossing
 // (`prev < 0.0 && cur >= 0.0`) whose preceding negative excursion dipped `<= -hyst`.
-// Returns `newest_start` as a fallback when no armed rising crossing is found.
-checkfree fn scope_find_rising_trigger(sb: const ScopeBuffer&, base: i64, newest_start: i64, hyst: f32) -> i64 {
+// Returns `(offset, found)`.
+checkfree fn scope_find_rising_trigger_status(
+    sb:           const ScopeBuffer&,
+    base:         i64,
+    newest_start: i64,
+    hyst:         f32,
+) -> i64, bool {
     let neg_thresh = -hyst;
     var t = newest_start;
     while t >= 1 {
@@ -120,7 +153,7 @@ checkfree fn scope_find_rising_trigger(sb: const ScopeBuffer&, base: i64, newest
                     break;
                 }
                 if v <= neg_thresh {
-                    return t;
+                    return t, true;
                 }
                 k -= 1;
             }
@@ -129,7 +162,15 @@ checkfree fn scope_find_rising_trigger(sb: const ScopeBuffer&, base: i64, newest
             t -= 1;
         }
     }
-    return newest_start;
+    return newest_start, false;
+}
+
+// Searches backwards in `[1 .. newest_start]` for the most recent rising zero-crossing
+// (`prev < 0.0 && cur >= 0.0`) whose preceding negative excursion dipped `<= -hyst`.
+// Returns `newest_start` as a fallback when no armed rising crossing is found.
+checkfree fn scope_find_rising_trigger(sb: const ScopeBuffer&, base: i64, newest_start: i64, hyst: f32) -> i64 {
+    let off, _ = scope_find_rising_trigger_status(sb, base, newest_start, hyst);
+    return off;
 }
 
 // Copies `out_wave.len` sequential samples from the oscilloscope ring starting at `start_idx`.
@@ -170,6 +211,49 @@ checkfree fn capture_triggered(sb: const ScopeBuffer&, out_wave: f32[:]) -> bool
     let trigger_offset = scope_find_rising_trigger(sb, base, newest_start, hyst);
     let start_idx = (base + trigger_offset) % SCOPE_RING_CAP;
     scope_copy_ring_frame(sb, start_idx, out_wave);
+    return true;
+}
+
+// Captures phase-locked stereo oscilloscope frames using Left (or Right fallback) trigger
+// so inter-channel phase between `out_l` and `out_r` is preserved.
+checkfree fn capture_triggered_stereo(
+    sb_l:  const ScopeBuffer&,
+    sb_r:  const ScopeBuffer&,
+    out_l: f32[:],
+    out_r: f32[:],
+) -> bool {
+    let n = out_l.len;
+    guard n > 0 && n <= SCOPE_MAX_CAPTURE_LEN && out_r.len == n else {
+        return false;
+    }
+    let filled_l = clamp(sb_l.filled, 0, SCOPE_RING_CAP);
+    let filled_r = clamp(sb_r.filled, 0, SCOPE_RING_CAP);
+    guard filled_l >= n && filled_r >= n else {
+        return false;
+    }
+
+    let base_l = (sb_l.write_pos - filled_l) % SCOPE_RING_CAP;
+    let base_r = (sb_r.write_pos - filled_r) % SCOPE_RING_CAP;
+    let newest_l = filled_l - n;
+    let newest_r = filled_r - n;
+    let hyst: f32 = if dsp_is_finite_f32(sb_l.hysteresis) {
+        clamp(sb_l.hysteresis, 0.0, SCOPE_SAMPLE_MAX)
+    } else {
+        SCOPE_DEFAULT_HYSTERESIS
+    };
+
+    let trig_off, found = scope_find_rising_trigger_status(sb_l, base_l, newest_l, hyst);
+    var back_off = newest_l - trig_off;
+    if !found {
+        let r_off, r_found = scope_find_rising_trigger_status(sb_r, base_r, newest_r, hyst);
+        if r_found {
+            back_off = newest_r - r_off;
+        }
+    }
+    let start_l = (base_l + clamp(newest_l - back_off, 0, newest_l)) % SCOPE_RING_CAP;
+    let start_r = (base_r + clamp(newest_r - back_off, 0, newest_r)) % SCOPE_RING_CAP;
+    scope_copy_ring_frame(sb_l, start_l, out_l);
+    scope_copy_ring_frame(sb_r, start_r, out_r);
     return true;
 }
 

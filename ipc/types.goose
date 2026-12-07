@@ -17,9 +17,12 @@ const TOPIC_VIS:   const u8[:] = "vis";
 
 const VIS1_MAGIC:         const u8[:] = "VIS1";
 const VIS1_VERSION:       u8          = 1;
+const VIS2_MAGIC:         const u8[:] = "VIS2";
+const VIS2_VERSION:       u8          = 2;
 const VIS_BAND_CAP:       i64         = 64;
 const VIS_SCOPE_CAP:      i64         = 64;
 const VIS_GONIO_CAP:      i64         = 32;
+const VIS_PCM_CAP:        i64         = 512;
 const SNAPSHOT_QUEUE_CAP: i64         = 16;
 
 // Command opcodes accepted by `kometa-d` via HTTP `/api/v1/cmd` or WebSocket.
@@ -196,33 +199,45 @@ struct DaemonStateSnapshot {
 
 // Compact quantized visualizer telemetry packet streamed over WS `/ws` on `vis` topic.
 struct DaemonVisPacket {
-    seq:         u64    = 0,
-    playing:     bool   = false,
-    paused:      bool   = false,
-    crossfading: bool   = false,
-    crossfade_a: f32    = 0.0,
-    l_peak_db:   f32    = -120.0,
-    r_peak_db:   f32    = -120.0,
-    l_rms_db:    f32    = -120.0,
-    r_rms_db:    f32    = -120.0,
-    l_hold_db:   f32    = -120.0,
-    r_hold_db:   f32    = -120.0,
-    lufs_s_db:   f32    = -120.0,
-    correlation: f32    = 0.0,
-    balance:     f32    = 0.0,
-    clip_l:      bool   = false,
-    clip_r:      bool   = false,
-    lim_active:  bool   = false,
-    position_ms: u64    = 0,
-    duration_ms: u64    = 0,
-    band_count:  u8     = 64,
-    scope_len:   u8     = 64,
-    gonio_len:   u8     = 32,
-    levels_q:    u8[64] = [0; 64],
-    peaks_q:     u8[64] = [0; 64],
-    scope_q:     i8[64] = [0; 64],
-    gonio_x:     i8[32] = [0; 32],
-    gonio_y:     i8[32] = [0; 32],
+    seq:           u64      = 0,
+    playing:       bool     = false,
+    paused:        bool     = false,
+    crossfading:   bool     = false,
+    crossfade_a:   f32      = 0.0,
+    l_peak_db:     f32      = -120.0,
+    r_peak_db:     f32      = -120.0,
+    l_rms_db:      f32      = -120.0,
+    r_rms_db:      f32      = -120.0,
+    l_hold_db:     f32      = -120.0,
+    r_hold_db:     f32      = -120.0,
+    lufs_s_db:     f32      = -120.0,
+    correlation:   f32      = 0.0,
+    balance:       f32      = 0.0,
+    clip_l:        bool     = false,
+    clip_r:        bool     = false,
+    lim_active:    bool     = false,
+    position_ms:   u64      = 0,
+    duration_ms:   u64      = 0,
+    band_count:    u8       = 64,
+    scope_len:     u8       = 64,
+    gonio_len:     u8       = 32,
+    levels_q:      u8[64]   = [0; 64],
+    peaks_q:       u8[64]   = [0; 64],
+    scope_q:       i8[64]   = [0; 64],
+    gonio_x:       i8[32]   = [0; 32],
+    gonio_y:       i8[32]   = [0; 32],
+    levels_l_q:    u8[64]   = [0; 64],
+    levels_r_q:    u8[64]   = [0; 64],
+    levels_mid_q:  u8[64]   = [0; 64],
+    levels_side_q: u8[64]   = [0; 64],
+    scope_r_q:     i8[64]   = [0; 64],
+    bass_energy:   u8       = 0,
+    mid_energy:    u8       = 0,
+    high_energy:   u8       = 0,
+    beat_pulse:    u8       = 0,
+    pcm_len:       u16      = 0,
+    pcm_l_q:       i16[512] = [0; 512],
+    pcm_r_q:       i16[512] = [0; 512],
 }
 
 // Preset list snapshot for `/api/v1/presets` HTTP endpoints.

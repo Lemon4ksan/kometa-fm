@@ -1441,7 +1441,26 @@ fn export_vis_deck(cur: const DeckSlot&, out: kometa_ipc::DaemonVisPacket&) {
     }
 }
 
-// Packs quantized visualizer bars, meters, scope, and goniometer samples into `out`.
+inline fn vis_quant_u8(x: f32) -> u8 {
+    guard kometa_dsp::dsp_is_finite_f32(x) else { return 0; }
+    return clamp((x * 255.0 + 0.5) as! i64, 0, 255) as! u8;
+}
+
+inline fn vis_quant_i8(x: f32) -> i8 {
+    guard kometa_dsp::dsp_is_finite_f32(x) else { return 0; }
+    let s = x * 127.0;
+    let r = if s >= 0.0 { (s + 0.5) as! i64 } else { (s - 0.5) as! i64 };
+    return clamp(r, -127, 127) as! i8;
+}
+
+inline fn vis_quant_i16(x: f32) -> i16 {
+    guard kometa_dsp::dsp_is_finite_f32(x) else { return 0; }
+    let s = x * 32767.0;
+    let r = if s >= 0.0 { (s + 0.5) as! i64 } else { (s - 0.5) as! i64 };
+    return clamp(r, -32767, 32767) as! i16;
+}
+
+// Packs quantized visualizer bars, stereo/M-S spectra, meters, scope, goniometer, and PCM into `out`.
 fn export_vis(eng: const PlayerEngine&, out: kometa_ipc::DaemonVisPacket&) {
     out = kometa_ipc::DaemonVisPacket { .. };
     let v .= eng.last_vis;
@@ -1473,18 +1492,33 @@ fn export_vis(eng: const PlayerEngine&, out: kometa_ipc::DaemonVisPacket&) {
     let nb = min(v.band_count, kometa_ipc::VIS_BAND_CAP);
     out.band_count = nb as! u8;
     for i in nb {
-        out.levels_q[i] = clamp((v.levels[i] * 255.0 + 0.5) as! i64, 0, 255) as! u8;
-        out.peaks_q[i] = clamp((v.peaks[i] * 255.0 + 0.5) as! i64, 0, 255) as! u8;
+        out.levels_q[i] = vis_quant_u8(v.levels[i]);
+        out.peaks_q[i] = vis_quant_u8(v.peaks[i]);
+        out.levels_l_q[i] = vis_quant_u8(v.levels_l[i]);
+        out.levels_r_q[i] = vis_quant_u8(v.levels_r[i]);
+        out.levels_mid_q[i] = vis_quant_u8(v.levels_mid[i]);
+        out.levels_side_q[i] = vis_quant_u8(v.levels_side[i]);
     }
     let ns = min(v.scope_len, kometa_ipc::VIS_SCOPE_CAP);
     out.scope_len = ns as! u8;
     for i in ns {
-        out.scope_q[i] = clamp((v.scope_wave[i] * 127.0) as! i64, -127, 127) as! i8;
+        out.scope_q[i] = vis_quant_i8(v.scope_wave[i]);
+        out.scope_r_q[i] = vis_quant_i8(v.scope_r[i]);
     }
     let ng = min(v.goniometer_len, kometa_ipc::VIS_GONIO_CAP);
     out.gonio_len = ng as! u8;
     for i in ng {
-        out.gonio_x[i] = clamp((v.goniometer_x[i] * 127.0) as! i64, -127, 127) as! i8;
-        out.gonio_y[i] = clamp((v.goniometer_y[i] * 127.0) as! i64, -127, 127) as! i8;
+        out.gonio_x[i] = vis_quant_i8(v.goniometer_x[i]);
+        out.gonio_y[i] = vis_quant_i8(v.goniometer_y[i]);
+    }
+    out.bass_energy = vis_quant_u8(v.bass_energy);
+    out.mid_energy = vis_quant_u8(v.mid_energy);
+    out.high_energy = vis_quant_u8(v.high_energy);
+    out.beat_pulse = vis_quant_u8(v.beat_pulse);
+    let np = clamp(v.pcm_len, 0, kometa_ipc::VIS_PCM_CAP);
+    out.pcm_len = np as! u16;
+    for i in np {
+        out.pcm_l_q[i] = vis_quant_i16(v.pcm_l[i]);
+        out.pcm_r_q[i] = vis_quant_i16(v.pcm_r[i]);
     }
 }

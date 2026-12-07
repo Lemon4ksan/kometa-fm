@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Binary VIS1 telemetry packet codec and JSON serializers for DaemonCmd, state, and presets.
+// Binary VIS1/VIS2 telemetry packet codec and JSON serializers for DaemonCmd, state, and presets.
 namespace kometa_ipc;
 
 import std;
@@ -79,11 +79,16 @@ inline fn json_kv_num(out: u8[>..]&, comma: bool, key: const u8[:], val: f64) {
     json::format_number(out, val);
 }
 
-// Encodes `pkt` as a compact binary `VIS1` frame suitable for 30-60 FPS WS streaming.
+// Encodes `pkt` as a compact binary `VIS2` frame suitable for 30-60 FPS WS streaming.
+//
+// Example:
+//     var pkt = kometa_ipc::DaemonVisPacket { band_count: 32, .. };
+//     var raw: u8[>..] = [];
+//     assert(kometa_ipc::vis_encode(pkt, raw));
 fn vis_encode(pkt: const DaemonVisPacket&, out: u8[>..]&) -> bool {
     out.clear();
-    out.append(VIS1_MAGIC);
-    binary::write_u8(out, VIS1_VERSION);
+    out.append(VIS2_MAGIC);
+    binary::write_u8(out, VIS2_VERSION);
     let flags: u8 = (if pkt.playing { 1 } else { 0 })
         | (if pkt.paused { 2 } else { 0 })
         | (if pkt.crossfading { 4 } else { 0 })
@@ -94,6 +99,7 @@ fn vis_encode(pkt: const DaemonVisPacket&, out: u8[>..]&) -> bool {
     let n_bands = clamp(pkt.band_count as i64, 0, VIS_BAND_CAP);
     let n_scope = clamp(pkt.scope_len as i64, 0, VIS_SCOPE_CAP);
     let n_gonio = clamp(pkt.gonio_len as i64, 0, VIS_GONIO_CAP);
+    let n_pcm = clamp(pkt.pcm_len as i64, 0, VIS_PCM_CAP);
     binary::write_u8(out, n_bands as! u8);
     binary::write_u8(out, n_scope as! u8);
     binary::write_u8(out, n_gonio as! u8);
@@ -115,21 +121,45 @@ fn vis_encode(pkt: const DaemonVisPacket&, out: u8[>..]&) -> bool {
     for i in n_scope { binary::write_i8(out, pkt.scope_q[i]); }
     for i in n_gonio { binary::write_i8(out, pkt.gonio_x[i]); }
     for i in n_gonio { binary::write_i8(out, pkt.gonio_y[i]); }
+
+    binary::write_u8(out, pkt.bass_energy);
+    binary::write_u8(out, pkt.mid_energy);
+    binary::write_u8(out, pkt.high_energy);
+    binary::write_u8(out, pkt.beat_pulse);
+    binary::write_u16le(out, n_pcm as! u16);
+    for i in n_bands { binary::write_u8(out, pkt.levels_l_q[i]); }
+    for i in n_bands { binary::write_u8(out, pkt.levels_r_q[i]); }
+    for i in n_bands { binary::write_u8(out, pkt.levels_mid_q[i]); }
+    for i in n_bands { binary::write_u8(out, pkt.levels_side_q[i]); }
+    for i in n_scope { binary::write_i8(out, pkt.scope_r_q[i]); }
+    for i in n_pcm { binary::write_i16le(out, pkt.pcm_l_q[i]); }
+    for i in n_pcm { binary::write_i16le(out, pkt.pcm_r_q[i]); }
     return true;
 }
 
-// Decodes a binary `VIS1` frame into `out`; validates magic, version, and exact bounds.
+// Decodes a binary `VIS1` or `VIS2` frame into `out`; validates magic, version, and exact bounds.
+// Legacy `VIS1` frames leave stereo/PCM `VIS2` fields zero-initialized.
+//
+// Example:
+//     var pkt = kometa_ipc::DaemonVisPacket { .. };
+//     assert(kometa_ipc::vis_decode(raw, pkt));
 fn vis_decode(raw: const u8[:], out: DaemonVisPacket&) -> bool {
     out = DaemonVisPacket { .. };
+    var committed = false;
+    defer if !committed { out = DaemonVisPacket { .. }; }
+
     var r = binary::reader(raw);
     let magic, ok_m = binary::read_bytes(r, 4);
-    guard ok_m && magic == VIS1_MAGIC else { return false; }
     let ver, ok_v = binary::read_u8(r);
     let flags, ok_f = binary::read_u8(r);
     let n_b, ok_b = binary::read_u8(r);
     let n_s, ok_s = binary::read_u8(r);
     let n_g, ok_g = binary::read_u8(r);
-    guard ok_v && ok_f && ok_b && ok_s && ok_g && ver == VIS1_VERSION else { return false; }
+    guard ok_m && ok_v && ok_f && ok_b && ok_s && ok_g else { return false; }
+
+    let is_v1 = magic == VIS1_MAGIC && ver == VIS1_VERSION;
+    let is_v2 = magic == VIS2_MAGIC && ver == VIS2_VERSION;
+    guard is_v1 || is_v2 else { return false; }
     guard n_b <= VIS_BAND_CAP && n_s <= VIS_SCOPE_CAP && n_g <= VIS_GONIO_CAP else {
         return false;
     }
@@ -164,7 +194,27 @@ fn vis_decode(raw: const u8[:], out: DaemonVisPacket&) -> bool {
     for i in (n_s as i64) { out.scope_q[i], ok = binary::read_i8(r); guard ok else { return false; } }
     for i in (n_g as i64) { out.gonio_x[i], ok = binary::read_i8(r); guard ok else { return false; } }
     for i in (n_g as i64) { out.gonio_y[i], ok = binary::read_i8(r); guard ok else { return false; } }
-    return r.pos == raw.len;
+
+    if is_v2 {
+        out.bass_energy, ok = binary::read_u8(r); guard ok else { return false; }
+        out.mid_energy, ok = binary::read_u8(r); guard ok else { return false; }
+        out.high_energy, ok = binary::read_u8(r); guard ok else { return false; }
+        out.beat_pulse, ok = binary::read_u8(r); guard ok else { return false; }
+        let n_pcm, ok_p = binary::read_u16le(r);
+        guard ok_p && n_pcm <= VIS_PCM_CAP else { return false; }
+        out.pcm_len = n_pcm;
+        for i in (n_b as i64) { out.levels_l_q[i], ok = binary::read_u8(r); guard ok else { return false; } }
+        for i in (n_b as i64) { out.levels_r_q[i], ok = binary::read_u8(r); guard ok else { return false; } }
+        for i in (n_b as i64) { out.levels_mid_q[i], ok = binary::read_u8(r); guard ok else { return false; } }
+        for i in (n_b as i64) { out.levels_side_q[i], ok = binary::read_u8(r); guard ok else { return false; } }
+        for i in (n_s as i64) { out.scope_r_q[i], ok = binary::read_i8(r); guard ok else { return false; } }
+        for i in (n_pcm as i64) { out.pcm_l_q[i], ok = binary::read_i16le(r); guard ok else { return false; } }
+        for i in (n_pcm as i64) { out.pcm_r_q[i], ok = binary::read_i16le(r); guard ok else { return false; } }
+    }
+
+    guard r.pos == raw.len else { return false; }
+    committed = true;
+    return true;
 }
 
 // Serializes `cmd` to compact JSON for HTTP `POST /api/v1/cmd` or WebSocket dispatch.

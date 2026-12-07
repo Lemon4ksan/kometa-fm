@@ -6,6 +6,7 @@
 // CHECK: daemon ipc smoke ok
 import std;
 import os;
+import binary;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import kometa from "..";
@@ -61,7 +62,44 @@ fn test_thread_wing_and_audio_smoke() {
     assert(thread_wait(tid));
 }
 
-fn test_vis1_roundtrip_and_guards() {
+fn encode_legacy_vis1(pkt: const kometa_ipc::DaemonVisPacket&, out: u8[>..]&) {
+    out.clear();
+    out.append(kometa_ipc::VIS1_MAGIC);
+    binary::write_u8(out, kometa_ipc::VIS1_VERSION);
+    let flags: u8 = (if pkt.playing { 1 } else { 0 })
+        | (if pkt.paused { 2 } else { 0 })
+        | (if pkt.crossfading { 4 } else { 0 })
+        | (if pkt.clip_l { 8 } else { 0 })
+        | (if pkt.clip_r { 16 } else { 0 })
+        | (if pkt.lim_active { 32 } else { 0 });
+    binary::write_u8(out, flags);
+    let n_b = clamp(pkt.band_count as i64, 0, kometa_ipc::VIS_BAND_CAP);
+    let n_s = clamp(pkt.scope_len as i64, 0, kometa_ipc::VIS_SCOPE_CAP);
+    let n_g = clamp(pkt.gonio_len as i64, 0, kometa_ipc::VIS_GONIO_CAP);
+    binary::write_u8(out, n_b as! u8);
+    binary::write_u8(out, n_s as! u8);
+    binary::write_u8(out, n_g as! u8);
+    binary::write_u64le(out, pkt.seq);
+    binary::write_u64le(out, pkt.position_ms);
+    binary::write_u64le(out, pkt.duration_ms);
+    binary::write_f32le(out, pkt.crossfade_a);
+    binary::write_f32le(out, pkt.l_peak_db);
+    binary::write_f32le(out, pkt.r_peak_db);
+    binary::write_f32le(out, pkt.l_rms_db);
+    binary::write_f32le(out, pkt.r_rms_db);
+    binary::write_f32le(out, pkt.l_hold_db);
+    binary::write_f32le(out, pkt.r_hold_db);
+    binary::write_f32le(out, pkt.lufs_s_db);
+    binary::write_f32le(out, pkt.correlation);
+    binary::write_f32le(out, pkt.balance);
+    for i in n_b { binary::write_u8(out, pkt.levels_q[i]); }
+    for i in n_b { binary::write_u8(out, pkt.peaks_q[i]); }
+    for i in n_s { binary::write_i8(out, pkt.scope_q[i]); }
+    for i in n_g { binary::write_i8(out, pkt.gonio_x[i]); }
+    for i in n_g { binary::write_i8(out, pkt.gonio_y[i]); }
+}
+
+fn test_vis2_roundtrip_vis1_compat_and_guards() {
     var pkt = kometa_ipc::DaemonVisPacket {
         seq:         17,
         playing:     true,
@@ -85,29 +123,61 @@ fn test_vis1_roundtrip_and_guards() {
         band_count:  64,
         scope_len:   64,
         gonio_len:   32,
+        bass_energy: 201,
+        mid_energy:  144,
+        high_energy: 89,
+        beat_pulse:  177,
+        pcm_len:     256,
         ..
     };
     for i in 64 {
         pkt.levels_q[i] = ((i * 3) % 256) as! u8;
         pkt.peaks_q[i] = ((i * 3 + 10) % 256) as! u8;
         pkt.scope_q[i] = ((i % 25) * 4 - 48) as! i8;
+        pkt.levels_l_q[i] = ((i * 5 + 1) % 256) as! u8;
+        pkt.levels_r_q[i] = ((i * 5 + 7) % 256) as! u8;
+        pkt.levels_mid_q[i] = ((i * 7 + 3) % 256) as! u8;
+        pkt.levels_side_q[i] = ((i * 2 + 9) % 256) as! u8;
+        pkt.scope_r_q[i] = (48 - (i % 25) * 4) as! i8;
     }
     for i in 32 {
         pkt.gonio_x[i] = (i * 3 - 40) as! i8;
         pkt.gonio_y[i] = (40 - i * 2) as! i8;
     }
+    for i in 256 {
+        pkt.pcm_l_q[i] = ((i * 197) - 20000) as! i16;
+        pkt.pcm_r_q[i] = (20000 - (i * 173)) as! i16;
+    }
 
     var raw: u8[>..] = [];
     assert(kometa_ipc::vis_encode(pkt, raw));
+    assert(raw.len >= 5 && raw[..4] == kometa_ipc::VIS2_MAGIC && raw[4] == kometa_ipc::VIS2_VERSION);
     var out = kometa_ipc::DaemonVisPacket { .. };
     assert(kometa_ipc::vis_decode(raw[..], out));
     assert(out.seq == 17 && out.playing && !out.paused && out.crossfading);
     assert(out.clip_r && !out.clip_l && out.lim_active && out.position_ms == 12345 && out.duration_ms == 65432);
     assert(out.levels_q[10] == pkt.levels_q[10] && out.peaks_q[10] == pkt.peaks_q[10]);
     assert(out.scope_q[15] == pkt.scope_q[15] && out.gonio_y[7] == pkt.gonio_y[7]);
+    assert(out.bass_energy == 201 && out.mid_energy == 144 && out.high_energy == 89 && out.beat_pulse == 177);
+    assert(out.pcm_len == 256);
+    assert(out.levels_l_q[19] == pkt.levels_l_q[19] && out.levels_r_q[19] == pkt.levels_r_q[19]);
+    assert(out.levels_mid_q[23] == pkt.levels_mid_q[23] && out.levels_side_q[23] == pkt.levels_side_q[23]);
+    assert(out.scope_r_q[15] == pkt.scope_r_q[15]);
+    assert(out.pcm_l_q[0] == pkt.pcm_l_q[0] && out.pcm_l_q[255] == pkt.pcm_l_q[255]);
+    assert(out.pcm_r_q[0] == pkt.pcm_r_q[0] && out.pcm_r_q[255] == pkt.pcm_r_q[255]);
 
-    // Truncated or bad magic must fail
+    // Legacy VIS1 must decode cleanly and zero VIS2-only fields even if `out` had prior data
+    var raw_v1: u8[>..] = [];
+    encode_legacy_vis1(pkt, raw_v1);
+    assert(kometa_ipc::vis_decode(raw_v1[..], out));
+    assert(out.seq == 17 && out.levels_q[10] == pkt.levels_q[10] && out.scope_q[15] == pkt.scope_q[15]);
+    assert(out.bass_energy == 0 && out.mid_energy == 0 && out.high_energy == 0 && out.beat_pulse == 0);
+    assert(out.pcm_len == 0 && out.levels_l_q[19] == 0 && out.levels_side_q[23] == 0);
+    assert(out.scope_r_q[15] == 0 && out.pcm_l_q[0] == 0 && out.pcm_r_q[255] == 0);
+
+    // Truncated, trailing garbage, or bad magic must fail
     assert(!kometa_ipc::vis_decode(raw[..raw.len - 1], out));
+    assert(!kometa_ipc::vis_decode(raw_v1[..raw_v1.len - 1], out));
     raw[0] = 'X';
     assert(!kometa_ipc::vis_decode(raw[..], out));
 }
@@ -185,7 +255,7 @@ fn test_lockfile_and_proc_pid() {
 
 fn main() {
     test_thread_wing_and_audio_smoke();
-    test_vis1_roundtrip_and_guards();
+    test_vis2_roundtrip_vis1_compat_and_guards();
     test_json_cmd_and_snapshot_roundtrip();
     test_lockfile_and_proc_pid();
     print("daemon ipc smoke ok\n");

@@ -108,6 +108,8 @@ fn test_generator_eq_and_limiter() {
     eng.export_vis(vis);
     assert(vis.playing && vis.l_peak_db > -60.0 && vis.l_peak_db <= 0.1);
     assert(!vis.clip_l && !vis.clip_r && vis.lim_active);
+    assert(vis.pcm_len > 0 && vis.pcm_len <= kometa_ipc::VIS_PCM_CAP as! u16);
+    assert(vis.mid_energy > 100);
 
     // With limiter disabled, the same +24 dB boost clips and clears lim_active.
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
