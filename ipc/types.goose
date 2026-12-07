@@ -62,6 +62,10 @@ enum DaemonCmdKind {
     QueueJumpIndex,
     GeneratorStart,
     GeneratorStop,
+    RecordToggle,
+    SaveClip,
+    DeckCueUri,
+    DeckSwap,
     Quit,
 }
 
@@ -181,6 +185,13 @@ struct DaemonStateSnapshot {
     reconnecting:       bool               = false,
     last_error:         u8[96]             = [0; 96],
     last_error_len:     u8                 = 0,
+    recording:          bool               = false,
+    rec_ms:             u64                = 0,
+    dvr_secs:           u16                = 0,
+    clip_count:         u16                = 0,
+    cued_active:        bool               = false,
+    cued_title:         u8[64]             = [0; 64],
+    cued_title_len:     u8                 = 0,
 }
 
 // Compact quantized visualizer telemetry packet streamed over WS `/ws` on `vis` topic.

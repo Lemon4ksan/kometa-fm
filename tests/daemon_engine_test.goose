@@ -358,6 +358,75 @@ fn test_step2_probe_resume_and_gapless() {
     assert(snap3.playing);
 }
 
+fn verify_wav_file(path: const u8[:]) {
+    assert(path.len > 0 && file_exists(path));
+    var payload: u8[>..] = [];
+    assert(read_file(path, payload));
+    assert(payload.len >= 44);
+    assert(payload[0] == 'R' && payload[1] == 'I' && payload[2] == 'F' && payload[3] == 'F');
+    assert(payload[8] == 'W' && payload[9] == 'A' && payload[10] == 'V' && payload[11] == 'E');
+    var r = binary::reader(payload[40..44]);
+    let data_u32, ok_sz = binary::read_u32le(r);
+    assert(ok_sz);
+    let data_sz = data_u32 as i64;
+    assert(data_sz > 0 && payload.len == 44 + data_sz);
+}
+
+fn test_step3_dvr_clip_rec_and_cue_swap() {
+    let dir = str(".lit/cache/daemon_step3_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    let wav_a = str(dir[..], "/deck_a.wav");
+    let wav_b = str(dir[..], "/cue_b.wav");
+    write_test_wav_i16(wav_a[..], 48000, 96000, 3500);
+    write_test_wav_i16(wav_b[..], 48000, 96000, 5500);
+
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: 200, arg_u8: 0, .. }));
+
+    var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(oc.text, oc.text_len, wav_a[..]);
+    assert(eng.apply_cmd(oc));
+    let _ = pump_engine(eng, 60, 20);
+
+    // 1. SaveClip writes valid 1s WAV from DVR ring
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.dvr_secs >= 1);
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 1, .. }));
+    eng.export_snapshot(snap);
+    assert(snap.clip_count == 1);
+    let clip_path = kometa_daemon::dvr_buf_text(eng.dvr.last_clip, eng.dvr.last_clip_len);
+    verify_wav_file(clip_path);
+
+    // 2. RecordToggle streams live WAV and finalizes valid RIFF header on stop
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, arg_i64: 1, .. }));
+    let _ = pump_engine(eng, 20, 20);
+    eng.export_snapshot(snap);
+    assert(snap.recording && snap.rec_ms > 0);
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, arg_i64: 2, .. }));
+    eng.export_snapshot(snap);
+    assert(!snap.recording && snap.clip_count == 2);
+    let rec_path = kometa_daemon::dvr_buf_text(eng.dvr.last_clip, eng.dvr.last_clip_len);
+    verify_wav_file(rec_path);
+
+    // 3. Manual DeckCueUri pre-loads standby Deck B and DeckSwap crossfades cleanly
+    var cue_cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckCueUri, .. };
+    kometa_ipc::ipc_set_text16(cue_cmd.text, cue_cmd.text_len, wav_b[..]);
+    assert(eng.apply_cmd(cue_cmd));
+    eng.export_snapshot(snap);
+    assert(snap.cued_active && snap.active_deck == 0);
+    assert(kometa_ipc::ipc_text(snap.cued_title, snap.cued_title_len) == "cue_b.wav");
+
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. }));
+    assert(eng.crossfading);
+    let _ = pump_engine(eng, 20, 20);
+    eng.export_snapshot(snap);
+    assert(!snap.cued_active && snap.active_deck == 1);
+    assert(kometa_ipc::ipc_text(snap.title, snap.title_len) == "cue_b.wav");
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -366,5 +435,6 @@ fn main() {
     test_phase3_regressions();
     test_step1_reconnect_ssrf_and_trim();
     test_step2_probe_resume_and_gapless();
+    test_step3_dvr_clip_rec_and_cue_swap();
     print("daemon engine tests ok\n");
 }

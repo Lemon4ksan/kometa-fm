@@ -14,6 +14,7 @@ import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 import .storage;
+import .dvr;
 import .ingest;
 import .engine;
 import .hub;

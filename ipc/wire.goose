@@ -8,9 +8,9 @@ import std;
 import binary;
 import json;
 
-const CMD_COUNT: i64 = 39;
+const CMD_COUNT: i64 = 43;
 
-const CMD_NAMES: const u8[:][39] = [
+const CMD_NAMES: const u8[:][43] = [
     "none", "play", "pause", "toggle", "next", "prev",
     "seek_abs_ms", "seek_rel_ms", "volume", "volume_rel", "rate",
     "pitch", "crossfade", "crossfade_curve", "silence_trim", "repeat",
@@ -18,10 +18,11 @@ const CMD_NAMES: const u8[:][39] = [
     "eq_preamp", "eq_auto_preamp", "eq_mode", "eq_band", "eq_graphic",
     "eq_flat", "eq_preset_load", "eq_preset_save", "eq_preset_del",
     "open", "add", "q_remove", "q_move", "q_clear",
-    "q_jump", "gen_start", "gen_stop", "quit",
+    "q_jump", "gen_start", "gen_stop", "rec_toggle", "clip",
+    "cue", "swap", "quit",
 ];
 
-const CMD_KINDS: DaemonCmdKind[39] = [
+const CMD_KINDS: DaemonCmdKind[43] = [
     DaemonCmdKind.None, DaemonCmdKind.Play, DaemonCmdKind.Pause,
     DaemonCmdKind.Toggle, DaemonCmdKind.Next, DaemonCmdKind.Prev,
     DaemonCmdKind.SeekAbsMs, DaemonCmdKind.SeekRelMs, DaemonCmdKind.SetVolume,
@@ -34,7 +35,10 @@ const CMD_KINDS: DaemonCmdKind[39] = [
     DaemonCmdKind.EqLoadPreset, DaemonCmdKind.EqSavePreset, DaemonCmdKind.EqDeletePreset,
     DaemonCmdKind.QueueOpenUri, DaemonCmdKind.QueueAddUri, DaemonCmdKind.QueueRemoveAt,
     DaemonCmdKind.QueueMove, DaemonCmdKind.QueueClear, DaemonCmdKind.QueueJumpIndex,
-    DaemonCmdKind.GeneratorStart, DaemonCmdKind.GeneratorStop, DaemonCmdKind.Quit,
+    DaemonCmdKind.GeneratorStart, DaemonCmdKind.GeneratorStop,
+    DaemonCmdKind.RecordToggle, DaemonCmdKind.SaveClip,
+    DaemonCmdKind.DeckCueUri, DaemonCmdKind.DeckSwap,
+    DaemonCmdKind.Quit,
 ];
 
 fn cmd_kind_name(k: DaemonCmdKind) -> const u8[:] {
@@ -304,6 +308,12 @@ fn snapshot_to_json(snap: const DaemonStateSnapshot&, out: u8[>..]&) -> bool {
     out.push(']');
     if snap.reconnecting { json_kv_bool(out, true, "reconn", true); }
     if snap.last_error_len > 0 { json_kv_str(out, true, "err", ipc_text(snap.last_error, snap.last_error_len)); }
+    if snap.recording { json_kv_bool(out, true, "rec", true); }
+    if snap.rec_ms > 0 { json_kv_int(out, true, "rec_ms", snap.rec_ms as! i64); }
+    if snap.dvr_secs > 0 { json_kv_int(out, true, "dvr_s", snap.dvr_secs); }
+    if snap.clip_count > 0 { json_kv_int(out, true, "clips", snap.clip_count); }
+    if snap.cued_active { json_kv_bool(out, true, "cued", true); }
+    if snap.cued_title_len > 0 { json_kv_str(out, true, "cue_t", ipc_text(snap.cued_title, snap.cued_title_len)); }
     out.push('}');
     return true;
 }
@@ -411,6 +421,12 @@ fn snapshot_from_json(raw: const u8[:], out: DaemonStateSnapshot&) -> bool {
             };
         } else if key == "reconn" { out.reconnecting = json::read_bool(r); }
         else if key == "err" { ipc_set_text8(out.last_error, out.last_error_len, json::read_string(r, scratch)); }
+        else if key == "rec" { out.recording = json::read_bool(r); }
+        else if key == "rec_ms" { out.rec_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "dvr_s" { out.dvr_secs = clamp(json::read_int(r), 0, 65535) as! u16; }
+        else if key == "clips" { out.clip_count = clamp(json::read_int(r), 0, 65535) as! u16; }
+        else if key == "cued" { out.cued_active = json::read_bool(r); }
+        else if key == "cue_t" { ipc_set_text8(out.cued_title, out.cued_title_len, json::read_string(r, scratch)); }
         else {
             json::skip(r);
         }

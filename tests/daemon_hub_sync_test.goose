@@ -245,7 +245,45 @@ fn test_hub_multi_client_sync_and_vis() {
     assert(thread_wait(tid));
 }
 
+fn test_step3_wire_roundtrip() {
+    var js: u8[>..] = [];
+    var c1 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, arg_i64: 1, .. };
+    assert(kometa_ipc::cmd_to_json(c1, js));
+    var c2 = kometa_ipc::DaemonCmd { .. };
+    assert(kometa_ipc::cmd_from_json(js[..], c2));
+    assert(c2.kind == kometa_ipc::DaemonCmdKind.RecordToggle && c2.arg_i64 == 1);
+
+    var c3 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 20, .. };
+    assert(kometa_ipc::cmd_to_json(c3, js) && kometa_ipc::cmd_from_json(js[..], c2));
+    assert(c2.kind == kometa_ipc::DaemonCmdKind.SaveClip && c2.arg_i64 == 20);
+
+    var c4 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckCueUri, .. };
+    kometa_ipc::ipc_set_text16(c4.text, c4.text_len, "track_b.flac");
+    assert(kometa_ipc::cmd_to_json(c4, js) && kometa_ipc::cmd_from_json(js[..], c2));
+    assert(c2.kind == kometa_ipc::DaemonCmdKind.DeckCueUri && kometa_ipc::ipc_text(c2.text, c2.text_len) == "track_b.flac");
+
+    var c5 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. };
+    assert(kometa_ipc::cmd_to_json(c5, js) && kometa_ipc::cmd_from_json(js[..], c2));
+    assert(c2.kind == kometa_ipc::DaemonCmdKind.DeckSwap);
+
+    var snap = kometa_ipc::DaemonStateSnapshot {
+        recording:   true,
+        rec_ms:      1234,
+        dvr_secs:    18,
+        clip_count:  3,
+        cued_active: true,
+        ..
+    };
+    kometa_ipc::ipc_set_text8(snap.cued_title, snap.cued_title_len, "track_b.flac");
+    assert(kometa_ipc::snapshot_to_json(snap, js));
+    var snap2 = kometa_ipc::DaemonStateSnapshot { .. };
+    assert(kometa_ipc::snapshot_from_json(js[..], snap2));
+    assert(snap2.recording && snap2.rec_ms == 1234 && snap2.dvr_secs == 18 && snap2.clip_count == 3);
+    assert(snap2.cued_active && kometa_ipc::ipc_text(snap2.cued_title, snap2.cued_title_len) == "track_b.flac");
+}
+
 fn main() {
     test_hub_multi_client_sync_and_vis();
+    test_step3_wire_roundtrip();
     print("daemon hub sync tests ok\n");
 }
