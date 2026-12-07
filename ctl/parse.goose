@@ -139,14 +139,43 @@ fn parse_ctl_args(argv: const u8[:][:], out: CtlRequest&) -> bool {
     }
 
     out.action = CtlAction.SendCmd;
-    if verb == "toggle" || verb == "play" || verb == "pause" || verb == "next" || verb == "prev" || verb == "quit" {
+    if verb == "toggle" || verb == "play" || verb == "pause" || verb == "next" || verb == "prev" || verb == "swap" || verb == "quit" {
         guard n == 1 else { return ctl_fail(out, "unexpected extra argument"); }
         if verb == "toggle" { out.cmd.kind = kometa_ipc::DaemonCmdKind.Toggle; }
         else if verb == "play" { out.cmd.kind = kometa_ipc::DaemonCmdKind.Play; }
         else if verb == "pause" { out.cmd.kind = kometa_ipc::DaemonCmdKind.Pause; }
         else if verb == "next" { out.cmd.kind = kometa_ipc::DaemonCmdKind.Next; }
         else if verb == "prev" { out.cmd.kind = kometa_ipc::DaemonCmdKind.Prev; }
+        else if verb == "swap" { out.cmd.kind = kometa_ipc::DaemonCmdKind.DeckSwap; }
         else { out.cmd.kind = kometa_ipc::DaemonCmdKind.Quit; }
+        return true;
+    }
+
+    if verb == "rec" {
+        guard n <= 2 else { return ctl_fail(out, "rec takes 0 or 1 argument"); }
+        out.cmd.kind = kometa_ipc::DaemonCmdKind.RecordToggle;
+        if n == 1 {
+            out.cmd.arg_i64 = 0;
+            return true;
+        }
+        let b, ok_b = ctl_parse_bool_arg(pos[1]);
+        guard ok_b else { return ctl_fail(out, "rec expects on|off"); }
+        out.cmd.arg_i64 = if b { 1 } else { 2 };
+        return true;
+    }
+
+    if verb == "clip" {
+        guard n <= 2 else { return ctl_fail(out, "clip takes 0 or 1 argument"); }
+        out.cmd.kind = kometa_ipc::DaemonCmdKind.SaveClip;
+        if n == 1 {
+            out.cmd.arg_i64 = 0;
+            return true;
+        }
+        let secs, signed_s, ok_s = ctl_parse_signed_i64(pos[1]);
+        guard ok_s && !signed_s && secs >= 1 && secs <= 30 else {
+            return ctl_fail(out, "clip seconds must be 1..30");
+        }
+        out.cmd.arg_i64 = secs;
         return true;
     }
 
@@ -218,8 +247,15 @@ fn parse_ctl_args(argv: const u8[:][:], out: CtlRequest&) -> bool {
         kometa_ipc::ipc_set_text16(out.cmd.text, out.cmd.text_len, arg1);
         return true;
     }
-    if verb == "open" || verb == "add" {
+    if verb == "open" || verb == "add" || verb == "cue" {
         guard arg1.len > 0 && arg1.len <= 256 else { return ctl_fail(out, "invalid track URI length"); }
+        if verb == "cue" {
+            out.cmd.kind = kometa_ipc::DaemonCmdKind.DeckCueUri;
+            if arg1 != "clear" {
+                kometa_ipc::ipc_set_text16(out.cmd.text, out.cmd.text_len, arg1);
+            }
+            return true;
+        }
         out.cmd.kind = if verb == "open" { kometa_ipc::DaemonCmdKind.QueueOpenUri } else { kometa_ipc::DaemonCmdKind.QueueAddUri };
         kometa_ipc::ipc_set_text16(out.cmd.text, out.cmd.text_len, arg1);
         return true;

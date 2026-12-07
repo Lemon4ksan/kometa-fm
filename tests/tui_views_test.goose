@@ -277,9 +277,69 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SeekAbsMs));
 }
 
+fn test_step4_rec_clip_cue_and_swap() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    m.snap.dvr_secs = 14;
+    kometa_ipc::ipc_set_text8(m.snap.queue_items[0].uri, m.snap.queue_items[0].uri_len, "track_a.flac");
+    kometa_tui::tui_widgets_init();
+
+    // Cassette Zen renders DVR, [o REC], [O Clip] and transitions to [* REC] when active
+    m.zen_cassette = true;
+    var f = loon::Frame { .. };
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    var out: u8[>..] = [];
+    loon::snapshot(f, out);
+    assert(find(out[..], "[o REC]") >= 0);
+    assert(find(out[..], "[O Clip]") >= 0);
+    assert(find(out[..], "DVR:14s") >= 0);
+
+    // Key flow: Queue tab ('3') -> Cue ('B') -> Rec ('o') -> Clip ('O') -> Swap ('W') -> Exit Zen -> Quit
+    m.zen_cassette = false;
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Buttons, paste: true, .. },
+        ..
+    };
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "3BoOWq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.recording);
+    assert(m.snap.clip_count == 1);
+    assert(m.snap.cued_active);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.DeckCueUri));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.RecordToggle));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SaveClip));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.DeckSwap));
+
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "[*REC]") >= 0);
+    assert(find(out[..], "Track A") >= 0);
+
+    m.zen_cassette = true;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "[* REC]") >= 0);
+
+    // Help overlay documents o/O/B/W
+    m.zen_cassette = false;
+    m.show_help = true;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "o Live WAV Rec") >= 0);
+}
+
 fn main() {
     test_responsive_renders();
     test_headless_interaction_session();
     test_presets_apo_paste_mouse_and_queue_cmds();
+    test_step4_rec_clip_cue_and_swap();
     print("tui views tests ok\n");
 }

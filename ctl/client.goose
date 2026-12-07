@@ -110,6 +110,17 @@ fn ctl_format_status(snap: const kometa_ipc::DaemonStateSnapshot&, out: u8[>..]&
     out.append(str(" | vol=", vol_pct, "% | rate=", rate_w, "."));
     if rate_f < 10 { out.push('0'); }
     out.append(str(rate_f, "x | eq=", eq_lbl));
+    if snap.recording {
+        out.append(str(" | REC ", snap.rec_ms / 1000, "s"));
+    } else if snap.dvr_secs > 0 {
+        out.append(str(" | dvr=", snap.dvr_secs, "s"));
+    }
+    if snap.clip_count > 0 {
+        out.append(str(" | clips=", snap.clip_count));
+    }
+    if snap.cued_active {
+        out.append(str(" | cue=", kometa_ipc::ipc_text(snap.cued_title, snap.cued_title_len)));
+    }
     if snap.reconnecting { out.append(" | RECONN"); }
     if snap.last_error_len > 0 {
         out.append(str(" | err=", kometa_ipc::ipc_text(snap.last_error, snap.last_error_len)));

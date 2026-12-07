@@ -11,7 +11,7 @@ import kometa_ctl from ".";
 
 fn print_usage() {
     print("usage: kometa-ctl [--port <port>] [--dir <dir>] <cmd> [arg]\n");
-    print("cmds: toggle play pause next prev status quit seek <±s> vol <±%|0..100> rate <f> pitch <on|off> crossfade <ms> eq-preset <name> eq-bypass [on|off] open <uri> add <uri>\n");
+    print("cmds: toggle play pause next prev status quit seek <±s> vol <±%|0..100> rate <f> pitch <on|off> crossfade <ms> eq-preset <name> eq-bypass [on|off] open <uri> add <uri> rec [on|off] clip [1..30] cue <uri|clear> swap\n");
 }
 
 fn main() {

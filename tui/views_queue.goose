@@ -99,11 +99,11 @@ fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
     var rows: loon::Rect[>..] = [];
     let ed_h:  i32 = 3;
-    let dsp_h: i32 = if area.height >= 14 { 5 } else { 4 };
+    let dsp_h: i32 = if area.height >= 14 { 6 } else { 4 };
     loon::split(area, loon::Axis.Vertical, [loon::flex(), loon::fixed(ed_h as! u16), loon::fixed(dsp_h as! u16)], rows);
 
     let f_picker = m.q_focus == QueueSubFocus.FileBrowser;
-    let p_box = loon::panel(frame, rows[0], " File Browser (Enter Open | a Enqueue) ", if f_picker { tui_cream_style() } else { tui_dim_style() });
+    let p_box = loon::panel(frame, rows[0], " File Browser (Enter Open | a Queue | B Cue) ", if f_picker { tui_cream_style() } else { tui_dim_style() });
     m.picker_rect = p_box;
     if !g_picker_ready { g_picker_ready = tui_open_cwd_picker(); }
     if p_box.width >= 6 && p_box.height >= 1 {
@@ -137,6 +137,12 @@ fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
     if d_box.height >= 3 {
         loon::text(frame, d_box, d_box.x, d_box.y + 2, l3[..], if s.gen_active { tui_ok_style() } else { tui_deck_style() });
+    }
+    if d_box.height >= 4 {
+        let cue_s = if s.cued_active { kometa_ipc::ipc_text(s.cued_title, s.cued_title_len) } else { "--" };
+        let l4 = str("[o]Rec:", if s.recording { "ON " } else { "OFF" }, " [O]Clip(", s.clip_count, ") [W]Swap:", cue_s);
+        let l4_st = if s.recording { tui_clip_style() } else if s.cued_active { tui_accent_style() } else { tui_deck_style() };
+        loon::text(frame, d_box, d_box.x, d_box.y + 3, l4[..], l4_st);
     }
 }
 

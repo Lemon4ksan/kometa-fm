@@ -64,6 +64,16 @@ fn test_parse_valid() {
     assert(parse_pair("add", "https://example.com/live.aac", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.QueueAddUri);
     assert(kometa_ipc::ipc_text(req.cmd.text, req.cmd.text_len) == "https://example.com/live.aac");
 
+    assert(parse_one("rec", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.RecordToggle && req.cmd.arg_i64 == 0);
+    assert(parse_pair("rec", "on", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.RecordToggle && req.cmd.arg_i64 == 1);
+    assert(parse_pair("rec", "off", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.RecordToggle && req.cmd.arg_i64 == 2);
+    assert(parse_one("clip", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SaveClip && req.cmd.arg_i64 == 0);
+    assert(parse_pair("clip", "20", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.SaveClip && req.cmd.arg_i64 == 20);
+    assert(parse_pair("cue", "next.flac", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.DeckCueUri);
+    assert(kometa_ipc::ipc_text(req.cmd.text, req.cmd.text_len) == "next.flac");
+    assert(parse_pair("cue", "clear", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.DeckCueUri && req.cmd.text_len == 0);
+    assert(parse_one("swap", req) && req.cmd.kind == kometa_ipc::DaemonCmdKind.DeckSwap);
+
     let flagged: const u8[:][6] = ["--port", "4712", "--dir", "C:\\tmp\\kfm", "vol", "50"];
     assert(kometa_ctl::parse_ctl_args(flagged[..], req));
     assert(req.port == 4712);
@@ -86,6 +96,11 @@ fn test_parse_errors() {
     assert(!parse_pair("crossfade", "15000", req));
     assert(!parse_pair("pitch", "maybe", req));
     assert(!parse_pair("eq-bypass", "maybe", req));
+    assert(!parse_pair("rec", "maybe", req));
+    assert(!parse_pair("clip", "0", req));
+    assert(!parse_pair("clip", "31", req));
+    assert(!parse_one("cue", req));
+    assert(!parse_pair("swap", "extra", req));
     let bad_port: const u8[:][3] = ["--port", "99999", "status"];
     assert(!kometa_ctl::parse_ctl_args(bad_port[..], req));
     var too_long: u8[260] = ['x'; 260];

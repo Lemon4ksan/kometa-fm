@@ -215,6 +215,7 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     let title = tui_track_display_name(s);
     let fmt = if s.format_len > 0 { kometa_ipc::ipc_text(s.format_name, s.format_len) } else { "PCM" };
     let conn_tag = if m.offline_mode { " [OFFLINE]" } else if !m.connected || s.reconnecting { " [RECONN]" } else { "" };
+    let rec_tag = if s.recording { " [*REC]" } else if s.cued_active { " [B:CUE]" } else { "" };
 
     var x_cur = area.x;
     if area.width >= 52 {
@@ -226,7 +227,7 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     }
     loon::text(frame, area, x_cur, area.y, str("[", badge, "] "), badge_style);
     let title_x = x_cur + (badge.len as i32) + 3;
-    let info_right = str(" ", s.sample_rate / 1000, "kHz ", fmt, if s.is_live { " LIVE" } else { "" }, conn_tag);
+    let info_right = str(" ", s.sample_rate / 1000, "kHz ", fmt, if s.is_live { " LIVE" } else { "" }, rec_tag, conn_tag);
     let info_w = min(area.width, info_right.len as i32);
     let show_info = area.width > info_w + (title_x - area.x) + 6;
     if show_info {
@@ -467,18 +468,19 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let rows: const u8[:][12] = [
+    let rows: const u8[:][13] = [
         "GLOBAL:   1-3 Tab | Space Play/Pause | -/+ Vol | </> Rate | n/N Next/Prev",
-        "          z Cassette Deck | v Pre/Post-EQ Tap | V Bars/Analog VU | ? Help | q Quit",
+        "          z Cassette | v EQ Tap | V Bars/VU | o Rec | O Clip | W Swap | ? Help | q",
         "EQ APO:   m Mode (Param/G10/G15/G31) | b Bypass | a AutoPreamp | u/U Preamp | R Flat",
         "          p Presets | A Import APO | E Export APO | h Phase Curve",
         "          Graphic: Left/Right Band, Up/Down Gain | Param: k/j Gain, Left/Right Freq",
         "          Param: [/] Q | f Filter Type | C Stereo Ch | i Insert Band | e On | x Del",
         "VISUALS:  Left/Right Seek +/-5s | e Toggle +EQ Curve Overlay | v Pre/Post-EQ Tap",
-        "QUEUE:    Tab Switch Pane | Up/Down Select | Enter Open/Jump | a Enqueue File",
+        "QUEUE:    Tab Switch Pane | Up/Down Select | Enter Open/Jump | a Enqueue | B Cue B",
         "          J/K Reorder | x Del | X Clear | s Shuffle | r Repeat (Off/One/All)",
         "DSP/GEN:  w WSOLA Pitch | c XF Curve | {/} XF ms | l Norm | k Limiter | t Trim",
         "          g Signal Gen On/Off | G Wave (Sine / Sweep / White / Pink)",
+        "REC/DVR:  o Live WAV Rec | O Save 15s DVR Clip | B Cue Deck B | W Swap Decks A<->B",
         "MOUSE:    Click EQ Curve/Faders/Presets/Transport/Tabs | Scroll EQ=Gain, Else=Vol",
     ];
     let want_h = min(area.height, (rows.len as i32) + 2);
@@ -494,7 +496,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
     guard box.height >= 2 && box.width >= 20 else { return; }
     let hdr_st = loon::Style { fg: loon::rgb(0x22D3EE), bg: loon::rgb(TUI_BG_SURFACE), bold: true, .. };
     for i in min(rows.len, box.height) {
-        let st = if i == 0 || i == 2 || i == 6 || i == 7 || i == 9 || i == 11 { hdr_st } else { tui_surface_style() };
+        let st = if i == 0 || i == 2 || i == 6 || i == 7 || i == 9 || i == 11 || i == 12 { hdr_st } else { tui_surface_style() };
         loon::text(frame, box, box.x + 1, box.y + (i as i32), rows[i], st);
     }
 }

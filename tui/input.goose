@@ -456,15 +456,24 @@ fn tui_handle_queue_key(m: TuiModel&, event: loon_terminal::Event, payload: cons
     }
 
     if m.q_focus == QueueSubFocus.FileBrowser {
-        if key.scalar == 'a' && g_picker.state.selected >= 0 && g_picker.state.selected < g_picker.entries.len {
+        if (key.scalar == 'a' || key.scalar == 'B') && g_picker.state.selected >= 0 && g_picker.state.selected < g_picker.entries.len {
             let e = g_picker.entries[g_picker.state.selected];
             if !e.directory {
                 let p = str(g_picker.path, "/", g_picker.names[e.start..e.end]);
                 if p.len <= 256 {
-                    var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
-                    kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, p[..]);
-                    tui_emit(m, cmd);
-                    model_set_status(m, "Added to queue");
+                    if key.scalar == 'B' {
+                        var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckCueUri, .. };
+                        kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, p[..]);
+                        m.snap.cued_active = true;
+                        kometa_ipc::ipc_set_text8(m.snap.cued_title, m.snap.cued_title_len, g_picker.names[e.start..e.end]);
+                        tui_emit(m, cmd);
+                        model_set_status(m, "Cued Deck B");
+                    } else {
+                        var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+                        kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, p[..]);
+                        tui_emit(m, cmd);
+                        model_set_status(m, "Added to queue");
+                    }
                 } else {
                     model_set_status(m, "Path too long (>256)");
                 }
@@ -516,6 +525,28 @@ fn tui_handle_queue_key(m: TuiModel&, event: loon_terminal::Event, payload: cons
             tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueClear, .. });
             return loon_terminal::LoopAction.Draw;
         }
+        if key.scalar == 'B' {
+            let qv .= m.snap.queue_items[m.q_table.row];
+            let uri = kometa_ipc::ipc_text(qv.uri, qv.uri_len);
+            if uri.len > 0 {
+                var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckCueUri, .. };
+                kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, uri);
+                m.snap.cued_active = true;
+                let ttl = if qv.title_len > 0 { kometa_ipc::ipc_text(qv.title, qv.title_len) } else { uri };
+                kometa_ipc::ipc_set_text8(m.snap.cued_title, m.snap.cued_title_len, ttl);
+                tui_emit(m, cmd);
+                model_set_status(m, "Cued Deck B");
+            }
+            return loon_terminal::LoopAction.Draw;
+        }
+    }
+
+    if m.q_focus == QueueSubFocus.DspGen && key.scalar == 'B' && m.snap.cued_active {
+        m.snap.cued_active = false;
+        m.snap.cued_title_len = 0;
+        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckCueUri, .. });
+        model_set_status(m, "Cleared Deck B cue");
+        return loon_terminal::LoopAction.Draw;
     }
 
     if key.scalar == 's' {
@@ -705,6 +736,23 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
                     return loon_terminal::LoopAction.Draw;
                 }
+                if key.scalar == 'o' {
+                    m.snap.recording = !m.snap.recording;
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
+                    model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if key.scalar == 'O' {
+                    if m.offline_mode { m.snap.clip_count += 1; }
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
+                    model_set_status(m, "Saved 15s DVR clip");
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if key.scalar == 'W' {
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. });
+                    model_set_status(m, if m.snap.cued_active { "Swap A <-> B" } else { "Swap A/B sent" });
+                    return loon_terminal::LoopAction.Draw;
+                }
                 if m.zen_cassette {
                     return tui_handle_vis_key(m, key);
                 }
@@ -776,19 +824,29 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 }
                 if m.zen_cassette && !m.show_help && tui_in_rect(m.zen_btns_rect, mx, my) {
                     let rx = mx - m.zen_btns_rect.x;
-                    for bi in 4 {
-                        if rx >= TUI_ZEN_BTN_X0[bi] && rx < TUI_ZEN_BTN_X1[bi] {
-                            if bi == 0 {
-                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
-                            } else if bi == 1 {
-                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
-                            } else if bi == 2 {
-                                m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
-                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
-                            } else {
-                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                    if rx >= 0 && rx < m.zen_btns_rect.width {
+                        for bi in 6 {
+                            if rx >= TUI_ZEN_BTN_X0[bi] && rx < TUI_ZEN_BTN_X1[bi] {
+                                if bi == 0 {
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
+                                } else if bi == 1 {
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
+                                } else if bi == 2 {
+                                    m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
+                                } else if bi == 3 {
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                                } else if bi == 4 {
+                                    m.snap.recording = !m.snap.recording;
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
+                                    model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                                } else {
+                                    if m.offline_mode { m.snap.clip_count += 1; }
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
+                                    model_set_status(m, "Saved 15s DVR clip");
+                                }
+                                return loon_terminal::LoopAction.Draw;
                             }
-                            return loon_terminal::LoopAction.Draw;
                         }
                     }
                 }

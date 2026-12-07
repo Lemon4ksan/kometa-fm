@@ -212,8 +212,21 @@ fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let pres = if s.eq_preset_len > 0 { kometa_ipc::ipc_text(s.eq_preset, s.eq_preset_len) } else { "CUSTOM" };
     loon::text(frame, label_rect, label_rect.x + 1, label_rect.y, str("SIDE A  ", title), label_st);
     if label_rect.width >= 36 {
-        let side_tag = str("[EQ:", pres, "] ");
-        loon::text(frame, label_rect, label_rect.x + label_rect.width - (side_tag.len as i32), label_rect.y, side_tag[..], label_st);
+        let side_tag: u8[>..] = if s.recording {
+            var r_s: u8[>..] = [];
+            tui_fmt_mmss(s.rec_ms, r_s);
+            str("[*REC ", r_s[..], " EQ:", pres, "] ")
+        } else if s.dvr_secs > 0 {
+            str("[DVR:", s.dvr_secs, "s EQ:", pres, "] ")
+        } else {
+            str("[EQ:", pres, "] ")
+        };
+        let tag_st = if s.recording {
+            loon::Style { fg: loon::rgb(0xFFFFFF), bg: loon::rgb(0xE11D48), bold: true, .. }
+        } else {
+            label_st
+        };
+        loon::text(frame, label_rect, label_rect.x + label_rect.width - (side_tag.len as i32), label_rect.y, side_tag[..], tag_st);
     }
 
     let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
@@ -268,10 +281,11 @@ fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let fx = box.x + max(0, (box.width - (foot.len as i32)) / 2);
     loon::text(frame, box, fx, readout_y, foot[..], tui_accent_style());
 
-    if has_btns && box.width >= TUI_ZEN_BAR_W {
+    if has_btns && box.width >= TUI_ZEN_BAR_W_CORE {
+        let bar_w = if box.width >= TUI_ZEN_BAR_W { TUI_ZEN_BAR_W } else { TUI_ZEN_BAR_W_CORE };
         let by = box.y + box.height - 1;
-        let bx = box.x + max(0, (box.width - TUI_ZEN_BAR_W) / 2);
-        m.zen_btns_rect = loon::Rect { bx, by, TUI_ZEN_BAR_W, 1 };
+        let bx = box.x + max(0, (box.width - bar_w) / 2);
+        m.zen_btns_rect = loon::Rect { bx, by, bar_w, 1 };
         loon::text(frame, box, box.x + 1, by, "o", tui_dim_style());
         if box.width >= 4 {
             loon::text(frame, box, box.x + box.width - 2, by, "o", tui_dim_style());
@@ -287,6 +301,16 @@ fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         loon::text(frame, box, bx + TUI_ZEN_BTN_X0[1], by, "[Space Play/Pause]", b1_st);
         loon::text(frame, box, bx + TUI_ZEN_BTN_X0[2], by, "[v Tap]", b2_st);
         loon::text(frame, box, bx + TUI_ZEN_BTN_X0[3], by, "[>> Next]", b0_st);
+        if bar_w >= TUI_ZEN_BAR_W {
+            let rec_st = if s.recording {
+                loon::Style { fg: loon::rgb(0xFFFFFF), bg: loon::rgb(0xE11D48), bold: true, .. }
+            } else {
+                loon::Style { fg: loon::rgb(0xFB7185), bg: loon::rgb(0x1E293B), bold: true, .. }
+            };
+            let clip_st = loon::Style { fg: loon::rgb(0x22D3EE), bg: loon::rgb(0x1E293B), bold: true, .. };
+            loon::text(frame, box, bx + TUI_ZEN_BTN_X0[4], by, if s.recording { "[* REC]" } else { "[o REC]" }, rec_st);
+            loon::text(frame, box, bx + TUI_ZEN_BTN_X0[5], by, "[O Clip]", clip_st);
+        }
     }
 
     if strip.height >= 2 {
@@ -317,7 +341,15 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
             if !m.snap.eq_bypass && m.show_spec_eq { " | +EQ:ON" } else { " | [e]+EQ" },
             if m.snap.gen_active { " | Gen:RUN" } else { "" },
         ));
-        loon::text(frame, area, area.x, area.y, line[..], tui_dim_style());
+        if m.snap.recording {
+            line.append(str(" | REC:", m.snap.rec_ms / 1000, "s"));
+        } else if m.snap.dvr_secs > 0 {
+            line.append(str(" | DVR:", m.snap.dvr_secs, "s"));
+        }
+        if m.snap.cued_active {
+            line.append(str(" | Cue:", kometa_ipc::ipc_text(m.snap.cued_title, m.snap.cued_title_len)));
+        }
+        loon::text(frame, area, area.x, area.y, line[..], if m.snap.recording { tui_clip_style() } else { tui_dim_style() });
         return;
     }
     var lp_s: u8[>..] = [];
