@@ -180,6 +180,30 @@ fn test_m3u_parse_and_roundtrip() {
         assert(q_rt.items[i].duration_ms == q.items[i].duration_ms);
         assert(q_rt.items[i].is_stream == q.items[i].is_stream);
     }
+
+    // POSIX filename containing colon is relative, not treated as Windows drive root
+    var q_rel = kometa::PlaylistQueue { .. };
+    let rel_n, rel_ok = kometa::playlist_parse_m3u("a:b.mp3\n", "/music", q_rel);
+    assert(rel_ok && rel_n == 1 && bytes_eq(q_rel.items[0].uri_slice(), "/music/a:b.mp3"));
+
+    // Parse overflow rolls back partially added items cleanly
+    var long_m3u: u8[..512] = [];
+    long_m3u.append("ok1.mp3\n");
+    for _ in 260 { long_m3u.push('a'); }
+    long_m3u.append(".mp3\n");
+    let fail_n, fail_ok = kometa::playlist_parse_m3u(long_m3u[..], "", q_rel);
+    assert(!fail_ok && fail_n == 0);
+    assert(q_rel.len == 1);
+
+    // UTF-8 multi-byte title clamping never splits inside a 2-byte UTF-8 sequence
+    var utf_title: u8[..130] = [];
+    for _ in 63 { utf_title.push(0xD0); utf_title.push(0xAF); } // 126 bytes
+    utf_title.push('x'); // 127 bytes
+    utf_title.push(0xD0); utf_title.push(0xAF); // 129 bytes -> must clamp cleanly to 127 bytes!
+    assert(q_rel.add("ok2.mp3", utf_title[..], 1000));
+    assert(q_rel.items[1].title.len == 127);
+    assert(q_rel.remove_order_at(0));
+    assert(q_rel.len == 1 && bytes_eq(q_rel.items[0].uri_slice(), "ok2.mp3"));
 }
 
 fn main() {

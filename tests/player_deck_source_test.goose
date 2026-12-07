@@ -67,7 +67,7 @@ fn pump_reads_until_ready(
     var loops: i64 = 0;
     while st == kometa::DeckSourceStatus.NeedRead {
         loops += 1;
-        assert(loops < 4096);
+        assert(loops < 65536);
         let nd = ds.need();
         assert(nd.offset >= 0 && nd.offset < file_len);
         var take = nd.max_bytes;
@@ -798,6 +798,482 @@ fn test_webm_seekhead_cues_at_eof() {
     assert(rem == 3840);
 }
 
+// ---- Test 7: FLAC real >32KB bisection + multi-seek + SEEKTABLE guard -----
+
+fn test_flac_bisect_over_32k() {
+    var pos: i64 = 0;
+    g_file[0] = 'f'; g_file[1] = 'L'; g_file[2] = 'a'; g_file[3] = 'C';
+    pos = 4;
+
+    // STREAMINFO (last=1): bs=480, sr=48000, ch=1, bps=16, total=3600*480 = 1_728_000 (36s)
+    g_file[pos] = 0x80; g_file[pos + 1] = 0; g_file[pos + 2] = 0; g_file[pos + 3] = 34;
+    pos += 4;
+    for i in 34 { g_file[pos + i] = 0; }
+    g_file[pos] = 1; g_file[pos + 1] = 224;
+    g_file[pos + 2] = 1; g_file[pos + 3] = 224;
+    let packed_hdr: u32 = ((48000 as u32) << 12) | (15 << 4);
+    patch_be_u32_arr(g_file[..], pos + 10, packed_hdr);
+    patch_be_u32_arr(g_file[..], pos + 14, 1_728_000);
+    pos += 34;
+
+    // 3600 CONSTANT frames * ~12 bytes ~= 43 KB (> 32768 DECK_SOURCE_BISECT_STOP!)
+    for f in 3600 {
+        let f_start = pos;
+        g_file[pos] = 0xFF;
+        g_file[pos + 1] = 0xF8;
+        g_file[pos + 2] = 0x7A;
+        g_file[pos + 3] = 0x08;
+        pos += 4;
+        flac_push_utf8(g_file[..], pos, f as! u64);
+        g_file[pos] = 1; g_file[pos + 1] = 223;
+        pos += 2;
+        g_file[pos] = kometa_codec::flac_crc8(g_file[f_start..pos]);
+        pos += 1;
+        g_file[pos] = 0x00;
+        let sample_val: i16 = ((f % 100) * 100) as! i16;
+        g_file[pos + 1] = ((sample_val >> 8) & 0xFF) as! u8;
+        g_file[pos + 2] = (sample_val & 0xFF) as! u8;
+        pos += 3;
+        let crc16 = kometa_codec::flac_crc16(g_file[f_start..pos]);
+        g_file[pos] = (crc16 >> 8) as! u8;
+        g_file[pos + 1] = (crc16 & 0xFF) as! u8;
+        pos += 2;
+    }
+
+    var ds = kometa::DeckSource { .. };
+    var dec = kometa_codec::AudioDecoder { .. };
+    ds.reset(pos, false);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, kometa::DeckSourceStatus.NeedRead);
+
+    // Seek forward to 20000 ms (frame 960_000 = frame #2000, val = 0), then backward to 5000 ms (frame 240_000 = #500, val = 0)
+    let st1 = ds.seek_to_ms(dec, 20000);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, st1);
+    let r1, s1 = step_with_reads(ds, dec, g_file[..], pos, 4096, g_pcm[..]);
+    assert(s1 == kometa::DeckSourceStatus.PcmFrame && r1.frames_written == 480);
+
+    let st2 = ds.seek_to_ms(dec, 5020); // frame 240_960 -> frame #502 -> val = 200
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, st2);
+    let r2, s2 = step_with_reads(ds, dec, g_file[..], pos, 4096, g_pcm[..]);
+    assert(s2 == kometa::DeckSourceStatus.PcmFrame && r2.frames_written == 480);
+    assert(approx_f32(g_pcm[0], 200.0 / 32768.0, 1e-5));
+}
+
+// ---- Test 8: Ogg tiny short reads + seek to EOF (total_frames) -----------
+
+fn test_ogg_short_reads_and_eof() {
+    var pos: i64 = 0;
+    let opus_head: u8[19] = ['O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0];
+    let opus_tags: u8[16] = ['O', 'p', 'u', 's', 'T', 'a', 'g', 's', 0, 0, 0, 0, 0, 0, 0, 0];
+    write_ogg_page(g_file[..], pos, 0x02, 0, 0x11223344, 0, opus_head[..], 19, 1);
+    write_ogg_page(g_file[..], pos, 0x00, 0, 0x11223344, 1, opus_tags[..], 16, 1);
+    let opus_sil: u8[3] = [0xFC, 0xFF, 0xFE];
+    var gran: u64 = 0;
+    for pg in 700 {
+        gran += 20 * 960;
+        write_ogg_page(g_file[..], pos, if pg == 699 { 0x04 } else { 0x00 }, gran, 0x11223344, (pg + 2) as! u32, opus_sil[..], 3, 20);
+    }
+
+    var ds = kometa::DeckSource { .. };
+    var dec = kometa_codec::AudioDecoder { .. };
+    ds.reset(pos, false);
+    // 7-byte short reads exercise partial header & walker accumulation!
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 7, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().total_frames == gran);
+
+    // Seeking to total_frames resolves cleanly to Ready + Eos, never Error!
+    let sst = ds.seek_to_frame(dec, gran);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 2048, sst);
+    let _, est = step_with_reads(ds, dec, g_file[..], pos, 2048, g_pcm[..]);
+    assert(est == kometa::DeckSourceStatus.Eos);
+}
+
+// ---- Test 9: MP4 64-bit box overflow guard & fragmented MP4 --------------
+
+fn test_mp4_overflow_guard_and_fragmented() {
+    // 1. Malformed MP4 with size32=1 + huge 64-bit size at non-zero offset must fail cleanly
+    var bad: u8[32] = [0; 32];
+    patch_be_u32_arr(bad[..], 0, 16);
+    bad[4] = 'f'; bad[5] = 't'; bad[6] = 'y'; bad[7] = 'p';
+    patch_be_u32_arr(bad[..], 16, 1);
+    bad[20] = 'f'; bad[21] = 'r'; bad[22] = 'e'; bad[23] = 'e';
+    patch_be_u32_arr(bad[..], 24, 0x7FFF_FFFF);
+    patch_be_u32_arr(bad[..], 28, 0xFFFF_FFF0);
+    var bad_ds = kometa::DeckSource { .. };
+    var bad_dec = kometa_codec::AudioDecoder { .. };
+    bad_ds.reset(32, false);
+    let bst = bad_ds.feed_read(bad_dec, 0, bad[..]);
+    assert(bst == kometa::DeckSourceStatus.Error);
+
+    // 2. Positive Fragmented MP4 (`moov` + `mvex`/`trex` + `moof`(`mfhd`+`traf`(`tfhd`+`trun`)) + `mdat`)
+    var pos: i64 = 0;
+    let ft = mp4_begin(g_file[..], pos, "ftyp");
+    for c in "M4A isom" { g_file[pos] = c; pos += 1; }
+    mp4_end(g_file[..], pos, ft);
+
+    let mv = mp4_begin(g_file[..], pos, "moov");
+    let mvhd = mp4_begin(g_file[..], pos, "mvhd");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 48000);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    for i in 80 { g_file[pos + i] = 0; }
+    pos += 80;
+    mp4_end(g_file[..], pos, mvhd);
+
+    let trk = mp4_begin(g_file[..], pos, "trak");
+    let tkhd = mp4_begin(g_file[..], pos, "tkhd");
+    g_file[pos] = 0; g_file[pos + 1] = 0; g_file[pos + 2] = 0; g_file[pos + 3] = 7; pos += 4;
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 1);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    for i in 60 { g_file[pos + i] = 0; }
+    pos += 60;
+    mp4_end(g_file[..], pos, tkhd);
+
+    let mdia = mp4_begin(g_file[..], pos, "mdia");
+    let mdhd = mp4_begin(g_file[..], pos, "mdhd");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 48000);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u16(g_file[..], pos, 0x55C4);
+    mp4_push_be_u16(g_file[..], pos, 0);
+    mp4_end(g_file[..], pos, mdhd);
+
+    let hdlr = mp4_begin(g_file[..], pos, "hdlr");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    for c in "soun" { g_file[pos] = c; pos += 1; }
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    for c in "snd" { g_file[pos] = c; pos += 1; }
+    g_file[pos] = 0; pos += 1;
+    mp4_end(g_file[..], pos, hdlr);
+
+    let minf = mp4_begin(g_file[..], pos, "minf");
+    let stbl = mp4_begin(g_file[..], pos, "stbl");
+    let stsd = mp4_begin(g_file[..], pos, "stsd");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 1);
+    let opbox = mp4_begin(g_file[..], pos, "Opus");
+    for i in 6 { g_file[pos + i] = 0; } pos += 6;
+    mp4_push_be_u16(g_file[..], pos, 1);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u16(g_file[..], pos, 2);
+    mp4_push_be_u16(g_file[..], pos, 16);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 48000 << 16);
+    let dops = mp4_begin(g_file[..], pos, "dOps");
+    g_file[pos] = 0; g_file[pos + 1] = 2; pos += 2;
+    mp4_push_be_u16(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 48000);
+    mp4_push_be_u16(g_file[..], pos, 0);
+    g_file[pos] = 0; pos += 1;
+    mp4_end(g_file[..], pos, dops);
+    mp4_end(g_file[..], pos, opbox);
+    mp4_end(g_file[..], pos, stsd);
+    let stts = mp4_begin(g_file[..], pos, "stts");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_end(g_file[..], pos, stts);
+    let stsc = mp4_begin(g_file[..], pos, "stsc");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_end(g_file[..], pos, stsc);
+    let stsz = mp4_begin(g_file[..], pos, "stsz");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_end(g_file[..], pos, stsz);
+    let stco = mp4_begin(g_file[..], pos, "stco");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_end(g_file[..], pos, stco);
+    mp4_end(g_file[..], pos, stbl);
+    mp4_end(g_file[..], pos, minf);
+    mp4_end(g_file[..], pos, mdia);
+    mp4_end(g_file[..], pos, trk);
+
+    let mvex = mp4_begin(g_file[..], pos, "mvex");
+    let trex = mp4_begin(g_file[..], pos, "trex");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 1);   // track_id
+    mp4_push_be_u32(g_file[..], pos, 1);   // default_sample_desc_idx
+    mp4_push_be_u32(g_file[..], pos, 960); // default_sample_duration
+    mp4_push_be_u32(g_file[..], pos, 3);   // default_sample_size
+    mp4_push_be_u32(g_file[..], pos, 0);   // default_sample_flags
+    mp4_end(g_file[..], pos, trex);
+    mp4_end(g_file[..], pos, mvex);
+    mp4_end(g_file[..], pos, mv);
+
+    let moof_off = pos;
+    let mf = mp4_begin(g_file[..], pos, "moof");
+    let mfhd = mp4_begin(g_file[..], pos, "mfhd");
+    mp4_fullbox(g_file[..], pos);
+    mp4_push_be_u32(g_file[..], pos, 1);
+    mp4_end(g_file[..], pos, mfhd);
+    let traf = mp4_begin(g_file[..], pos, "traf");
+    let tfhd = mp4_begin(g_file[..], pos, "tfhd");
+    mp4_push_be_u32(g_file[..], pos, 0x020018); // default_base_is_moof | default_dur | default_size
+    mp4_push_be_u32(g_file[..], pos, 1);
+    mp4_push_be_u32(g_file[..], pos, 960);
+    mp4_push_be_u32(g_file[..], pos, 3);
+    mp4_end(g_file[..], pos, tfhd);
+    let trun = mp4_begin(g_file[..], pos, "trun");
+    mp4_push_be_u32(g_file[..], pos, 0x000001); // data_offset_present
+    mp4_push_be_u32(g_file[..], pos, 4);        // sample_count
+    let trun_doff_pos = pos;
+    mp4_push_be_u32(g_file[..], pos, 0);
+    mp4_end(g_file[..], pos, trun);
+    mp4_end(g_file[..], pos, traf);
+    mp4_end(g_file[..], pos, mf);
+
+    let mdat = mp4_begin(g_file[..], pos, "mdat");
+    let mdat_payload = pos;
+    patch_be_u32_arr(g_file[..], trun_doff_pos, (mdat_payload - moof_off) as! u32);
+    for _ in 4 {
+        g_file[pos] = 0xFC; g_file[pos + 1] = 0xFF; g_file[pos + 2] = 0xFE; pos += 3;
+    }
+    mp4_end(g_file[..], pos, mdat);
+
+    var fds = kometa::DeckSource { .. };
+    var fdec = kometa_codec::AudioDecoder { .. };
+    fds.reset(pos, false);
+    pump_reads_until_ready(fds, fdec, g_file[..], pos, 256, kometa::DeckSourceStatus.NeedRead);
+    assert(fds.info().format == kometa_codec::AudioFormat.OggOpus);
+    assert(!fds.info().seekable);
+    var ftot: i64 = 0;
+    loop {
+        let fres, fst = step_with_reads(fds, fdec, g_file[..], pos, 256, g_pcm[..]);
+        if fst == kometa::DeckSourceStatus.Eos { break; }
+        assert(fst == kometa::DeckSourceStatus.PcmFrame);
+        ftot += fres.frames_written;
+    }
+    assert(ftot == 3840);
+}
+
+// ---- Test 10: WebM seek skipping > 128 KiB non-audio blocks in Cluster --
+
+fn test_webm_skip_over_128k_in_cluster() {
+    var pos: i64 = 0;
+    let e = w_begin(g_file[..], pos, kometa::WEBM_ID_EBML);
+    w_push_id(g_file[..], pos, kometa::WEBM_ID_DOC_TYPE);
+    w_push_vint(g_file[..], pos, 4);
+    for c in "webm" { g_file[pos] = c; pos += 1; }
+    w_end(g_file[..], pos, e);
+
+    w_push_id(g_file[..], pos, kometa::WEBM_ID_SEGMENT);
+    let seg_sz_pos = pos;
+    mp4_push_be_u32(g_file[..], pos, 0);
+    let seg_data_start = pos;
+
+    let inf = w_begin(g_file[..], pos, kometa::WEBM_ID_INFO);
+    w_uint(g_file[..], pos, kometa::WEBM_ID_TIMECODE_SCALE, 1_000_000);
+    w_push_id(g_file[..], pos, kometa::WEBM_ID_DURATION);
+    w_push_vint(g_file[..], pos, 8);
+    mp4_push_be_u32(g_file[..], pos, 0x40590000); // 100.0 ms
+    mp4_push_be_u32(g_file[..], pos, 0);
+    w_end(g_file[..], pos, inf);
+
+    let opus_head: u8[19] = ['O', 'p', 'u', 's', 'H', 'e', 'a', 'd', 1, 2, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0];
+    let trks = w_begin(g_file[..], pos, kometa::WEBM_ID_TRACKS);
+    let te = w_begin(g_file[..], pos, kometa::WEBM_ID_TRACK_ENTRY);
+    w_uint(g_file[..], pos, kometa::WEBM_ID_TRACK_NUMBER, 1);
+    w_uint(g_file[..], pos, kometa::WEBM_ID_TRACK_TYPE, 2);
+    w_push_id(g_file[..], pos, kometa::WEBM_ID_CODEC_ID);
+    w_push_vint(g_file[..], pos, 6);
+    for c in "A_OPUS" { g_file[pos] = c; pos += 1; }
+    w_push_id(g_file[..], pos, kometa::WEBM_ID_CODEC_PRIVATE);
+    w_push_vint(g_file[..], pos, 19);
+    for j in 19 { g_file[pos + j] = opus_head[j]; }
+    pos += 19;
+    let aud = w_begin(g_file[..], pos, kometa::WEBM_ID_AUDIO);
+    w_uint(g_file[..], pos, kometa::WEBM_ID_CHANNELS, 2);
+    w_end(g_file[..], pos, aud);
+    w_end(g_file[..], pos, te);
+    w_end(g_file[..], pos, trks);
+
+    // One large Cluster containing 150 KB of Track-2 (non-audio) + skipped audio blocks before Track-1 at t=80ms!
+    let cl = w_begin(g_file[..], pos, kometa::WEBM_ID_CLUSTER);
+    w_uint(g_file[..], pos, kometa::WEBM_ID_TIMECODE, 0);
+    for blk in 155 {
+        let sb = w_begin(g_file[..], pos, kometa::WEBM_ID_SIMPLE_BLOCK);
+        g_file[pos] = 0x82; pos += 1; // Track 2 (ignored video/non-audio!)
+        mp4_push_be_u16(g_file[..], pos, 0);
+        g_file[pos] = 0x80; pos += 1;
+        for z in 1000 { g_file[pos + z] = 0; }
+        pos += 1000;
+        w_end(g_file[..], pos, sb);
+    }
+    let sb_ok = w_begin(g_file[..], pos, kometa::WEBM_ID_SIMPLE_BLOCK);
+    g_file[pos] = 0x81; pos += 1;
+    mp4_push_be_u16(g_file[..], pos, 80);
+    g_file[pos] = 0x80; pos += 1;
+    g_file[pos] = 0xFC; g_file[pos + 1] = 0xFF; g_file[pos + 2] = 0xFE; pos += 3;
+    w_end(g_file[..], pos, sb_ok);
+    w_end(g_file[..], pos, cl);
+    patch_be_u32_arr(g_file[..], seg_sz_pos, 0x1000_0000 | ((pos - seg_data_start) as! u32));
+
+    var ds = kometa::DeckSource { .. };
+    var dec = kometa_codec::AudioDecoder { .. };
+    ds.reset(pos, false);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, kometa::DeckSourceStatus.NeedRead);
+    let sst = ds.seek_to_ms(dec, 70);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, sst);
+    let res, st = step_with_reads(ds, dec, g_file[..], pos, 4096, g_pcm[..]);
+    assert(st == kometa::DeckSourceStatus.PcmFrame && res.frames_written == 960);
+}
+
+// ---- Test 11: ADTS AAC seek resync + EOF seek ----------------------------
+
+const VEC_ADTS_AAC_FRAME: u8[598] = [
+    0xff, 0xf1, 0x50, 0x80, 0x4a, 0xdf, 0xfc, 0xdc, 0x00, 0x4c, 0x61, 0x76, 0x63, 0x36, 0x33, 0x2e,
+    0x31, 0x2e, 0x31, 0x30, 0x32, 0x00, 0x42, 0x57, 0x14, 0x08, 0x7b, 0x7c, 0xf8, 0x8e, 0x23, 0xad,
+    0xf4, 0x36, 0x32, 0x59, 0xed, 0xef, 0xe3, 0xbe, 0x7c, 0xf0, 0xbe, 0x38, 0xcb, 0xb9, 0x7c, 0xf1,
+    0x59, 0xd6, 0x59, 0xcb, 0x84, 0x93, 0x99, 0x3a, 0xe6, 0x4f, 0x29, 0xcc, 0x80, 0x99, 0xce, 0x4c,
+    0xc5, 0xc0, 0xcb, 0xd5, 0xf9, 0x50, 0xa4, 0x0a, 0xd2, 0x06, 0x61, 0x05, 0xc1, 0x20, 0xd9, 0x04,
+    0x58, 0xd2, 0x72, 0xea, 0x93, 0x9f, 0x00, 0x9c, 0xe8, 0xc4, 0xe2, 0xc0, 0x27, 0x2a, 0x21, 0x38,
+    0x6e, 0xc0, 0xc2, 0x4c, 0x20, 0xfc, 0x5e, 0xab, 0xa3, 0x37, 0x07, 0xeb, 0x3f, 0x20, 0x40, 0xa3,
+    0xfe, 0xa7, 0xc4, 0x38, 0x5c, 0xfa, 0x4f, 0x63, 0xf6, 0x59, 0x02, 0x03, 0xf3, 0xe2, 0xf6, 0xbd,
+    0xb7, 0xf5, 0x3c, 0x5f, 0xb2, 0xf2, 0xbf, 0x47, 0x8f, 0xca, 0xd5, 0xcf, 0x88, 0x5e, 0x57, 0x8b,
+    0x8f, 0x2c, 0x46, 0x9f, 0xf2, 0x5c, 0xc8, 0x32, 0x8c, 0xa3, 0x23, 0x0c, 0xa2, 0xcc, 0xfc, 0x7c,
+    0x7a, 0x0a, 0xdd, 0x19, 0x4f, 0x92, 0x41, 0xad, 0x8b, 0x9a, 0xe6, 0x23, 0x11, 0x94, 0x65, 0x10,
+    0xe0, 0x1a, 0x80, 0xc4, 0x61, 0xe1, 0xe1, 0xee, 0x00, 0x00, 0x62, 0x3d, 0x7f, 0xfd, 0x3c, 0x3d,
+    0x62, 0x00, 0x00, 0x18, 0x8c, 0x3c, 0x3d, 0xc4, 0x00, 0x18, 0x7b, 0x43, 0xd6, 0xe2, 0x00, 0x18,
+    0x77, 0x8d, 0x6e, 0xe0, 0x0c, 0x3d, 0xa1, 0xe7, 0xdd, 0xc0, 0x18, 0x7b, 0x43, 0xc3, 0xdd, 0xc0,
+    0x18, 0x7b, 0x43, 0xc3, 0xd7, 0x60, 0x00, 0x02, 0xad, 0x0f, 0x0f, 0x71, 0x00, 0x00, 0x0f, 0x68,
+    0x78, 0x7b, 0x88, 0x00, 0x00, 0x7b, 0x43, 0xd6, 0xee, 0x00, 0xc3, 0xbc, 0x61, 0xee, 0xe0, 0x06,
+    0x1e, 0x30, 0xf0, 0xf5, 0xd8, 0x00, 0x00, 0xf6, 0x87, 0x87, 0xae, 0xc0, 0x00, 0x05, 0x5a, 0x1e,
+    0xdb, 0xd8, 0x00, 0x61, 0xde, 0x35, 0xbb, 0x80, 0x30, 0xef, 0x6a, 0xdd, 0xc0, 0x18, 0x7b, 0x43,
+    0xc3, 0xd6, 0xe0, 0x00, 0x0e, 0xe1, 0xe1, 0xeb, 0x70, 0x00, 0x07, 0x70, 0xf0, 0xf5, 0xb8, 0x00,
+    0x03, 0xb8, 0x7c, 0x4d, 0xca, 0x8c, 0xc2, 0xf0, 0xa1, 0xfc, 0x48, 0x1f, 0x0a, 0x21, 0x79, 0x7d,
+    0xdf, 0x2f, 0x1f, 0x6b, 0xfc, 0x78, 0xfd, 0xee, 0x5c, 0xaa, 0x6b, 0x2c, 0xe4, 0x49, 0x25, 0x2d,
+    0xa4, 0x49, 0x70, 0x53, 0x94, 0xe1, 0x35, 0x12, 0xc7, 0x1f, 0x64, 0x5b, 0x1c, 0x59, 0x47, 0xc4,
+    0xfe, 0xbf, 0x9d, 0xc4, 0x4d, 0x2d, 0x26, 0x00, 0x93, 0x32, 0x09, 0x94, 0xa4, 0xd8, 0xee, 0xf3,
+    0x5a, 0x65, 0x83, 0xb0, 0x9d, 0x7b, 0x64, 0xe7, 0xb3, 0xfb, 0x7f, 0xdb, 0x27, 0x32, 0x49, 0x39,
+    0xb2, 0xc9, 0xc5, 0x88, 0x4e, 0x54, 0xc2, 0x62, 0x19, 0x37, 0x50, 0x27, 0x6e, 0xc5, 0xdf, 0x18,
+    0x9a, 0xcd, 0x36, 0x61, 0x7c, 0x69, 0xc6, 0x9f, 0xf0, 0xfd, 0x67, 0xff, 0x9f, 0xc4, 0xfe, 0x27,
+    0x16, 0x62, 0x8c, 0x31, 0x3e, 0xe3, 0xee, 0x3f, 0xf2, 0x7d, 0x43, 0xf3, 0x99, 0xa3, 0x14, 0x7b,
+    0xc4, 0x75, 0x4e, 0x31, 0xc6, 0x2c, 0x11, 0x80, 0xb3, 0x9f, 0x9f, 0xc5, 0xcf, 0xe2, 0x1a, 0x28,
+    0x05, 0x16, 0x78, 0x8c, 0x44, 0x62, 0x80, 0x59, 0xc9, 0xcf, 0xcf, 0xb7, 0x56, 0x59, 0xe2, 0x18,
+    0x69, 0x39, 0x18, 0xa0, 0x84, 0x47, 0x66, 0xdd, 0xbb, 0x7e, 0xa9, 0xc2, 0xcc, 0xfc, 0x7c, 0x7c,
+    0x73, 0x94, 0x23, 0x2c, 0xb2, 0xcb, 0x28, 0x05, 0xcf, 0x3a, 0x21, 0xe1, 0xe1, 0xee, 0x00, 0x00,
+    0x7e, 0x00, 0x00, 0x03, 0x11, 0x87, 0x87, 0x9f, 0x80, 0x00, 0x00, 0xc4, 0x61, 0xe1, 0xe7, 0xe0,
+    0x00, 0x00, 0x31, 0x68, 0x78, 0x79, 0xf8, 0x00, 0x00, 0x0c, 0x5a, 0x1e, 0x1e, 0x7e, 0x00, 0x00,
+    0x03, 0x16, 0x87, 0x80, 0x30, 0xe3, 0xc3, 0xd6, 0xe2, 0x03, 0xdb, 0x80, 0x00, 0x01, 0x8b, 0x43,
+    0xc0, 0x18, 0xb4, 0x3c, 0x3c, 0xfb, 0x88, 0x00, 0x61, 0xc7, 0x87, 0xad, 0xc4, 0x07, 0x9f, 0x80,
+    0x00, 0x01, 0x88, 0xc3, 0xc3, 0xcf, 0xd8, 0x00, 0x00, 0xc5, 0xa1, 0xe1, 0xe7, 0xe0, 0x00, 0x00,
+    0x62, 0xd0, 0xf0, 0x06, 0x1c, 0x3c, 0x3c, 0xfb, 0xb8, 0x03, 0x0e, 0x1e, 0x1e, 0x1e, 0xe2, 0x00,
+    0x0c, 0x3c, 0x61, 0xed, 0xb8, 0x8e,
+];
+
+fn test_adts_aac_seek_and_eof() {
+    var pos: i64 = 0;
+    for _ in 60 {
+        for j in 598 { g_file[pos + j] = VEC_ADTS_AAC_FRAME[j]; }
+        pos += 598;
+    }
+
+    var ds = kometa::DeckSource { .. };
+    var dec = kometa_codec::AudioDecoder { .. };
+    ds.reset(pos, false);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, kometa::DeckSourceStatus.NeedRead);
+    let info = ds.info();
+    assert(info.format == kometa_codec::AudioFormat.AacAdts);
+    assert(info.sample_rate == 44100 && info.channels == 2 && info.seekable);
+
+    let sst = ds.seek_to_ms(dec, 500);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, sst);
+    let res, st = step_with_reads(ds, dec, g_file[..], pos, 4096, g_pcm[..]);
+    assert(st == kometa::DeckSourceStatus.PcmFrame && res.frames_written == 1024);
+
+    let est = ds.seek_to_frame(dec, info.total_frames + 1024);
+    pump_reads_until_ready(ds, dec, g_file[..], pos, 4096, est);
+    let _, eof_st = step_with_reads(ds, dec, g_file[..], pos, 4096, g_pcm[..]);
+    assert(eof_st == kometa::DeckSourceStatus.Eos);
+}
+
+// ---- Test 12: FLAC SEEKTABLE seek + corrupt-offset fallback ---------------
+
+fn flac_write_test_file_with_seektable(bad_seektable: bool) -> i64 {
+    var pos: i64 = 0;
+    g_file[0] = 'f'; g_file[1] = 'L'; g_file[2] = 'a'; g_file[3] = 'C';
+    pos = 4;
+    // STREAMINFO (type 0, last=0)
+    g_file[pos] = 0x00; g_file[pos + 1] = 0; g_file[pos + 2] = 0; g_file[pos + 3] = 34;
+    pos += 4;
+    for i in 34 { g_file[pos + i] = 0; }
+    g_file[pos] = 1; g_file[pos + 1] = 224;
+    g_file[pos + 2] = 1; g_file[pos + 3] = 224;
+    let packed_hdr: u32 = ((48000 as u32) << 12) | (15 << 4);
+    patch_be_u32_arr(g_file[..], pos + 10, packed_hdr);
+    patch_be_u32_arr(g_file[..], pos + 14, 100 * 480);
+    pos += 34;
+
+    // SEEKTABLE (type 3, last=1): 1 entry (18 bytes)
+    g_file[pos] = 0x83; g_file[pos + 1] = 0; g_file[pos + 2] = 0; g_file[pos + 3] = 18;
+    pos += 4;
+    let sk_pos = pos;
+    for i in 18 { g_file[pos + i] = 0; }
+    pos += 18;
+    let audio_start = pos;
+
+    var frame50_off: i64 = 0;
+    for f in 100 {
+        if f == 50 { frame50_off = pos - audio_start; }
+        let f_start = pos;
+        g_file[pos] = 0xFF; g_file[pos + 1] = 0xF8; g_file[pos + 2] = 0x7A; g_file[pos + 3] = 0x08;
+        pos += 4;
+        flac_push_utf8(g_file[..], pos, f as! u64);
+        g_file[pos] = 1; g_file[pos + 1] = 223;
+        pos += 2;
+        g_file[pos] = kometa_codec::flac_crc8(g_file[f_start..pos]);
+        pos += 1;
+        g_file[pos] = 0x00;
+        let sample_val: i16 = ((f + 1) * 100) as! i16;
+        g_file[pos + 1] = ((sample_val >> 8) & 0xFF) as! u8;
+        g_file[pos + 2] = (sample_val & 0xFF) as! u8;
+        pos += 3;
+        let crc16 = kometa_codec::flac_crc16(g_file[f_start..pos]);
+        g_file[pos] = (crc16 >> 8) as! u8;
+        g_file[pos + 1] = (crc16 & 0xFF) as! u8;
+        pos += 2;
+    }
+
+    // Patch SEEKTABLE entry: sample_number=24000, stream_offset = valid frame50_off or corrupt huge value
+    patch_be_u32_arr(g_file[..], sk_pos + 4, 24000);
+    if bad_seektable {
+        patch_be_u32_arr(g_file[..], sk_pos + 8, 0x7FFF_FFFF);
+        patch_be_u32_arr(g_file[..], sk_pos + 12, 0xFFFF_FFF0);
+    } else {
+        patch_be_u32_arr(g_file[..], sk_pos + 12, frame50_off as! u32);
+    }
+    g_file[sk_pos + 16] = 1;
+    g_file[sk_pos + 17] = 224;
+    return pos;
+}
+
+fn test_flac_seektable_and_corrupt_guard() {
+    for bad in 2 {
+        let len = flac_write_test_file_with_seektable(bad == 1);
+        var ds = kometa::DeckSource { .. };
+        var dec = kometa_codec::AudioDecoder { .. };
+        ds.reset(len, false);
+        pump_reads_until_ready(ds, dec, g_file[..], len, 4096, kometa::DeckSourceStatus.NeedRead);
+        let sst = ds.seek_to_ms(dec, 500);
+        pump_reads_until_ready(ds, dec, g_file[..], len, 4096, sst);
+        let res, st = step_with_reads(ds, dec, g_file[..], len, 4096, g_pcm[..]);
+        assert(st == kometa::DeckSourceStatus.PcmFrame && res.frames_written == 480);
+        assert(approx_f32(g_pcm[0], 5100.0 / 32768.0, 1e-5));
+    }
+}
+
 fn main() {
     test_wav_chunked_and_seek();
     test_flac_padding_and_bisect();
@@ -805,5 +1281,11 @@ fn main() {
     test_ogg_opus_tail_and_bisect();
     test_mp4_after_mdat_and_seek();
     test_webm_seekhead_cues_at_eof();
+    test_flac_bisect_over_32k();
+    test_ogg_short_reads_and_eof();
+    test_mp4_overflow_guard_and_fragmented();
+    test_webm_skip_over_128k_in_cluster();
+    test_adts_aac_seek_and_eof();
+    test_flac_seektable_and_corrupt_guard();
     print("player deck_source tests ok\n");
 }

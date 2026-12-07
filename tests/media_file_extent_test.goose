@@ -348,8 +348,105 @@ fn test_webm_seekhead_and_out_of_core_cues() {
     assert(ok1 && off1 == seg_data_start + 300_000);
 }
 
+fn build_co64_moov<B>(out: B&, chunk_off: u64) {
+    let moov = begin_box(out, "moov");
+    let mvhd = begin_box(out, "mvhd");
+    fullbox(out);
+    push_be_u32(out, 0); push_be_u32(out, 0);
+    push_be_u32(out, 48000); push_be_u32(out, 2048);
+    for _ in 0..80 { out.push(0); }
+    end_box(out, mvhd);
+
+    let trak = begin_box(out, "trak");
+    let tkhd = begin_box(out, "tkhd");
+    out.push(0); out.push(0); out.push(0); out.push(7);
+    push_be_u32(out, 0); push_be_u32(out, 0); push_be_u32(out, 1);
+    push_be_u32(out, 0); push_be_u32(out, 2048);
+    for _ in 0..60 { out.push(0); }
+    end_box(out, tkhd);
+
+    let mdia = begin_box(out, "mdia");
+    let mdhd = begin_box(out, "mdhd");
+    fullbox(out);
+    push_be_u32(out, 0); push_be_u32(out, 0);
+    push_be_u32(out, 48000); push_be_u32(out, 2048);
+    push_be_u16(out, 0x55C4); push_be_u16(out, 0);
+    end_box(out, mdhd);
+
+    let hdlr = begin_box(out, "hdlr");
+    fullbox(out);
+    push_be_u32(out, 0); out.append("soun");
+    push_be_u32(out, 0); push_be_u32(out, 0); push_be_u32(out, 0);
+    out.append("snd\x00");
+    end_box(out, hdlr);
+
+    let minf = begin_box(out, "minf");
+    let stbl = begin_box(out, "stbl");
+
+    let stsd = begin_box(out, "stsd");
+    fullbox(out);
+    push_be_u32(out, 1);
+    let mp4a = begin_box(out, "mp4a");
+    for _ in 0..6 { out.push(0); }
+    push_be_u16(out, 1);
+    push_be_u32(out, 0); push_be_u32(out, 0);
+    push_be_u16(out, 2); push_be_u16(out, 16);
+    push_be_u32(out, 0); push_be_u32(out, 48000 << 16);
+    let esds = begin_box(out, "esds");
+    fullbox(out);
+    out.push(0x03); out.push(25); push_be_u16(out, 1); out.push(0);
+    out.push(0x04); out.push(17); out.push(0x40); out.push(0x15);
+    out.push(0); out.push(0x18); out.push(0);
+    push_be_u32(out, 128000); push_be_u32(out, 128000);
+    out.push(0x05); out.push(2); out.push(0x11); out.push(0x90);
+    out.push(0x06); out.push(1); out.push(2);
+    end_box(out, esds);
+    end_box(out, mp4a);
+    end_box(out, stsd);
+
+    let stts = begin_box(out, "stts");
+    fullbox(out);
+    push_be_u32(out, 1); push_be_u32(out, 2); push_be_u32(out, 1024);
+    end_box(out, stts);
+
+    let stsc = begin_box(out, "stsc");
+    fullbox(out);
+    push_be_u32(out, 1); push_be_u32(out, 1); push_be_u32(out, 2); push_be_u32(out, 1);
+    end_box(out, stsc);
+
+    let stsz = begin_box(out, "stsz");
+    fullbox(out);
+    push_be_u32(out, 0); push_be_u32(out, 2); push_be_u32(out, 300); push_be_u32(out, 400);
+    end_box(out, stsz);
+
+    let co64 = begin_box(out, "co64");
+    fullbox(out);
+    push_be_u32(out, 1);
+    push_be_u32(out, (chunk_off >> 32) as! u32);
+    push_be_u32(out, (chunk_off & 0xFFFF_FFFF) as! u32);
+    end_box(out, co64);
+
+    end_box(out, stbl); end_box(out, minf); end_box(out, mdia); end_box(out, trak); end_box(out, moov);
+}
+
+fn test_mp4_co64_out_of_core() {
+    let base: u64 = 0x1_0000_0200; // > 4 GiB
+    var moov: u8[..2048] = [];
+    build_co64_moov(moov, base);
+    let info, st = kometa::mp4_parse(moov[..]);
+    assert(st.ok());
+    var cur, ok = kometa::mp4_open_samples(moov[..], info);
+    assert(ok);
+    let file_size: i64 = (base as! i64) + 1000;
+    assert(kometa::mp4_seek_time_us_in_file(cur, moov[..], info, 22_000, file_size));
+    let s1, st1 = kometa::mp4_next_sample_in_file(cur, moov[..], file_size);
+    assert(st1.ok() && s1.sample_idx == 1);
+    assert(s1.data.start == (base as! i64) + 300 && s1.data.end == (base as! i64) + 700);
+}
+
 fn main() {
     test_mp4_out_of_core_table();
+    test_mp4_co64_out_of_core();
     test_webm_seekhead_and_out_of_core_cues();
     print("media extent tests ok\n");
 }

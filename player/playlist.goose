@@ -79,7 +79,8 @@ inline fn playlist_is_abs_path(uri: const u8[:]) -> bool {
     if uri[0] == '/' || uri[0] == '\\' {
         return true;
     }
-    if uri.len >= 2 && uri[1] == ':' {
+    if uri.len >= 3 && uri[1] == ':' && (uri[2] == '/' || uri[2] == '\\')
+        && ((uri[0] >= 'A' && uri[0] <= 'Z') || (uri[0] >= 'a' && uri[0] <= 'z')) {
         return true;
     }
     return false;
@@ -287,6 +288,12 @@ fn remove_at(q: PlaylistQueue&, item_idx: i64) -> bool {
     return true;
 }
 
+// Removes track at playback order position `pos` (`0..q.len`).
+fn remove_order_at(q: PlaylistQueue&, pos: i64) -> bool {
+    guard pos >= 0 && pos < q.len else { return false; }
+    return q.remove_at(q.order[pos]);
+}
+
 // Returns the currently selected `PlaylistItem`, or `(PlaylistItem{..}, false)` when empty.
 fn current(q: const PlaylistQueue&) -> PlaylistItem, bool {
     guard q.len > 0 && q.cursor >= 0 && q.cursor < q.len else {
@@ -370,17 +377,23 @@ fn playlist_parse_extinf(line: const u8[:]) -> u64, const u8[:] {
     if dur_slice.len > 0 && dur_slice[0] != '-' {
         var secs: u64 = 0;
         var valid_num = false;
+        let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
         for i in dur_slice.len {
             let b = dur_slice[i];
             if b >= '0' && b <= '9' {
-                secs = secs * 10 + (b - '0');
+                let d: u64 = b - '0';
+                if secs > (max_u64 - d) / 10 {
+                    secs = max_u64;
+                } else {
+                    secs = secs * 10 + d;
+                }
                 valid_num = true;
             } else {
                 break;
             }
         }
         if valid_num {
-            dur_ms = secs * 1000;
+            dur_ms = if secs <= max_u64 / 1000 { secs * 1000 } else { max_u64 };
         }
     }
     return dur_ms, title;

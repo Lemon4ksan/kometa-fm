@@ -1822,6 +1822,27 @@ fn next(cur: WebmClusterCursor&, src: const u8[:]) -> WebmSample, WebmStatus {
     return sample, st;
 }
 
+// Advances `cur` like `next`, preserving completed-element scan progress across `NeedMore`
+// for streaming chunk callers that compact consumed bytes between reads.
+fn next_incremental(cur: WebmClusterCursor&, src: const u8[:]) -> WebmSample, WebmStatus {
+    let saved = cur;
+    var committed = false;
+    defer if !committed {
+        cur = saved;
+    }
+
+    if cur.done {
+        committed = true;
+        return WebmSample { .. }, WebmStatus.End;
+    }
+
+    let sample, st = webm_step_clusters(cur, src);
+    if st != WebmStatus.Invalid {
+        committed = true;
+    }
+    return sample, st;
+}
+
 // ---- Cues Index & Time-Based Seeking ---------------------------------------
 
 fn webm_scan_cues_range(
