@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Standalone interactive terminal UI binary (`kometa-tui`) backed by `kometa-d`.
+import std;
+import os;
+import loon from "../vendor/loon";
+import kometa_dsp from "..";
+import kometa_ipc from "../ipc";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import kometa_tui from ".";
+
+fn parse_u16_cli(s: const u8[:]) -> u16, bool {
+    guard s.len > 0 else { return 0, false; }
+    var v: u64 = 0;
+    for b in s {
+        guard b >= '0' && b <= '9' else { return 0, false; }
+        v = v * 10 + (b - '0');
+        guard v <= 65535 else { return 0, false; }
+    }
+    return v as! u16, true;
+}
+
+fn main() {
+    var port_ovr: u16     = 0;
+    var dir_ovr:  u8[>..] = [];
+    var allow_spawn = true;
+
+    let raw = args();
+    var i: i64 = 1;
+    while i < raw.len {
+        if raw[i] == "--port" && i + 1 < raw.len {
+            i += 1;
+            let p, ok = parse_u16_cli(raw[i]);
+            if ok { port_ovr = p; }
+        } else if raw[i] == "--dir" && i + 1 < raw.len {
+            i += 1;
+            dir_ovr.clear();
+            dir_ovr.append(raw[i]);
+        } else if raw[i] == "--no-spawn" {
+            allow_spawn = false;
+        }
+        i += 1;
+    }
+
+    let port, ok_p = kometa_tui::tui_discover_or_spawn(dir_ovr[..], port_ovr, allow_spawn);
+    if !ok_p {
+        print("kometa-tui: kometa-d is not running and could not be started\n");
+        exit(1);
+    }
+
+    var model = kometa_tui::TuiModel { .. };
+    kometa_tui::model_init(model);
+    model.port = port;
+
+    var opts = loon_native::options();
+    opts.input = loon::InputModes {
+        mouse:         loon::MouseMode.Buttons,
+        paste:         true,
+        extended_keys: false,
+        ..
+    };
+
+    let ok_run = loon_terminal::run<loon_native::Session>(opts) { session =>
+        kometa_tui::tui_run(session, model)
+    };
+    if !ok_run {
+        print("kometa-tui: terminal session failed\n");
+        exit(1);
+    }
+}

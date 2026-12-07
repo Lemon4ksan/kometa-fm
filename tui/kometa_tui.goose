@@ -14,6 +14,12 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 import .model;
 import .client;
+import .render;
+import .views_eq;
+import .views_vis;
+import .views_queue;
+import .input;
+import .app;
 
 fn tui_smoke_version() -> const u8[:] {
     return "kometa-tui/0.1";

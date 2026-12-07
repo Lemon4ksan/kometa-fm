@@ -147,9 +147,9 @@ fn input(session: Session&, out: u8[>..]&, timeout_ms: i32) -> loon::Input {
     out.clear();
     if !session.active { return loon::Input.Closed; }
     var bytes: u8[8192] = [0; 8192];
-    var kind: i32 = 1;
-    var w:    i32 = 0;
-    var h:    i32 = 0;
+    var kind:  i32      = 1;
+    var w:     i32      = 0;
+    var h:     i32      = 0;
     let count = backend_input(bytes[..], timeout_ms, kind, w, h);
     let inp = match kind {
         0 => loon::Input.Data,
