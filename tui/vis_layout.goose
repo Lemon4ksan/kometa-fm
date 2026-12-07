@@ -103,6 +103,8 @@ struct VisLayoutState {
     last_area:        loon::Rect       = loon::Rect { .. },
     dirty_save:       bool             = false,
     save_dirty_tick:  u64              = 0,
+    theme_name:       u8[32]           = [0; 32],
+    theme_name_len:   u8               = 0,
 }
 
 fn vis_widget_to_i64(w: VisWidgetKind) -> i64 {
@@ -840,6 +842,12 @@ fn vis_layout_save_json(st: const VisLayoutState&, path: const u8[:]) -> bool {
     vis_json_kv_bool(out, true, "solo_zoom", st.solo_zoom);
     vis_json_kv_bool(out, true, "show_meter_rail", st.show_meter_rail);
     vis_json_kv_int(out, true, "meter_rail_width", st.meter_rail_width);
+    if st.theme_name_len > 0 {
+        out.push(',');
+        json::format_key(out, "theme");
+        let tlen = min(st.theme_name_len as i64, 32);
+        json::format_string(out, st.theme_name[..tlen]);
+    }
     out.push(',');
     json::format_key(out, "nodes");
     out.push('[');
@@ -936,9 +944,16 @@ fn vis_layout_load_json(st: VisLayoutState&, path: const u8[:]) -> bool {
     var has_nodes = false;
     var n_count: i64 = 0;
     var too_many = false;
+    var str_scratch: u8[>..] = [];
 
     json::each_member(r) { key =>
         if key == "preset" { tmp.preset = vis_preset_from_i64(json::read_int(r)); }
+        else if key == "theme" {
+            let tn = json::read_string(r, str_scratch);
+            let tl = min(tn.len, 32);
+            for ti in tl { tmp.theme_name[ti] = tn[ti]; }
+            tmp.theme_name_len = tl as! u8;
+        }
         else if key == "root_idx" {
             let rv = json::read_int(r);
             if rv >= 0 && rv < VIS_MAX_NODES {

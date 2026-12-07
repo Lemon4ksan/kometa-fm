@@ -559,15 +559,18 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'p' || ch == 'P' {
+        tui_reset_vis_drag(m);
         m.show_presets = true;
         if !m.offline_mode && m.port > 0 { let _ = tui_http_get_presets(m.port, m.presets); }
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'A' {
+        tui_reset_vis_drag(m);
         m.show_apo_drawer = true;
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'E' {
+        tui_reset_vis_drag(m);
         var loaded = false;
         if !m.offline_mode && m.port > 0 {
             loaded = tui_http_get_apo(m.port, g_apo_editor.value);
@@ -708,6 +711,80 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
     return loon_terminal::LoopAction.Wait;
 }
 
+fn tui_reset_vis_drag(m: TuiModel&) {
+    m.vis_layout.drag_div_idx = -1;
+    m.vis_layout.last_click_div = -1;
+}
+
+fn tui_open_vis_picker(m: TuiModel&, tab: u8) {
+    tui_theme_ensure_init();
+    tui_reset_vis_drag(m);
+    m.show_vis_picker = true;
+    m.vis_picker_tab = clamp(tab as i64, 0, 2) as! u8;
+    let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+    if m.vis_picker_tab == 1 {
+        m.vis_picker_sel = vis_preset_to_i64(m.vis_layout.preset);
+    } else if m.vis_picker_tab == 2 {
+        m.vis_picker_sel = clamp(m.active_theme, 0, max(0, g_theme_reg.count - 1));
+    } else {
+        m.vis_picker_sel = vis_widget_to_i64(m.vis_layout.nodes[al].widget);
+    }
+}
+
+fn tui_handle_vis_picker_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
+    let ch = tui_hotkey(key);
+    if key.code == loon_terminal::KeyCode.Escape || ch == 'w' {
+        m.show_vis_picker = false;
+        return loon_terminal::LoopAction.Draw;
+    }
+    if key.code == loon_terminal::KeyCode.Tab || key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right {
+        let dir: i64 = if key.code == loon_terminal::KeyCode.Left || (key.code == loon_terminal::KeyCode.Tab && key.modifiers.shift) { -1 } else { 1 };
+        let next_tab = ((m.vis_picker_tab + dir) % 3 + 3) % 3;
+        tui_open_vis_picker(m, next_tab as! u8);
+        return loon_terminal::LoopAction.Draw;
+    }
+    let total = tui_vis_picker_count(m.vis_picker_tab);
+    if key.code == loon_terminal::KeyCode.Up || ch == 'k' {
+        m.vis_picker_sel = if total > 0 { ((m.vis_picker_sel - 1) % total + total) % total } else { 0 };
+        return loon_terminal::LoopAction.Draw;
+    }
+    if key.code == loon_terminal::KeyCode.Down || ch == 'j' {
+        m.vis_picker_sel = if total > 0 { (m.vis_picker_sel + 1) % total } else { 0 };
+        return loon_terminal::LoopAction.Draw;
+    }
+    let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+    let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
+    if key.code == loon_terminal::KeyCode.Enter {
+        if m.vis_picker_tab == 0 {
+            m.vis_layout.nodes[al].widget = vis_widget_from_i64(sel);
+            m.vis_layout.dirty_save = true;
+            model_set_status(m, str("Widget: ", vis_widget_title(m.vis_layout.nodes[al].widget)));
+        } else if m.vis_picker_tab == 1 {
+            let p = vis_preset_from_i64(sel);
+            vis_layout_apply_preset(m.vis_layout, p);
+            model_set_status(m, str("Layout: ", vis_preset_name(p)));
+        } else {
+            tui_set_active_theme(m, sel);
+            model_set_status(m, str("Theme: ", tui_theme_get_name(sel)));
+        }
+        m.show_vis_picker = false;
+        return loon_terminal::LoopAction.Draw;
+    }
+    if m.vis_picker_tab == 2 && ch == 'a' {
+        m.vis_layout.nodes[al].palette_ovr = sel as! i16;
+        m.vis_layout.dirty_save = true;
+        model_set_status(m, str("Pane palette: ", tui_theme_get_name(sel)));
+        return loon_terminal::LoopAction.Draw;
+    }
+    if m.vis_picker_tab == 2 && ch == 'r' {
+        m.vis_layout.nodes[al].palette_ovr = -1;
+        m.vis_layout.dirty_save = true;
+        model_set_status(m, "Pane palette reset");
+        return loon_terminal::LoopAction.Draw;
+    }
+    return loon_terminal::LoopAction.Wait;
+}
+
 fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
     let ch = tui_hotkey(key);
     if ch == 'e' {
@@ -767,6 +844,24 @@ fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::L
         }
         if ch == '0' {
             if vis_layout_reset_active_split(m.vis_layout) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == 'S' {
+            let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+            if m.vis_layout.nodes[al].kind == VisNodeKind.Leaf {
+                m.vis_layout.nodes[al].surface_mode = (m.vis_layout.nodes[al].surface_mode + 1) % 4;
+                m.vis_layout.dirty_save = true;
+                model_set_status(m, str("Pane style #", m.vis_layout.nodes[al].surface_mode));
+                return loon_terminal::LoopAction.Draw;
+            }
+        }
+        if ch == 'Z' {
+            let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+            if m.vis_layout.nodes[al].kind == VisNodeKind.Leaf {
+                m.vis_layout.nodes[al].zoom_gain = (m.vis_layout.nodes[al].zoom_gain + 1) % 4;
+                m.vis_layout.dirty_save = true;
+                model_set_status(m, str("Pane zoom #", m.vis_layout.nodes[al].zoom_gain));
+                return loon_terminal::LoopAction.Draw;
+            }
         }
     }
     if (key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right) && !key.modifiers.alt {
@@ -1054,24 +1149,45 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     return loon_terminal::LoopAction.Wait;
                 }
                 if ch == '?' {
+                    tui_reset_vis_drag(m);
                     m.show_help = true;
                     return loon_terminal::LoopAction.Draw;
                 }
+                if m.show_vis_picker {
+                    return tui_handle_vis_picker_key(m, key);
+                }
+                if ch == 'T' {
+                    tui_open_vis_picker(m, 2);
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if ch == 't' && (m.screen != TuiScreen.QueueSources || m.zen_cassette) {
+                    tui_set_active_theme(m, m.active_theme + 1);
+                    model_set_status(m, str("Theme: ", tui_theme_get_name(m.active_theme)));
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if ch == 'w' && (m.screen != TuiScreen.QueueSources || m.zen_cassette) {
+                    tui_open_vis_picker(m, 0);
+                    return loon_terminal::LoopAction.Draw;
+                }
                 if ch == 'z' {
+                    tui_reset_vis_drag(m);
                     m.zen_cassette = !m.zen_cassette;
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == '1' {
+                    tui_reset_vis_drag(m);
                     m.zen_cassette = false;
                     m.screen = TuiScreen.EqAnalysis;
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == '2' {
+                    tui_reset_vis_drag(m);
                     m.zen_cassette = false;
                     m.screen = TuiScreen.Visualizer;
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == '3' {
+                    tui_reset_vis_drag(m);
                     m.zen_cassette = false;
                     m.screen = TuiScreen.QueueSources;
                     return loon_terminal::LoopAction.Draw;
@@ -1211,17 +1327,19 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 }
                 if my == 2 {
                     if m.last_area_w >= 72 && mx >= m.last_area_w - 10 {
+                        tui_reset_vis_drag(m);
                         m.show_help = !m.show_help;
                         return loon_terminal::LoopAction.Draw;
                     }
                     if m.last_area_w >= 72 && mx >= m.last_area_w - 20 {
+                        tui_reset_vis_drag(m);
                         m.show_help = false;
                         m.zen_cassette = !m.zen_cassette;
                         return loon_terminal::LoopAction.Draw;
                     }
-                    if mx < 12 { m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.EqAnalysis; return loon_terminal::LoopAction.Draw; }
-                    if mx < 26 { m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.Visualizer; return loon_terminal::LoopAction.Draw; }
-                    if mx < 46 { m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.QueueSources; return loon_terminal::LoopAction.Draw; }
+                    if mx < 12 { tui_reset_vis_drag(m); m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.EqAnalysis; return loon_terminal::LoopAction.Draw; }
+                    if mx < 26 { tui_reset_vis_drag(m); m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.Visualizer; return loon_terminal::LoopAction.Draw; }
+                    if mx < 46 { tui_reset_vis_drag(m); m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.QueueSources; return loon_terminal::LoopAction.Draw; }
                 }
                 if my == 1 && m.snap.duration_ms > 0 {
                     var tmp_ctl: u8[>..] = [];

@@ -97,6 +97,17 @@ struct TuiModel {
     gonio_hist_y:       i8[256]                         = [0; 256],
     gonio_hist_len:     u8[8]                           = [0; 8],
     gonio_hist_head:    i64                             = 0,
+    lufs_hist:          i16[128]                        = [-1200; 128],
+    corr_hist:          i8[128]                         = [0; 128],
+    wf_min:             i8[128]                         = [0; 128],
+    wf_max:             i8[128]                         = [0; 128],
+    wf_band_rgb:        u32[128]                        = [0; 128],
+    vis_hist_head:      i64                             = 0,
+    vis_hist_len:       i64                             = 0,
+    active_theme:       i64                             = 0,
+    show_vis_picker:    bool                            = false,
+    vis_picker_tab:     u8                              = 0,
+    vis_picker_sel:     i64                             = 0,
     eq_table:           loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
     q_table:            loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
     preset_list:        loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
@@ -189,6 +200,66 @@ fn model_push_gonio(m: TuiModel&, v: const kometa_ipc::DaemonVisPacket&) {
 fn model_clear_gonio(m: TuiModel&) {
     for i in TUI_GONIO_TRAIL_FRAMES { m.gonio_hist_len[i] = 0; }
     m.gonio_hist_head = 0;
+}
+
+fn model_clear_vis_hist(m: TuiModel&) {
+    for i in 128 {
+        m.lufs_hist[i] = -1200;
+        m.corr_hist[i] = 0;
+        m.wf_min[i] = 0;
+        m.wf_max[i] = 0;
+        m.wf_band_rgb[i] = 0;
+    }
+    m.vis_hist_head = 0;
+    m.vis_hist_len = 0;
+}
+
+// Pushes one `VIS2` snapshot into the 128-slot client history rings (LUFS, correlation, waveform).
+fn model_push_vis_hist(m: TuiModel&, v: const kometa_ipc::DaemonVisPacket&) {
+    let slot = m.vis_hist_head % 128;
+    let lufs_c = if v.lufs_s_db != v.lufs_s_db {
+        -1200
+    } else {
+        clamp((v.lufs_s_db * 10.0) as! i64, -1200, 200)
+    };
+    let corr_c = if v.correlation != v.correlation {
+        0
+    } else {
+        clamp((v.correlation * 100.0) as! i64, -100, 100)
+    };
+    m.lufs_hist[slot] = lufs_c as! i16;
+    m.corr_hist[slot] = corr_c as! i8;
+
+    let sn = clamp(v.scope_len as i64, 0, 64);
+    var lo: i8 = 0;
+    var hi: i8 = 0;
+    if sn > 0 {
+        lo = 127;
+        hi = -128;
+        for i in sn {
+            let s = v.scope_q[i];
+            if s < lo { lo = s; }
+            if s > hi { hi = s; }
+        }
+    }
+    m.wf_min[slot] = lo;
+    m.wf_max[slot] = hi;
+    let r = v.bass_energy as u32;
+    let g = v.mid_energy as u32;
+    let b = v.high_energy as u32;
+    m.wf_band_rgb[slot] = (r << 16) | (g << 8) | b;
+
+    m.vis_hist_head += 1;
+    if m.vis_hist_len < 128 { m.vis_hist_len += 1; }
+}
+
+fn model_sync_vis(m: TuiModel&, v: const kometa_ipc::DaemonVisPacket&) {
+    m.vis = v;
+    model_push_gonio(m, v);
+    model_push_vis_hist(m, v);
+    if v.clip_l { m.clip_hold_l = 18; }
+    if v.clip_r { m.clip_hold_r = 18; }
+    if v.lim_active { m.lim_hold = 18; }
 }
 
 // Synchronizes `m.snap` and rebuilds `m.local_eq` + 128-point composite magnitude/phase curve.

@@ -1,0 +1,940 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// 15 built-in Visualizer Deck widgets, UI-thread scratch buffers, and 3-tab Picker modal.
+namespace kometa_tui;
+
+import std;
+import loon from "../vendor/loon";
+import kometa_dsp from "..";
+import kometa_ipc from "../ipc";
+
+const VIS_WF_ROWS: i64 = 64;
+const VIS_WF_COLS: i64 = 64;
+
+struct VisUiScratch {
+    wf_bins:        u8[4096] = [0; 4096],
+    wf_head:        i64      = 0,
+    wf_len:         i64      = 0,
+    wf_last_seq:    u64      = 0,
+    prev_scope:     i8[64]   = [0; 64],
+    prev_scope_len: i64      = 0,
+    prev_scope_seq: u64      = 0,
+}
+
+var g_vis_scratch: VisUiScratch = VisUiScratch { .. };
+
+fn tui_vis_zoom_mul(zoom_gain: u8) -> f64 {
+    if zoom_gain == 1 { return 1.5; }
+    if zoom_gain == 2 { return 2.0; }
+    if zoom_gain >= 3 { return 3.0; }
+    return 1.0;
+}
+
+fn tui_vis_panel(frame: loon::Frame&, area: loon::Rect, title: const u8[:], is_active: bool, prefer_accent: bool) -> loon::Rect {
+    loon::fill(frame, area, tui_deck_style());
+    let bst = if is_active {
+        tui_cream_style()
+    } else if prefer_accent {
+        tui_accent_style()
+    } else {
+        tui_border_idle_style()
+    };
+    return loon::panel(frame, area, title, bst);
+}
+
+fn tui_vis_freq_axis(frame: loon::Frame&, box: loon::Rect, y: i32) {
+    guard box.width >= 10 && y >= box.y && y < box.y + box.height else { return; }
+    loon::text(frame, box, box.x, y, "20Hz", tui_dim_style());
+    if box.width >= 44 {
+        loon::text(frame, box, box.x + (box.width * 23) / 100, y, "100Hz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 56) / 100, y, "1kHz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 88) / 100, y, "10kHz", tui_dim_style());
+    }
+    if box.width >= 18 {
+        loon::text(frame, box, box.x + box.width - 5, y, "20kHz", tui_dim_style());
+    }
+}
+
+fn tui_vis_push_wf(v: const kometa_ipc::DaemonVisPacket&) {
+    if v.seq == 0 && g_vis_scratch.wf_len > 0 { return; }
+    if v.seq == g_vis_scratch.wf_last_seq && g_vis_scratch.wf_len > 0 { return; }
+    let slot = g_vis_scratch.wf_head % VIS_WF_ROWS;
+    let base = slot * VIS_WF_COLS;
+    let nb = clamp(v.band_count as i64, 1, VIS_WF_COLS);
+    for i in VIS_WF_COLS {
+        let src = (i * nb) / VIS_WF_COLS;
+        g_vis_scratch.wf_bins[base + i] = v.levels_q[src];
+    }
+    g_vis_scratch.wf_head += 1;
+    if g_vis_scratch.wf_len < VIS_WF_ROWS { g_vis_scratch.wf_len += 1; }
+    g_vis_scratch.wf_last_seq = v.seq;
+}
+
+fn tui_vis_draw_eq_overlay(surf: loon::Surface&, m: const TuiModel&, pw: i32, ph: i32) {
+    guard !m.snap.eq_bypass && m.show_spec_eq && pw >= 4 && ph >= 2 else { return; }
+    let eq_px = loon::pixel(g_ui_theme.chrome.accent);
+    for px in pw {
+        if px % 2 != 0 { continue; }
+        let ei = clamp((px * (TUI_EQ_CURVE_POINTS - 1)) / max(1, pw - 1), 0, TUI_EQ_CURVE_POINTS - 1);
+        let eq_norm = clamp(((m.mag_db[ei] as f64) + 24.0) / 48.0, 0.0, 1.0);
+        let eq_y = clamp(ph - 1 - ((eq_norm * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+        loon::surface_set(surf, px, eq_y, eq_px);
+    }
+}
+
+// Widget 0: Spectrum Analyzer (64 log bands, left dB scale, Solid/Gapped/LED/Mirrored).
+fn tui_draw_spec_bars(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
+    let eq_tag = if !m.snap.eq_bypass && m.show_spec_eq { " | +EQ" } else { "" };
+    let box = tui_vis_panel(frame, area, str(" Spectrum Analyzer (64 Log Bands | Tap:", tap, eq_tag, ") "), is_active, true);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+
+    let has_axis = box.height >= 3;
+    let spec_h = if has_axis { box.height - 1 } else { box.height };
+    let has_db = box.width >= 18 && spec_h >= 2;
+    let scale_w: i32 = if has_db { 4 } else { 0 };
+    let spec_area = loon::Rect { box.x + scale_w, box.y, max(2, box.width - scale_w), spec_h };
+
+    if has_db {
+        loon::text(frame, box, box.x, box.y, "  0", tui_dim_style());
+        if spec_h >= 7 {
+            loon::text(frame, box, box.x, box.y + spec_h / 3, "-20", tui_dim_style());
+            loon::text(frame, box, box.x, box.y + (2 * spec_h) / 3, "-40", tui_dim_style());
+        }
+        loon::text(frame, box, box.x, box.y + spec_h - 1, "-60", tui_dim_style());
+    }
+
+    let sw, sh = loon::surface_size_for(spec_area, loon::SurfaceMode.HalfBlock);
+    if loon::surface_begin(g_vis_surface, sw, sh) {
+        loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+        let pw = g_vis_surface.width;
+        let ph = g_vis_surface.height;
+        let n_bands = clamp(m.vis.band_count as i64, 1, 64);
+        let style_m = node.surface_mode % 4;
+        let zoom = tui_vis_zoom_mul(node.zoom_gain);
+
+        tui_vis_draw_eq_overlay(g_vis_surface, m, pw, ph);
+        for px in pw {
+            if style_m == 1 && pw >= 24 && (px % 2 == 1) { continue; }
+            let bi = clamp((px * n_bands) / max(1, pw), 0, n_bands - 1);
+            let lvl = clamp((m.vis.levels_q[bi] / 255.0) * zoom, 0.0, 1.0);
+            let pk = clamp((m.vis.peaks_q[bi] / 255.0) * zoom, 0.0, 1.0);
+            if style_m == 3 {
+                let half = max(1, ph / 2);
+                let arm = clamp((lvl * half + 0.5) as! i32, 0, half);
+                let cy = ph / 2;
+                for dy in arm {
+                    let c = tui_theme_sample(pal, (dy * 1.0) / max(1, half - 1), pal.color_mode);
+                    if cy - 1 - dy >= 0 { loon::surface_set(g_vis_surface, px, cy - 1 - dy, c); }
+                    if cy + dy < ph { loon::surface_set(g_vis_surface, px, cy + dy, c); }
+                }
+            } else {
+                let bar_h = clamp((lvl * ph + 0.5) as! i32, 0, ph);
+                for dy in bar_h {
+                    if style_m == 2 && ph >= 8 && (dy % 3 == 2) { continue; }
+                    let py = ph - 1 - dy;
+                    let norm = if pal.color_mode == VisColorMode.Frequency { (bi * 1.0) / max(1, n_bands - 1) } else { (dy * 1.0) / max(1, ph - 1) };
+                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, norm, pal.color_mode));
+                }
+                if pk > 0.02 {
+                    let raw_pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+                    let pk_y = min(raw_pk_y, max(0, ph - bar_h));
+                    loon::surface_set(g_vis_surface, px, pk_y, loon::pixel(pal.peak_rgb));
+                }
+            }
+        }
+        loon::render_surface(frame, spec_area, g_vis_surface, loon::SurfaceMode.HalfBlock);
+    }
+    if has_axis { tui_vis_freq_axis(frame, loon::Rect { spec_area.x, box.y + spec_h, spec_area.width, 1 }, box.y + spec_h); }
+}
+
+// Widget 1: Stereo Spectrum (L/R or Mid/Side split).
+fn tui_draw_spec_stereo(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let ms_mode = (node.surface_mode % 2) == 1;
+    let title = if ms_mode { " Stereo Spectrum [M/S] " } else { " Stereo Spectrum [L/R] " };
+    let box = tui_vis_panel(frame, area, title, is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+
+    let has_axis = box.height >= 3;
+    let plot_h = if has_axis { box.height - 1 } else { box.height };
+    let plot_area = loon::Rect { box.x, box.y, box.width, plot_h };
+    let sw, sh = loon::surface_size_for(plot_area, loon::SurfaceMode.HalfBlock);
+    if loon::surface_begin(g_vis_surface, sw, sh) {
+        loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+        let pw = g_vis_surface.width;
+        let ph = g_vis_surface.height;
+        let cy = ph / 2;
+        let n_bands = clamp(m.vis.band_count as i64, 1, 64);
+        let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let base_c = loon::pixel(g_ui_theme.chrome.border_idle);
+        for px in pw {
+            let bi = clamp((px * n_bands) / max(1, pw), 0, n_bands - 1);
+            let q0 = if ms_mode { m.vis.levels_mid_q[bi] } else { m.vis.levels_l_q[bi] };
+            let q1 = if ms_mode { m.vis.levels_side_q[bi] } else { m.vis.levels_r_q[bi] };
+            let l0 = clamp((q0 / 255.0) * zoom, 0.0, 1.0);
+            let l1 = clamp((q1 / 255.0) * zoom, 0.0, 1.0);
+            let h0 = clamp((l0 * cy + 0.5) as! i32, 0, cy);
+            let h1 = clamp((l1 * max(1, ph - cy - 1) + 0.5) as! i32, 0, max(1, ph - cy - 1));
+            loon::surface_set(g_vis_surface, px, cy, base_c);
+            for dy in h0 {
+                let norm = (dy * 1.0) / max(1, cy);
+                loon::surface_set(g_vis_surface, px, cy - 1 - dy, tui_theme_sample(pal, norm, pal.color_mode));
+            }
+            for dy in h1 {
+                let norm = (dy * 1.0) / max(1, ph - cy);
+                loon::surface_set(g_vis_surface, px, cy + 1 + dy, tui_theme_sample(pal, norm, pal.color_mode));
+            }
+        }
+        loon::render_surface(frame, plot_area, g_vis_surface, loon::SurfaceMode.HalfBlock);
+    }
+    if box.width >= 10 && plot_h >= 2 {
+        loon::text(frame, plot_area, plot_area.x, plot_area.y, if ms_mode { "M" } else { "L" }, tui_accent_style());
+        loon::text(frame, plot_area, plot_area.x, plot_area.y + plot_h - 1, if ms_mode { "S" } else { "R" }, tui_amber_style());
+    }
+    if has_axis { tui_vis_freq_axis(frame, loon::Rect { box.x, box.y + plot_h, box.width, 1 }, box.y + plot_h); }
+}
+
+fn tui_vis_canvas_style(rgb_hex: u32, fallback: loon::Style) -> loon::Style {
+    if g_ui_theme.chrome.use_terminal_palette { return fallback; }
+    return loon::Style { fg: loon::rgb(rgb_hex), bg: g_ui_styles.deck.bg, .. };
+}
+
+// Widget 2: Braille Spectrum Curve + Peak Trace.
+fn tui_draw_spec_curve(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " Spectrum Curve ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let has_axis = box.height >= 3;
+    let plot_h = if has_axis { box.height - 1 } else { box.height };
+    let plot_area = loon::Rect { box.x, box.y, box.width, plot_h };
+    let n = clamp(m.vis.band_count as i64, 2, 64);
+    let zoom = tui_vis_zoom_mul(node.zoom_gain);
+    let bounds = loon::PlotBounds { x_min: 0.0, x_max: (n - 1) * 1.0, y_min: 0.0, y_max: 1.05 };
+    if loon::canvas_begin(g_scope_canvas, plot_area.width, plot_area.height, bounds, loon::Marker.Braille) {
+        let pk_st = tui_vis_canvas_style(pal.peak_rgb, tui_warn_style());
+        for i in (n - 1) {
+            let p0 = clamp((m.vis.peaks_q[i] / 255.0) * zoom, 0.0, 1.0);
+            let p1 = clamp((m.vis.peaks_q[i + 1] / 255.0) * zoom, 0.0, 1.0);
+            loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, p0 }, loon::PlotPoint { i + 1, p1 }, pk_st);
+        }
+        loon::render_canvas(frame, plot_area, g_scope_canvas);
+        loon::canvas_clear(g_scope_canvas);
+        for i in (n - 1) {
+            let y0 = clamp((m.vis.levels_q[i] / 255.0) * zoom, 0.0, 1.0);
+            let y1 = clamp((m.vis.levels_q[i + 1] / 255.0) * zoom, 0.0, 1.0);
+            let c_px = tui_theme_sample(pal, max(y0, y1), pal.color_mode);
+            let seg_st = if g_ui_theme.chrome.use_terminal_palette {
+                tui_accent_style()
+            } else {
+                loon::Style { fg: loon::pixel_color(c_px), bg: g_ui_styles.deck.bg, .. }
+            };
+            loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, y0 }, loon::PlotPoint { i + 1, y1 }, seg_st);
+        }
+        loon::render_canvas(frame, plot_area, g_scope_canvas);
+    }
+    if has_axis { tui_vis_freq_axis(frame, loon::Rect { box.x, box.y + plot_h, box.width, 1 }, box.y + plot_h); }
+}
+
+// Widget 3: Spectrogram Waterfall (UI-thread history ring).
+fn tui_draw_waterfall(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    tui_vis_push_wf(m.vis);
+    let box = tui_vis_panel(frame, area, " Spectrogram Waterfall ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let has_axis = box.height >= 3;
+    let plot_h = if has_axis { box.height - 1 } else { box.height };
+    let plot_area = loon::Rect { box.x, box.y, box.width, plot_h };
+    let sw, sh = loon::surface_size_for(plot_area, loon::SurfaceMode.HalfBlock);
+    if loon::surface_begin(g_vis_surface, sw, sh) {
+        loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+        let pw = g_vis_surface.width;
+        let ph = g_vis_surface.height;
+        let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let rows = min(g_vis_scratch.wf_len, ph);
+        for ry in rows {
+            let slot = (g_vis_scratch.wf_head - 1 - ry) % VIS_WF_ROWS;
+            let base = slot * VIS_WF_COLS;
+            let py = if (node.surface_mode % 2) == 0 { (ry as i32) } else { ph - 1 - (ry as i32) };
+            for px in pw {
+                let bi = clamp((px * VIS_WF_COLS) / max(1, pw), 0, VIS_WF_COLS - 1);
+                let lvl = clamp((g_vis_scratch.wf_bins[base + bi] / 255.0) * zoom, 0.0, 1.0);
+                if lvl > 0.03 {
+                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, lvl, pal.color_mode));
+                }
+            }
+        }
+        loon::render_surface(frame, plot_area, g_vis_surface, loon::SurfaceMode.HalfBlock);
+    }
+    if has_axis { tui_vis_freq_axis(frame, loon::Rect { box.x, box.y + plot_h, box.width, 1 }, box.y + plot_h); }
+}
+
+// Widget 4: Radial Polar Spectrum.
+fn tui_draw_radial_spec(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " Radial Spectrum ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let asp = (box.width * 0.5) / max(1.0, box.height * 1.0);
+    let hx = max(1.05, asp * 1.05);
+    let hy = max(1.05, 1.05 / max(0.25, asp));
+    let bounds = loon::PlotBounds { x_min: -hx, x_max: hx, y_min: -hy, y_max: hy };
+    guard loon::canvas_begin(g_scope_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
+
+    let beat = (m.vis.beat_pulse as f64) / 255.0;
+    let r_inner = 0.24 + 0.12 * beat;
+    loon::canvas_circle(g_scope_canvas, loon::PlotPoint { 0.0, 0.0 }, r_inner, tui_dim_style());
+    loon::render_canvas(frame, box, g_scope_canvas);
+    loon::canvas_clear(g_scope_canvas);
+
+    let n_bands = clamp(m.vis.band_count as i64, 4, 64);
+    let zoom = tui_vis_zoom_mul(node.zoom_gain);
+    for i in n_bands {
+        let th = ((i * 1.0) / n_bands) * kometa_dsp::DSP_TAU - kometa_dsp::DSP_HALF_PI;
+        let lvl = clamp((m.vis.levels_q[i] / 255.0) * zoom, 0.0, 1.0);
+        let r_out = r_inner + lvl * 0.68;
+        let cx = kometa_dsp::dsp_cos(th);
+        let sy = kometa_dsp::dsp_sin(th);
+        let c_px = tui_theme_sample(pal, lvl, pal.color_mode);
+        let st = if g_ui_theme.chrome.use_terminal_palette {
+            tui_accent_style()
+        } else {
+            loon::Style { fg: loon::pixel_color(c_px), bg: g_ui_styles.deck.bg, .. }
+        };
+        loon::canvas_line(g_scope_canvas, loon::PlotPoint { r_inner * cx, r_inner * sy }, loon::PlotPoint { r_out * cx, r_out * sy }, st);
+    }
+    loon::render_canvas(frame, box, g_scope_canvas);
+}
+
+// Widget 5: 1/3-Octave Discrete LED Blocks.
+fn tui_draw_octave_blocks(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " 1/3-Octave Blocks ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let has_axis = box.height >= 3;
+    let plot_h = if has_axis { box.height - 1 } else { box.height };
+    let plot_area = loon::Rect { box.x, box.y, box.width, plot_h };
+    let sw, sh = loon::surface_size_for(plot_area, loon::SurfaceMode.HalfBlock);
+    if loon::surface_begin(g_vis_surface, sw, sh) {
+        loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+        let pw = g_vis_surface.width;
+        let ph = g_vis_surface.height;
+        let cols = clamp(pw / 2, 1, 31);
+        let step_px = max(1, pw / cols);
+        let bar_w = max(1, step_px - 1);
+        let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let nb = clamp(m.vis.band_count as i64, 1, 64);
+
+        for ci in cols {
+            let b0 = (ci * nb) / cols;
+            let b1 = max(b0 + 1, ((ci + 1) * nb) / cols);
+            var sum_v: i64 = 0;
+            var max_p: i64 = 0;
+            for bi in b0..b1 {
+                sum_v += m.vis.levels_q[bi];
+                if m.vis.peaks_q[bi] > max_p { max_p = m.vis.peaks_q[bi]; }
+            }
+            let lvl = clamp(((sum_v * 1.0) / ((b1 - b0) * 255.0)) * zoom, 0.0, 1.0);
+            let pk = clamp(((max_p * 1.0) / 255.0) * zoom, 0.0, 1.0);
+            let bar_h = clamp((lvl * ph + 0.5) as! i32, 0, ph);
+            let x0 = ci * step_px;
+            for dy in bar_h {
+                if ph >= 6 && (dy % 2 == 1) { continue; }
+                let py = ph - 1 - dy;
+                let c = tui_theme_sample(pal, (dy * 1.0) / max(1, ph - 1), pal.color_mode);
+                for dx in bar_w {
+                    if x0 + dx < pw { loon::surface_set(g_vis_surface, x0 + dx, py, c); }
+                }
+            }
+            if pk > 0.03 {
+                let pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+                for dx in bar_w {
+                    if x0 + dx < pw { loon::surface_set(g_vis_surface, x0 + dx, pk_y, loon::pixel(pal.peak_rgb)); }
+                }
+            }
+        }
+        loon::render_surface(frame, plot_area, g_vis_surface, loon::SurfaceMode.HalfBlock);
+    }
+    if has_axis { tui_vis_freq_axis(frame, loon::Rect { box.x, box.y + plot_h, box.width, 1 }, box.y + plot_h); }
+}
+
+// Widget 6: Triggered Oscilloscope (auto-gain, zero line, stereo L/R, trail).
+fn tui_draw_oscilloscope(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let n = clamp(m.vis.scope_len as i64, 2, 64);
+    var max_abs: i64 = 0;
+    var has_r = false;
+    for i in n {
+        let al = abs(m.vis.scope_q[i] as i64);
+        let ar = abs(m.vis.scope_r_q[i] as i64);
+        if al > max_abs { max_abs = al; }
+        if ar > max_abs { max_abs = ar; }
+        if ar > 0 { has_r = true; }
+    }
+    let zoom = tui_vis_zoom_mul(node.zoom_gain);
+    let auto_g = if max_abs >= 2 { clamp((0.88 * 127.0) / (max_abs * 1.0), 1.0, 8.0) } else { 1.0 };
+    let gain = auto_g * zoom;
+    let box = tui_vis_panel(frame, area, " Triggered Oscilloscope ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+
+    let bounds = loon::PlotBounds { x_min: 0.0, x_max: (n - 1) * 1.0, y_min: -1.0, y_max: 1.0 };
+    guard loon::canvas_begin(g_scope_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
+
+    loon::canvas_line(g_scope_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { (n - 1) * 1.0, 0.0 }, tui_border_idle_style());
+    if g_vis_scratch.prev_scope_len >= 2 && g_vis_scratch.prev_scope_len == n {
+        let tr_st = tui_vis_canvas_style(pal.trail_rgb, tui_dim_style());
+        for i in (n - 1) {
+            let ty0 = clamp((g_vis_scratch.prev_scope[i] / 127.0) * gain, -1.0, 1.0);
+            let ty1 = clamp((g_vis_scratch.prev_scope[i + 1] / 127.0) * gain, -1.0, 1.0);
+            loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, ty0 }, loon::PlotPoint { i + 1, ty1 }, tr_st);
+        }
+    }
+    loon::render_canvas(frame, box, g_scope_canvas);
+    loon::canvas_clear(g_scope_canvas);
+
+    let r_st = tui_vis_canvas_style(pal.peak_rgb, tui_amber_style());
+    if has_r {
+        for i in (n - 1) {
+            let ry0 = clamp((m.vis.scope_r_q[i] / 127.0) * gain, -1.0, 1.0);
+            let ry1 = clamp((m.vis.scope_r_q[i + 1] / 127.0) * gain, -1.0, 1.0);
+            loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, ry0 }, loon::PlotPoint { i + 1, ry1 }, r_st);
+        }
+    }
+    let l_st = tui_vis_canvas_style(g_ui_theme.chrome.ok, tui_ok_style());
+    for i in (n - 1) {
+        let y0 = clamp((m.vis.scope_q[i] / 127.0) * gain, -1.0, 1.0);
+        let y1 = clamp((m.vis.scope_q[i + 1] / 127.0) * gain, -1.0, 1.0);
+        loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, y0 }, loon::PlotPoint { i + 1, y1 }, l_st);
+    }
+    loon::render_canvas(frame, box, g_scope_canvas);
+
+    if m.vis.seq != g_vis_scratch.prev_scope_seq {
+        for i in n { g_vis_scratch.prev_scope[i] = m.vis.scope_q[i]; }
+        g_vis_scratch.prev_scope_len = n;
+        g_vis_scratch.prev_scope_seq = m.vis.seq;
+    }
+}
+
+// Widget 7: Rolling RGB Waveform (from 128-slot `wf_min`/`wf_max`/`wf_band_rgb`).
+fn tui_draw_rolling_wave(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " Rolling Waveform ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let sw, sh = loon::surface_size_for(box, loon::SurfaceMode.HalfBlock);
+    guard loon::surface_begin(g_vis_surface, sw, sh) else { return; }
+    loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+    let pw = g_vis_surface.width;
+    let ph = g_vis_surface.height;
+    let cy = ph / 2;
+    let zoom = tui_vis_zoom_mul(node.zoom_gain);
+    let hlen = m.vis_hist_len;
+
+    for px in pw {
+        var lo_v:  f64 = 0.0;
+        var hi_v:  f64 = 0.0;
+        var rgb_v: u32 = 0;
+        if hlen > 0 {
+            let age = ((pw - 1 - px) * hlen) / max(1, pw);
+            let slot = (m.vis_hist_head - 1 - min(age, hlen - 1)) % 128;
+            lo_v = m.wf_min[slot] / 127.0;
+            hi_v = m.wf_max[slot] / 127.0;
+            rgb_v = m.wf_band_rgb[slot];
+        } else {
+            let si = clamp((px * clamp(m.vis.scope_len as i64, 1, 64)) / max(1, pw), 0, 63);
+            let sv = (m.vis.scope_q[si] as f64) / 127.0;
+            lo_v = -abs(sv);
+            hi_v = abs(sv);
+        }
+        let y_top = clamp(cy - ((clamp(hi_v * zoom, -1.0, 1.0) * (ph * 0.48)) as! i32), 0, ph - 1);
+        let y_bot = clamp(cy - ((clamp(lo_v * zoom, -1.0, 1.0) * (ph * 0.48)) as! i32), 0, ph - 1);
+        let c = if rgb_v != 0 && !g_ui_theme.chrome.use_terminal_palette {
+            loon::pixel(rgb_v)
+        } else {
+            tui_theme_sample(pal, clamp(max(abs(lo_v), abs(hi_v)) * zoom, 0.0, 1.0), pal.color_mode)
+        };
+        let y0 = min(y_top, y_bot);
+        let y1 = max(y_top, y_bot);
+        for py in y0..(y1 + 1) { loon::surface_set(g_vis_surface, px, py, c); }
+    }
+    loon::render_surface(frame, box, g_vis_surface, loon::SurfaceMode.HalfBlock);
+}
+
+// Widget 8: Lissajous Goniometer (`x_scale = 0.5` cell aspect correction, auto-gain, L/R/M labels).
+fn tui_draw_goniometer(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let xfade_lbl: u8[>..] = if m.vis.crossfading {
+        var pct_s: u8[>..] = [];
+        let xf_raw = if m.vis.crossfade_a != m.vis.crossfade_a { 0.0 } else { clamp(m.vis.crossfade_a, 0.0, 1.0) };
+        tui_fmt_pct3((xf_raw * 100.0 + 0.5) as! i64, pct_s);
+        str(" Goniometer [XF:", pct_s[..], "] ")
+    } else if m.snap.active_deck != 0 {
+        " Lissajous Goniometer [Deck B] "
+    } else {
+        " Lissajous Goniometer "
+    };
+    let box = tui_vis_panel(frame, area, xfade_lbl[..], is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+
+    let x_scale: f64 = 0.5;
+    let asp = (box.width * x_scale) / max(1.0, box.height * 1.0);
+    let hx = max(1.0, asp);
+    let hy = max(1.0, 1.0 / max(0.25, asp));
+    let bounds = loon::PlotBounds { x_min: -hx, x_max: hx, y_min: -hy, y_max: hy };
+    guard loon::canvas_begin(g_gonio_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
+
+    let ax_st = tui_border_idle_style();
+    loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -0.9, -0.9 }, loon::PlotPoint { 0.9, 0.9 }, ax_st);
+    loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -0.9, 0.9 }, loon::PlotPoint { 0.9, -0.9 }, ax_st);
+    loon::render_canvas(frame, box, g_gonio_canvas);
+    loon::canvas_clear(g_gonio_canvas);
+
+    var max_xy: i64 = 0;
+    let gn0 = clamp(m.vis.gonio_len as i64, 0, TUI_GONIO_FRAME_PTS);
+    for i in gn0 {
+        let ax = abs(m.vis.gonio_x[i] as i64);
+        let ay = abs(m.vis.gonio_y[i] as i64);
+        if ax > max_xy { max_xy = ax; }
+        if ay > max_xy { max_xy = ay; }
+    }
+    let gain = (if max_xy >= 2 { clamp((0.85 * 127.0) / (max_xy * 1.0), 1.0, 6.0) } else { 1.0 }) * tui_vis_zoom_mul(node.zoom_gain);
+    let count = min(m.gonio_hist_head, TUI_GONIO_TRAIL_FRAMES);
+    if count > 0 {
+        for age_rev in count {
+            let age = (count - 1) - age_rev;
+            let slot = (m.gonio_hist_head - 1 - age) % TUI_GONIO_TRAIL_FRAMES;
+            let base = slot * TUI_GONIO_FRAME_PTS;
+            let gn = clamp(m.gonio_hist_len[slot] as i64, 0, TUI_GONIO_FRAME_PTS);
+            let pst = if age == 0 {
+                if m.clip_hold_l > 0 || m.clip_hold_r > 0 { tui_magenta_style() } else { tui_accent_style() }
+            } else if age <= 2 {
+                tui_vis_canvas_style(pal.peak_rgb, tui_warn_style())
+            } else {
+                tui_vis_canvas_style(pal.trail_rgb, tui_dim_style())
+            };
+            for i in gn {
+                let px = clamp((m.gonio_hist_x[base + i] / 127.0) * gain, -1.0, 1.0);
+                let py = clamp((m.gonio_hist_y[base + i] / 127.0) * gain, -1.0, 1.0);
+                loon::canvas_point(g_gonio_canvas, loon::PlotPoint { px, py }, pst);
+            }
+        }
+    } else {
+        for i in gn0 {
+            let px = clamp((m.vis.gonio_x[i] / 127.0) * gain, -1.0, 1.0);
+            let py = clamp((m.vis.gonio_y[i] / 127.0) * gain, -1.0, 1.0);
+            loon::canvas_point(g_gonio_canvas, loon::PlotPoint { px, py }, tui_accent_style());
+        }
+    }
+    loon::render_canvas(frame, box, g_gonio_canvas);
+
+    loon::text(frame, box, box.x, box.y, "L", tui_dim_style());
+    loon::text(frame, box, box.x + box.width / 2, box.y, "M", tui_dim_style());
+    loon::text(frame, box, box.x + box.width - 1, box.y, "R", tui_dim_style());
+}
+
+// Widget 9: Phase Radar (polar correlation & stereo spread).
+fn tui_draw_phase_radar(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " Phase Radar ", is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let asp = (box.width * 0.5) / max(1.0, box.height * 1.0);
+    let hx = max(1.05, asp * 1.05);
+    let hy = max(1.05, 1.05 / max(0.25, asp));
+    let bounds = loon::PlotBounds { x_min: -hx, x_max: hx, y_min: -hy, y_max: hy };
+    guard loon::canvas_begin(g_gonio_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
+
+    let ring_st = tui_border_idle_style();
+    loon::canvas_circle(g_gonio_canvas, loon::PlotPoint { 0.0, 0.0 }, 0.92, ring_st);
+    loon::canvas_circle(g_gonio_canvas, loon::PlotPoint { 0.0, 0.0 }, 0.48, ring_st);
+    loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -0.92, 0.0 }, loon::PlotPoint { 0.92, 0.0 }, ring_st);
+    loon::canvas_line(g_gonio_canvas, loon::PlotPoint { 0.0, -0.92 }, loon::PlotPoint { 0.0, 0.92 }, ring_st);
+    loon::render_canvas(frame, box, g_gonio_canvas);
+    loon::canvas_clear(g_gonio_canvas);
+
+    let zoom = tui_vis_zoom_mul(node.zoom_gain);
+    let gn = clamp(m.vis.gonio_len as i64, 0, TUI_GONIO_FRAME_PTS);
+    let dot_st = tui_vis_canvas_style(pal.peak_rgb, tui_accent_style());
+    for i in gn {
+        let px = clamp((m.vis.gonio_x[i] / 127.0) * zoom, -0.95, 0.95);
+        let py = clamp((m.vis.gonio_y[i] / 127.0) * zoom, -0.95, 0.95);
+        loon::canvas_point(g_gonio_canvas, loon::PlotPoint { px, py }, dot_st);
+    }
+    let bal = clamp(m.vis.balance as f64, -1.0, 1.0);
+    let corr = clamp(m.vis.correlation as f64, -1.0, 1.0);
+    let vec_st = if corr < -0.05 { tui_magenta_style() } else { tui_ok_style() };
+    loon::canvas_line(g_gonio_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { bal * 0.85, corr * 0.85 }, vec_st);
+    loon::render_canvas(frame, box, g_gonio_canvas);
+    if box.width >= 10 {
+        loon::text(frame, box, box.x, box.y, "L", tui_dim_style());
+        loon::text(frame, box, box.x + box.width - 1, box.y, "R", tui_dim_style());
+    }
+}
+
+// Widget 10: Meters Tile (stereo VU bars + LUFS-S + Corr + Balance).
+fn tui_draw_meters_tile(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " Meters Tile ", is_active, false);
+    guard box.width >= 6 && box.height >= 2 else { return; }
+    let v .= m.vis;
+    let cl = v.clip_l || m.clip_hold_l > 0;
+    let cr = v.clip_r || m.clip_hold_r > 0;
+    var lp_s: u8[>..] = [];
+    var rp_s: u8[>..] = [];
+    var lu_s: u8[>..] = [];
+    var cr_s: u8[>..] = [];
+    tui_fmt_meter_db(v.l_peak_db, -99.5, lp_s);
+    tui_fmt_meter_db(v.r_peak_db, -99.5, rp_s);
+    tui_fmt_meter_db(v.lufs_s_db, -69.5, lu_s);
+    tui_fmt_signed2(v.correlation, cr_s);
+
+    let bar_w: i32 = if box.width >= 20 { 6 } else { 3 };
+    let vu_h = max(1, box.height - (if box.width >= 20 { 1 } else { 0 }));
+    let vu_rect = loon::Rect { box.x, box.y, bar_w, vu_h };
+    let sw, sh = loon::surface_size_for(vu_rect, loon::SurfaceMode.HalfBlock);
+    if loon::surface_begin(g_vu_surface, sw, sh) {
+        loon::surface_clear(g_vu_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+        let col_w = max(1, (sw - 1) / 2);
+        tui_draw_vu_col_on(g_vu_surface, 0, col_w, sh, v.l_rms_db, v.l_peak_db, v.l_hold_db, cl, pal, g_ui_theme.chrome);
+        tui_draw_vu_col_on(g_vu_surface, col_w + 1, max(1, sw - col_w - 1), sh, v.r_rms_db, v.r_peak_db, v.r_hold_db, cr, pal, g_ui_theme.chrome);
+        loon::render_surface(frame, vu_rect, g_vu_surface, loon::SurfaceMode.HalfBlock);
+    }
+    let rx = box.x + bar_w + 1;
+    if rx < box.x + box.width {
+        loon::text(frame, box, rx, box.y, str("L ", lp_s[..]), if cl { tui_clip_style() } else { tui_accent_style() });
+        if box.height >= 2 { loon::text(frame, box, rx, box.y + 1, str("R ", rp_s[..]), if cr { tui_clip_style() } else { tui_amber_style() }); }
+        if box.height >= 3 { loon::text(frame, box, rx, box.y + 2, str("LUFS:", lu_s[..]), tui_cream_style()); }
+        if box.height >= 4 { loon::text(frame, box, rx, box.y + 3, str("Corr:", cr_s[..]), if v.correlation < 0.0 { tui_amber_style() } else { tui_ok_style() }); }
+    }
+}
+
+// Widget 11: Analog VU Dial (dual or combined needle dial).
+fn tui_draw_analog_vu_tile(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    m:         const TuiModel&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " Analog VU ", is_active, false);
+    guard box.width >= 6 && box.height >= 2 else { return; }
+    let v .= m.vis;
+    let cl = v.clip_l || m.clip_hold_l > 0;
+    let cr = v.clip_r || m.clip_hold_r > 0;
+    if box.height >= 4 && box.width >= 10 {
+        let dial_h = if box.height >= 6 { box.height - 1 } else { box.height };
+        tui_draw_analog_vu(frame, loon::Rect { box.x, box.y, box.width, dial_h }, v, cl, cr);
+        if box.height >= 6 {
+            var lp_s: u8[>..] = [];
+            var rp_s: u8[>..] = [];
+            tui_fmt_meter_db(v.l_peak_db, -99.5, lp_s);
+            tui_fmt_meter_db(v.r_peak_db, -99.5, rp_s);
+            loon::text(frame, box, box.x, box.y + dial_h, str("L:", lp_s[..], " R:", rp_s[..]), tui_accent_style());
+        }
+    } else {
+        var lp_s: u8[>..] = [];
+        tui_fmt_meter_db(max(v.l_peak_db, v.r_peak_db), -99.5, lp_s);
+        loon::text(frame, box, box.x, box.y, str("VU ", lp_s[..]), tui_cream_style());
+    }
+}
+
+// Widget 12: 60s Loudness & Correlation History.
+fn tui_draw_loudness_hist(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let box = tui_vis_panel(frame, area, " LUFS History ", is_active, false);
+    guard box.width >= 6 && box.height >= 2 else { return; }
+    let has_foot = box.height >= 3;
+    let plot_h = if has_foot { box.height - 1 } else { box.height };
+    let plot_area = loon::Rect { box.x, box.y, box.width, plot_h };
+    let hlen = clamp(m.vis_hist_len, 0, 128);
+    let bounds = loon::PlotBounds { x_min: 0.0, x_max: 127.0, y_min: -60.0, y_max: 0.0 };
+
+    if loon::canvas_begin(g_scope_canvas, plot_area.width, plot_area.height, bounds, loon::Marker.Braille) {
+        loon::canvas_line(g_scope_canvas, loon::PlotPoint { 0.0, -14.0 }, loon::PlotPoint { 127.0, -14.0 }, tui_border_idle_style());
+        loon::canvas_line(g_scope_canvas, loon::PlotPoint { 0.0, -23.0 }, loon::PlotPoint { 127.0, -23.0 }, tui_border_idle_style());
+        loon::render_canvas(frame, plot_area, g_scope_canvas);
+        loon::canvas_clear(g_scope_canvas);
+
+        let lufs_st = tui_vis_canvas_style(pal.peak_rgb, tui_accent_style());
+        let corr_st = tui_vis_canvas_style(pal.trail_rgb, tui_warn_style());
+        if hlen >= 2 {
+            var prev_l: f64 = -60.0;
+            var prev_c: f64 = -30.0;
+            for i in hlen {
+                let slot = (m.vis_hist_head - hlen + i) % 128;
+                let lx = (128 - hlen + i) as f64;
+                let lv = clamp(m.lufs_hist[slot] * 0.1, -60.0, 0.0);
+                let cv = clamp((m.corr_hist[slot] * 0.01 + 1.0) * 0.5 * 60.0 - 60.0, -60.0, 0.0);
+                if i > 0 {
+                    loon::canvas_line(g_scope_canvas, loon::PlotPoint { lx - 1.0, prev_l }, loon::PlotPoint { lx, lv }, lufs_st);
+                    loon::canvas_line(g_scope_canvas, loon::PlotPoint { lx - 1.0, prev_c }, loon::PlotPoint { lx, cv }, corr_st);
+                }
+                prev_l = lv;
+                prev_c = cv;
+            }
+        }
+        loon::render_canvas(frame, plot_area, g_scope_canvas);
+    }
+    if plot_area.width >= 10 {
+        loon::text(frame, plot_area, plot_area.x, plot_area.y, "0dB", tui_dim_style());
+        if plot_h >= 3 { loon::text(frame, plot_area, plot_area.x, plot_area.y + plot_h - 1, "-60", tui_dim_style()); }
+    }
+    if has_foot {
+        var lu_s: u8[>..] = [];
+        var cr_s: u8[>..] = [];
+        tui_fmt_meter_db(m.vis.lufs_s_db, -69.5, lu_s);
+        tui_fmt_signed2(m.vis.correlation, cr_s);
+        loon::text(frame, box, box.x, box.y + plot_h, str("LUFS-S:", lu_s[..], " Corr:", cr_s[..], " (-14 ref)"), tui_dim_style());
+    }
+}
+
+// Widget 13: Reactive Art (Plasma / Beat Particles / Ripples).
+fn tui_draw_reactive_art(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         const TuiModel&,
+    pal:       const VisPalette&,
+    is_active: bool,
+) {
+    let mode = node.surface_mode % 3;
+    let title = if mode == 1 { " Reactive Art [Particles] " } else if mode == 2 { " Reactive Art [Ripples] " } else { " Reactive Art [Plasma] " };
+    let box = tui_vis_panel(frame, area, title, is_active, false);
+    guard box.width >= 4 && box.height >= 2 else { return; }
+    let sw, sh = loon::surface_size_for(box, loon::SurfaceMode.HalfBlock);
+    guard loon::surface_begin(g_vis_surface, sw, sh) else { return; }
+    loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
+
+    let pw = g_vis_surface.width;
+    let ph = g_vis_surface.height;
+    let bass = (m.vis.bass_energy as f64) / 255.0;
+    let mid = (m.vis.mid_energy as f64) / 255.0;
+    let high = (m.vis.high_energy as f64) / 255.0;
+    let beat = (m.vis.beat_pulse as f64) / 255.0;
+    let t = (m.tick_count as f64) * 0.12;
+    let zoom = tui_vis_zoom_mul(node.zoom_gain);
+
+    for py in ph {
+        let ny = ((py * 2.0) / max(1, ph - 1)) - 1.0;
+        for px in pw {
+            let nx = ((px * 2.0) / max(1, pw - 1)) - 1.0;
+            var val: f64 = 0.0;
+            if mode == 1 {
+                let d = kometa_dsp::dsp_sqrt(nx * nx + ny * ny);
+                let ring = abs(d - (0.25 + 0.65 * beat));
+                let spokes = abs(kometa_dsp::dsp_sin(nx * 6.0 + t) * kometa_dsp::dsp_cos(ny * 6.0 - t));
+                val = clamp((1.0 - ring * 3.0) * (0.5 + 0.5 * high) + spokes * (0.4 + 0.6 * bass), 0.0, 1.0);
+            } else if mode == 2 {
+                let d = kometa_dsp::dsp_sqrt(nx * nx + ny * ny);
+                let wave = 0.5 + 0.5 * kometa_dsp::dsp_sin(d * (10.0 + 8.0 * bass) - t * 2.2);
+                val = clamp(wave * (0.35 + 0.65 * max(mid, beat)), 0.0, 1.0);
+            } else {
+                let w1 = kometa_dsp::dsp_sin(nx * (3.0 + 2.0 * bass) + t);
+                let w2 = kometa_dsp::dsp_cos(ny * (3.0 + 2.0 * mid) - t * 0.8);
+                let w3 = kometa_dsp::dsp_sin((nx + ny) * 2.5 + t * 1.3);
+                val = clamp(((w1 + w2 + w3) / 6.0 + 0.5) * (0.45 + 0.55 * max(bass, high)), 0.0, 1.0);
+            }
+            let intensity = clamp(val * zoom, 0.0, 1.0);
+            if intensity > 0.08 {
+                loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, intensity, pal.color_mode));
+            }
+        }
+    }
+    loon::render_surface(frame, box, g_vis_surface, loon::SurfaceMode.HalfBlock);
+}
+
+// Placeholders for Task 5/6 WASM Plugins and MilkDrop Shader slots.
+fn tui_draw_slot_placeholder(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    is_active: bool,
+) {
+    let title = if node.widget == VisWidgetKind.WasmPlugin {
+        str(" WASM Plugin #", node.plugin_idx + 1, " ")
+    } else {
+        str(" MilkDrop Shader #", node.milk_idx + 1, " ")
+    };
+    let box = tui_vis_panel(frame, area, title[..], is_active, false);
+    guard box.width >= 6 && box.height >= 1 else { return; }
+    let msg = if box.width >= 26 { "[w] Picker | [m] Cycle" } else { "[w] Pick" };
+    let tx = box.x + max(0, (box.width - (msg.len as i32)) / 2);
+    let ty = box.y + box.height / 2;
+    loon::text(frame, box, tx, ty, msg, tui_dim_style());
+}
+
+// Dispatches rendering for all 15 built-in Visualizer widgets plus WASM/MilkDrop slot placeholders.
+fn tui_draw_vis_widget(
+    frame:     loon::Frame&,
+    area:      loon::Rect,
+    node:      const VisSplitNode&,
+    m:         TuiModel&,
+    is_active: bool,
+) {
+    guard area.width > 0 && area.height > 0 else { return; }
+    tui_theme_sync_ui(m);
+    let pal = tui_vis_node_palette(m, node);
+    match node.widget {
+        SpecBars => { tui_draw_spec_bars(frame, area, node, m, pal, is_active); },
+        SpecStereo => { tui_draw_spec_stereo(frame, area, node, m, pal, is_active); },
+        SpecCurve => { tui_draw_spec_curve(frame, area, node, m, pal, is_active); },
+        Waterfall => { tui_draw_waterfall(frame, area, node, m, pal, is_active); },
+        RadialSpec => { tui_draw_radial_spec(frame, area, node, m, pal, is_active); },
+        OctaveBlocks => { tui_draw_octave_blocks(frame, area, node, m, pal, is_active); },
+        Oscilloscope => { tui_draw_oscilloscope(frame, area, node, m, pal, is_active); },
+        RollingWave => { tui_draw_rolling_wave(frame, area, node, m, pal, is_active); },
+        Goniometer => { tui_draw_goniometer(frame, area, node, m, pal, is_active); },
+        PhaseRadar => { tui_draw_phase_radar(frame, area, node, m, pal, is_active); },
+        MetersTile => { tui_draw_meters_tile(frame, area, m, pal, is_active); },
+        AnalogVu => { tui_draw_analog_vu_tile(frame, area, m, is_active); },
+        LoudnessHist => { tui_draw_loudness_hist(frame, area, m, pal, is_active); },
+        ReactiveArt => { tui_draw_reactive_art(frame, area, node, m, pal, is_active); },
+        TapeDeck => { tui_draw_tape_deck(frame, area, m, false, is_active); },
+        WasmPlugin => { tui_draw_slot_placeholder(frame, area, node, is_active); },
+        MilkDropSlot => { tui_draw_slot_placeholder(frame, area, node, is_active); },
+    }
+}
+
+fn tui_vis_picker_count(tab: u8) -> i64 {
+    tui_theme_ensure_init();
+    if tab == 1 { return VIS_PRESET_COUNT; }
+    if tab == 2 { return clamp(g_theme_reg.count, 1, TUI_THEME_CAP); }
+    return VIS_WIDGET_COUNT;
+}
+
+// Draws the centered 3-tab Picker modal (`0=Widget`, `1=Layout`, `2=Theme`) opened by `w` or `T`.
+fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+    tui_theme_sync_ui(m);
+    let want_w = min(area.width, 62);
+    let want_h = min(area.height, 22);
+    guard want_w >= 20 && want_h >= 6 else { return; }
+    let modal = loon::Rect {
+        area.x + max(0, (area.width - want_w) / 2),
+        area.y + max(0, (area.height - want_h) / 2),
+        want_w,
+        want_h,
+    };
+    loon::fill(frame, modal, tui_surface_style());
+    let box = loon::panel(frame, modal, " Visualizer & Theme Picker (Esc Close) ", tui_cream_style());
+    guard box.width >= 16 && box.height >= 4 else { return; }
+
+    let tabs_labels: const u8[:][3] = ["Widget", "Layout", "Theme"];
+    let tab_sel = clamp(m.vis_picker_tab as i64, 0, 2);
+    loon::tabs(frame, loon::Rect { box.x, box.y, box.width, 1 }, tabs_labels[..], tab_sel, loon::Tabs {
+        style:     g_ui_styles.surface_dim,
+        highlight: loon::StylePatch { fg: loon::ColorChange.Set { g_ui_styles.highlight_fg }, bg: loon::ColorChange.Set { g_ui_styles.surface.bg }, bold: loon::Toggle.On, .. },
+        divider:   " │ ",
+        ..
+    });
+
+    let total = tui_vis_picker_count(m.vis_picker_tab);
+    let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
+    let has_foot = box.height >= 5;
+    let list_h: i64 = max(1, box.height - (if has_foot { 2 } else { 1 }));
+    let offset = clamp(sel - list_h / 2, 0, max(0, total - list_h));
+    let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+    let cur_node = m.vis_layout.nodes[al];
+
+    for r in min(list_h, total - offset) {
+        let idx = offset + r;
+        let is_cur = if m.vis_picker_tab == 0 {
+            idx == vis_widget_to_i64(cur_node.widget)
+        } else if m.vis_picker_tab == 1 {
+            idx == vis_preset_to_i64(m.vis_layout.preset)
+        } else {
+            idx == m.active_theme
+        };
+        let is_ovr = (m.vis_picker_tab == 2) && (idx == cur_node.palette_ovr);
+        let nm = if m.vis_picker_tab == 0 {
+            vis_widget_title(vis_widget_from_i64(idx))
+        } else if m.vis_picker_tab == 1 {
+            vis_preset_name(vis_preset_from_i64(idx))
+        } else {
+            tui_theme_get_name(idx)
+        };
+        let mark = if idx == sel { "> " } else { "  " };
+        let tag = if is_cur && is_ovr { " [Active+Pane]" } else if is_cur { " [Active]" } else if is_ovr { " [Pane Ovr]" } else { "" };
+        let line = str(mark, nm, tag);
+        let st = if idx == sel { g_ui_styles.sel_row } else if is_cur || is_ovr { g_ui_styles.surface_warn } else { tui_surface_style() };
+        let row_r = loon::Rect { box.x, box.y + 1 + (r as i32), box.width, 1 };
+        loon::fill(frame, row_r, st);
+        loon::text(frame, row_r, box.x, row_r.y, line[..], st);
+    }
+
+    if has_foot {
+        let fhint = if m.vis_picker_tab == 2 {
+            "Enter: Global | a: Pane Override | r: Reset Pane | Tab: Switch"
+        } else {
+            "Enter: Apply | Up/Down: Move | Tab: Switch Tab | Esc: Close"
+        };
+        loon::text(frame, box, box.x, box.y + box.height - 1, fhint, g_ui_styles.surface_dim);
+    }
+}

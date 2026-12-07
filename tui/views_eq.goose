@@ -82,7 +82,7 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     // Pass 1: Subtle log-frequency vertical grid (100Hz / 1kHz / 10kHz), ±dB lines, 0 dB line, & FFT underlay.
     // Rendered separately so grid/FFT dots never merge into EQ curve Braille cells (`mask |= bit`).
-    let grid_st = loon::Style { fg: loon::rgb(0x1E293B), bg: loon::rgb(TUI_BG_DECK), .. };
+    let grid_st = loon::Style { fg: g_ui_styles.border_idle.fg, bg: g_ui_styles.deck.bg, dim: true, .. };
     let v_lines: f64[3] = [29.6, 71.9, 114.2];
     for vx in v_lines {
         loon::canvas_line(g_eq_canvas, loon::PlotPoint { vx, -y_span }, loon::PlotPoint { vx, y_span }, grid_st);
@@ -92,16 +92,16 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, -h_step }, loon::PlotPoint { 127.0, -h_step }, grid_st);
 
     let vis_n = clamp(m.vis.band_count as i64, 0, 64);
-    let fft_st = loon::Style { fg: loon::rgb(0x334155), bg: loon::rgb(TUI_BG_DECK), .. };
+    let fft_st = g_ui_styles.border_idle;
     for bi in vis_n {
         let lvl_db = ((m.vis.levels_q[bi] as f64) / 255.0) * 60.0 - 60.0;
         let y_top = clamp(-y_span + ((lvl_db + 60.0) / 60.0) * (y_span * 1.15), -y_span, y_span * 0.15);
         let x_pos = (bi * 127.0) / max(1, vis_n - 1);
         loon::canvas_line(g_eq_canvas, loon::PlotPoint { x_pos, -y_span }, loon::PlotPoint { x_pos, y_top }, fft_st);
     }
-    loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { 127.0, 0.0 }, loon::Style { fg: loon::rgb(0x475569), bg: loon::rgb(TUI_BG_DECK), .. });
+    loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { 127.0, 0.0 }, tui_dim_style());
     if m.show_phase {
-        let ph_st = loon::Style { fg: loon::rgb(0x64748B), bg: loon::rgb(TUI_BG_DECK), .. };
+        let ph_st = tui_dim_style();
         for i in TUI_EQ_CURVE_POINTS {
             let ph_y = clamp((m.phase_rad[i] / 3.14159265) * (y_span * 0.72), -y_span + 0.3, y_span - 0.3);
             loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, ph_st);
@@ -246,7 +246,7 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         tui_append_pad_left(line, g_s[..], 6);
         line.append("dB");
         let st = if idx == m.selected_band {
-            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
+            g_ui_styles.sel_row
         } else if !b.enabled {
             tui_dim_style()
         } else {
@@ -384,17 +384,17 @@ fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let px = area.x + TUI_EQ_PILL_X0[pi];
         let pw = TUI_EQ_PILL_X1[pi] - TUI_EQ_PILL_X0[pi];
         let st = if active_pres == match_names[pi] {
-            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xFDE68A), bold: true, .. }
+            g_ui_styles.badge_pause
         } else {
             tui_surface_style()
         };
         loon::text(frame, loon::Rect { px, area.y, pw, 1 }, px, area.y, presets[pi], st);
     }
 
-    loon::text(frame, area, area.x + 37, area.y, "│", tui_bar_fg(0x64748B));
+    loon::text(frame, area, area.x + 37, area.y, "│", g_ui_styles.surface_dim);
     let byp_lbl = if m.snap.eq_bypass { "[Byp:ON]" } else { "[Byp:--]" };
     let byp_st = if m.snap.eq_bypass {
-        loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xF472B6), bold: true, .. }
+        g_ui_styles.badge_xfade
     } else {
         tui_surface_style()
     };
@@ -402,19 +402,19 @@ fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let auto_lbl = if m.snap.eq_auto_preamp { "[Auto:ON]" } else { "[Auto:--]" };
     let auto_st = if m.snap.eq_auto_preamp {
-        loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
+        g_ui_styles.sel_row
     } else if m.peak_gain_db > 0.5 && !m.snap.eq_bypass {
-        tui_bar_fg(0xFDE68A, true)
+        g_ui_styles.surface_warn
     } else {
         tui_surface_style()
     };
     loon::text(frame, loon::Rect { area.x + TUI_EQ_PILL_X0[6], area.y, 9, 1 }, area.x + TUI_EQ_PILL_X0[6], area.y, auto_lbl, auto_st);
 
     if area.width >= 68 {
-        loon::text(frame, area, area.x + 58, area.y, "│", tui_bar_fg(0x64748B));
+        loon::text(frame, area, area.x + 58, area.y, "│", g_ui_styles.surface_dim);
         let mode_lbl = tui_eq_mode_pill_label(m.snap.eq_mode, area.width);
         let mp_w = min((mode_lbl.len as i32), area.width - TUI_EQ_PILL_X0[7]);
-        loon::text(frame, loon::Rect { area.x + TUI_EQ_PILL_X0[7], area.y, mp_w, 1 }, area.x + TUI_EQ_PILL_X0[7], area.y, mode_lbl, tui_bar_fg(0x22D3EE, true));
+        loon::text(frame, loon::Rect { area.x + TUI_EQ_PILL_X0[7], area.y, mp_w, 1 }, area.x + TUI_EQ_PILL_X0[7], area.y, mode_lbl, g_ui_styles.surface_accent);
     }
 }
 

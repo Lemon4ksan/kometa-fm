@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// RUN: goose build -O2 -o %t.exe %s
+// RUN: %t.exe
+// CHECK: tui vis widgets and themes tests ok
+import std;
+import os;
+import loon from "../vendor/loon";
+import kometa_dsp from "..";
+import kometa_ipc from "../ipc";
+import crypto from "SorinS/goose-crypto@v0.9.8";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import kometa_tui from "../tui";
+
+fn seed_widget_model(m: kometa_tui::TuiModel&) {
+    kometa_tui::model_init(m);
+    m.offline_mode = true;
+    m.screen = kometa_tui::TuiScreen.Visualizer;
+    var snap = kometa_ipc::DaemonStateSnapshot {
+        state_ver:     1,
+        playing:       true,
+        volume:        0.75,
+        playback_rate: 1.0,
+        sample_rate:   48000,
+        channels:      2,
+        duration_ms:   120000,
+        position_ms:   30000,
+        ..
+    };
+    kometa_ipc::ipc_set_text8(snap.title, snap.title_len, "Widgets Demo");
+    kometa_ipc::ipc_set_text8(snap.format_name, snap.format_len, "FLAC");
+    kometa_tui::model_sync_snapshot(m, snap);
+
+    var vis = kometa_ipc::DaemonVisPacket {
+        seq:         10,
+        playing:     true,
+        l_peak_db:   -6.0,
+        r_peak_db:   -7.5,
+        l_rms_db:    -14.0,
+        r_rms_db:    -15.0,
+        l_hold_db:   -4.0,
+        r_hold_db:   -5.5,
+        lufs_s_db:   -14.2,
+        correlation: 0.72,
+        balance:     -0.08,
+        band_count:  64,
+        scope_len:   64,
+        gonio_len:   32,
+        bass_energy: 180,
+        mid_energy:  140,
+        high_energy: 95,
+        beat_pulse:  160,
+        ..
+    };
+    for i in 64 {
+        vis.levels_q[i] = ((40 + i * 3) % 245) as u8;
+        vis.levels_l_q[i] = ((35 + i * 3) % 240) as u8;
+        vis.levels_r_q[i] = ((25 + i * 3) % 235) as u8;
+        vis.levels_mid_q[i] = ((45 + i * 2) % 230) as u8;
+        vis.levels_side_q[i] = ((20 + i * 2) % 180) as u8;
+        vis.peaks_q[i] = min(255, vis.levels_q[i] + 15);
+        vis.scope_q[i] = (kometa_dsp::dsp_sin(i * 0.25) * 90.0) as! i8;
+        vis.scope_r_q[i] = (kometa_dsp::dsp_cos(i * 0.25) * 75.0) as! i8;
+    }
+    for i in 32 {
+        vis.gonio_x[i] = (kometa_dsp::dsp_sin(i * 0.2) * 80.0) as! i8;
+        vis.gonio_y[i] = (kometa_dsp::dsp_cos(i * 0.2) * 80.0) as! i8;
+    }
+    kometa_tui::model_sync_vis(m, vis);
+}
+
+fn test_themes_builtin_load_and_sampling() {
+    var reg = kometa_tui::TuiThemeRegistry { .. };
+    kometa_tui::tui_theme_init_defaults(reg);
+    assert(reg.count == 9);
+
+    let expected: const u8[:][9] = [
+        "Kometa Default",
+        "Studio Reference",
+        "Magma",
+        "CRT Amber",
+        "CRT Green",
+        "Nord",
+        "Gruvbox",
+        "Tokyo Night",
+        "Terminal Native",
+    ];
+    for i in 9 {
+        assert(kometa_tui::tui_theme_name(reg.entries[i]) == expected[i]);
+    }
+
+    // Studio Reference: < -12 dB green (<0.80), -12..-3 dB yellow (0.80..0.95), > -3 dB red (>0.95)
+    let studio .= reg.entries[1].palette;
+    let px_low = kometa_tui::tui_theme_sample(studio, 0.50, kometa_tui::VisColorMode.Amplitude);
+    let px_mid = kometa_tui::tui_theme_sample(studio, 0.88, kometa_tui::VisColorMode.Amplitude);
+    let px_hi = kometa_tui::tui_theme_sample(studio, 0.98, kometa_tui::VisColorMode.Amplitude);
+    assert(px_low.green > px_low.red && px_low.green > px_low.blue);
+    assert(px_mid.red > 180 && px_mid.green > 150 && px_mid.blue < 90);
+    assert(px_hi.red > 180 && px_hi.green < 90 && px_hi.blue < 90);
+
+    // Terminal Native: transparent Surface pixel (alpha == 0) and loon::Color.Default chrome bg
+    let native .= reg.entries[8].chrome;
+    assert(native.use_terminal_palette);
+    let bg_px = kometa_tui::tui_theme_surface_bg(native);
+    assert(bg_px.alpha == 0);
+    let st_nat = kometa_tui::tui_theme_chrome_styles(native);
+    assert(st_nat.deck.bg == loon::Color.Default);
+    assert(st_nat.surface.bg == loon::Color.Default);
+
+    // Custom JSON loading via std::json + loon::parse_color, ignoring malformed JSON
+    let tmp_dir = str(".lit/cache/themes_test_", kometa_ipc::proc_pid());
+    let themes_dir = str(tmp_dir[..], "/themes");
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    let _ = make_dir(tmp_dir[..]);
+    let _ = make_dir(themes_dir[..]);
+
+    let custom_json = "{\"name\":\"Neon Mint\",\"chrome\":{\"bg_deck\":\"#050A0A\",\"accent\":\"#00FFAA\"},\"palette\":{\"color_mode\":\"amplitude\",\"peak\":\"#FFFFFF\",\"stops\":[{\"pos\":0.0,\"color\":\"#005544\"},{\"pos\":1.0,\"color\":\"#00FFAA\"}]}}";
+    assert(write_file_atomic(str(themes_dir[..], "/custom.json"), custom_json));
+    assert(write_file_atomic(str(themes_dir[..], "/broken.json"), "{bad json::["));
+
+    let loaded_cnt = kometa_tui::tui_theme_load_dir(reg, themes_dir[..]);
+    assert(loaded_cnt == 1);
+    assert(reg.count == 10);
+    assert(kometa_tui::tui_theme_name(reg.entries[9]) == "Neon Mint");
+    assert(reg.entries[9].chrome.bg_deck == 0x050A0A);
+    assert(reg.entries[9].chrome.accent == 0x00FFAA);
+    let neon_px = kometa_tui::tui_theme_sample(reg.entries[9].palette, 1.0, kometa_tui::VisColorMode.Amplitude);
+    assert(neon_px.green == 255 && neon_px.blue == 170);
+}
+
+fn test_client_history_ring_safety() {
+    var m = kometa_tui::TuiModel { .. };
+    kometa_tui::model_init(m);
+
+    // Silence (-120 dBFS) and NaN values must not overflow or propagate NaN
+    var zero: f64 = 0.0;
+    let nan32 = (zero / zero) as f32;
+    var v_sil = kometa_ipc::DaemonVisPacket {
+        seq:         1,
+        playing:     true,
+        lufs_s_db:   -120.0,
+        correlation: nan32,
+        scope_len:   64,
+        ..
+    };
+    kometa_tui::model_push_vis_hist(m, v_sil);
+    assert(m.vis_hist_head == 1 && m.vis_hist_len == 1);
+    assert(m.lufs_hist[0] == -1200);
+    assert(m.corr_hist[0] == 0);
+
+    var v_nan = kometa_ipc::DaemonVisPacket {
+        seq:         2,
+        playing:     true,
+        lufs_s_db:   nan32,
+        correlation: 1.5,
+        scope_len:   64,
+        ..
+    };
+    v_nan.scope_q[0] = -128;
+    v_nan.scope_q[1] = 127;
+    kometa_tui::model_push_vis_hist(m, v_nan);
+    assert(m.vis_hist_head == 2 && m.vis_hist_len == 2);
+    assert(m.lufs_hist[1] == -1200);
+    assert(m.corr_hist[1] == 100);
+
+    // 200 sequential frames wrap cleanly at capacity 128
+    for k in 200 {
+        var vf = kometa_ipc::DaemonVisPacket {
+            seq:         (k + 3) as! u64,
+            playing:     true,
+            lufs_s_db:   -14.0,
+            correlation: 0.5,
+            scope_len:   64,
+            bass_energy: 200,
+            mid_energy:  120,
+            high_energy: 60,
+            ..
+        };
+        vf.scope_q[0] = -40;
+        vf.scope_q[1] = 45;
+        kometa_tui::model_push_vis_hist(m, vf);
+    }
+    assert(m.vis_hist_head == 202 && m.vis_hist_len == 128);
+}
+
+fn has_braille_cells(f: const loon::Frame&, box: loon::Rect) -> bool {
+    for y in box.y..(box.y + box.height) {
+        for x in box.x..(box.x + box.width) {
+            let ch = loon::glyph_at(f, x, y);
+            if ch.len == 3 && ch[0] == 0xE2 && (ch[1] >= 0xA0 && ch[1] <= 0xA3) {
+                if !(ch[1] == 0xA0 && ch[2] == 0x80) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn test_all_widgets_render_and_degrade() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_widget_model(m);
+    for _ in 12 {
+        m.vis.seq += 1;
+        kometa_tui::model_push_vis_hist(m, m.vis);
+    }
+    kometa_tui::tui_widgets_init();
+
+    var f_big = loon::Frame { .. };
+    var f_tiny = loon::Frame { .. };
+    var out: u8[>..] = [];
+
+    for wi in kometa_tui::VIS_WIDGET_COUNT {
+        let w = kometa_tui::vis_widget_from_i64(wi);
+        var node = kometa_tui::VisSplitNode {
+            kind:   kometa_tui::VisNodeKind.Leaf,
+            widget: w,
+            ..
+        };
+        assert(loon::begin(f_big, 120, 32));
+        kometa_tui::tui_draw_vis_widget(f_big, loon::Rect { 0, 0, 120, 32 }, node, m, true);
+        loon::snapshot(f_big, out);
+        assert(out.len > 0);
+        if w == kometa_tui::VisWidgetKind.SpecBars {
+            assert(find(out[..], "0") >= 0);
+            assert(find(out[..], "-60") >= 0);
+        } else if w == kometa_tui::VisWidgetKind.Goniometer {
+            assert(find(out[..], "L") >= 0);
+            assert(find(out[..], "R") >= 0);
+            assert(find(out[..], "M") >= 0);
+        }
+
+        assert(loon::begin(f_tiny, 14, 4));
+        kometa_tui::tui_draw_vis_widget(f_tiny, loon::Rect { 0, 0, 14, 4 }, node, m, false);
+        loon::snapshot(f_tiny, out);
+        assert(out.len > 0);
+    }
+
+    // SpecBars surface modes (Solid/Gapped/LED/Mirrored)
+    var snode = kometa_tui::VisSplitNode {
+        kind:   kometa_tui::VisNodeKind.Leaf,
+        widget: kometa_tui::VisWidgetKind.SpecBars,
+        ..
+    };
+    for sm in 4 {
+        snode.surface_mode = sm as! u8;
+        assert(loon::begin(f_big, 80, 20));
+        kometa_tui::tui_draw_vis_widget(f_big, loon::Rect { 0, 0, 80, 20 }, snode, m, false);
+    }
+
+    // Scope auto-gain non-empty waveform for -14 dBFS signal (~25/127 peak)
+    var ms = kometa_tui::TuiModel { .. };
+    seed_widget_model(ms);
+    for i in 64 {
+        ms.vis.scope_q[i] = (kometa_dsp::dsp_sin(i * 0.35) * 25.0) as! i8;
+        ms.vis.scope_r_q[i] = 0;
+    }
+    var sc_node = kometa_tui::VisSplitNode {
+        kind:   kometa_tui::VisNodeKind.Leaf,
+        widget: kometa_tui::VisWidgetKind.Oscilloscope,
+        ..
+    };
+    assert(loon::begin(f_big, 60, 16));
+    kometa_tui::tui_draw_vis_widget(f_big, loon::Rect { 0, 0, 60, 16 }, sc_node, ms, false);
+    assert(has_braille_cells(f_big, loon::Rect { 1, 1, 58, 14 }));
+}
+
+fn test_picker_hotkeys_drag_reset_and_persistence() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_widget_model(m);
+    m.vis_layout.drag_div_idx = 0;
+
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+
+    // 't' cycles theme, 'w' opens picker on Widget tab & resets drag_div_idx
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "twq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.active_theme == 1);
+    assert(m.show_vis_picker);
+    assert(m.vis_picker_tab == 0);
+    assert(m.vis_layout.drag_div_idx == -1);
+
+    // Picker modal paints cleanly
+    var fm = loon::Frame { .. };
+    var mout: u8[>..] = [];
+    assert(loon::begin(fm, 120, 34));
+    kometa_tui::tui_paint(m, fm);
+    loon::snapshot(fm, mout);
+    assert(find(mout[..], "Widget") >= 0);
+    assert(find(mout[..], "Layout") >= 0);
+    assert(find(mout[..], "Theme") >= 0);
+
+    // 'Esc' closes picker; 'T' opens Theme tab directly; 'j' + 'a' applies per-pane palette_ovr; 'Esc' closes
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[27uTja\x1b[27uq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_vis_picker);
+    assert(m.vis_picker_tab == 2);
+    let al = m.vis_layout.active_leaf;
+    assert(m.vis_layout.nodes[al].palette_ovr >= 0);
+
+    // Save & reload tui_vis.json preserves active theme and per-pane palette_ovr
+    let tmp_dir = str(".lit/cache/vis_themes_cfg_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    let _ = make_dir(tmp_dir[..]);
+    let cfg_path = str(tmp_dir[..], "/tui_vis.json");
+    assert(kometa_tui::vis_layout_save_json(m.vis_layout, cfg_path[..]));
+
+    var m2 = kometa_tui::TuiModel { .. };
+    kometa_tui::model_init(m2);
+    assert(kometa_tui::vis_layout_load_json(m2.vis_layout, cfg_path[..]));
+    kometa_tui::tui_sync_theme_from_layout(m2);
+    assert(m2.active_theme == 1);
+    assert(m2.vis_layout.nodes[m2.vis_layout.active_leaf].palette_ovr == m.vis_layout.nodes[al].palette_ovr);
+
+    // Terminal Native theme paints deck & surface cells with loon::Color.Default
+    kometa_tui::tui_set_active_theme(m2, 8);
+    var f_nat = loon::Frame { .. };
+    assert(loon::begin(f_nat, 100, 30));
+    kometa_tui::tui_paint(m2, f_nat);
+    let c_hdr, ok_hdr = loon::cell_at(f_nat, 2, 0);
+    let c_deck, ok_deck = loon::cell_at(f_nat, 5, 5);
+    assert(ok_hdr && ok_deck);
+    assert(c_hdr.style.bg == loon::Color.Default && c_deck.style.bg == loon::Color.Default);
+
+    // Switching screens resets drag_div_idx; QueueSources preserves 'w'/'t', Visualizer 'S'/'Z' cycle style/gain
+    m.vis_layout.drag_div_idx = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "SZ3wtq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.vis_layout.drag_div_idx == -1);
+    assert(m.vis_layout.nodes[al].surface_mode == 1);
+    assert(m.vis_layout.nodes[al].zoom_gain == 1);
+    assert(!m.snap.pitch_preserve);
+    assert(m.snap.silence_trim);
+}
+
+fn main() {
+    test_themes_builtin_load_and_sampling();
+    test_client_history_ring_safety();
+    test_all_widgets_render_and_degrade();
+    test_picker_hotkeys_drag_reset_and_persistence();
+    print("tui vis widgets and themes tests ok\n");
+}

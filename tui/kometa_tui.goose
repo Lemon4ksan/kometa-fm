@@ -13,7 +13,9 @@ import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 import .model;
+import .themes;
 import .vis_layout;
+import .vis_widgets;
 import .client;
 import .render;
 import .views_eq;

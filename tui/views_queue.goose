@@ -83,7 +83,7 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         for _ in pad_mid { row_txt.push(' '); }
         row_txt.append(tag[..]);
         let st = if is_sel && focused {
-            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
+            g_ui_styles.sel_row
         } else if is_cur {
             tui_ok_style()
         } else {

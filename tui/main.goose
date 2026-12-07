@@ -74,16 +74,21 @@ fn main() {
     kometa_tui::model_init(model);
     model.port = port;
     model.show_welcome = kometa_tui::tui_mark_first_open(dir_ovr[..]);
+    kometa_tui::tui_theme_ensure_init();
     var ddir: u8[>..] = [];
     if kometa_ipc::resolve_data_dir(dir_ovr[..], ddir) && ddir.len > 0 {
-        var cfg: u8[>..] = [];
-        cfg.append(ddir[..]);
-        if cfg[cfg.len - 1] != '/' && cfg[cfg.len - 1] != '\\' { cfg.push('/'); }
-        cfg.append("tui_vis.json");
+        var base: u8[>..] = [];
+        base.append(ddir[..]);
+        if base[base.len - 1] != '/' && base[base.len - 1] != '\\' { base.push('/'); }
+        let themes_dir = str(base[..], "themes");
+        let _ = kometa_tui::tui_theme_load_dir(kometa_tui::g_theme_reg, themes_dir[..]);
+        let cfg = str(base[..], "tui_vis.json");
         if cfg.len <= 256 {
             for ci in cfg.len { model.vis_cfg_path[ci] = cfg[ci]; }
             model.vis_cfg_len = cfg.len as! u16;
-            let _ = kometa_tui::vis_layout_load_json(model.vis_layout, cfg[..]);
+            if kometa_tui::vis_layout_load_json(model.vis_layout, cfg[..]) {
+                kometa_tui::tui_sync_theme_from_layout(model);
+            }
         }
     }
 

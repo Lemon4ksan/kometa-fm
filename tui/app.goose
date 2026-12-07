@@ -26,6 +26,7 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.picker_rect = loon::Rect { .. };
     m.url_rect = loon::Rect { .. };
     m.dsp_rect = loon::Rect { .. };
+    tui_theme_sync_ui(m);
     loon::fill(frame, frame.area, tui_deck_style());
     if frame.area.width < 20 || frame.area.height < 8 {
         loon::text(frame, frame.area, 0, 0, "Terminal too small", tui_cream_style());
@@ -49,7 +50,7 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
         tui_draw_meter_rail(frame, rail_rect, m);
     }
 
-    if m.show_help || m.show_welcome || m.zen_cassette || m.show_presets || m.show_apo_drawer || m.screen != TuiScreen.EqAnalysis {
+    if m.show_help || m.show_welcome || m.show_vis_picker || m.zen_cassette || m.show_presets || m.show_apo_drawer || m.screen != TuiScreen.EqAnalysis {
         m.num_edit = NumEditTarget.None;
         m.num_pristine = false;
     }
@@ -70,6 +71,9 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
         if show_rail {
             vis_layout_set_rail_divider(m.vis_layout, rail_rect);
         }
+    }
+    if m.show_vis_picker && !m.show_help && !m.show_welcome {
+        tui_draw_vis_picker_modal(frame, main_area, m);
     }
 
     tui_draw_footer(frame, rows[3], m);
@@ -100,11 +104,7 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
         let vm, ok_vm = qpoll<TuiWsVisMsg>();
         if !ok_vm { break; }
         if m.snap.playing {
-            m.vis = vm.vis;
-            model_push_gonio(m, vm.vis);
-            if vm.vis.clip_l { m.clip_hold_l = 18; }
-            if vm.vis.clip_r { m.clip_hold_r = 18; }
-            if vm.vis.lim_active { m.lim_hold = 18; }
+            model_sync_vis(m, vm.vis);
         }
         dirty = true;
     }
