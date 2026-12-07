@@ -14,8 +14,9 @@ const TUI_TIMER_ID: i32 = 1;
 fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.last_area_w = frame.area.width;
     m.last_area_h = frame.area.height;
+    loon::fill(frame, frame.area, tui_deck_style());
     if frame.area.width < 20 || frame.area.height < 8 {
-        loon::text(frame, frame.area, 0, 0, "Terminal too small");
+        loon::text(frame, frame.area, 0, 0, "Terminal too small", tui_cream_style());
         return;
     }
 
@@ -25,17 +26,23 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     tui_draw_tabs(frame, rows[1], m);
 
     var main_area = rows[2];
-    if frame.area.width >= 90 {
+    if !m.zen_cassette && !m.show_help && frame.area.width >= 90 {
         var cols: loon::Rect[>..] = [];
         loon::split(rows[2], loon::Axis.Horizontal, [loon::flex(), loon::fixed(22)], cols);
         main_area = cols[0];
         tui_draw_meter_rail(frame, cols[1], m);
     }
 
-    match m.screen {
-        EqAnalysis => { tui_draw_eq_view(frame, main_area, m); },
-        Visualizer => { tui_draw_vis_view(frame, main_area, m); },
-        QueueSources => { tui_draw_queue_view(frame, main_area, m); },
+    if m.show_help {
+        tui_draw_help_overlay(frame, main_area, m);
+    } else if m.zen_cassette {
+        tui_draw_cassette_zen(frame, main_area, m);
+    } else {
+        match m.screen {
+            EqAnalysis => { tui_draw_eq_view(frame, main_area, m); },
+            Visualizer => { tui_draw_vis_view(frame, main_area, m); },
+            QueueSources => { tui_draw_queue_view(frame, main_area, m); },
+        }
     }
 
     tui_draw_footer(frame, rows[3], m);
@@ -65,10 +72,19 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
     loop {
         let vm, ok_vm = qpoll<TuiWsVisMsg>();
         if !ok_vm { break; }
-        m.vis = vm.vis;
-        if vm.vis.clip_l { m.clip_hold_l = 40; }
-        if vm.vis.clip_r { m.clip_hold_r = 40; }
+        if m.snap.playing {
+            m.vis = vm.vis;
+            model_push_gonio(m, vm.vis);
+            if vm.vis.clip_l { m.clip_hold_l = 40; }
+            if vm.vis.clip_r { m.clip_hold_r = 40; }
+        }
         dirty = true;
+    }
+    if has_snap && !m.snap.playing {
+        m.vis = kometa_ipc::DaemonVisPacket { .. };
+        model_clear_gonio(m);
+        m.clip_hold_l = 0;
+        m.clip_hold_r = 0;
     }
     return dirty;
 }
@@ -83,6 +99,11 @@ fn tui_update(
         Tick _tk => {
             m.tick_count += 1;
             var decayed = false;
+            if m.snap.playing && !m.snap.paused {
+                m.reel_phase += 0.35 * clamp(m.snap.playback_rate, 0.25, 4.0);
+                if m.reel_phase >= 8000.0 { m.reel_phase -= 8000.0; }
+                decayed = true;
+            }
             if m.clip_hold_l > 0 { m.clip_hold_l -= 1; if m.clip_hold_l == 0 { decayed = true; } }
             if m.clip_hold_r > 0 { m.clip_hold_r -= 1; if m.clip_hold_r == 0 { decayed = true; } }
             if m.status_ttl > 0 {

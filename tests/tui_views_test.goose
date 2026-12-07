@@ -206,9 +206,39 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(m.snap.eq_mode == 0);
     assert(m.snap.eq_band_count == 1);
     assert(m.snap.eq_bands[0].freq_hz > 499.0 && m.snap.eq_bands[0].freq_hz < 501.0);
-    assert(!m.show_phase);
+    assert(m.show_phase);
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetAutoPreamp));
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetPreamp));
+
+    // Direct EQ curve mouse click + wheel gain adjustment
+    m.rec_count = 0;
+    let init_g0 = m.snap.eq_bands[0].gain_db;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[<0;30;6M\x1b[<64;30;6Mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_bands[0].gain_db != init_g0 || m.snap.eq_bands[0].freq_hz != 500.0);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetBand));
+
+    // Cassette Zen mode ('z') and Help overlay ('?') render + Phosphor goniometer
+    kometa_tui::model_push_gonio(m, m.vis);
+    kometa_tui::model_push_gonio(m, m.vis);
+    m.zen_cassette = true;
+    var fz = loon::Frame { .. };
+    assert(loon::begin(fz, 120, 34));
+    kometa_tui::tui_paint(m, fz);
+    var zout: u8[>..] = [];
+    loon::snapshot(fz, zout);
+    assert(find(zout[..], "KOMETA MK-II") >= 0);
+    assert(find(zout[..], "CrO2 TYPE II") >= 0);
+    m.zen_cassette = false;
+    m.show_help = true;
+    assert(loon::begin(fz, 120, 34));
+    kometa_tui::tui_paint(m, fz);
+    loon::snapshot(fz, zout);
+    assert(find(zout[..], "KOMETA MK-II Keymap") >= 0);
+    m.show_help = false;
 
     // QueueReorder ('J'), Crossfade ('}'), QueueClear ('X'), Mouse Tab-2 click (15,3) & WheelUp (10,10)
     m.rec_count = 0;

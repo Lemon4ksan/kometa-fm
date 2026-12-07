@@ -11,7 +11,9 @@ import loon from "../vendor/loon";
 import kometa_dsp from "..";
 import kometa_ipc from "../ipc";
 
-const TUI_EQ_CURVE_POINTS: i64 = 128;
+const TUI_EQ_CURVE_POINTS:    i64 = 128;
+const TUI_GONIO_TRAIL_FRAMES: i64 = 8;
+const TUI_GONIO_FRAME_PTS:    i64 = 32;
 
 enum TuiScreen {
     EqAnalysis,
@@ -41,11 +43,23 @@ struct TuiModel {
     selected_band:   i64                             = 0,
     fader_scroll:    i64                             = 0,
     selected_gen:    i64                             = 0,
-    show_phase:      bool                            = true,
+    show_phase:      bool                            = false,
+    zen_cassette:    bool                            = false,
+    show_help:       bool                            = false,
+    reel_phase:      f64                             = 0.0,
     clip_hold_l:     u8                              = 0,
     clip_hold_r:     u8                              = 0,
     last_area_w:     i32                             = 80,
     last_area_h:     i32                             = 24,
+    eq_plot_rect:    loon::Rect                      = loon::Rect { .. },
+    eq_body_rect:    loon::Rect                      = loon::Rect { .. },
+    q_list_rect:     loon::Rect                      = loon::Rect { .. },
+    picker_rect:     loon::Rect                      = loon::Rect { .. },
+    eq_y_span:       f64                             = 12.0,
+    gonio_hist_x:    i8[256]                         = [0; 256],
+    gonio_hist_y:    i8[256]                         = [0; 256],
+    gonio_hist_len:  u8[8]                           = [0; 8],
+    gonio_hist_head: i64                             = 0,
     eq_table:        loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
     q_table:         loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
     preset_list:     loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
@@ -119,10 +133,28 @@ fn model_record_cmd(m: TuiModel&, cmd: const kometa_ipc::DaemonCmd&) {
     m.rec_count += 1;
 }
 
+fn model_push_gonio(m: TuiModel&, v: const kometa_ipc::DaemonVisPacket&) {
+    let slot = m.gonio_hist_head % TUI_GONIO_TRAIL_FRAMES;
+    let base = slot * TUI_GONIO_FRAME_PTS;
+    let gn = clamp(v.gonio_len as i64, 0, TUI_GONIO_FRAME_PTS);
+    for i in gn {
+        m.gonio_hist_x[base + i] = v.gonio_x[i];
+        m.gonio_hist_y[base + i] = v.gonio_y[i];
+    }
+    m.gonio_hist_len[slot] = gn as! u8;
+    m.gonio_hist_head += 1;
+}
+
+fn model_clear_gonio(m: TuiModel&) {
+    for i in TUI_GONIO_TRAIL_FRAMES { m.gonio_hist_len[i] = 0; }
+    m.gonio_hist_head = 0;
+}
+
 // Synchronizes `m.snap` and rebuilds `m.local_eq` + 128-point composite magnitude/phase curve.
 fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) {
     if !s.playing && m.vis.playing {
         m.vis = kometa_ipc::DaemonVisPacket { .. };
+        model_clear_gonio(m);
         m.clip_hold_l = 0;
         m.clip_hold_r = 0;
     }

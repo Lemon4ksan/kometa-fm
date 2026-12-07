@@ -34,7 +34,8 @@ fn tui_ch_short(ch: u8) -> const u8[:] {
     return "All";
 }
 
-fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    loon::fill(frame, area, tui_deck_style());
     let s .= m.snap;
     var pre_s: u8[>..] = [];
     var pk_s:  u8[>..] = [];
@@ -48,7 +49,7 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) 
         " Peak:", pk_s[..], "dB  Preset:", pres,
         if s.eq_bypass { " [BYPASSED] " } else { " " },
     );
-    let box = loon::panel(frame, area, title[..], if s.eq_bypass { tui_dim_style() } else { loon::Style { .. } });
+    let box = loon::panel(frame, area, title[..], if s.eq_bypass { tui_dim_style() } else { tui_cream_style() });
     guard box.width >= 10 && box.height >= 4 else { return; }
 
     let plot_h = box.height - 1;
@@ -59,44 +60,89 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) 
         if a > max_abs { max_abs = a; }
     }
     let y_span: f64 = if max_abs > 11.5 { 24.0 } else { 12.0 };
+    m.eq_plot_rect = plot_area;
+    m.eq_y_span = y_span;
+
     let bounds = loon::PlotBounds { x_min: 0.0, x_max: 127.0, y_min: -y_span, y_max: y_span };
     guard loon::canvas_begin(g_eq_canvas, plot_area.width, plot_area.height, bounds, loon::Marker.Braille) else { return; }
 
-    // 1. Live FFT spectrum underlay mapped cleanly into plot bounds
+    // 1. Subtle log-frequency vertical grid (100Hz / 1kHz / 10kHz) & ±dB reference lines
+    let grid_st = loon::Style { fg: loon::rgb(0x1E293B), bg: loon::rgb(TUI_BG_DECK), .. };
+    let v_lines: f64[3] = [29.6, 71.9, 114.2];
+    for vx in v_lines {
+        loon::canvas_line(g_eq_canvas, loon::PlotPoint { vx, -y_span }, loon::PlotPoint { vx, y_span }, grid_st);
+    }
+    let h_step = y_span * 0.5;
+    loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, h_step }, loon::PlotPoint { 127.0, h_step }, grid_st);
+    loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, -h_step }, loon::PlotPoint { 127.0, -h_step }, grid_st);
+
+    // 2. Live FFT spectrum underlay mapped cleanly into lower portion of plot bounds
     let vis_n = clamp(m.vis.band_count as i64, 0, 64);
+    let fft_st = loon::Style { fg: loon::rgb(0x334155), bg: loon::rgb(TUI_BG_DECK), .. };
     for bi in vis_n {
         let lvl_db = ((m.vis.levels_q[bi] as f64) / 255.0) * 60.0 - 60.0;
-        let y_top = clamp(-y_span + ((lvl_db + 60.0) / 60.0) * (y_span * 1.25), -y_span, y_span * 0.25);
+        let y_top = clamp(-y_span + ((lvl_db + 60.0) / 60.0) * (y_span * 1.15), -y_span, y_span * 0.15);
         let x_pos = (bi * 127.0) / max(1, vis_n - 1);
-        loon::canvas_line(g_eq_canvas, loon::PlotPoint { x_pos, -y_span }, loon::PlotPoint { x_pos, y_top }, tui_dim_style());
+        loon::canvas_line(g_eq_canvas, loon::PlotPoint { x_pos, -y_span }, loon::PlotPoint { x_pos, y_top }, fft_st);
     }
 
-    // 2. 0 dB horizontal reference line
-    loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { 127.0, 0.0 }, tui_dim_style());
-
-    // 3. Optional soft phase curve + bright composite magnitude curve
+    // 3. 0 dB horizontal reference line & translucent Cream/Cyan area fill under EQ curve
+    loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { 127.0, 0.0 }, loon::Style { fg: loon::rgb(0x475569), bg: loon::rgb(TUI_BG_DECK), .. });
+    let fill_pos_st = loon::Style { fg: loon::rgb(0x423018), bg: loon::rgb(TUI_BG_DECK), .. };
+    let fill_neg_st = loon::Style { fg: loon::rgb(0x133544), bg: loon::rgb(TUI_BG_DECK), .. };
     let line_style = if s.eq_bypass { tui_dim_style() } else { tui_accent_style() };
+
     for i in TUI_EQ_CURVE_POINTS {
+        let y_fill = clamp(m.mag_db[i] as f64, -y_span + 0.2, y_span - 0.2);
+        if !s.eq_bypass && (i % 2 == 0) && abs(y_fill) > 0.35 {
+            loon::canvas_line(g_eq_canvas, loon::PlotPoint { i, 0.0 }, loon::PlotPoint { i, y_fill }, if y_fill > 0.0 { fill_pos_st } else { fill_neg_st });
+        }
         if m.show_phase {
             let ph_y = clamp((m.phase_rad[i] / 3.14159265) * (y_span * 0.72), -y_span + 0.3, y_span - 0.3);
-            loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, loon::Style { fg: loon::rgb(0x475569), .. });
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, loon::Style { fg: loon::rgb(0x64748B), bg: loon::rgb(TUI_BG_DECK), .. });
         }
         if i + 1 < TUI_EQ_CURVE_POINTS {
             let y0 = clamp(m.mag_db[i] as f64, -y_span + 0.2, y_span - 0.2);
             let y1 = clamp(m.mag_db[i + 1] as f64, -y_span + 0.2, y_span - 0.2);
-            let seg_st = if !s.eq_bypass && (y0 > 0.5 || y1 > 0.5) { tui_warn_style() } else { line_style };
+            let seg_st = if !s.eq_bypass && (y0 > 0.5 || y1 > 0.5) { tui_cream_style() } else { line_style };
             loon::canvas_line(g_eq_canvas, loon::PlotPoint { i, y0 }, loon::PlotPoint { i + 1, y1 }, seg_st);
+        }
+    }
+
+    // 4. Parametric / graphic band handles plotted on the canvas
+    let bc = clamp(s.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
+    for bi in bc {
+        let b = s.eq_bands[bi];
+        if !b.enabled { continue; }
+        let fx = clamp(kometa_dsp::dsp_log10(clamp(b.freq_hz, 20.0, 20000.0) / 20.0) / 3.0, 0.0, 1.0) * 127.0;
+        let fy = clamp(b.gain_db + s.eq_preamp_db, -y_span + 0.4, y_span - 0.4);
+        let nst = if bi == m.selected_band { tui_magenta_style() } else { tui_amber_style() };
+        loon::canvas_point(g_eq_canvas, loon::PlotPoint { fx, fy }, nst);
+        if bi == m.selected_band {
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { clamp(fx - 0.8, 0.0, 127.0), fy }, nst);
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { clamp(fx + 0.8, 0.0, 127.0), fy }, nst);
         }
     }
 
     loon::render_canvas(frame, plot_area, g_eq_canvas);
     let y_lbl_top = if y_span > 15.0 { "+24dB" } else { "+12dB" };
     loon::text(frame, plot_area, plot_area.x, plot_area.y, y_lbl_top, tui_dim_style());
+    if s.eq_band_count > 0 && m.selected_band >= 0 && m.selected_band < s.eq_band_count && plot_area.width >= 34 {
+        let sb = s.eq_bands[m.selected_band];
+        var f_s: u8[>..] = [];
+        var g_s: u8[>..] = [];
+        tui_fmt_fixed1(sb.freq_hz, f_s);
+        tui_fmt_fixed1(sb.gain_db, g_s);
+        let tag = str("#", m.selected_band + 1, " ", f_s[..], "Hz ", g_s[..], "dB");
+        let tx = max(plot_area.x, plot_area.x + plot_area.width - (tag.len as i32) - 1);
+        loon::text(frame, plot_area, tx, plot_area.y, tag[..], tui_magenta_style());
+    }
     let label_y = box.y + plot_h;
     loon::text(frame, box, box.x, label_y, "20Hz", tui_dim_style());
-    if box.width >= 36 {
-        loon::text(frame, box, box.x + box.width / 3, label_y, "200Hz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 2) / 3, label_y, "2kHz", tui_dim_style());
+    if box.width >= 40 {
+        loon::text(frame, box, box.x + (box.width * 23) / 100, label_y, "100Hz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 56) / 100, label_y, "1kHz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 85) / 100, label_y, "10kHz", tui_dim_style());
     }
     if box.width >= 16 {
         loon::text(frame, box, box.x + box.width - 5, label_y, "20kHz", tui_dim_style());
@@ -104,8 +150,10 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) 
 }
 
 fn tui_draw_eq_presets(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
-    let box = loon::panel(frame, area, " EQ Presets (Enter Load | s Save Custom | x Delete | Esc Close) ", tui_accent_style());
+    loon::fill(frame, area, tui_deck_style());
+    let box = loon::panel(frame, area, " EQ Presets (Enter Load | s Save Custom | x Delete | Esc Close) ", tui_cream_style());
     guard box.height >= 2 && box.width >= 10 else { return; }
+    m.eq_body_rect = box;
     var labels: (const u8[:])[..72] = [];
     let builtins: const u8[:][5] = ["Flat", "Warm", "Vocal", "BassBoost", "Radio"];
     for b in builtins { let _ = labels.try_push(b); }
@@ -113,7 +161,7 @@ fn tui_draw_eq_presets(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let nm = kometa_ipc::ipc_text(m.presets.names[i][..], m.presets.lens[i]);
         if nm.len > 0 { let _ = labels.try_push(nm); }
     }
-    loon::list(frame, box, labels[..], m.preset_list, loon::Style { .. }, tui_accent_style());
+    loon::list(frame, box, labels[..], m.preset_list, tui_deck_style(), tui_accent_style());
 }
 
 fn tui_draw_eq_apo_drawer(frame: loon::Frame&, area: loon::Rect) {
@@ -135,8 +183,10 @@ fn tui_append_pad_left(out: u8[>..]&, s: const u8[:], width: i64) {
 }
 
 fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
-    let box = loon::panel(frame, area, " Parametric Bands (+/- Gain | ←/→ Freq | [/] Q | c Type | v Ch | e On/Off | n Add | x Del) ");
+    loon::fill(frame, area, tui_deck_style());
+    let box = loon::panel(frame, area, " Parametric Bands (+/- Gain | ←/→ Freq | [/] Q | c Type | v Ch | e On/Off | n Add | x Del) ", tui_dim_style());
     guard box.height >= 2 && box.width >= 20 else { return; }
+    m.eq_body_rect = loon::Rect { box.x, box.y + 1, box.width, max(0, box.height - 1) };
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
     if bc == 0 {
         loon::text(frame, box, box.x, box.y, "No active bands. Press 'n' to add a Peaking band or 'p' for presets.", tui_dim_style());
@@ -145,7 +195,7 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let rows_vis = max(1, box.height - 1);
     let offset = clamp(m.selected_band - rows_vis / 2, 0, max(0, bc - rows_vis));
-    loon::text(frame, box, box.x, box.y, "  #  En  Ch   Type    Freq Hz      Q     Gain dB", tui_dim_style());
+    loon::text(frame, box, box.x, box.y, "  #  En  Ch   Type    Freq Hz      Q     Gain dB", tui_cream_style());
 
     for r in min(rows_vis as i64, bc - offset) {
         let idx = offset + r;
@@ -167,11 +217,11 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         tui_append_pad_left(line, g_s[..], 6);
         line.append("dB");
         let st = if idx == m.selected_band {
-            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x52D1DC), bold: true, .. }
+            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
         } else if !b.enabled {
             tui_dim_style()
         } else {
-            loon::Style { .. }
+            tui_deck_style()
         };
         let row_rect = loon::Rect { box.x, box.y + 1 + (r as i32), box.width, 1 };
         loon::fill(frame, row_rect, st);
@@ -180,8 +230,10 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 }
 
 fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
-    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Select | +/- Gain | a AutoPreamp | P Preset) "));
+    loon::fill(frame, area, tui_deck_style());
+    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Select | +/- Gain | a AutoPreamp | P Preset) "), tui_dim_style());
     guard box.height >= 4 && box.width >= 10 else { return; }
+    m.eq_body_rect = box;
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
     guard bc > 0 else { return; }
 
@@ -198,11 +250,21 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let b = m.snap.eq_bands[idx];
         let x0 = box.x + x_pad + (vi as i32) * col_w;
         let sel = (idx == m.selected_band);
-        let st = if sel { tui_accent_style() } else if b.gain_db > 0.2 { tui_ok_style() } else { loon::Style { .. } };
+        let st = if sel {
+            tui_magenta_style()
+        } else if b.gain_db > 4.0 {
+            tui_amber_style()
+        } else if b.gain_db > 0.2 {
+            tui_cream_style()
+        } else if b.gain_db < -0.2 {
+            tui_accent_style()
+        } else {
+            tui_deck_style()
+        };
 
         var g_s: u8[>..] = [];
         tui_fmt_fixed1(b.gain_db, g_s);
-        loon::text(frame, loon::Rect { x0, box.y, col_w, 1 }, x0 + 1, box.y, g_s[..], if sel { tui_accent_style() } else { tui_dim_style() });
+        loon::text(frame, loon::Rect { x0, box.y, col_w, 1 }, x0 + 1, box.y, g_s[..], if sel { tui_magenta_style() } else { tui_dim_style() });
 
         let fill_row = if b.gain_db >= 0.0 {
             mid_row - ((clamp(b.gain_db / 24.0, 0.0, 1.0) * mid_row + 0.5) as! i32)
@@ -231,7 +293,7 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         } else {
             str((b.freq_hz + 0.5) as! i64)
         };
-        loon::text(frame, loon::Rect { x0 + 1, box.y + 1 + bar_h, col_w - 1, 1 }, x0 + 1, box.y + 1 + bar_h, hz_lbl[..], if sel { tui_accent_style() } else { tui_dim_style() });
+        loon::text(frame, loon::Rect { x0 + 1, box.y + 1 + bar_h, col_w - 1, 1 }, x0 + 1, box.y + 1 + bar_h, hz_lbl[..], if sel { tui_magenta_style() } else { tui_dim_style() });
     }
 }
 

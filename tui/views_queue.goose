@@ -23,12 +23,14 @@ fn tui_gen_label(k: i64) -> const u8[:] {
 }
 
 fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    loon::fill(frame, area, tui_deck_style());
     let focused = m.q_focus == QueueSubFocus.QueueList;
     let rep_s = tui_repeat_label(m.snap.repeat_mode);
     let sh_s = if m.snap.shuffle { "Shuf:ON" } else { "Shuf:Off" };
     let title = str(" Queue (", m.snap.queue_count, ") [Rep:", rep_s, " ", sh_s, "] ");
-    let box = loon::panel(frame, area, title[..], if focused { tui_accent_style() } else { tui_dim_style() });
+    let box = loon::panel(frame, area, title[..], if focused { tui_cream_style() } else { tui_dim_style() });
     guard box.width >= 10 && box.height >= 2 else { return; }
+    m.q_list_rect = box;
 
     let n = clamp(m.snap.queue_window_len, 0, kometa_ipc::SNAPSHOT_QUEUE_CAP);
     if n == 0 {
@@ -75,11 +77,11 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         for _ in pad_mid { row_txt.push(' '); }
         row_txt.append(tag[..]);
         let st = if is_sel && focused {
-            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x52D1DC), bold: true, .. }
+            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
         } else if is_cur {
             tui_ok_style()
         } else {
-            loon::Style { .. }
+            tui_deck_style()
         };
         let rect = loon::Rect { box.x, box.y + (vr as i32), box.width, 1 };
         loon::fill(frame, rect, st);
@@ -87,43 +89,46 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
 }
 
-fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    loon::fill(frame, area, tui_deck_style());
     var rows: loon::Rect[>..] = [];
     let ed_h:  i32 = 3;
     let dsp_h: i32 = if area.height >= 14 { 5 } else { 4 };
     loon::split(area, loon::Axis.Vertical, [loon::flex(), loon::fixed(ed_h as! u16), loon::fixed(dsp_h as! u16)], rows);
 
     let f_picker = m.q_focus == QueueSubFocus.FileBrowser;
-    let p_box = loon::panel(frame, rows[0], " File Browser (Enter Open | a Enqueue) ", if f_picker { tui_accent_style() } else { tui_dim_style() });
+    let p_box = loon::panel(frame, rows[0], " File Browser (Enter Open | a Enqueue) ", if f_picker { tui_cream_style() } else { tui_dim_style() });
+    m.picker_rect = p_box;
     if !g_picker_ready { g_picker_ready = tui_open_cwd_picker(); }
     if p_box.width >= 6 && p_box.height >= 1 {
-        loon::file_picker(frame, p_box, g_picker, if f_picker { loon::Style { .. } } else { tui_dim_style() });
+        loon::file_picker(frame, p_box, g_picker, if f_picker { tui_deck_style() } else { tui_dim_style() });
     }
 
     let f_url = m.q_focus == QueueSubFocus.UrlInput;
-    let u_box = loon::panel(frame, rows[1], " Stream URL / .m3u8 (Enter Open) ", if f_url { tui_accent_style() } else { tui_dim_style() });
+    let u_box = loon::panel(frame, rows[1], " Stream URL / .m3u8 (Enter Open) ", if f_url { tui_cream_style() } else { tui_dim_style() });
     if u_box.width >= 6 && u_box.height >= 1 {
         loon::editor_draw(frame, u_box, g_url_editor, loon::EditorOptions {
             placeholder: "http://host:port/radio.mp3 or .m3u8",
             focused:     f_url,
+            style:       tui_surface_style(),
             ..
         });
     }
 
     let f_dsp = m.q_focus == QueueSubFocus.DspGen;
-    let d_box = loon::panel(frame, rows[2], " DSP & SignalGenerator ", if f_dsp { tui_accent_style() } else { tui_dim_style() });
+    let d_box = loon::panel(frame, rows[2], " DSP & SignalGenerator ", if f_dsp { tui_cream_style() } else { tui_dim_style() });
     guard d_box.width >= 10 && d_box.height >= 2 else { return; }
     let s .= m.snap;
     let curve_s = if s.crossfade_curve == 1 { "Lin" } else { "EqPow" };
     let l1 = str("[w]Pitch:", if s.pitch_preserve { "ON " } else { "OFF" }, " [l]LUFS:", if s.lufs_norm { "ON " } else { "OFF" }, " [k]Lim:", if s.limiter_enabled { "ON" } else { "OFF" });
     let l2 = str("[t]Trim:", if s.silence_trim { "ON " } else { "OFF" }, " [c/{/}]XF:", s.crossfade_ms, "ms(", curve_s, ")");
     let l3 = str("[v]Tap:", if s.vis_tap_pre_eq { "Pre " } else { "Post" }, " [g/G]Gen:", tui_gen_label(m.selected_gen), if s.gen_active { "(RUN)" } else { "(STOP)" });
-    loon::text(frame, d_box, d_box.x, d_box.y, l1[..]);
+    loon::text(frame, d_box, d_box.x, d_box.y, l1[..], tui_deck_style());
     if d_box.height >= 2 {
-        loon::text(frame, d_box, d_box.x, d_box.y + 1, l2[..]);
+        loon::text(frame, d_box, d_box.x, d_box.y + 1, l2[..], tui_deck_style());
     }
     if d_box.height >= 3 {
-        loon::text(frame, d_box, d_box.x, d_box.y + 2, l3[..], if s.gen_active { tui_ok_style() } else { loon::Style { .. } });
+        loon::text(frame, d_box, d_box.x, d_box.y + 2, l3[..], if s.gen_active { tui_ok_style() } else { tui_deck_style() });
     }
 }
 
