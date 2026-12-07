@@ -97,8 +97,9 @@ fn test_responsive_renders() {
     kometa_tui::tui_paint(m, f_wide);
     loon::snapshot(f_wide, out);
     assert(find(out[..], "Meters") >= 0);
-    assert(find(out[..], "LUFS-S -15.2 dB") >= 0);
-    assert(find(out[..], "L -6.0") >= 0);
+    assert(find(out[..], "LUFS-S  -15.2 dB") >= 0);
+    assert(find(out[..], "L   -6.0") >= 0);
+    assert(find(out[..], "Corr    +0.92") >= 0);
     assert(find(out[..], "Tap:Post-EQ [v]") >= 0);
     assert(find(out[..], "NORM:OFF") >= 0);
     assert(find(out[..], "dBFS") >= 0);
@@ -106,13 +107,13 @@ fn test_responsive_renders() {
     assert(find(out[..], "-120.0") < 0);
     assert(find(out[..], "0dB") >= 0);
 
-    // Stopped/silent state renders "--.-" instead of "-120.0" or "-70.0 dB"
+    // Stopped/silent state renders "  --.-" instead of "-120.0" or "-70.0 dB"
     m.snap.playing = false;
     m.vis = kometa_ipc::DaemonVisPacket { .. };
     assert(loon::begin(f_wide, 110, 32));
     kometa_tui::tui_paint(m, f_wide);
     loon::snapshot(f_wide, out);
-    assert(find(out[..], "LUFS-S  --.- dB") >= 0);
+    assert(find(out[..], "LUFS-S   --.- dB") >= 0);
     assert(find(out[..], "-120.0") < 0);
     m.snap.playing = true;
     seed_demo_model(m);
@@ -507,10 +508,25 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(find(out[..], "[Byp:--]") >= 0);
     assert(find(out[..], "[Auto:--]") >= 0);
     assert(find(out[..], "[PLAY]") < 0 && find(out[..], "PLAY") >= 0);
-    assert(find(out[..], "[WSOLA]") < 0 && find(out[..], "WSOLA") >= 0);
+    assert(find(out[..], "Vol: 80%") >= 0);
+    assert(find(out[..], "WSOLA") < 0);
     assert(find(out[..], "[EQ:ON]") < 0 && find(out[..], "EQ:ON") >= 0);
     assert(find(out[..], "LIM:ACT") >= 0);
     mloc.vis.lim_active = false;
+
+    // WSOLA appears when rate != 1.00 with pitch_preserve=true; VAR appears when pitch_preserve=false.
+    mloc.snap.playback_rate = 1.25;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(mloc, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "[WSOLA]") < 0 && find(out[..], "1.25x WSOLA") >= 0);
+    mloc.snap.playback_rate = 1.0;
+    mloc.snap.pitch_preserve = false;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(mloc, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "1.00x VAR") >= 0);
+    mloc.snap.pitch_preserve = true;
 
     // During clip hold after transient decays, !CLIP! & Hold stay red while calm L -8.4 stays unhighlighted.
     mloc.vu_analog = false;
@@ -567,7 +583,147 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(has_cmd(mloc, kometa_ipc::DaemonCmdKind.Quit));
 }
 
+fn test_fixed_width_formatters_and_dedup() {
+    var out: u8[>..] = [];
+
+    // tui_fmt_signed1: always 6 bytes in [-99.9, +99.9] (clamped)
+    kometa_tui::tui_fmt_signed1(-99.9, out);
+    assert(out.len == 6 && out[..] == " -99.9");
+    kometa_tui::tui_fmt_signed1(-120.0, out);
+    assert(out.len == 6 && out[..] == " -99.9");
+    kometa_tui::tui_fmt_signed1(-14.0, out);
+    assert(out.len == 6 && out[..] == " -14.0");
+    kometa_tui::tui_fmt_signed1(-5.9, out);
+    assert(out.len == 6 && out[..] == "  -5.9");
+    kometa_tui::tui_fmt_signed1(-0.04, out);
+    assert(out.len == 6 && out[..] == "  +0.0");
+    kometa_tui::tui_fmt_signed1(0.0, out);
+    assert(out.len == 6 && out[..] == "  +0.0");
+    kometa_tui::tui_fmt_signed1(5.9, out);
+    assert(out.len == 6 && out[..] == "  +5.9");
+    kometa_tui::tui_fmt_signed1(9.96, out);
+    assert(out.len == 6 && out[..] == " +10.0");
+    kometa_tui::tui_fmt_signed1(150.0, out);
+    assert(out.len == 6 && out[..] == " +99.9");
+    var zero: f64 = 0.0;
+    let nan_v = zero / zero;
+    kometa_tui::tui_fmt_signed1(nan_v, out);
+    assert(out.len == 6 && out[..] == "  +0.0");
+
+    // tui_fmt_meter_db: always 6 bytes, "  --.-" at/below floor or NaN
+    kometa_tui::tui_fmt_meter_db(nan_v, -99.5, out);
+    assert(out.len == 6 && out[..] == "  --.-");
+    kometa_tui::tui_fmt_meter_db(-120.0, -99.5, out);
+    assert(out.len == 6 && out[..] == "  --.-");
+    kometa_tui::tui_fmt_meter_db(-69.5, -69.5, out);
+    assert(out.len == 6 && out[..] == "  --.-");
+    kometa_tui::tui_fmt_meter_db(-15.2, -69.5, out);
+    assert(out.len == 6 && out[..] == " -15.2");
+
+    // tui_fmt_signed2: always 6 bytes in [-99.99, +99.99] (clamped)
+    kometa_tui::tui_fmt_signed2(-1.00, out);
+    assert(out.len == 6 && out[..] == " -1.00");
+    kometa_tui::tui_fmt_signed2(-0.05, out);
+    assert(out.len == 6 && out[..] == " -0.05");
+    kometa_tui::tui_fmt_signed2(0.00, out);
+    assert(out.len == 6 && out[..] == " +0.00");
+    kometa_tui::tui_fmt_signed2(0.05, out);
+    assert(out.len == 6 && out[..] == " +0.05");
+    kometa_tui::tui_fmt_signed2(0.90, out);
+    assert(out.len == 6 && out[..] == " +0.90");
+    kometa_tui::tui_fmt_signed2(1.00, out);
+    assert(out.len == 6 && out[..] == " +1.00");
+    kometa_tui::tui_fmt_signed2(-10.00, out);
+    assert(out.len == 6 && out[..] == "-10.00");
+    kometa_tui::tui_fmt_signed2(9.999, out);
+    assert(out.len == 6 && out[..] == "+10.00");
+    kometa_tui::tui_fmt_signed2(-99.99, out);
+    assert(out.len == 6 && out[..] == "-99.99");
+    kometa_tui::tui_fmt_signed2(150.0, out);
+    assert(out.len == 6 && out[..] == "+99.99");
+    kometa_tui::tui_fmt_signed2(nan_v, out);
+    assert(out.len == 6 && out[..] == " +0.00");
+
+    // tui_fmt_pct3: always 4 bytes, clamped 0..999
+    kometa_tui::tui_fmt_pct3(-5, out);
+    assert(out.len == 4 && out[..] == "  0%");
+    kometa_tui::tui_fmt_pct3(0, out);
+    assert(out.len == 4 && out[..] == "  0%");
+    kometa_tui::tui_fmt_pct3(9, out);
+    assert(out.len == 4 && out[..] == "  9%");
+    kometa_tui::tui_fmt_pct3(89, out);
+    assert(out.len == 4 && out[..] == " 89%");
+    kometa_tui::tui_fmt_pct3(100, out);
+    assert(out.len == 4 && out[..] == "100%");
+
+    // Visualizer at 120x34: footer shows `e EQ-ovr` (not `e +EQ`), header/progress use fixed-width %,
+    // and bottom telemetry strip hides duplicate `Tap:` and `Rate:` while Meters rail is visible.
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    m.screen = kometa_tui::TuiScreen.Visualizer;
+    m.snap.volume = 0.09;
+    m.snap.duration_ms = 60000;
+    m.snap.position_ms = 5400;
+    m.vis.position_ms = 5400;
+    m.vis.balance = -0.05;
+    m.show_spec_eq = false;
+
+    var f = loon::Frame { .. };
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "e EQ-ovr") >= 0);
+    assert(find(out[..], "e +EQ") < 0);
+    assert(find(out[..], "Vol:  9%") >= 0);
+    assert(find(out[..], "  9% ") >= 0);
+    assert(find(out[..], "Tap:Post-EQ [v]") >= 0);
+
+    var tel_out: u8[>..] = [];
+    loon::snapshot(f, loon::Rect { 0, 32, 98, 1 }, tel_out);
+    assert(find(tel_out[..], "Bal: -0.05") >= 0);
+    assert(find(tel_out[..], "[e]EQ-ovr") >= 0);
+    assert(find(tel_out[..], "Tap:") < 0);
+    assert(find(tel_out[..], "Rate:") < 0);
+
+    var foot_out: u8[>..] = [];
+    loon::snapshot(f, loon::Rect { 0, 33, 120, 1 }, foot_out);
+    assert(find(foot_out[..], "[z] Tape") < 0 && find(foot_out[..], "[?] Help") < 0);
+
+    m.show_spec_eq = true;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, loon::Rect { 0, 32, 98, 1 }, tel_out);
+    assert(find(tel_out[..], "EQ-ovr:ON") >= 0);
+    assert(find(tel_out[..], "+EQ:ON") < 0);
+
+    // Goniometer crossfade % uses fixed 4-byte tui_fmt_pct3
+    m.vis.crossfading = true;
+    m.vis.crossfade_a = 0.09;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Goniometer [XF:  9%]") >= 0);
+    m.vis.crossfading = false;
+
+    // Narrow Visualizer (< 90 cols, Meters rail hidden): telemetry shows Post-EQ and signed Corr.
+    var f_narrow = loon::Frame { .. };
+    assert(loon::begin(f_narrow, 80, 30));
+    kometa_tui::tui_paint(m, f_narrow);
+    loon::snapshot(f_narrow, loon::Rect { 0, 28, 80, 1 }, tel_out);
+    assert(find(tel_out[..], "Post-EQ") >= 0);
+    assert(find(tel_out[..], "Corr: +0.92") >= 0);
+
+    // Cassette Zen tape readout keeps fixed-width % and 6-byte LUFS-S.
+    m.zen_cassette = true;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "(  9%)  LUFS-S: -15.2") >= 0);
+}
+
 fn main() {
+    test_fixed_width_formatters_and_dedup();
     test_responsive_renders();
     test_headless_interaction_session();
     test_presets_apo_paste_mouse_and_queue_cmds();

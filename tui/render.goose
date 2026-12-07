@@ -167,8 +167,9 @@ fn tui_fmt_mmss(ms: u64, out: u8[>..]&) {
 
 fn tui_fmt_fixed1(v: f64, out: u8[>..]&) {
     out.clear();
-    let neg = v < 0.0;
-    let mag = if neg { -v } else { v };
+    let vc = if v != v { 0.0 } else { v };
+    let neg = vc < 0.0;
+    let mag = if neg { -vc } else { vc };
     let tenths = (mag * 10.0 + 0.5) as! i64;
     let w = tenths / 10;
     let f = tenths % 10;
@@ -176,19 +177,34 @@ fn tui_fmt_fixed1(v: f64, out: u8[>..]&) {
     out.append(str(w, ".", f));
 }
 
+// Formats `v` clamped to `[-99.9, +99.9]` as a fixed 6-byte signed decimal (`" -14.0"`, `"  +5.9"`).
+fn tui_fmt_signed1(v: f64, out: u8[>..]&) {
+    out.clear();
+    let vc = if v != v { 0.0 } else { clamp(v, -99.9, 99.9) };
+    let neg = vc < 0.0;
+    let mag = if neg { -vc } else { vc };
+    let tenths = clamp((mag * 10.0 + 0.5) as! i64, 0, 999);
+    let w = tenths / 10;
+    let f = tenths % 10;
+    let sign = if neg && tenths > 0 { "-" } else { "+" };
+    if w < 10 { out.append("  "); } else { out.push(' '); }
+    out.append(str(sign, w, ".", f));
+}
+
 fn tui_fmt_meter_db(v: f64, floor_db: f64, out: u8[>..]&) {
-    if v <= floor_db {
+    if v != v || v <= floor_db {
         out.clear();
-        out.append(" --.-");
+        out.append("  --.-");
         return;
     }
-    tui_fmt_fixed1(v, out);
+    tui_fmt_signed1(v, out);
 }
 
 fn tui_fmt_fixed2(v: f64, out: u8[>..]&) {
     out.clear();
-    let neg = v < 0.0;
-    let mag = if neg { -v } else { v };
+    let vc = if v != v { 0.0 } else { v };
+    let neg = vc < 0.0;
+    let mag = if neg { -vc } else { vc };
     let cents = (mag * 100.0 + 0.5) as! i64;
     let w = cents / 100;
     let f = cents % 100;
@@ -196,6 +212,34 @@ fn tui_fmt_fixed2(v: f64, out: u8[>..]&) {
     out.append(str(w, "."));
     if f < 10 { out.push('0'); }
     out.append(str(f));
+}
+
+// Formats `v` clamped to `[-99.99, +99.99]` as a fixed 6-byte signed 2-decimal string (`" -0.05"`, `"-10.00"`).
+fn tui_fmt_signed2(v: f64, out: u8[>..]&) {
+    out.clear();
+    let vc = if v != v { 0.0 } else { clamp(v, -99.99, 99.99) };
+    let neg = vc < 0.0;
+    let mag = if neg { -vc } else { vc };
+    let cents = clamp((mag * 100.0 + 0.5) as! i64, 0, 9999);
+    let w = cents / 100;
+    let f = cents % 100;
+    let sign = if neg && cents > 0 { "-" } else { "+" };
+    if w < 10 { out.push(' '); }
+    out.append(str(sign, w, "."));
+    if f < 10 { out.push('0'); }
+    out.append(str(f));
+}
+
+// Formats an integer percentage clamped to `0..999` as a fixed 4-byte right-aligned string (`"  9%"`, `"100%"`).
+fn tui_fmt_pct3(pct: i64, out: u8[>..]&) {
+    out.clear();
+    let p = clamp(pct, 0, 999);
+    if p < 10 {
+        out.append("  ");
+    } else if p < 100 {
+        out.push(' ');
+    }
+    out.append(str(p, "%"));
 }
 
 fn tui_db_norm(db: f32) -> f64 {
@@ -209,12 +253,20 @@ fn tui_header_right_ctl(m: const TuiModel&, out: u8[>..]&) {
     var pos_s:  u8[>..] = [];
     var dur_s:  u8[>..] = [];
     var rate_s: u8[>..] = [];
+    var vol_s:  u8[>..] = [];
     tui_fmt_mmss(pos_ms, pos_s);
     tui_fmt_mmss(s.duration_ms, dur_s);
     tui_fmt_fixed2(s.playback_rate, rate_s);
-    let vol_pct = (s.volume * 100.0 + 0.5) as! i64;
-    out.append(str(" ", pos_s[..], "/", dur_s[..], "  Vol:", vol_pct, "%  ", rate_s[..], "x ",
-        if s.pitch_preserve { "WSOLA" } else { "VAR" },
+    let vol_raw = if s.volume != s.volume { 0.0 } else { clamp(s.volume, 0.0, 9.99) };
+    tui_fmt_pct3((vol_raw * 100.0 + 0.5) as! i64, vol_s);
+    let pitch_tag = if !s.pitch_preserve {
+        " VAR"
+    } else if rate_s[..] != "1.00" {
+        " WSOLA"
+    } else {
+        ""
+    };
+    out.append(str(" ", pos_s[..], "/", dur_s[..], "  Vol:", vol_s[..], "  ", rate_s[..], "x", pitch_tag,
         if s.eq_bypass { "  EQ:BYP" } else { "  EQ:ON" }));
 }
 
@@ -276,11 +328,17 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
         } else {
             0.0
         };
+        var prog_s: u8[>..] = [];
+        if s.is_live {
+            prog_s.append("LIVE");
+        } else {
+            tui_fmt_pct3((clamp(frac, 0.0, 1.0) * 100.0 + 0.5) as! i64, prog_s);
+        }
         loon::line_gauge(frame, loon::Rect { area.x, area.y + 1, g_w, 1 }, frac, loon::LineGauge {
             style:    tui_surface_style(),
             filled:   tui_bar_fg(0x22D3EE, true),
             unfilled: tui_bar_fg(0x334155),
-            label:    if s.is_live { "LIVE" } else { "" },
+            label:    prog_s[..],
             ..
         });
     }
@@ -403,7 +461,7 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     tui_fmt_meter_db(v.l_hold_db, -99.5, hl_s);
     tui_fmt_meter_db(v.r_hold_db, -99.5, hr_s);
     tui_fmt_meter_db(v.lufs_s_db, -69.5, lu_s);
-    tui_fmt_fixed2(v.correlation, cr_s);
+    tui_fmt_signed2(v.correlation, cr_s);
 
     let cl = v.clip_l || m.clip_hold_l > 0;
     let cr = v.clip_r || m.clip_hold_r > 0;
@@ -595,7 +653,7 @@ fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
             } else {
                 "1-3 Tab | Space Play | -/+ Vol | ↑/↓,k/j Gain | ←/→ Band | m Mode | p Pres | q Bg | ^Q Stop"
             },
-            Visualizer => "1-3 Tab | Space Play | -/+ Vol | ←/→ Seek | e +EQ | v Tap | V VU | q Bg | ^Q Stop",
+            Visualizer => "1-3 Tab | Space Play | -/+ Vol | ←/→ Seek | e EQ-ovr | v Tap | V VU | q Bg | ^Q Stop",
             QueueSources => "1-3 Tab | Space Play | -/+ Vol | Tab Pane | Enter Open | J/K Move | q Bg | ^Q Stop",
         }
     };

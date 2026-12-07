@@ -91,8 +91,10 @@ fn tui_draw_scope_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
 fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
     let xfade_lbl: u8[>..] = if m.vis.crossfading {
-        let pct = (m.vis.crossfade_a * 100.0 + 0.5) as! i64;
-        str(" Goniometer [XF:", pct, "%] ")
+        var pct_s: u8[>..] = [];
+        let xf_raw = if m.vis.crossfade_a != m.vis.crossfade_a { 0.0 } else { clamp(m.vis.crossfade_a, 0.0, 1.0) };
+        tui_fmt_pct3((xf_raw * 100.0 + 0.5) as! i64, pct_s);
+        str(" Goniometer [XF:", pct_s[..], "] ")
     } else if m.snap.active_deck != 0 {
         " Lissajous Goniometer [Deck B] "
     } else {
@@ -278,9 +280,10 @@ fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     tui_fmt_mmss(s.duration_ms, dur_s);
     tui_fmt_meter_db(m.vis.lufs_s_db, -69.5, lu_s);
     tui_fmt_fixed2(s.playback_rate, rate_s);
-    let pct = (frac * 100.0 + 0.5) as! i64;
+    var pct_s: u8[>..] = [];
+    tui_fmt_pct3((clamp(frac, 0.0, 1.0) * 100.0 + 0.5) as! i64, pct_s);
     let state_s = if !s.playing { "STOP" } else if s.paused { "PAUSE" } else { "PLAY" };
-    let foot = str("[", state_s, "]  ", pos_s[..], "/", dur_s[..], " (", pct, "%)  LUFS-S:", lu_s[..], "  ", rate_s[..], "x");
+    let foot = str("[", state_s, "]  ", pos_s[..], "/", dur_s[..], " (", pct_s[..], ")  LUFS-S:", lu_s[..], "  ", rate_s[..], "x");
     let readout_y = box.y + 1 + win_h;
     let fx = box.x + max(0, (box.width - (foot.len as i32)) / 2);
     loon::text(frame, box, fx, readout_y, foot[..], tui_accent_style());
@@ -326,23 +329,19 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
     guard area.height >= 1 && area.width >= 20 else { return; }
     let v .= m.vis;
     if m.last_area_w >= 90 {
-        var bal_s:  u8[>..] = [];
-        var rate_s: u8[>..] = [];
-        tui_fmt_fixed2(v.balance, bal_s);
-        tui_fmt_fixed2(m.snap.playback_rate, rate_s);
-        let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
+        var bal_s: u8[>..] = [];
+        tui_fmt_signed2(v.balance, bal_s);
         let multi = m.snap.crossfading || m.snap.active_deck != 0;
         var line: u8[>..] = [];
         if multi {
             line.append(str("Deck:", if m.snap.active_deck == 0 { "A" } else { "B" }, " | "));
         }
-        line.append(str("Bal:", bal_s[..], " | Rate:", rate_s[..], "x"));
+        line.append(str("Bal:", bal_s[..]));
         if multi {
             line.append(str(" | XF:", m.snap.crossfade_ms, "ms"));
         }
         line.append(str(
-            " | Tap:", tap,
-            if !m.snap.eq_bypass && m.show_spec_eq { " | +EQ:ON" } else { " | [e]+EQ" },
+            if !m.snap.eq_bypass && m.show_spec_eq { " | EQ-ovr:ON" } else { " | [e]EQ-ovr" },
             if m.snap.gen_active { " | Gen:RUN" } else { "" },
         ));
         if m.snap.recording {
@@ -367,7 +366,7 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
     tui_fmt_meter_db(v.l_hold_db, -99.5, hl_s);
     tui_fmt_meter_db(v.r_hold_db, -99.5, hr_s);
     tui_fmt_meter_db(v.lufs_s_db, -69.5, lu_s);
-    tui_fmt_fixed2(v.correlation, cr_s);
+    tui_fmt_signed2(v.correlation, cr_s);
     let cl = if v.clip_l || m.clip_hold_l > 0 { " CLIP-L" } else { "" };
     let cr = if v.clip_r || m.clip_hold_r > 0 { " CLIP-R" } else { "" };
     let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
