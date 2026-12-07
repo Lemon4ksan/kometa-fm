@@ -5,6 +5,7 @@
 namespace kometa_tui;
 
 import std;
+import os;
 import loon from "../vendor/loon";
 import kometa_dsp from "..";
 import kometa_ipc from "../ipc";
@@ -36,6 +37,20 @@ fn tui_clean_dropped_uri(raw: const u8[:], out: u8[>..]&) {
         sl = if rest.len >= 2 && rest[1] == ':' { rest } else { sl[7..] };
     }
     out.append(sl);
+    // Recover Windows drive letter (e.g. `C:`) if an external console split it before `\Users\...`.
+    if out.len >= 2 && out[0] == '\\' && out[1] != '\\' && !file_exists(out[..]) {
+        for d in 'C'..('Z' + 1) {
+            var cand: u8[>..] = [];
+            cand.push(d as u8);
+            cand.push(':');
+            cand.append(out[..]);
+            if file_exists(cand[..]) {
+                out.clear();
+                out.append(cand[..]);
+                break;
+            }
+        }
+    }
 }
 
 fn tui_handle_drop_payload(m: TuiModel&, payload: const u8[:]) -> bool {

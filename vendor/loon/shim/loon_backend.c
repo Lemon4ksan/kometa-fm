@@ -380,6 +380,11 @@ int32_t loon_backend_resize(int32_t *out_w, int32_t *out_h) {
     return 1;
 }
 
+static int l_win_is_modifier_vk(uint16_t vk) {
+    return (vk >= 0x10 && vk <= 0x14) || vk == 0x5B || vk == 0x5C
+        || vk == 0x90 || vk == 0x91 || (vk >= 0xA0 && vk <= 0xA5);
+}
+
 int64_t loon_backend_input(LoonMutSlice bytes, int32_t timeout_ms, int32_t *out_kind, int32_t *out_w, int32_t *out_h) {
     *out_kind = LOON_IN_TIMEOUT;
     *out_w = g_win_last_w;
@@ -416,18 +421,26 @@ int64_t loon_backend_input(LoonMutSlice bytes, int32_t timeout_ms, int32_t *out_
                     for (int b = 0; b < 2048; b++) {
                         DWORD avail = 0;
                         if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) {
-                            if (WaitForSingleObject(g_win_in, 8) != WAIT_OBJECT_0) break;
+                            if (WaitForSingleObject(g_win_in, 16) != WAIT_OBJECT_0) break;
                             if (!GetNumberOfConsoleInputEvents(g_win_in, &avail) || avail == 0) break;
                         }
                         INPUT_RECORD nxt;
                         DWORD pn = 0;
                         if (!PeekConsoleInputW(g_win_in, &nxt, 1, &pn) || pn == 0) break;
+                        if (nxt.EventType == MENU_EVENT || (nxt.EventType == FOCUS_EVENT && !g_win_focus)) {
+                            (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                            continue;
+                        }
                         if (nxt.EventType != KEY_EVENT) break;
                         if (!nxt.Event.KeyEvent.bKeyDown) {
                             (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
                             continue;
                         }
                         uint16_t uk = (uint16_t)nxt.Event.KeyEvent.uChar.UnicodeChar;
+                        if (uk == 0 && l_win_is_modifier_vk(nxt.Event.KeyEvent.wVirtualKeyCode)) {
+                            (void)ReadConsoleInputW(g_win_in, &nxt, 1, &pn);
+                            continue;
+                        }
                         DWORD mk = nxt.Event.KeyEvent.dwControlKeyState & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED | LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED);
                         int printable = (uk >= 0x20 && uk != 0x7F) || ((uk == '\r' || uk == '\n' || uk == '\t') && avail > 1);
                         if (mk != 0 || !printable || len + 24 >= bytes.len) break;
