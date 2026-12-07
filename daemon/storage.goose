@@ -298,7 +298,7 @@ fn storage_load_all(
     if file_exists(q_path[..]) {
         var raw_q: u8[>..] = [];
         if read_file(q_path[..], raw_q) && raw_q.len > 0 {
-            let _, _ = kometa::playlist_parse_m3u(raw_q[..], data_dir, queue);
+            let _, _ = kometa::playlist_parse_m3u(raw_q[..], "", queue);
         }
     }
     if cfg.current_idx >= 0 && cfg.current_idx < queue.len {

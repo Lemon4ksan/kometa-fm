@@ -281,6 +281,83 @@ fn test_step1_reconnect_ssrf_and_trim() {
     assert(snap.position_ms > 0);
 }
 
+fn test_step2_probe_resume_and_gapless() {
+    let dir = str(".lit/cache/daemon_step2_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    let wav_a = str(dir[..], "/probe_track.wav");
+    let wav_b = str(dir[..], "/gapless_next.wav");
+    write_test_wav_i16(wav_a[..], 48000, 96000, 3000);
+    write_test_wav_i16(wav_b[..], 48000, 24000, 4000);
+
+    // 1. QueueAddUri auto-probes local WAV duration_ms and basename title without playing
+    var eng1 = kometa_daemon::PlayerEngine { .. };
+    assert(eng1.init(dir[..], kometa_audio::AudioBackend.Null));
+    var add_a = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+    kometa_ipc::ipc_set_text16(add_a.text, add_a.text_len, wav_a[..]);
+    assert(eng1.apply_cmd(add_a));
+
+    var snap1 = kometa_ipc::DaemonStateSnapshot { .. };
+    eng1.export_snapshot(snap1);
+    assert(snap1.queue_count == 1);
+    assert(snap1.queue_window_len == 1);
+    assert(snap1.queue_items[0].duration_ms == 2000);
+    assert(kometa_ipc::ipc_text(snap1.queue_items[0].title, snap1.queue_items[0].title_len) == "probe_track.wav");
+
+    // Open track, seek to 900ms, pause, shutdown cleanly to flush resume position
+    assert(eng1.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Play, .. }));
+    assert(eng1.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SeekAbsMs, arg_i64: 900, .. }));
+    assert(eng1.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Pause, .. }));
+    eng1.shutdown();
+
+    // 2. Startup resumes saved track paused at saved position
+    var eng2 = kometa_daemon::PlayerEngine { .. };
+    assert(eng2.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng2.shutdown();
+    var snap2 = kometa_ipc::DaemonStateSnapshot { .. };
+    eng2.export_snapshot(snap2);
+    assert(snap2.playing && snap2.paused);
+    assert(snap2.queue_idx == 0);
+    assert(snap2.duration_ms == 2000);
+    assert(snap2.position_ms >= 850 && snap2.position_ms <= 950);
+
+    // 3. Gapless handoff (crossfade_ms == 0) pre-opens Deck B and swaps to active_deck == 1 cleanly
+    let gdir = str(".lit/cache/daemon_gapless_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(gdir[..]));
+    let wav_g1 = str(gdir[..], "/g1.wav");
+    write_test_wav_i16(wav_g1[..], 48000, 24000, 2500);
+    var eng3 = kometa_daemon::PlayerEngine { .. };
+    assert(eng3.init(gdir[..], kometa_audio::AudioBackend.Null));
+    defer eng3.shutdown();
+    assert(eng3.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: 0, arg_u8: 2, .. }));
+    var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(oc.text, oc.text_len, wav_g1[..]);
+    assert(eng3.apply_cmd(oc));
+    var ac = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+    kometa_ipc::ipc_set_text16(ac.text, ac.text_len, wav_b[..]);
+    assert(eng3.apply_cmd(ac));
+
+    var saw_preopen = false;
+    var swapped_gapless = false;
+    var chg = false;
+    for _ in 120 {
+        let _ = kometa_daemon::step_tick(eng3, 20, chg);
+        let _ = eng3.sink.drain_pending(0);
+        if eng3.next_preopened && !eng3.crossfading && eng3.deck_b.active && eng3.active_deck == 0 {
+            saw_preopen = true;
+        }
+        if eng3.active_deck == 1 && !eng3.crossfading {
+            swapped_gapless = true;
+            break;
+        }
+    }
+    assert(saw_preopen);
+    assert(swapped_gapless);
+    var snap3 = kometa_ipc::DaemonStateSnapshot { .. };
+    eng3.export_snapshot(snap3);
+    assert(snap3.queue_idx == 1);
+    assert(snap3.playing);
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -288,5 +365,6 @@ fn main() {
     test_dual_deck_equal_power_crossfade();
     test_phase3_regressions();
     test_step1_reconnect_ssrf_and_trim();
+    test_step2_probe_resume_and_gapless();
     print("daemon engine tests ok\n");
 }

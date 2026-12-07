@@ -254,24 +254,26 @@ enum FeederKind {
 }
 
 // Top-level deck owners (Goose disallows nested `root struct` fields inside structs).
-var g_ds_a:     kometa::DeckSource          = kometa::DeckSource { .. };
-var g_ds_b:     kometa::DeckSource          = kometa::DeckSource { .. };
-var g_pipe_a:   kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
-var g_pipe_b:   kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
-var g_dec_a:    kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
-var g_dec_b:    kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
-var g_sess_a:   wcli::Client                = wcli::Client { .. };
-var g_sess_b:   wcli::Client                = wcli::Client { .. };
-var g_stream_a: wcli::ResponseStream        = wcli::ResponseStream { .. };
-var g_stream_b: wcli::ResponseStream        = wcli::ResponseStream { .. };
-var g_sig_a:    wcli::AbortSignal           = wcli::AbortSignal { .. };
-var g_sig_b:    wcli::AbortSignal           = wcli::AbortSignal { .. };
-var g_hdr_a:    u8[..8192]                  = [];
-var g_hdr_b:    u8[..8192]                  = [];
-var g_hls_a:    kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
-var g_hls_b:    kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
-var g_m3u8_a:   u8[..65536]                 = [];
-var g_m3u8_b:   u8[..65536]                 = [];
+var g_ds_a:      kometa::DeckSource          = kometa::DeckSource { .. };
+var g_ds_b:      kometa::DeckSource          = kometa::DeckSource { .. };
+var g_probe_ds:  kometa::DeckSource          = kometa::DeckSource { .. };
+var g_pipe_a:    kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
+var g_pipe_b:    kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
+var g_dec_a:     kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
+var g_dec_b:     kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
+var g_probe_dec: kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
+var g_sess_a:    wcli::Client                = wcli::Client { .. };
+var g_sess_b:    wcli::Client                = wcli::Client { .. };
+var g_stream_a:  wcli::ResponseStream        = wcli::ResponseStream { .. };
+var g_stream_b:  wcli::ResponseStream        = wcli::ResponseStream { .. };
+var g_sig_a:     wcli::AbortSignal           = wcli::AbortSignal { .. };
+var g_sig_b:     wcli::AbortSignal           = wcli::AbortSignal { .. };
+var g_hdr_a:     u8[..8192]                  = [];
+var g_hdr_b:     u8[..8192]                  = [];
+var g_hls_a:     kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
+var g_hls_b:     kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
+var g_m3u8_a:    u8[..65536]                 = [];
+var g_m3u8_b:    u8[..65536]                 = [];
 
 inline fn feeder_ds(id: u8) -> kometa::DeckSource& { return if id == 0 { g_ds_a } else { g_ds_b }; }
 inline fn feeder_pipe(id: u8) -> kometa::AudioStreamPipeline& { return if id == 0 { g_pipe_a } else { g_pipe_b }; }
@@ -696,9 +698,14 @@ fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
     return feeder_open_uri_inner(f, uri, true);
 }
 
-fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
-    let ds .= feeder_ds(f.slot_id);
-    let dec .= feeder_dec(f.slot_id);
+fn ingest_pump_mmap_loop(
+    ds:        kometa::DeckSource&,
+    dec:       kometa_codec::AudioDecoder&,
+    mf:        const core::MmapFile&,
+    max_iters: i64,
+    out_err:   bool&,
+) -> kometa::DeckSourceStatus {
+    out_err = false;
     var st = if ds.need().required || !ds.ready {
         kometa::DeckSourceStatus.NeedRead
     } else {
@@ -706,11 +713,11 @@ fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
     };
     var tmp:   u8[65536] = [0; 65536];
     var steps: i64       = 0;
-    while st == kometa::DeckSourceStatus.NeedRead && steps < 16 {
+    while st == kometa::DeckSourceStatus.NeedRead && steps < max_iters {
         steps += 1;
         let req = ds.need();
         guard req.required else { break; }
-        let file_sz = f.mf.size as! i64;
+        let file_sz = mf.size as! i64;
         if req.offset < 0 || req.offset >= file_sz {
             st = ds.feed_read(dec, max(0, min(req.offset, file_sz)), tmp[..0]);
             break;
@@ -720,17 +727,66 @@ fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
             st = ds.feed_read(dec, req.offset, tmp[..0]);
             break;
         }
-        let n, ok_r = core::mmap_file_read(f.mf, req.offset as! u64, tmp[..max_len]);
+        let n, ok_r = core::mmap_file_read(mf, req.offset as! u64, tmp[..max_len]);
         guard ok_r && n > 0 else {
-            f.stream_err = true;
+            out_err = true;
             return kometa::DeckSourceStatus.Error;
         }
         st = ds.feed_read(dec, req.offset, tmp[..n]);
+    }
+    return st;
+}
+
+fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
+    let ds .= feeder_ds(f.slot_id);
+    let dec .= feeder_dec(f.slot_id);
+    var io_err = false;
+    let st = ingest_pump_mmap_loop(ds, dec, f.mf, 16, io_err);
+    if io_err {
+        f.stream_err = true;
+        return kometa::DeckSourceStatus.Error;
     }
     if st == kometa::DeckSourceStatus.Ready || st == kometa::DeckSourceStatus.PcmFrame {
         f.ready = true;
     }
     return st;
+}
+
+// Quickly probes a local audio file's duration and basename title without touching active decks.
+fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..]&) -> bool {
+    out_dur_ms = 0;
+    out_title.clear();
+    guard uri.len > 0 else { return false; }
+
+    var host: u8[..128] = [];
+    var port: u16       = 0;
+    var path: u8[..256] = [];
+    guard ingest_split_url(uri, host, port, path) == IngestScheme.LocalFile else { return false; }
+
+    var last_sep: i64 = -1;
+    for b, i in uri {
+        if b == '/' || b == '\\' { last_sep = i; }
+    }
+    if last_sep >= 0 && last_sep + 1 < uri.len {
+        out_title.append(uri[(last_sep + 1)..]);
+    } else {
+        out_title.append(uri);
+    }
+
+    let mf, ok_m = core::mmap_file_open(uri);
+    guard ok_m && mf.size > 0 else { return false; }
+    defer core::mmap_file_close(mf);
+
+    g_probe_ds.reset(mf.size as! i64, false);
+    g_probe_dec.reset();
+    var io_err = false;
+    let _ = ingest_pump_mmap_loop(g_probe_ds, g_probe_dec, mf, 24, io_err);
+    let info = g_probe_ds.info();
+    g_probe_ds.reset(0, true);
+    g_probe_dec.reset();
+    guard !io_err && (info.sample_rate >= 8000 || info.duration_ms > 0) else { return false; }
+    out_dur_ms = info.duration_ms;
+    return true;
 }
 
 fn feeder_handle_tcp_redirect(f: DeckFeeder&, loc: const u8[:]) -> bool {

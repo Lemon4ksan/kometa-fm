@@ -154,6 +154,20 @@ fn add(q: PlaylistQueue&, uri: const u8[:], title: const u8[:] = "", duration_ms
     return true;
 }
 
+// Updates resolved metadata (`title`, `duration_ms`) for backing item `item_idx`.
+fn set_item_meta(q: PlaylistQueue&, item_idx: i64, title: const u8[:], duration_ms: u64) {
+    guard item_idx >= 0 && item_idx < q.len else { return; }
+    if title.len > 0 && q.items[item_idx].title.len == 0 {
+        let title_n = playlist_utf8_prefix_len(title, PLAYLIST_TITLE_CAP);
+        for i in title_n {
+            q.items[item_idx].title.push(title[i]);
+        }
+    }
+    if duration_ms > 0 && q.items[item_idx].duration_ms == 0 {
+        q.items[item_idx].duration_ms = duration_ms;
+    }
+}
+
 // Selects playback order position `pos` (`0..q.len`). Returns `false` if out of range.
 fn select(q: PlaylistQueue&, pos: i64) -> bool {
     guard pos >= 0 && pos < q.len else { return false; }
