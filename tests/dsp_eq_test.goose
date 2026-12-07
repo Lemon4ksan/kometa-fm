@@ -84,6 +84,63 @@ fn test_modes_and_presets() {
     assert(approx_eq(r.preamp_db, 0.0, 1e-6));
 }
 
+fn test_flat_in_mode_and_parametric_preservation() {
+    var r = kometa_dsp::EqualizerRack { .. };
+    assert(r.init(48000.0, kometa_dsp::EqMode.Parametric));
+    r.set_preamp(-2.5);
+    assert(r.add_band(kometa_dsp::EqBand {
+        enabled: true,
+        channel: kometa_dsp::EqChannel.Left,
+        kind:    kometa_dsp::BiquadKind.LowShelf,
+        freq_hz: 120.0,
+        q:       0.8,
+        gain_db: 4.5,
+    }) == 0);
+    assert(r.add_band(kometa_dsp::EqBand {
+        enabled: true,
+        channel: kometa_dsp::EqChannel.All,
+        kind:    kometa_dsp::BiquadKind.HighShelf,
+        freq_hz: 8500.0,
+        q:       0.71,
+        gain_db: -2.0,
+    }) == 1);
+
+    // Flat in Parametric keeps Parametric mode & band definitions, zeroing only gains and preamp.
+    r.load_preset(kometa_dsp::EqPresetKind.Flat);
+    assert(r.mode == kometa_dsp::EqMode.Parametric);
+    assert(r.band_count == 2);
+    assert(approx_eq(r.preamp_db, 0.0, 1e-6));
+    assert(approx_eq(r.bands[0].freq_hz, 120.0, 1e-4) && approx_eq(r.bands[0].gain_db, 0.0, 1e-6));
+    assert(r.bands[0].kind == kometa_dsp::BiquadKind.LowShelf && r.bands[0].channel == kometa_dsp::EqChannel.Left);
+    assert(approx_eq(r.bands[1].freq_hz, 8500.0, 1e-4) && approx_eq(r.bands[1].gain_db, 0.0, 1e-6));
+
+    // Restore non-zero Parametric gains, visit Warm/Graphic15/Graphic31, then return to Parametric.
+    var b0 = r.bands[0];
+    b0.gain_db = 4.5;
+    assert(r.set_band(0, b0));
+    r.set_preamp(-2.5);
+    r.load_preset(kometa_dsp::EqPresetKind.Warm);
+    assert(r.mode == kometa_dsp::EqMode.Graphic10 && r.band_count == 10);
+    r.set_mode(kometa_dsp::EqMode.Graphic15);
+    assert(r.band_count == 15);
+    r.set_mode(kometa_dsp::EqMode.Graphic31);
+    assert(r.band_count == 31);
+    r.set_mode(kometa_dsp::EqMode.Parametric);
+    assert(r.mode == kometa_dsp::EqMode.Parametric);
+    assert(r.band_count == 2);
+    assert(approx_eq(r.preamp_db, -2.5, 1e-6));
+    assert(approx_eq(r.bands[0].freq_hz, 120.0, 1e-4) && approx_eq(r.bands[0].q, 0.8, 1e-4));
+    assert(approx_eq(r.bands[0].gain_db, 4.5, 1e-6));
+    assert(r.bands[0].kind == kometa_dsp::BiquadKind.LowShelf && r.bands[0].channel == kometa_dsp::EqChannel.Left);
+    assert(approx_eq(r.bands[1].freq_hz, 8500.0, 1e-4));
+
+    // flatten() zeroes gains and preamp without wiping Parametric bands.
+    r.flatten();
+    assert(r.mode == kometa_dsp::EqMode.Parametric && r.band_count == 2);
+    assert(approx_eq(r.preamp_db, 0.0, 1e-6));
+    assert(approx_eq(r.bands[0].gain_db, 0.0, 1e-6));
+}
+
 fn test_parametric_response_and_processing() {
     var r = kometa_dsp::EqualizerRack { .. };
     assert(r.init(48000.0, kometa_dsp::EqMode.Parametric));
@@ -242,6 +299,7 @@ fn test_split_channel_eval_precision_low_sr_and_narrow_q() {
 
 fn main() {
     test_modes_and_presets();
+    test_flat_in_mode_and_parametric_preservation();
     test_parametric_response_and_processing();
     test_apo_config_roundtrip_and_malformed();
     test_split_channel_eval_precision_low_sr_and_narrow_q();

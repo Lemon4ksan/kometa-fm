@@ -78,15 +78,19 @@ struct EqBand {
 
 // Stack-fixed, zero-allocation Equalizer APO-style modular biquad filter rack.
 struct EqualizerRack {
-    sample_rate: f64              = 48000.0,
-    preamp_db:   f64              = 0.0,
-    preamp_lin:  f64              = 1.0,
-    bypass:      bool             = false,
-    mode:        EqMode           = EqMode.Parametric,
-    band_count:  i64              = 0,
-    bands:       EqBand[32]       = [EqBand { .. }; 32],
-    filters:     BiquadStereo[32] = [BiquadStereo { .. }; 32],
-    valid:       bool[32]         = [false; 32],
+    sample_rate:     f64              = 48000.0,
+    preamp_db:       f64              = 0.0,
+    preamp_lin:      f64              = 1.0,
+    bypass:          bool             = false,
+    mode:            EqMode           = EqMode.Parametric,
+    band_count:      i64              = 0,
+    bands:           EqBand[32]       = [EqBand { .. }; 32],
+    filters:         BiquadStereo[32] = [BiquadStereo { .. }; 32],
+    valid:           bool[32]         = [false; 32],
+    has_saved_param: bool             = false,
+    saved_param_cnt: i64              = 0,
+    saved_param_pre: f64              = 0.0,
+    saved_param:     EqBand[32]       = [EqBand { .. }; 32],
 }
 
 inline fn eq_band_valid(b: const EqBand&, sample_rate: f64) -> bool {
@@ -158,6 +162,9 @@ fn init(r: EqualizerRack&, sample_rate: f64, mode: EqMode = EqMode.Parametric) -
     r.preamp_db = 0.0;
     r.bypass = false;
     r.band_count = 0;
+    r.has_saved_param = false;
+    r.saved_param_cnt = 0;
+    r.saved_param_pre = 0.0;
     r.set_mode(mode);
     return true;
 }
@@ -172,11 +179,31 @@ fn set_sample_rate(r: EqualizerRack&, sample_rate: f64) -> bool {
     return true;
 }
 
-// Switches `r` to `mode`. Graphic modes populate ISO center bands; `Parametric` keeps active bands.
+// Switches `r` to `mode`, preserving `Parametric` bands across Graphic trips.
 fn set_mode(r: EqualizerRack&, mode: EqMode) {
+    if r.mode == EqMode.Parametric && mode != EqMode.Parametric {
+        let cnt = clamp(r.band_count, 0, EQ_MAX_BANDS);
+        r.saved_param_cnt = cnt;
+        r.saved_param_pre = r.preamp_db;
+        for i in 0..cnt {
+            r.saved_param[i] = r.bands[i];
+        }
+        r.has_saved_param = true;
+    }
+    let prev_mode = r.mode;
     r.mode = mode;
     match mode {
         Parametric => {
+            if prev_mode != EqMode.Parametric && r.has_saved_param {
+                let cnt = clamp(r.saved_param_cnt, 0, EQ_MAX_BANDS);
+                r.band_count = cnt;
+                r.preamp_db = r.saved_param_pre;
+                for i in 0..cnt {
+                    r.bands[i] = r.saved_param[i];
+                    r.filters[i].reset();
+                }
+                r.has_saved_param = false;
+            }
             eq_recompute_all(r);
         },
         Graphic10 => {
@@ -191,8 +218,23 @@ fn set_mode(r: EqualizerRack&, mode: EqMode) {
     }
 }
 
-// Loads a factory preset into `r`, resetting states and adjusting `preamp_db` safely.
+// Zeroes preamp and all active band gains while keeping the current mode and band definitions.
+fn flatten(r: EqualizerRack&) {
+    r.preamp_db = 0.0;
+    let n = clamp(r.band_count, 0, EQ_MAX_BANDS);
+    for i in 0..n {
+        r.bands[i].gain_db = 0.0;
+        r.filters[i].reset();
+    }
+    eq_recompute_all(r);
+}
+
+// Loads a factory preset into `r`. `Flat` zeroes the active mode; other presets enter `Graphic10`.
 fn load_preset(r: EqualizerRack&, preset: EqPresetKind) {
+    if preset == EqPresetKind.Flat {
+        r.flatten();
+        return;
+    }
     r.set_mode(EqMode.Graphic10);
     r.preamp_db = 0.0;
     match preset {

@@ -870,6 +870,15 @@ fn engine_u8_to_eq_mode(v: u8) -> kometa_dsp::EqMode {
     return kometa_dsp::EqMode.Parametric;
 }
 
+fn engine_eq_mode_to_u8(m: kometa_dsp::EqMode) -> u8 {
+    return match m {
+        Parametric => 0,
+        Graphic10 => 1,
+        Graphic15 => 2,
+        Graphic31 => 3,
+    };
+}
+
 fn engine_persist_eq_and_state(eng: const PlayerEngine&) {
     let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
     guard ddir.len > 0 else { return; }
@@ -929,7 +938,8 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         eng.cfg.active_preset_len = 0;
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqResetFlat {
-        eng.eq.reset();
+        eng.eq.flatten();
+        eng.cfg.auto_preamp = false;
         kometa_ipc::ipc_set_text8(eng.cfg.active_preset, eng.cfg.active_preset_len, "");
     } else if k == kometa_ipc::DaemonCmdKind.EqLoadPreset {
         let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
@@ -941,6 +951,7 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         else {
             guard ddir.len > 0 && storage_load_preset(ddir, nm, eng.eq) else { return false; }
         }
+        eng.cfg.eq_mode = engine_eq_mode_to_u8(eng.eq.mode);
         kometa_ipc::ipc_set_text8(eng.cfg.active_preset, eng.cfg.active_preset_len, nm);
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqSavePreset {
@@ -1342,10 +1353,7 @@ fn export_snapshot(eng: const PlayerEngine&, out: kometa_ipc::DaemonStateSnapsho
         export_snapshot_deck(eng.deck_b, out);
     }
 
-    out.eq_mode = if eng.eq.mode == kometa_dsp::EqMode.Graphic10 { 1 }
-        else if eng.eq.mode == kometa_dsp::EqMode.Graphic15 { 2 }
-        else if eng.eq.mode == kometa_dsp::EqMode.Graphic31 { 3 }
-        else { 0 };
+    out.eq_mode = engine_eq_mode_to_u8(eng.eq.mode);
     out.eq_bypass = eng.eq.bypass;
     out.eq_preamp_db = eng.eq.preamp_db;
     out.eq_auto_preamp = eng.cfg.auto_preamp;

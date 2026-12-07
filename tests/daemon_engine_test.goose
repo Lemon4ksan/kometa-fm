@@ -493,6 +493,47 @@ fn test_flac_4608_24bit_playback() {
     assert(snap.duration_ms > 1000 && snap.position_ms > 0);
 }
 
+fn test_eq_mode_preserve_and_flatten() {
+    let dir = str(".lit/cache/daemon_eq_pres_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    assert(eng.apply_apo_text("Preamp: -1.5 dB\nFilter 1: ON PK Fc 220 Hz Gain 5.0 dB Q 1.2\n", true));
+    var flat_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
+    kometa_ipc::ipc_set_text16(flat_c.text, flat_c.text_len, "Flat");
+    assert(eng.apply_cmd(flat_c));
+
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 0 && snap.eq_band_count == 1);
+    assert(snap.eq_bands[0].freq_hz > 219.0 && snap.eq_bands[0].freq_hz < 221.0);
+    assert(snap.eq_bands[0].gain_db == 0.0 && snap.eq_preamp_db == 0.0);
+
+    // Restore gain, load Warm (switches to Graphic-10), cycle back to Parametric -> original band survives.
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
+        kind: kometa_ipc::DaemonCmdKind.EqSetBand, arg_i64: 0, arg_bool: true,
+        arg_u8_b: 0, arg_u8_c: 5, arg_f64: 220.0, arg_f32: 1.2, arg_f64_b: 5.0, ..
+    }));
+    var warm_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
+    kometa_ipc::ipc_set_text16(warm_c.text, warm_c.text_len, "Warm");
+    assert(eng.apply_cmd(warm_c));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 1 && eng.cfg.eq_mode == 1);
+
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 0, .. }));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 0 && snap.eq_band_count == 1);
+    assert(snap.eq_bands[0].freq_hz > 219.0 && snap.eq_bands[0].freq_hz < 221.0);
+    assert(snap.eq_bands[0].gain_db == 5.0);
+
+    // EqResetFlat flattens gain to 0.0 while keeping Parametric band definitions.
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqResetFlat, .. }));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 0 && snap.eq_band_count == 1 && snap.eq_bands[0].gain_db == 0.0);
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -503,5 +544,6 @@ fn main() {
     test_step2_probe_resume_and_gapless();
     test_step3_dvr_clip_rec_and_cue_swap();
     test_flac_4608_24bit_playback();
+    test_eq_mode_preserve_and_flatten();
     print("daemon engine tests ok\n");
 }
