@@ -52,6 +52,7 @@ import dsp.generator;
 
 import player.stream_pipeline;
 import player.playlist;
+import player.deck_source;
 
 const VERSION: const u8[:] = "0.1.0";
 
