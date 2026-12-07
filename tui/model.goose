@@ -44,6 +44,15 @@ enum QueueSubFocus {
     DspGen,
 }
 
+enum NumEditTarget {
+    None,
+    ParamFreq,
+    ParamQ,
+    ParamGain,
+    EqPreamp,
+    GraphicGain,
+}
+
 struct TuiModel {
     screen:             TuiScreen                       = TuiScreen.EqAnalysis,
     eq_focus:           EqSubFocus                      = EqSubFocus.BandEdit,
@@ -67,6 +76,7 @@ struct TuiModel {
     last_area_h:        i32                             = 24,
     eq_plot_rect:       loon::Rect                      = loon::Rect { .. },
     eq_mode_rect:       loon::Rect                      = loon::Rect { .. },
+    eq_preamp_rect:     loon::Rect                      = loon::Rect { .. },
     eq_body_rect:       loon::Rect                      = loon::Rect { .. },
     eq_preset_bar_rect: loon::Rect                      = loon::Rect { .. },
     meter_mode_rect:    loon::Rect                      = loon::Rect { .. },
@@ -75,6 +85,13 @@ struct TuiModel {
     picker_rect:        loon::Rect                      = loon::Rect { .. },
     url_rect:           loon::Rect                      = loon::Rect { .. },
     dsp_rect:           loon::Rect                      = loon::Rect { .. },
+    num_edit:           NumEditTarget                   = NumEditTarget.None,
+    num_band:           i64                             = 0,
+    num_pristine:       bool                            = false,
+    num_rect:           loon::Rect                      = loon::Rect { .. },
+    last_click_tick:    u64                             = 0,
+    last_click_x:       i32                             = -1,
+    last_click_y:       i32                             = -1,
     eq_y_span:          f64                             = 12.0,
     gonio_hist_x:       i8[256]                         = [0; 256],
     gonio_hist_y:       i8[256]                         = [0; 256],

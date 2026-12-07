@@ -329,9 +329,192 @@ fn tui_cycle_eq_mode(m: TuiModel&) {
     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: next_m, .. });
 }
 
+fn tui_ascii_lower(c: u8) -> u8 {
+    return if c >= 'A' && c <= 'Z' { c + 32 } else { c };
+}
+
+fn tui_parse_num(raw: const u8[:], allow_k: bool) -> f64, bool {
+    var lo: i64 = 0;
+    var hi = raw.len;
+    while lo < hi && tui_is_ws(raw[lo]) { lo += 1; }
+    while hi > lo && tui_is_ws(raw[hi - 1]) { hi -= 1; }
+    guard lo < hi else { return 0.0, false; }
+
+    if hi - lo >= 2 && tui_ascii_lower(raw[hi - 2]) == 'h' && tui_ascii_lower(raw[hi - 1]) == 'z' {
+        hi -= 2;
+    } else if hi - lo >= 2 && tui_ascii_lower(raw[hi - 2]) == 'd' && tui_ascii_lower(raw[hi - 1]) == 'b' {
+        hi -= 2;
+    }
+    while hi > lo && tui_is_ws(raw[hi - 1]) { hi -= 1; }
+    guard lo < hi else { return 0.0, false; }
+
+    var mul: f64 = 1.0;
+    if allow_k && tui_ascii_lower(raw[hi - 1]) == 'k' {
+        mul = 1000.0;
+        hi -= 1;
+        while hi > lo && tui_is_ws(raw[hi - 1]) { hi -= 1; }
+    }
+    guard lo < hi else { return 0.0, false; }
+
+    var sign: f64 = 1.0;
+    if raw[lo] == '-' {
+        sign = -1.0;
+        lo += 1;
+    } else if raw[lo] == '+' {
+        lo += 1;
+    }
+    guard lo < hi else { return 0.0, false; }
+
+    var int_part:  f64  = 0.0;
+    var frac_part: f64  = 0.0;
+    var frac_div:  f64  = 1.0;
+    var saw_digit: bool = false;
+    var saw_dot:   bool = false;
+    for i in lo..hi {
+        let ch = raw[i];
+        if ch >= '0' && ch <= '9' {
+            saw_digit = true;
+            let d: f64 = ch - '0';
+            if !saw_dot {
+                int_part = int_part * 10.0 + d;
+            } else if frac_div < 1e12 {
+                frac_div *= 10.0;
+                frac_part += d / frac_div;
+            }
+        } else if (ch == '.' || ch == ',') && !saw_dot {
+            saw_dot = true;
+        } else {
+            return 0.0, false;
+        }
+    }
+    guard saw_digit else { return 0.0, false; }
+    let v = sign * (int_part + frac_part) * mul;
+    guard kometa_dsp::dsp_is_finite(v) else { return 0.0, false; }
+    return v, true;
+}
+
+fn tui_begin_num_edit(m: TuiModel&, target: NumEditTarget, band_idx: i64) {
+    guard target != NumEditTarget.None else { return; }
+    var buf: u8[>..] = [];
+    if target == NumEditTarget.EqPreamp {
+        tui_fmt_fixed1(m.snap.eq_preamp_db, buf);
+    } else {
+        guard band_idx >= 0 && band_idx < m.snap.eq_band_count else { return; }
+        let b = m.snap.eq_bands[band_idx];
+        match target {
+            ParamFreq => { tui_fmt_fixed1(b.freq_hz, buf); },
+            ParamQ => { tui_fmt_fixed2(b.q, buf); },
+            ParamGain, GraphicGain => { tui_fmt_fixed1(b.gain_db, buf); },
+            _ => {},
+        }
+    }
+    m.num_edit = target;
+    m.num_band = band_idx;
+    m.num_pristine = true;
+    loon::editor_set(g_num_editor, buf[..], loon::EditorOptions { max_bytes: 16, focused: true, .. });
+}
+
+fn tui_commit_num_edit(m: TuiModel&) -> bool {
+    let target = m.num_edit;
+    let bidx = m.num_band;
+    m.num_edit = NumEditTarget.None;
+    m.num_pristine = false;
+    guard target != NumEditTarget.None else { return false; }
+
+    let val, ok = tui_parse_num(g_num_editor.value[..], target == NumEditTarget.ParamFreq);
+    guard ok else {
+        model_set_status(m, "Invalid number");
+        return false;
+    }
+
+    if target == NumEditTarget.EqPreamp {
+        let next_pre = clamp(val, -24.0, 24.0);
+        m.snap.eq_auto_preamp = false;
+        m.snap.eq_preset_len = 0;
+        m.local_eq.set_preamp(next_pre);
+        m.snap.eq_preamp_db = m.local_eq.preamp_db;
+        model_recompute_curve(m);
+        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetPreamp, arg_f64: next_pre, .. });
+        return true;
+    }
+
+    guard bidx >= 0 && bidx < m.snap.eq_band_count else { return false; }
+    var b = m.snap.eq_bands[bidx];
+    if target == NumEditTarget.ParamFreq {
+        let sr = if m.local_eq.sample_rate >= 8000.0 { m.local_eq.sample_rate } else { 48000.0 };
+        b.freq_hz = clamp(val, 20.0, min(20000.0, 0.495 * sr));
+    } else if target == NumEditTarget.ParamQ {
+        b.q = clamp(val, 0.05, 40.0);
+    } else {
+        b.gain_db = clamp(val, -24.0, 24.0);
+        b.enabled = true;
+    }
+    tui_emit_band(m, bidx, b);
+    return true;
+}
+
+fn tui_handle_num_key(
+    m:       TuiModel&,
+    event:   loon_terminal::Event,
+    payload: const u8[:],
+    key:     loon_terminal::Key,
+) -> loon_terminal::LoopAction {
+    if key.code == loon_terminal::KeyCode.Escape {
+        m.num_edit = NumEditTarget.None;
+        m.num_pristine = false;
+        return loon_terminal::LoopAction.Draw;
+    }
+    if key.code == loon_terminal::KeyCode.Enter {
+        let _ = tui_commit_num_edit(m);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if key.code == loon_terminal::KeyCode.Tab {
+        let prev_t = m.num_edit;
+        let prev_b = m.num_band;
+        if tui_commit_num_edit(m) {
+            if prev_t == NumEditTarget.ParamFreq {
+                tui_begin_num_edit(m, NumEditTarget.ParamQ, prev_b);
+            } else if prev_t == NumEditTarget.ParamQ {
+                tui_begin_num_edit(m, NumEditTarget.ParamGain, prev_b);
+            } else if prev_t == NumEditTarget.ParamGain {
+                tui_begin_num_edit(m, NumEditTarget.ParamFreq, prev_b);
+            } else if prev_t == NumEditTarget.GraphicGain && m.snap.eq_band_count > 0 {
+                let nb = (prev_b + 1) % m.snap.eq_band_count;
+                m.selected_band = nb;
+                tui_begin_num_edit(m, NumEditTarget.GraphicGain, nb);
+            }
+        }
+        return loon_terminal::LoopAction.Draw;
+    }
+    if key.code == loon_terminal::KeyCode.Character {
+        if key.modifiers.control || key.modifiers.alt || key.modifiers.super_key {
+            return loon_terminal::LoopAction.Wait;
+        }
+        let c = key.scalar;
+        let allow_k = (m.num_edit == NumEditTarget.ParamFreq) && (c == 'k' || c == 'K');
+        let ok_ch = (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '-' || c == '+' || allow_k;
+        guard ok_ch else { return loon_terminal::LoopAction.Wait; }
+        if m.num_pristine {
+            g_num_editor.value.clear();
+            g_num_editor.caret = 0;
+            m.num_pristine = false;
+        }
+    } else if key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right
+        || key.code == loon_terminal::KeyCode.Home || key.code == loon_terminal::KeyCode.End
+        || key.code == loon_terminal::KeyCode.Backspace || key.code == loon_terminal::KeyCode.Delete
+    {
+        m.num_pristine = false;
+    } else {
+        return loon_terminal::LoopAction.Wait;
+    }
+    let _ = loon::editor_handle(g_num_editor, event, payload, loon::EditorOptions { max_bytes: 16, focused: true, .. });
+    return loon_terminal::LoopAction.Draw;
+}
+
 fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u8[:], key: loon_terminal::Key) -> loon_terminal::LoopAction {
     let ch = tui_hotkey(key);
     if m.show_presets { return tui_handle_eq_preset_key(m, key); }
+    if m.num_edit != NumEditTarget.None { return tui_handle_num_key(m, event, payload, key); }
     if m.show_apo_drawer {
         if key.code == loon_terminal::KeyCode.Escape {
             m.show_apo_drawer = false;
@@ -453,6 +636,15 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         return loon_terminal::LoopAction.Draw;
     }
     guard bc > 0 else { return loon_terminal::LoopAction.Wait; }
+
+    if key.code == loon_terminal::KeyCode.Enter {
+        if m.snap.eq_mode == 0 {
+            tui_begin_num_edit(m, NumEditTarget.ParamFreq, m.selected_band);
+        } else {
+            tui_begin_num_edit(m, NumEditTarget.GraphicGain, m.selected_band);
+        }
+        return loon_terminal::LoopAction.Draw;
+    }
 
     if (m.snap.eq_mode == 0 && (key.code == loon_terminal::KeyCode.Up || key.code == loon_terminal::KeyCode.Down))
         || (m.snap.eq_mode != 0 && (key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right))
@@ -756,6 +948,15 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if loon::editor_handle(g_apo_editor, event, payload, loon::EditorOptions { multiline: true, focused: true, .. }) {
                     return loon_terminal::LoopAction.Draw;
                 }
+            } else if m.screen == TuiScreen.EqAnalysis && m.num_edit != NumEditTarget.None {
+                if m.num_pristine {
+                    g_num_editor.value.clear();
+                    g_num_editor.caret = 0;
+                    m.num_pristine = false;
+                }
+                if loon::editor_handle(g_num_editor, event, payload, loon::EditorOptions { max_bytes: 16, focused: true, .. }) {
+                    return loon_terminal::LoopAction.Draw;
+                }
             } else if !m.zen_cassette && !m.show_presets && !m.show_help && m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput {
                 if loon::editor_handle(g_url_editor, event, payload, loon::EditorOptions { focused: true, .. }) {
                     return loon_terminal::LoopAction.Draw;
@@ -782,7 +983,9 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     return loon_terminal::LoopAction.Draw;
                 }
             }
-            let typing = m.show_presets || m.show_apo_drawer || (m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput);
+            let typing = m.show_presets || m.show_apo_drawer
+                || (m.screen == TuiScreen.EqAnalysis && m.num_edit != NumEditTarget.None)
+                || (m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput);
 
             if !typing {
                 if (ch == 'q' || ch == 'Q') && !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key {
@@ -919,6 +1122,26 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 return loon_terminal::LoopAction.Wait;
             }
             if mv.mouse.action == loon_terminal::MouseAction.Press && mv.mouse.button == loon_terminal::MouseButton.Left {
+                let is_dbl = (m.tick_count - m.last_click_tick <= 14)
+                    && abs(mx - m.last_click_x) <= 1
+                    && my == m.last_click_y;
+                if is_dbl {
+                    m.last_click_x = -1;
+                    m.last_click_y = -1;
+                } else {
+                    m.last_click_tick = m.tick_count;
+                    m.last_click_x = mx;
+                    m.last_click_y = my;
+                }
+                var cancelled_num = false;
+                if m.num_edit != NumEditTarget.None {
+                    if tui_in_rect(m.num_rect, mx, my) {
+                        return loon_terminal::LoopAction.Wait;
+                    }
+                    m.num_edit = NumEditTarget.None;
+                    m.num_pristine = false;
+                    cancelled_num = true;
+                }
                 if my == 2 {
                     if m.last_area_w >= 72 && mx >= m.last_area_w - 10 {
                         m.show_help = !m.show_help;
@@ -982,6 +1205,12 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         tui_cycle_eq_mode(m);
                         return loon_terminal::LoopAction.Draw;
                     }
+                    if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_preamp_rect, mx, my) {
+                        if is_dbl {
+                            tui_begin_num_edit(m, NumEditTarget.EqPreamp, 0);
+                        }
+                        return loon_terminal::LoopAction.Draw;
+                    }
                     if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_preset_bar_rect, mx, my) {
                         let rx = mx - m.eq_preset_bar_rect.x;
                         for pi in 8 {
@@ -1024,12 +1253,26 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                             if idx >= 0 && idx < bc {
                                 m.selected_band = idx;
                                 m.eq_table.row = idx;
+                                if is_dbl {
+                                    let rx = mx - m.eq_body_rect.x;
+                                    let tgt = if rx >= 17 && rx < 28 {
+                                        NumEditTarget.ParamFreq
+                                    } else if rx >= 30 && rx < 38 {
+                                        NumEditTarget.ParamQ
+                                    } else {
+                                        NumEditTarget.ParamGain
+                                    };
+                                    tui_begin_num_edit(m, tgt, idx);
+                                }
                                 return loon_terminal::LoopAction.Draw;
                             }
                         } else if m.snap.eq_mode != 0 && tui_in_rect(m.eq_body_rect, mx, my) {
                             let idx = tui_fader_band_at_x(m, mx);
                             if idx >= 0 {
                                 m.selected_band = idx;
+                                if is_dbl && my == m.eq_body_rect.y {
+                                    tui_begin_num_edit(m, NumEditTarget.GraphicGain, idx);
+                                }
                                 return loon_terminal::LoopAction.Draw;
                             }
                         } else if tui_in_rect(m.eq_plot_rect, mx, my) {
@@ -1083,6 +1326,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         return loon_terminal::LoopAction.Draw;
                     }
                 }
+                if cancelled_num { return loon_terminal::LoopAction.Draw; }
             }
             return loon_terminal::LoopAction.Wait;
         },

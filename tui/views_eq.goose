@@ -52,6 +52,18 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     );
     let box = loon::panel(frame, area, title[..], if s.eq_bypass { tui_dim_style() } else { tui_cream_style() });
     m.eq_mode_rect = loon::Rect { area.x + 1, area.y, min(area.width, 6 + (mode_lbl.len as i32)), 1 };
+    let pre_x0 = area.x + 8 + (mode_lbl.len as i32);
+    let pre_lbl_w = 6 + (pre_s.len as i32) + (if s.eq_auto_preamp { 6 } else { 0 });
+    if pre_x0 < area.x + area.width - 2 {
+        m.eq_preamp_rect = loon::Rect { pre_x0, area.y, min(area.x + area.width - 1 - pre_x0, pre_lbl_w), 1 };
+    }
+    if m.num_edit == NumEditTarget.EqPreamp && pre_x0 + 4 < area.x + area.width - 2 {
+        let ed_w = min(7, area.x + area.width - 1 - (pre_x0 + 4));
+        if ed_w >= 4 {
+            m.num_rect = loon::Rect { pre_x0 + 4, area.y, ed_w, 1 };
+            tui_draw_num_editor(frame, m.num_rect, m);
+        }
+    }
     guard box.width >= 10 && box.height >= 4 else { return; }
 
     let plot_h = box.height - 1;
@@ -201,7 +213,7 @@ fn tui_append_pad_left(out: u8[>..]&, s: const u8[:], width: i64) {
 
 fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " Parametric Bands (k/j Gain | ←/→ Freq | [/] Q | f Type | C Ch | e On | i Add | x Del | m Mode) ", tui_dim_style());
+    let box = loon::panel(frame, area, " Parametric Bands (k/j Gain | ←/→ Freq | [/] Q | Enter Edit | f Type | C Ch | e On | i/x | m Mode) ", tui_dim_style());
     guard box.height >= 2 && box.width >= 20 else { return; }
     m.eq_body_rect = loon::Rect { box.x, box.y + 1, box.width, max(0, box.height - 1) };
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
@@ -243,12 +255,24 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let row_rect = loon::Rect { box.x, box.y + 1 + (r as i32), box.width, 1 };
         loon::fill(frame, row_rect, st);
         loon::text(frame, row_rect, box.x, row_rect.y, line[..], st);
+        if idx == m.num_band && m.num_edit != NumEditTarget.None {
+            let er = match m.num_edit {
+                ParamFreq => loon::Rect { box.x + 17, row_rect.y, min(8, max(0, box.width - 17)), 1 },
+                ParamQ => loon::Rect { box.x + 32, row_rect.y, min(5, max(0, box.width - 32)), 1 },
+                ParamGain => loon::Rect { box.x + 39, row_rect.y, min(6, max(0, box.width - 39)), 1 },
+                _ => loon::Rect { .. },
+            };
+            if er.width >= 3 {
+                m.num_rect = er;
+                tui_draw_num_editor(frame, er, m);
+            }
+        }
     }
 }
 
 fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Band | ↑/↓,k/j Gain | m Mode | a AutoPre | p Pres) "), tui_dim_style());
+    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Band | ↑/↓,k/j Gain | Enter Edit | m Mode | a AutoPre | p Pres) "), tui_dim_style());
     guard box.height >= 4 && box.width >= 10 else { return; }
     m.eq_body_rect = box;
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
@@ -290,6 +314,11 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         var g_s: u8[>..] = [];
         tui_fmt_fixed1(b.gain_db, g_s);
         loon::text(frame, loon::Rect { x0, box.y, col_w, 1 }, x0 + 1, box.y, g_s[..], if sel { tui_magenta_style() } else { tui_dim_style() });
+        if m.num_edit == NumEditTarget.GraphicGain && idx == m.num_band {
+            let er = loon::Rect { x0 + 1, box.y, max(5, col_w - 1), 1 };
+            m.num_rect = er;
+            tui_draw_num_editor(frame, er, m);
+        }
 
         var lo_py: i32 = -1;
         var hi_py: i32 = -1;

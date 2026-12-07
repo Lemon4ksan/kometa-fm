@@ -16,8 +16,10 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.last_area_h = frame.area.height;
     m.eq_plot_rect = loon::Rect { .. };
     m.eq_mode_rect = loon::Rect { .. };
+    m.eq_preamp_rect = loon::Rect { .. };
     m.eq_body_rect = loon::Rect { .. };
     m.eq_preset_bar_rect = loon::Rect { .. };
+    m.num_rect = loon::Rect { .. };
     m.meter_mode_rect = loon::Rect { .. };
     m.zen_btns_rect = loon::Rect { .. };
     m.q_list_rect = loon::Rect { .. };
@@ -41,6 +43,11 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
         loon::split(rows[2], loon::Axis.Horizontal, [loon::flex(), loon::fixed(22)], cols);
         main_area = cols[0];
         tui_draw_meter_rail(frame, cols[1], m);
+    }
+
+    if m.show_help || m.show_welcome || m.zen_cassette || m.show_presets || m.show_apo_drawer || m.screen != TuiScreen.EqAnalysis {
+        m.num_edit = NumEditTarget.None;
+        m.num_pristine = false;
     }
 
     if m.show_help {

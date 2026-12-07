@@ -290,6 +290,50 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     });
     assert(m.snap.eq_mode == 0 && m.snap.eq_band_count == 1 && m.snap.eq_bands[0].gain_db == 0.0);
 
+    // Inline numeric edit: double-click Freq -> "1250\r", Enter + Tab -> Q "2.5" + Tab -> Gain "-3.5\r",
+    // Esc cancels without mutating, 2.5k -> 2500 Hz, dbl-click Pre -> "-4.2\r", dbl-click Graphic fader -> "4.5\r".
+    m.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[<0;22;21M\x1b[<0;22;21M1250\r\r\t2.5\t-3.5\r\x1b[<0;22;21M\x1b[<0;22;21M999\x1b[27u\x1b[<0;22;21M\x1b[<0;22;21M2.5k\r\x1b[<0;21;4M\x1b[<0;21;4M-4.2\rq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_mode == 0);
+    assert(m.snap.eq_bands[0].freq_hz > 2499.0 && m.snap.eq_bands[0].freq_hz < 2501.0);
+    assert(m.snap.eq_bands[0].q > 2.49 && m.snap.eq_bands[0].q < 2.51);
+    assert(m.snap.eq_bands[0].gain_db > -3.51 && m.snap.eq_bands[0].gain_db < -3.49);
+    assert(!m.snap.eq_auto_preamp && m.snap.eq_preamp_db > -4.21 && m.snap.eq_preamp_db < -4.19);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetPreamp));
+
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "m\x1b[<0;6;20M\x1b[<0;6;20M4.5\rq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_mode == 1);
+    assert(m.snap.eq_bands[0].gain_db > 4.49 && m.snap.eq_bands[0].gain_db < 4.51);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetGraphicBand));
+
+    // Comma decimal (-2,75 -> -2.75), invalid lone '-' rejected, and active editor renders footer hint.
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[<0;6;20M\x1b[<0;6;20M-2,75\r\x1b[<0;6;20M\x1b[<0;6;20M-\rq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_bands[0].gain_db > -2.76 && m.snap.eq_bands[0].gain_db < -2.74);
+
+    m.num_edit = kometa_tui::NumEditTarget.GraphicGain;
+    m.num_band = 0;
+    m.num_pristine = true;
+    var fnum = loon::Frame { .. };
+    assert(loon::begin(fnum, 120, 34));
+    kometa_tui::tui_paint(m, fnum);
+    var nout: u8[>..] = [];
+    loon::snapshot(fnum, nout);
+    assert(find(nout[..], "Enter Apply | Tab Next | Esc Cancel") >= 0);
+    m.num_edit = kometa_tui::NumEditTarget.None;
+    m.num_pristine = false;
+
     // Cassette Zen mode ('z') and Help overlay ('?') render + Phosphor goniometer
     kometa_tui::model_push_gonio(m, m.vis);
     kometa_tui::model_push_gonio(m, m.vis);

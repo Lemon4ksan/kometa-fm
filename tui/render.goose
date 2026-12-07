@@ -20,6 +20,7 @@ var g_gonio_canvas: loon::Canvas     = loon::Canvas { .. };
 var g_picker:       loon::FilePicker = loon::FilePicker { .. };
 var g_url_editor:   loon::Editor     = loon::Editor { .. };
 var g_apo_editor:   loon::Editor     = loon::Editor { .. };
+var g_num_editor:   loon::Editor     = loon::Editor { .. };
 var g_picker_ready: bool             = false;
 
 fn tui_open_cwd_picker() -> bool {
@@ -53,7 +54,23 @@ fn tui_widgets_init() {
     g_url_editor.caret = 0;
     g_apo_editor.value.clear();
     g_apo_editor.caret = 0;
+    g_num_editor.value.clear();
+    g_num_editor.caret = 0;
     g_picker_ready = tui_open_cwd_picker();
+}
+
+fn tui_draw_num_editor(frame: loon::Frame&, rect: loon::Rect, m: const TuiModel&) {
+    let st = if m.num_pristine {
+        loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xFDE68A), bold: true, .. }
+    } else {
+        loon::Style { fg: loon::rgb(0xFFFFFF), bg: loon::rgb(0x1E293B), bold: true, .. }
+    };
+    loon::editor_draw(frame, rect, g_num_editor, loon::EditorOptions {
+        multiline: false,
+        focused:   true,
+        style:     st,
+        ..
+    });
 }
 
 const TUI_BG_DECK:    u32 = 0x0E111A;
@@ -541,7 +558,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
         "          g Signal Gen On/Off | G Wave (Sine / Sweep / White / Pink)",
         "REC/DVR:  o Live WAV Rec | O Save 15s DVR Clip | B Cue Deck B | W Swap Decks A<->B",
         "DROP:     Drag & Drop files/URLs anywhere -> Open 1st & Enqueue rest (or pass CLI args)",
-        "MOUSE:    Click EQ Curve/Faders/Presets/Transport/Tabs | Scroll EQ=Gain, Else=Vol",
+        "MOUSE:    Click EQ/Faders/Presets/Tabs | DblClick Num Edit | Scroll EQ=Gain, Else=Vol",
     ];
     let want_h = min(area.height, (rows.len as i32) + 2);
     let want_w = min(area.width, 90);
@@ -571,7 +588,9 @@ fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
         "Space Play | -/+ Vol | ←/→ Seek | </> Rate | v Tap | 1-3 Tab | q Bg | ^Q Stop"
     } else {
         match m.screen {
-            EqAnalysis => if m.snap.eq_mode == 0 {
+            EqAnalysis => if m.num_edit != NumEditTarget.None {
+                "Enter Apply | Tab Next | Esc Cancel | 0-9 . - k"
+            } else if m.snap.eq_mode == 0 {
                 "1-3 Tab | Space Play | -/+ Vol | k/j Gain | ←/→ Freq | [/] Q | m Mode | p Pres | q Bg | ^Q Stop"
             } else {
                 "1-3 Tab | Space Play | -/+ Vol | ↑/↓,k/j Gain | ←/→ Band | m Mode | p Pres | q Bg | ^Q Stop"
