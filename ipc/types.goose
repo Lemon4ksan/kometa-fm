@@ -94,6 +94,17 @@ struct HubMetaMsg {
     port:            u16 = 0,
 }
 
+// Engine/Test -> Hub shutdown trigger queued on its own type.
+struct HubStopMsg {
+    stop: bool = true,
+}
+
+// Engine -> Hub latest formatted Equalizer APO `.txt` cache (`GET /api/v1/eq/apo`).
+struct DaemonApoText {
+    data: u8[4096] = [0; 4096],
+    len:  u16      = 0,
+}
+
 // Rolling playlist window entry embedded in `DaemonStateSnapshot`.
 struct QueueEntryView {
     title:       u8[64]  = [0; 64],
