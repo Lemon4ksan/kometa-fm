@@ -73,6 +73,7 @@ fn main() {
     var model = kometa_tui::TuiModel { .. };
     kometa_tui::model_init(model);
     model.port = port;
+    model.show_welcome = kometa_tui::tui_mark_first_open(dir_ovr[..]);
 
     var opts = loon_native::options();
     opts.input = loon::InputModes {

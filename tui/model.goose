@@ -56,6 +56,7 @@ struct TuiModel {
     show_phase:         bool                            = false,
     zen_cassette:       bool                            = false,
     show_help:          bool                            = false,
+    show_welcome:       bool                            = false,
     vu_analog:          bool                            = false,
     show_spec_eq:       bool                            = false,
     reel_phase:         f64                             = 0.0,

@@ -410,6 +410,51 @@ fn test_step4_rec_clip_cue_and_swap() {
     });
     assert(mloc.zen_cassette);
     assert(mloc.vu_analog);
+    assert(!has_cmd(mloc, kometa_ipc::DaemonCmdKind.Quit));
+
+    // Footer shows q Bg | ^Q Stop without duplicating 'z Tape' (already in top tab bar)
+    mloc.zen_cassette = false;
+    mloc.show_help = false;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(mloc, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "[z] Tape") >= 0);
+    assert(find(out[..], "z Tape") < 0);
+    assert(find(out[..], "q Bg | ^Q Stop") >= 0);
+
+    // First-open Quick Guide renders q vs Ctrl+Q explanation, marks .tui_welcomed once, and Ctrl+Q emits DaemonCmdKind.Quit
+    let wdir = str(".lit/cache/tui_welcome_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    let _ = make_dir(wdir[..]);
+    assert(kometa_tui::tui_mark_first_open(wdir[..]));
+    assert(!kometa_tui::tui_mark_first_open(wdir[..]));
+
+    mloc.show_welcome = true;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(mloc, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Quick Guide") >= 0);
+    assert(find(out[..], "Ctrl+Q") >= 0);
+
+    // Dismiss welcome with Enter, enter URL typing mode, and verify Ctrl+Q (\x11) stops daemon cleanly
+    mloc.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\r3\t\t\x11"));
+        assert(kometa_tui::tui_run(sess, mloc, 15));
+        true
+    });
+    assert(!mloc.show_welcome);
+    assert(has_cmd(mloc, kometa_ipc::DaemonCmdKind.Quit));
+
+    // Russian/non-Latin Ctrl+Q via Kitty CSI-u base_layout_key ('й' base 'q' + ctrl=5) also stops daemon
+    mloc.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[1081::113;5u"));
+        assert(kometa_tui::tui_run(sess, mloc, 15));
+        true
+    });
+    assert(has_cmd(mloc, kometa_ipc::DaemonCmdKind.Quit));
 }
 
 fn main() {

@@ -141,6 +141,24 @@ fn tui_http_post_apo(port: u16, apo_txt: const u8[:]) -> bool {
     return tui_http_exchange(port, wire[..], status, body) && status == 200;
 }
 
+// Marks and reports whether this is the first launch under `<data_dir>`.
+fn tui_mark_first_open(override_dir: const u8[:]) -> bool {
+    var ddir: u8[>..] = [];
+    guard kometa_ipc::resolve_data_dir(override_dir, ddir) else { return false; }
+    var marker: u8[>..] = [];
+    marker.append(ddir[..]);
+    if marker.len > 0 && marker[marker.len - 1] != '/' && marker[marker.len - 1] != '\\' {
+        marker.push('/');
+    }
+    marker.append(".tui_welcomed");
+    if file_exists(marker[..]) {
+        return false;
+    }
+    let _ = make_dir(ddir[..]);
+    let _ = write_file_atomic(marker[..], "1\n");
+    return true;
+}
+
 // Resolves live `kometa-d` port or optionally spawns `kometa-d` detached in background.
 fn tui_discover_or_spawn(override_dir: const u8[:], port_override: u16, allow_spawn: bool) -> u16, bool {
     if port_override > 0 { return port_override, true; }

@@ -479,11 +479,48 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
 }
 
+fn tui_draw_welcome_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
+    loon::fill(frame, area, tui_deck_style());
+    let rows: const u8[:][8] = [
+        "EXIT & BACKGROUND PLAYBACK:",
+        "  q        Close TUI window only (music keeps playing in background)",
+        "  Ctrl+Q   Stop playback and shut down background daemon completely",
+        "CONTROLS:",
+        "  1-3 Tab  Switch: 1 EQ APO  |  2 Visualizer  |  3 Queue & Files",
+        "  Drop     Drag & drop audio files or URLs anywhere to play immediately",
+        "  Space    Play/Pause  |  -/+ Vol  |  z Tape mode  |  ? Full Keymap",
+        "Press Enter, Esc, or click anywhere to start...",
+    ];
+    let want_h = min(area.height, (rows.len as i32) + 2);
+    let want_w = min(area.width, 76);
+    let modal = loon::Rect {
+        area.x + max(0, (area.width - want_w) / 2),
+        area.y + max(0, (area.height - want_h) / 2),
+        want_w,
+        want_h,
+    };
+    loon::fill(frame, modal, tui_surface_style());
+    let box = loon::panel(frame, modal, " KOMETA MK-II — Quick Guide ", tui_cream_style());
+    guard box.height >= 2 && box.width >= 20 else { return; }
+    let hdr_st = loon::Style { fg: loon::rgb(0x22D3EE), bg: loon::rgb(TUI_BG_SURFACE), bold: true, .. };
+    let foot_st = tui_bar_fg(0xA3E635, true);
+    for i in min(rows.len, box.height) {
+        let st = if i == 0 || i == 3 {
+            hdr_st
+        } else if i == rows.len - 1 {
+            foot_st
+        } else {
+            tui_surface_style()
+        };
+        loon::text(frame, box, box.x + 1, box.y + (i as i32), rows[i], st);
+    }
+}
+
 fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
     let rows: const u8[:][14] = [
         "GLOBAL:   1-3 Tab | Space Play/Pause | -/+ Vol | </> Rate | n/N Next/Prev",
-        "          z Cassette | v EQ Tap | V Bars/VU | o Rec | O Clip | W Swap | ? Help | q",
+        "          z Tape | v EQ Tap | V Bars/VU | q Close UI (Bg) | Ctrl+Q Stop Daemon | ? Help",
         "EQ APO:   m Mode (Param/G10/G15/G31) | b Bypass | a AutoPreamp | u/U Preamp | R Flat",
         "          p Presets | A Import APO | E Export APO | h Phase Curve",
         "          Graphic: Left/Right Band, Up/Down Gain | Param: k/j Gain, Left/Right Freq",
@@ -518,18 +555,20 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
 fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     loon::fill(frame, area, tui_surface_style());
     let hints = if m.show_help {
-        "Esc / ? Close Help | 1-3 Tab | z Cassette | Space Play | q Quit"
+        "Esc / ? Close | 1-3 Tab | Space Play | q Bg | ^Q Stop"
+    } else if m.show_welcome {
+        "Enter / Esc Start | q Bg | ^Q Stop | 1-3 Tab"
     } else if m.zen_cassette {
-        "z Exit Tape | Space Play | -/+ Vol | ←/→ Seek | </> Rate | v Tap | 1-3 Tab | ? Help | q Quit"
+        "Space Play | -/+ Vol | ←/→ Seek | </> Rate | v Tap | 1-3 Tab | q Bg | ^Q Stop"
     } else {
         match m.screen {
             EqAnalysis => if m.snap.eq_mode == 0 {
-                "1-3 Tab | Space Play | -/+ Vol | k/j Gain | ←/→ Freq | [/] Q | p Pres | z Tape | ? Help"
+                "1-3 Tab | Space Play | -/+ Vol | k/j Gain | ←/→ Freq | [/] Q | p Pres | q Bg | ^Q Stop"
             } else {
-                "1-3 Tab | Space Play | -/+ Vol | ↑/↓ Gain | ←/→ Band | p Pres | z Tape | ? Help"
+                "1-3 Tab | Space Play | -/+ Vol | ↑/↓ Gain | ←/→ Band | p Pres | q Bg | ^Q Stop"
             },
-            Visualizer => "1-3 Tab | Space Play | -/+ Vol | ←/→ Seek | e +EQ | v Tap | V VU | z Tape | ? Help | q Quit",
-            QueueSources => "1-3 Tab | Space Play | -/+ Vol | Tab Pane | Enter Open | J/K Move | z Tape | ? Help | q Quit",
+            Visualizer => "1-3 Tab | Space Play | -/+ Vol | ←/→ Seek | e +EQ | v Tap | V VU | q Bg | ^Q Stop",
+            QueueSources => "1-3 Tab | Space Play | -/+ Vol | Tab Pane | Enter Open | J/K Move | q Bg | ^Q Stop",
         }
     };
     let err_txt = if m.snap.last_error_len > 0 { kometa_ipc::ipc_text(m.snap.last_error, m.snap.last_error_len) } else { "" };

@@ -756,6 +756,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     return loon_terminal::LoopAction.Draw;
                 }
             } else if !m.show_presets && !m.show_help {
+                m.show_welcome = false;
                 if tui_handle_drop_payload(m, payload) {
                     return loon_terminal::LoopAction.Draw;
                 }
@@ -765,11 +766,21 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
         Key kv => {
             let key = kv.key;
             if key.action == loon_terminal::KeyAction.Release { return loon_terminal::LoopAction.Wait; }
+            let ch = tui_hotkey(key);
+            if key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key && (ch == 'q' || ch == 'Q') {
+                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Quit, .. });
+                return loon_terminal::LoopAction.Quit;
+            }
+            if m.show_welcome {
+                m.show_welcome = false;
+                if key.code == loon_terminal::KeyCode.Escape || key.code == loon_terminal::KeyCode.Enter || (key.code == loon_terminal::KeyCode.Character && ch == ' ') {
+                    return loon_terminal::LoopAction.Draw;
+                }
+            }
             let typing = m.show_presets || m.show_apo_drawer || (m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput);
 
             if !typing {
-                let ch = tui_hotkey(key);
-                if ch == 'q' || ch == 'Q' {
+                if (ch == 'q' || ch == 'Q') && !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key {
                     return loon_terminal::LoopAction.Quit;
                 }
                 if m.show_help {
@@ -874,6 +885,10 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
         Mouse mv => {
             let mx = mv.mouse.x;
             let my = mv.mouse.y;
+            if m.show_welcome && mv.mouse.action == loon_terminal::MouseAction.Press {
+                m.show_welcome = false;
+                return loon_terminal::LoopAction.Draw;
+            }
             if mv.mouse.action == loon_terminal::MouseAction.Scroll {
                 if mv.mouse.button == loon_terminal::MouseButton.WheelUp || mv.mouse.button == loon_terminal::MouseButton.WheelDown {
                     let up = mv.mouse.button == loon_terminal::MouseButton.WheelUp;

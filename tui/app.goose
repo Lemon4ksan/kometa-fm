@@ -44,6 +44,8 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
 
     if m.show_help {
         tui_draw_help_overlay(frame, main_area, m);
+    } else if m.show_welcome {
+        tui_draw_welcome_overlay(frame, main_area, m);
     } else if m.zen_cassette {
         tui_draw_cassette_zen(frame, main_area, m);
     } else {
