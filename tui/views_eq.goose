@@ -126,7 +126,12 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     loon::render_canvas(frame, plot_area, g_eq_canvas);
     let y_lbl_top = if y_span > 15.0 { "+24dB" } else { "+12dB" };
+    let y_lbl_bot = if y_span > 15.0 { "-24dB" } else { "-12dB" };
     loon::text(frame, plot_area, plot_area.x, plot_area.y, y_lbl_top, tui_dim_style());
+    if plot_area.height >= 5 {
+        loon::text(frame, plot_area, plot_area.x, plot_area.y + plot_area.height / 2, "0dB", tui_dim_style());
+        loon::text(frame, plot_area, plot_area.x, plot_area.y + plot_area.height - 1, y_lbl_bot, tui_dim_style());
+    }
     if s.eq_band_count > 0 && m.selected_band >= 0 && m.selected_band < s.eq_band_count && plot_area.width >= 34 {
         let sb = s.eq_bands[m.selected_band];
         var f_s: u8[>..] = [];
@@ -184,7 +189,7 @@ fn tui_append_pad_left(out: u8[>..]&, s: const u8[:], width: i64) {
 
 fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " Parametric Bands (+/- Gain | ←/→ Freq | [/] Q | c Type | v Ch | e On/Off | n Add | x Del) ", tui_dim_style());
+    let box = loon::panel(frame, area, " Parametric Bands (k/j Gain | ←/→ Freq | [/] Q | f Type | C Ch | e On | i Add | x Del) ", tui_dim_style());
     guard box.height >= 2 && box.width >= 20 else { return; }
     m.eq_body_rect = loon::Rect { box.x, box.y + 1, box.width, max(0, box.height - 1) };
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
@@ -231,19 +236,27 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Select | +/- Gain | a AutoPreamp | P Preset) "), tui_dim_style());
+    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Band | ↑/↓ Gain | a AutoPre | p Pres) "), tui_dim_style());
     guard box.height >= 4 && box.width >= 10 else { return; }
     m.eq_body_rect = box;
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
     guard bc > 0 else { return; }
 
-    let col_w: i32 = if bc <= 16 { clamp(box.width / (bc as! i32), 6, 9) } else { 6 };
+    var max_band_abs: f64 = 0.0;
+    for i in bc {
+        let a = abs(m.snap.eq_bands[i].gain_db);
+        if a > max_band_abs { max_band_abs = a; }
+    }
+    let fader_span: f64 = if max_band_abs > 11.5 { 24.0 } else { 12.0 };
+    let col_w:      i32 = if bc <= 16 { clamp(box.width / (bc as! i32), 6, 9) } else { 6 };
     let vis_cols = max(1, (box.width / col_w) as i64);
     let shown = min(vis_cols, bc);
     let x_pad = if bc <= 16 { max(0, (box.width - (shown as! i32) * col_w) / 2) } else { 0 };
     m.fader_scroll = clamp(m.selected_band - vis_cols / 2, 0, max(0, bc - vis_cols));
     let bar_h = max(1, box.height - 2);
     let mid_row = bar_h / 2;
+    let up_px_max = max(1, mid_row * 2 + 1);
+    let dn_px_max = max(1, (bar_h - mid_row) * 2 - 1);
 
     for vi in min(vis_cols, bc - m.fader_scroll) {
         let idx = m.fader_scroll + vi;
@@ -266,23 +279,39 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         tui_fmt_fixed1(b.gain_db, g_s);
         loon::text(frame, loon::Rect { x0, box.y, col_w, 1 }, x0 + 1, box.y, g_s[..], if sel { tui_magenta_style() } else { tui_dim_style() });
 
-        let fill_row = if b.gain_db >= 0.0 {
-            mid_row - ((clamp(b.gain_db / 24.0, 0.0, 1.0) * mid_row + 0.5) as! i32)
-        } else {
-            mid_row + ((clamp(-b.gain_db / 24.0, 0.0, 1.0) * max(1, bar_h - 1 - mid_row) + 0.5) as! i32)
-        };
+        var lo_py: i32 = -1;
+        var hi_py: i32 = -1;
+        if b.gain_db >= 0.2 {
+            let steps = clamp((clamp(b.gain_db / fader_span, 0.0, 1.0) * (up_px_max * 1.0) + 0.5) as! i32, 1, up_px_max);
+            hi_py = mid_row * 2;
+            lo_py = max(0, hi_py + 1 - steps);
+        } else if b.gain_db <= -0.2 {
+            let steps = clamp((clamp(-b.gain_db / fader_span, 0.0, 1.0) * (dn_px_max * 1.0) + 0.5) as! i32, 1, dn_px_max);
+            lo_py = mid_row * 2 + 1;
+            hi_py = min(bar_h * 2 - 1, lo_py - 1 + steps);
+        }
+
         for r in bar_h {
             let y = box.y + 1 + r;
-            let glyph = if r == fill_row {
-                if sel { "◆" } else { "━" }
-            } else if r == mid_row {
-                "┼"
-            } else if (r >= fill_row && r <= mid_row) || (r <= fill_row && r >= mid_row) {
-                "┃"
+            if r == mid_row && lo_py < 0 {
+                loon::text(frame, loon::Rect { x0 + 1, y, 3, 1 }, x0 + 1, y, if sel { "─◆─" } else { "─┼─" }, if sel { st } else { tui_dim_style() });
+                continue;
+            }
+            let p_top = r * 2;
+            let p_bot = p_top + 1;
+            let top_on = lo_py >= 0 && p_top >= lo_py && p_top <= hi_py;
+            let bot_on = lo_py >= 0 && p_bot >= lo_py && p_bot <= hi_py;
+            let glyph = if top_on && bot_on {
+                "█"
+            } else if top_on {
+                "▀"
+            } else if bot_on {
+                "▄"
             } else {
                 "│"
             };
-            loon::text(frame, loon::Rect { x0 + 2, y, 2, 1 }, x0 + 2, y, glyph, if r == fill_row || (r >= min(fill_row, mid_row) && r <= max(fill_row, mid_row)) { st } else { tui_dim_style() });
+            let cst = if top_on || bot_on { st } else { tui_dim_style() };
+            loon::text(frame, loon::Rect { x0 + 2, y, 2, 1 }, x0 + 2, y, glyph, cst);
         }
 
         let hz_lbl = if b.freq_hz >= 1000.0 {
@@ -297,6 +326,37 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
 }
 
+fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    loon::fill(frame, area, tui_surface_style());
+    m.eq_preset_bar_rect = area;
+    let labels:      const u8[:][7] = ["[Flat]", "[Warm]", "[Vocal]", "[Bass]", "[Radio]", "[Bypass]", "[AutoPre]"];
+    let match_names: const u8[:][5] = ["Flat", "Warm", "Vocal", "BassBoost", "Radio"];
+    let active_pres = if m.snap.eq_preset_len > 0 { kometa_ipc::ipc_text(m.snap.eq_preset, m.snap.eq_preset_len) } else { "" };
+    for pi in 7 {
+        let px = area.x + TUI_EQ_PILL_X0[pi];
+        let pw = TUI_EQ_PILL_X1[pi] - TUI_EQ_PILL_X0[pi];
+        let is_on = if pi < 5 {
+            active_pres == match_names[pi]
+        } else if pi == 5 {
+            m.snap.eq_bypass
+        } else {
+            m.snap.eq_auto_preamp
+        };
+        let st = if is_on {
+            if pi == 5 {
+                loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xF472B6), bold: true, .. }
+            } else if pi == 6 {
+                loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
+            } else {
+                loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xFDE68A), bold: true, .. }
+            }
+        } else {
+            tui_surface_style()
+        };
+        loon::text(frame, loon::Rect { px, area.y, pw, 1 }, px, area.y, labels[pi], st);
+    }
+}
+
 // Draws View 1 (`Equalizer APO + Analysis`).
 fn tui_draw_eq_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     var rows: loon::Rect[>..] = [];
@@ -307,9 +367,18 @@ fn tui_draw_eq_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         tui_draw_eq_presets(frame, rows[1], m);
     } else if m.show_apo_drawer {
         tui_draw_eq_apo_drawer(frame, rows[1]);
-    } else if m.snap.eq_mode == 0 {
-        tui_draw_eq_table(frame, rows[1], m);
     } else {
-        tui_draw_eq_faders(frame, rows[1], m);
+        var body = rows[1];
+        if body.height >= 7 && body.width >= 58 {
+            var bsplit: loon::Rect[>..] = [];
+            loon::split(body, loon::Axis.Vertical, [loon::fixed(1), loon::flex()], bsplit);
+            tui_draw_eq_preset_bar(frame, bsplit[0], m);
+            body = bsplit[1];
+        }
+        if m.snap.eq_mode == 0 {
+            tui_draw_eq_table(frame, body, m);
+        } else {
+            tui_draw_eq_faders(frame, body, m);
+        }
     }
 }

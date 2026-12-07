@@ -122,6 +122,25 @@ fn tui_preset_exists(list: const kometa_ipc::DaemonPresetList&, name: const u8[:
     return false;
 }
 
+fn tui_load_builtin_preset(m: TuiModel&, idx: i64) {
+    guard idx >= 0 && idx < 5 else { return; }
+    let names: const u8[:][5] = ["Flat", "Warm", "Vocal", "BassBoost", "Radio"];
+    let kinds: kometa_dsp::EqPresetKind[5] = [
+        kometa_dsp::EqPresetKind.Flat, kometa_dsp::EqPresetKind.Warm,
+        kometa_dsp::EqPresetKind.Vocal, kometa_dsp::EqPresetKind.BassBoost,
+        kometa_dsp::EqPresetKind.Radio,
+    ];
+    var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
+    kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, names[idx]);
+    kometa_ipc::ipc_set_text8(m.snap.eq_preset, m.snap.eq_preset_len, names[idx]);
+    m.local_eq.load_preset(kinds[idx]);
+    tui_sync_auto_preamp_local(m);
+    model_recompute_curve(m);
+    tui_sync_snap_bands_from_local(m);
+    tui_emit(m, cmd);
+    model_set_status(m, str("Preset: ", names[idx]));
+}
+
 fn tui_handle_eq_preset_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
     let total = 5 + clamp(m.presets.count, 0, 64);
     if key.code == loon_terminal::KeyCode.Escape || key.scalar == 'p' || key.scalar == 'P' {
@@ -135,27 +154,16 @@ fn tui_handle_eq_preset_key(m: TuiModel&, key: loon_terminal::Key) -> loon_termi
     }
     if key.code == loon_terminal::KeyCode.Enter && m.preset_list.selected >= 0 && m.preset_list.selected < total {
         let idx = m.preset_list.selected;
-        var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
         if idx < 5 {
-            let names: const u8[:][5] = ["Flat", "Warm", "Vocal", "BassBoost", "Radio"];
-            let kinds: kometa_dsp::EqPresetKind[5] = [
-                kometa_dsp::EqPresetKind.Flat, kometa_dsp::EqPresetKind.Warm,
-                kometa_dsp::EqPresetKind.Vocal, kometa_dsp::EqPresetKind.BassBoost,
-                kometa_dsp::EqPresetKind.Radio,
-            ];
-            kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, names[idx]);
-            kometa_ipc::ipc_set_text8(m.snap.eq_preset, m.snap.eq_preset_len, names[idx]);
-            m.local_eq.load_preset(kinds[idx]);
-            tui_sync_auto_preamp_local(m);
-            model_recompute_curve(m);
-            tui_sync_snap_bands_from_local(m);
+            tui_load_builtin_preset(m, idx);
         } else {
+            var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
             let pi = idx - 5;
             let nm = kometa_ipc::ipc_text(m.presets.names[pi][..], m.presets.lens[pi]);
             kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, nm);
             kometa_ipc::ipc_set_text8(m.snap.eq_preset, m.snap.eq_preset_len, nm);
+            tui_emit(m, cmd);
         }
-        tui_emit(m, cmd);
         m.show_presets = false;
         return loon_terminal::LoopAction.Draw;
     }
@@ -323,14 +331,9 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         m.show_phase = !m.show_phase;
         return loon_terminal::LoopAction.Draw;
     }
-    if key.scalar == 'T' || (m.snap.eq_mode != 0 && key.scalar == 'v') {
-        m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
-        return loon_terminal::LoopAction.Draw;
-    }
 
     let bc = m.snap.eq_band_count;
-    if m.snap.eq_mode == 0 && key.scalar == 'n' && bc < kometa_dsp::EQ_MAX_BANDS {
+    if m.snap.eq_mode == 0 && (key.scalar == 'i' || key.code == loon_terminal::KeyCode.Insert) && bc < kometa_dsp::EQ_MAX_BANDS {
         let nb = kometa_dsp::EqBand { enabled: true, channel: kometa_dsp::EqChannel.All, kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 1000.0, q: 1.41, gain_db: 0.0 };
         let idx = m.local_eq.add_band(nb);
         if idx >= 0 {
@@ -356,8 +359,12 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
     }
 
     var b = m.snap.eq_bands[m.selected_band];
-    if key.scalar == '+' || key.scalar == '=' || key.scalar == '-' {
-        let dg = if key.scalar == '-' { -1.0 } else { 1.0 };
+    let gain_up = (m.snap.eq_mode != 0 && key.code == loon_terminal::KeyCode.Up)
+        || key.code == loon_terminal::KeyCode.PageUp || key.scalar == 'k';
+    let gain_dn = (m.snap.eq_mode != 0 && key.code == loon_terminal::KeyCode.Down)
+        || key.code == loon_terminal::KeyCode.PageDown || key.scalar == 'j';
+    if gain_up || gain_dn {
+        let dg = if gain_dn { -1.0 } else { 1.0 };
         b.gain_db = clamp(b.gain_db + dg, -24.0, 24.0);
         b.enabled = true;
         tui_emit_band(m, m.selected_band, b);
@@ -376,12 +383,12 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
             tui_emit_band(m, m.selected_band, b);
             return loon_terminal::LoopAction.Draw;
         }
-        if key.scalar == 'c' {
+        if key.scalar == 'f' {
             b.kind = ((b.kind + 1) % 8);
             tui_emit_band(m, m.selected_band, b);
             return loon_terminal::LoopAction.Draw;
         }
-        if key.scalar == 'v' {
+        if key.scalar == 'C' {
             b.channel = ((b.channel + 1) % 3);
             tui_emit_band(m, m.selected_band, b);
             return loon_terminal::LoopAction.Draw;
@@ -405,19 +412,9 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
 }
 
 fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
-    if key.scalar == '+' || key.scalar == '=' {
-        m.snap.volume = clamp(m.snap.volume + 0.05, 0.0, 2.0);
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: 0.05, .. });
-        return loon_terminal::LoopAction.Draw;
-    }
-    if key.scalar == '-' {
-        m.snap.volume = clamp(m.snap.volume - 0.05, 0.0, 2.0);
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: -0.05, .. });
-        return loon_terminal::LoopAction.Draw;
-    }
-    if key.scalar == 'v' {
-        m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
+    if key.scalar == 'e' {
+        m.show_spec_eq = !m.show_spec_eq;
+        model_set_status(m, if m.show_spec_eq { "Spectrum EQ overlay: ON" } else { "Spectrum EQ overlay: OFF" });
         return loon_terminal::LoopAction.Draw;
     }
     if key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right {
@@ -546,11 +543,6 @@ fn tui_handle_queue_key(m: TuiModel&, event: loon_terminal::Event, payload: cons
         let next_ms = clamp(m.snap.crossfade_ms + step, 0, 12000);
         m.snap.crossfade_ms = next_ms as! u32;
         tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: next_ms, arg_u8: 255, .. });
-        return loon_terminal::LoopAction.Draw;
-    }
-    if key.scalar == 'v' {
-        m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
         return loon_terminal::LoopAction.Draw;
     }
     if key.scalar == 'l' {
@@ -686,7 +678,26 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetRate, arg_f64: m.snap.playback_rate, .. });
                     return loon_terminal::LoopAction.Draw;
                 }
-                if key.scalar == 'n' && (m.zen_cassette || m.screen != TuiScreen.EqAnalysis || m.snap.eq_mode != 0) {
+                if key.scalar == '+' || key.scalar == '=' {
+                    m.snap.volume = clamp(m.snap.volume + 0.05, 0.0, 2.0);
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: 0.05, .. });
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if key.scalar == '-' {
+                    m.snap.volume = clamp(m.snap.volume - 0.05, 0.0, 2.0);
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: -0.05, .. });
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if key.scalar == 'v' {
+                    m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if key.scalar == 'V' {
+                    m.vu_analog = !m.vu_analog;
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if key.scalar == 'n' {
                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
                     return loon_terminal::LoopAction.Draw;
                 }
@@ -759,7 +770,52 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         return loon_terminal::LoopAction.Draw;
                     }
                 }
+                if !m.zen_cassette && !m.show_help && tui_in_rect(m.meter_mode_rect, mx, my) {
+                    m.vu_analog = !m.vu_analog;
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if m.zen_cassette && !m.show_help && tui_in_rect(m.zen_btns_rect, mx, my) {
+                    let rx = mx - m.zen_btns_rect.x;
+                    for bi in 4 {
+                        if rx >= TUI_ZEN_BTN_X0[bi] && rx < TUI_ZEN_BTN_X1[bi] {
+                            if bi == 0 {
+                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
+                            } else if bi == 1 {
+                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
+                            } else if bi == 2 {
+                                m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
+                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
+                            } else {
+                                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                            }
+                            return loon_terminal::LoopAction.Draw;
+                        }
+                    }
+                }
                 if !m.zen_cassette && !m.show_help && m.screen == TuiScreen.EqAnalysis {
+                    if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_preset_bar_rect, mx, my) {
+                        let rx = mx - m.eq_preset_bar_rect.x;
+                        for pi in 7 {
+                            if rx >= TUI_EQ_PILL_X0[pi] && rx < TUI_EQ_PILL_X1[pi] {
+                                if pi < 5 {
+                                    tui_load_builtin_preset(m, pi);
+                                } else if pi == 5 {
+                                    m.snap.eq_bypass = !m.snap.eq_bypass;
+                                    m.local_eq.set_bypass(m.snap.eq_bypass);
+                                    model_recompute_curve(m);
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetBypass, arg_u8: 0, arg_bool: m.snap.eq_bypass, .. });
+                                } else {
+                                    m.snap.eq_auto_preamp = !m.snap.eq_auto_preamp;
+                                    if m.snap.eq_auto_preamp {
+                                        tui_sync_auto_preamp_local(m);
+                                        model_recompute_curve(m);
+                                    }
+                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetAutoPreamp, arg_bool: m.snap.eq_auto_preamp, .. });
+                                }
+                                return loon_terminal::LoopAction.Draw;
+                            }
+                        }
+                    }
                     if m.show_presets && tui_in_rect(m.eq_body_rect, mx, my) {
                         let total = 5 + clamp(m.presets.count, 0, 64);
                         let pidx = m.preset_list.offset + (my - m.eq_body_rect.y);
@@ -824,6 +880,14 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     if tui_in_rect(m.picker_rect, mx, my) && g_picker.entries.len > 0 {
                         m.q_focus = QueueSubFocus.FileBrowser;
                         g_picker.state.selected = clamp(g_picker.state.offset + (my - m.picker_rect.y), 0, g_picker.entries.len - 1);
+                        return loon_terminal::LoopAction.Draw;
+                    }
+                    if tui_in_rect(m.url_rect, mx, my) {
+                        m.q_focus = QueueSubFocus.UrlInput;
+                        return loon_terminal::LoopAction.Draw;
+                    }
+                    if tui_in_rect(m.dsp_rect, mx, my) {
+                        m.q_focus = QueueSubFocus.DspGen;
                         return loon_terminal::LoopAction.Draw;
                     }
                 }

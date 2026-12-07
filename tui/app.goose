@@ -14,6 +14,15 @@ const TUI_TIMER_ID: i32 = 1;
 fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.last_area_w = frame.area.width;
     m.last_area_h = frame.area.height;
+    m.eq_plot_rect = loon::Rect { .. };
+    m.eq_body_rect = loon::Rect { .. };
+    m.eq_preset_bar_rect = loon::Rect { .. };
+    m.meter_mode_rect = loon::Rect { .. };
+    m.zen_btns_rect = loon::Rect { .. };
+    m.q_list_rect = loon::Rect { .. };
+    m.picker_rect = loon::Rect { .. };
+    m.url_rect = loon::Rect { .. };
+    m.dsp_rect = loon::Rect { .. };
     loon::fill(frame, frame.area, tui_deck_style());
     if frame.area.width < 20 || frame.area.height < 8 {
         loon::text(frame, frame.area, 0, 0, "Terminal too small", tui_cream_style());

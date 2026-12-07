@@ -7,19 +7,14 @@ namespace kometa_tui;
 
 import std;
 import loon from "../vendor/loon";
+import kometa_dsp from "..";
 import kometa_ipc from "../ipc";
-
-fn tui_spec_bar_pixel(norm_y: f64) -> loon::Pixel {
-    if norm_y > 0.85 { return loon::pixel(0xEF4444); }
-    if norm_y > 0.60 { return loon::pixel(0xFACC15); }
-    if norm_y > 0.30 { return loon::pixel(0x4ADE80); }
-    return loon::pixel(0x52D1DC);
-}
 
 fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
     let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
-    let box = loon::panel(frame, area, str(" Spectrum Analyzer (64 Log Bands | Tap:", tap, ") "), tui_accent_style());
+    let eq_tag = if !m.snap.eq_bypass && m.show_spec_eq { " | +EQ" } else { "" };
+    let box = loon::panel(frame, area, str(" Spectrum Analyzer (64 Log Bands | Tap:", tap, eq_tag, ") "), tui_accent_style());
     guard box.width >= 8 && box.height >= 4 else { return; }
 
     let spec_area = loon::Rect { box.x, box.y, box.width, box.height - 1 };
@@ -32,38 +27,45 @@ fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiMo
     let ph = g_vis_surface.height;
     let n_bands = clamp(m.vis.band_count as i64, 1, 64);
 
+    if !m.snap.eq_bypass && m.show_spec_eq {
+        for px in pw {
+            if px % 2 == 0 {
+                let ei = clamp((px * (TUI_EQ_CURVE_POINTS - 1)) / max(1, pw - 1), 0, TUI_EQ_CURVE_POINTS - 1);
+                let eq_norm = clamp(((m.mag_db[ei] as f64) + 24.0) / 48.0, 0.0, 1.0);
+                let eq_y = clamp(ph - 1 - ((eq_norm * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+                loon::surface_set(g_vis_surface, px, eq_y, loon::pixel(0x22D3EE));
+            }
+        }
+    }
+
     for px in pw {
         let bi = clamp((px * n_bands) / max(1, pw), 0, n_bands - 1);
         let lvl = (m.vis.levels_q[bi] as f64) / 255.0;
         let pk = (m.vis.peaks_q[bi] as f64) / 255.0;
-        let bar_h = (lvl * ph + 0.5) as! i32;
+        let bar_h = clamp((lvl * ph + 0.5) as! i32, 0, ph);
         for dy in bar_h {
             let py = ph - 1 - dy;
             let norm_y = (dy * 1.0) / max(1, ph - 1);
             loon::surface_set(g_vis_surface, px, py, tui_rave_gradient_pixel(norm_y));
         }
         if pk > 0.02 {
-            let pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+            let raw_pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+            let bar_top_y = max(0, ph - bar_h);
+            let pk_y = min(raw_pk_y, bar_top_y);
             loon::surface_set(g_vis_surface, px, pk_y, loon::pixel(0xFDE68A));
-        }
-        if !m.snap.eq_bypass && (px % 2 == 0) {
-            let ei = clamp((px * (TUI_EQ_CURVE_POINTS - 1)) / max(1, pw - 1), 0, TUI_EQ_CURVE_POINTS - 1);
-            let eq_norm = clamp(((m.mag_db[ei] as f64) + 24.0) / 48.0, 0.0, 1.0);
-            let eq_y = clamp(ph - 1 - ((eq_norm * (ph - 1) + 0.5) as! i32), 0, ph - 1);
-            loon::surface_set(g_vis_surface, px, eq_y, loon::pixel(0x22D3EE));
         }
     }
     loon::render_surface(frame, spec_area, g_vis_surface, mode);
 
     let ax_y = box.y + box.height - 1;
-    loon::text(frame, box, box.x, ax_y, "30Hz", tui_dim_style());
+    loon::text(frame, box, box.x, ax_y, "20Hz", tui_dim_style());
     if box.width >= 44 {
-        loon::text(frame, box, box.x + (box.width * 22) / 100, ax_y, "100Hz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 48) / 100, ax_y, "1kHz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 76) / 100, ax_y, "8kHz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 23) / 100, ax_y, "100Hz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 56) / 100, ax_y, "1kHz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 85) / 100, ax_y, "10kHz", tui_dim_style());
     }
     if box.width >= 18 {
-        loon::text(frame, box, box.x + box.width - 5, ax_y, "16kHz", tui_dim_style());
+        loon::text(frame, box, box.x + box.width - 5, ax_y, "20kHz", tui_dim_style());
     }
 }
 
@@ -86,11 +88,13 @@ fn tui_draw_scope_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
 
 fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let xfade_lbl = if m.vis.crossfading {
+    let xfade_lbl: u8[>..] = if m.vis.crossfading {
         let pct = (m.vis.crossfade_a * 100.0 + 0.5) as! i64;
         str(" Goniometer [XF:", pct, "%] ")
+    } else if m.snap.active_deck != 0 {
+        " Lissajous Goniometer [Deck B] "
     } else {
-        str(" Lissajous Goniometer [Deck ", if m.snap.active_deck == 0 { "A" } else { "B" }, "] ")
+        " Lissajous Goniometer "
     };
     let box = loon::panel(frame, area, xfade_lbl[..], tui_dim_style());
     guard box.width >= 8 && box.height >= 3 else { return; }
@@ -135,82 +139,158 @@ fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
     loon::render_canvas(frame, box, g_gonio_canvas);
 }
 
-fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
-    let deck_h: i32 = if area.height >= 18 { 7 } else { 5 };
-    var rows: loon::Rect[>..] = [];
-    loon::split(area, loon::Axis.Vertical, [loon::fixed(deck_h as! u16), loon::flex()], rows);
+fn tui_draw_zen_spool(cx: f64, cy: f64, r_tape: f64, angle: f64, is_playing: bool) {
+    let hub_st = if is_playing { tui_accent_style() } else { tui_dim_style() };
+    let tape_outer_st = tui_cream_style();
+    let tape_fill_st = if is_playing { tui_amber_style() } else { tui_dim_style() };
 
-    let top = rows[0];
-    loon::fill(frame, top, tui_surface_style());
-    let box = loon::panel(frame, top, " KOMETA MK-II  CrO2 TYPE II  90min ", tui_cream_style());
-    if box.width >= 20 && box.height >= 2 {
-        let s .= m.snap;
-        let title = if s.icy_title_len > 0 {
-            kometa_ipc::ipc_text(s.icy_title, s.icy_title_len)
-        } else if s.title_len > 0 {
-            kometa_ipc::ipc_text(s.title, s.title_len)
-        } else if s.uri_len > 0 {
-            kometa_ipc::ipc_text(s.uri, s.uri_len)
-        } else {
-            "NO CASSETTE INSERTED"
-        };
-        let label_st = loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xFDE68A), bold: true, .. };
-        let label_rect = loon::Rect { box.x + 1, box.y, max(1, box.width - 2), 1 };
-        loon::fill(frame, label_rect, label_st);
-        let pres = if s.eq_preset_len > 0 { kometa_ipc::ipc_text(s.eq_preset, s.eq_preset_len) } else { "CUSTOM" };
-        loon::text(frame, label_rect, label_rect.x + 1, label_rect.y, str("SIDE A  ", title), label_st);
-        if label_rect.width >= 36 {
-            let side_tag = str("[EQ:", pres, "] ");
-            loon::text(frame, label_rect, label_rect.x + label_rect.width - (side_tag.len as i32), label_rect.y, side_tag[..], label_st);
-        }
+    var r: f64 = 0.31;
+    while r < r_tape - 0.05 {
+        loon::canvas_circle(g_gonio_canvas, loon::PlotPoint { cx, cy }, r, tape_fill_st);
+        r += 0.08;
+    }
+    loon::canvas_circle(g_gonio_canvas, loon::PlotPoint { cx, cy }, r_tape, tape_outer_st);
+    loon::canvas_circle(g_gonio_canvas, loon::PlotPoint { cx, cy }, 0.25, hub_st);
 
-        if box.height >= 3 {
-            let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
-            let frac = if s.is_live {
-                0.5
-            } else if s.duration_ms > 0 {
-                clamp((pos_ms * 1.0) / (s.duration_ms * 1.0), 0.0, 1.0)
-            } else {
-                0.0
-            };
-            let max_spool = clamp((box.width - 28) / 4, 1, 8) as i64;
-            let left_n = max(1, ((1.0 - frac) * max_spool + 0.5) as! i64);
-            let right_n = max(1, (frac * max_spool + 0.5) as! i64);
-            let r0 = tui_reel_glyph(m.reel_phase);
-            let r1 = tui_reel_glyph(m.reel_phase + 4.0);
-            var tape_line: u8[>..] = [];
-            tape_line.push('(');
-            for _ in left_n { tape_line.push('#'); }
-            tape_line.append(str("(", r0, ")"));
-            for _ in left_n { tape_line.push('#'); }
-            tape_line.append(if s.is_live { ")===[~LIVE~]===(" } else { ")===[===>]===(" });
-            for _ in right_n { tape_line.push('#'); }
-            tape_line.append(str("(", r1, ")"));
-            for _ in right_n { tape_line.push('#'); }
-            tape_line.push(')');
-            let tx = box.x + max(0, (box.width - (tape_line.len as i32)) / 2);
-            let ry = box.y + (if box.height >= 4 { 2 } else { 1 });
-            let tst = if s.playing && !s.paused { tui_amber_style() } else { tui_dim_style() };
-            loon::text(frame, box, tx, ry, tape_line[..], tst);
-        }
+    for k in 3 {
+        let th = angle + (k * 2.0943951);
+        loon::canvas_line(g_gonio_canvas, loon::PlotPoint { cx, cy },
+            loon::PlotPoint { cx + 0.24 * kometa_dsp::dsp_cos(th), cy + 0.24 * kometa_dsp::dsp_sin(th) }, hub_st);
+    }
+}
 
-        if box.height >= 4 {
-            var pos_s: u8[>..] = [];
-            var dur_s: u8[>..] = [];
-            var lu_s:  u8[>..] = [];
-            let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
-            tui_fmt_mmss(pos_ms, pos_s);
-            tui_fmt_mmss(s.duration_ms, dur_s);
-            tui_fmt_fixed1(m.vis.lufs_s_db, lu_s);
-            let state_s = if !s.playing { "STOP " } else if s.paused { "PAUSE" } else { "PLAY " };
-            let foot = str("[", state_s, "]  CNT ", pos_s[..], "/", dur_s[..], "  LUFS:", lu_s[..], "  Tap:", if s.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" });
-            let fx = box.x + max(0, (box.width - (foot.len as i32)) / 2);
-            loon::text(frame, box, fx, box.y + box.height - 1, foot[..], tui_accent_style());
+fn tui_draw_zen_rave_strip(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+    guard area.height >= 2 && area.width >= 16 else { return; }
+    let box = loon::panel(frame, area, " Rave Glow Spectrum ", tui_dim_style());
+    guard box.height >= 1 && box.width >= 8 else { return; }
+    let sw, sh = loon::surface_size_for(box, loon::SurfaceMode.HalfBlock);
+    guard loon::surface_begin(g_vis_surface, sw, sh) else { return; }
+    loon::surface_clear(g_vis_surface, loon::pixel(TUI_BG_DECK));
+    let pw = g_vis_surface.width;
+    let ph = g_vis_surface.height;
+    let n_bands = clamp(m.vis.band_count as i64, 1, 64);
+    for px in pw {
+        let bi = clamp((px * n_bands) / max(1, pw), 0, n_bands - 1);
+        let lvl = (m.vis.levels_q[bi] as f64) / 255.0;
+        let bar_h = clamp((lvl * ph + 0.5) as! i32, 0, ph);
+        for dy in bar_h {
+            let py = ph - 1 - dy;
+            let norm_y = (dy * 1.0) / max(1, ph - 1);
+            loon::surface_set(g_vis_surface, px, py, tui_rave_gradient_pixel(norm_y));
         }
     }
+    loon::render_surface(frame, box, g_vis_surface, loon::SurfaceMode.HalfBlock);
+}
 
-    if rows.len >= 2 {
-        tui_draw_vis_view(frame, rows[1], m);
+fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    var top = area;
+    var strip = loon::Rect { .. };
+    if area.height >= 17 {
+        let glow_h: i32 = if area.height >= 24 { 5 } else { 4 };
+        var rows: loon::Rect[>..] = [];
+        loon::split(area, loon::Axis.Vertical, [loon::flex(), loon::fixed(glow_h as! u16)], rows);
+        top = rows[0];
+        strip = rows[1];
+    }
+
+    loon::fill(frame, top, tui_surface_style());
+    let shell_rect = if top.width >= 76 {
+        let pad_x = min(6, (top.width - 70) / 2);
+        loon::Rect { top.x + pad_x, top.y, top.width - pad_x * 2, top.height }
+    } else {
+        top
+    };
+    loon::fill(frame, shell_rect, loon::Style { fg: loon::rgb(0xEAE6DF), bg: loon::rgb(0x161B28), .. });
+    let box = loon::panel(frame, shell_rect, " KOMETA MK-II  CrO2 TYPE II  90min ", tui_cream_style());
+    guard box.width >= 20 && box.height >= 4 else { return; }
+
+    let s .= m.snap;
+    let title = tui_track_display_name(s);
+    let label_st = loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xFDE68A), bold: true, .. };
+    let label_rect = loon::Rect { box.x + 1, box.y, max(1, box.width - 2), 1 };
+    loon::fill(frame, label_rect, label_st);
+    let pres = if s.eq_preset_len > 0 { kometa_ipc::ipc_text(s.eq_preset, s.eq_preset_len) } else { "CUSTOM" };
+    loon::text(frame, label_rect, label_rect.x + 1, label_rect.y, str("SIDE A  ", title), label_st);
+    if label_rect.width >= 36 {
+        let side_tag = str("[EQ:", pres, "] ");
+        loon::text(frame, label_rect, label_rect.x + label_rect.width - (side_tag.len as i32), label_rect.y, side_tag[..], label_st);
+    }
+
+    let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+    let frac = if s.is_live {
+        0.5
+    } else if s.duration_ms > 0 {
+        clamp((pos_ms * 1.0) / (s.duration_ms * 1.0), 0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let has_btns = box.height >= 6;
+    let reserved_bottom: i32 = if has_btns { 3 } else { 1 };
+    let win_h = max(3, box.height - reserved_bottom - 1);
+    let win_rect = loon::Rect { box.x + 2, box.y + 1, max(12, box.width - 4), win_h };
+    loon::fill(frame, win_rect, tui_deck_style());
+
+    let hx = max(1.6, (win_rect.width * 0.5) / max(1.0, win_rect.height * 1.0));
+    let bounds = loon::PlotBounds { x_min: -hx, x_max: hx, y_min: -1.0, y_max: 1.0 };
+    if loon::canvas_begin(g_gonio_canvas, win_rect.width, win_rect.height, bounds, loon::Marker.Braille) {
+        let frame_st = loon::Style { fg: loon::rgb(0x334155), bg: loon::rgb(TUI_BG_DECK), .. };
+        let tape_line_st = if s.playing && !s.paused { tui_amber_style() } else { tui_dim_style() };
+        let sx = min(hx * 0.50, 1.45);
+        loon::canvas_rectangle(g_gonio_canvas, loon::PlotPoint { -sx * 0.42, -0.48 }, loon::PlotPoint { sx * 0.42, 0.48 }, frame_st);
+        loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -sx * 0.9, -0.82 }, loon::PlotPoint { sx * 0.9, -0.82 }, tape_line_st);
+        loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -sx * 0.9, 0.82 }, loon::PlotPoint { sx * 0.9, 0.82 }, frame_st);
+        for ti in 5 {
+            let tx = -sx * 0.30 + ti * (sx * 0.15);
+            loon::canvas_line(g_gonio_canvas, loon::PlotPoint { tx, -0.18 }, loon::PlotPoint { tx, 0.18 }, tui_cream_style());
+        }
+
+        let r_left = 0.34 + 0.48 * (1.0 - frac);
+        let r_right = 0.34 + 0.48 * frac;
+        let spinning = s.playing && !s.paused;
+        tui_draw_zen_spool(-sx, 0.0, r_left, m.reel_phase, spinning);
+        tui_draw_zen_spool(sx, 0.0, r_right, m.reel_phase + 0.4, spinning);
+        loon::render_canvas(frame, win_rect, g_gonio_canvas);
+    }
+
+    var pos_s:  u8[>..] = [];
+    var dur_s:  u8[>..] = [];
+    var lu_s:   u8[>..] = [];
+    var rate_s: u8[>..] = [];
+    tui_fmt_mmss(pos_ms, pos_s);
+    tui_fmt_mmss(s.duration_ms, dur_s);
+    tui_fmt_fixed1(m.vis.lufs_s_db, lu_s);
+    tui_fmt_fixed2(s.playback_rate, rate_s);
+    let pct = (frac * 100.0 + 0.5) as! i64;
+    let state_s = if !s.playing { "STOP" } else if s.paused { "PAUSE" } else { "PLAY" };
+    let foot = str("[", state_s, "]  ", pos_s[..], "/", dur_s[..], " (", pct, "%)  LUFS-S:", lu_s[..], "  ", rate_s[..], "x");
+    let readout_y = box.y + 1 + win_h;
+    let fx = box.x + max(0, (box.width - (foot.len as i32)) / 2);
+    loon::text(frame, box, fx, readout_y, foot[..], tui_accent_style());
+
+    if has_btns && box.width >= TUI_ZEN_BAR_W {
+        let by = box.y + box.height - 1;
+        let bx = box.x + max(0, (box.width - TUI_ZEN_BAR_W) / 2);
+        m.zen_btns_rect = loon::Rect { bx, by, TUI_ZEN_BAR_W, 1 };
+        loon::text(frame, box, box.x + 1, by, "o", tui_dim_style());
+        if box.width >= 4 {
+            loon::text(frame, box, box.x + box.width - 2, by, "o", tui_dim_style());
+        }
+        let b0_st = tui_cream_style();
+        let b1_st = if s.playing && !s.paused {
+            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0xA3E635), bold: true, .. }
+        } else {
+            loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x22D3EE), bold: true, .. }
+        };
+        let b2_st = if s.vis_tap_pre_eq { tui_amber_style() } else { tui_accent_style() };
+        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[0], by, "[<< Prev ]", b0_st);
+        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[1], by, "[Space Play/Pause]", b1_st);
+        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[2], by, "[v Tap]", b2_st);
+        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[3], by, "[>> Next]", b0_st);
+    }
+
+    if strip.height >= 2 {
+        tui_draw_zen_rave_strip(frame, strip, m);
     }
 }
 
@@ -223,10 +303,20 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
         tui_fmt_fixed2(v.balance, bal_s);
         tui_fmt_fixed2(m.snap.playback_rate, rate_s);
         let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
-        let line = str("Deck:", if m.snap.active_deck == 0 { "A" } else { "B" },
-            " | Bal:", bal_s[..],
-            " | Rate:", rate_s[..], "x | XF:", m.snap.crossfade_ms, "ms | Tap:", tap,
-            if m.snap.gen_active { " | Gen:RUN" } else { "" });
+        let multi = m.snap.crossfading || m.snap.active_deck != 0;
+        var line: u8[>..] = [];
+        if multi {
+            line.append(str("Deck:", if m.snap.active_deck == 0 { "A" } else { "B" }, " | "));
+        }
+        line.append(str("Bal:", bal_s[..], " | Rate:", rate_s[..], "x"));
+        if multi {
+            line.append(str(" | XF:", m.snap.crossfade_ms, "ms"));
+        }
+        line.append(str(
+            " | Tap:", tap,
+            if !m.snap.eq_bypass && m.show_spec_eq { " | +EQ:ON" } else { " | [e]+EQ" },
+            if m.snap.gen_active { " | Gen:RUN" } else { "" },
+        ));
         loon::text(frame, area, area.x, area.y, line[..], tui_dim_style());
         return;
     }

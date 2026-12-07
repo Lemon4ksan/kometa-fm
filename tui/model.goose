@@ -14,6 +14,15 @@ import kometa_ipc from "../ipc";
 const TUI_EQ_CURVE_POINTS:    i64 = 128;
 const TUI_GONIO_TRAIL_FRAMES: i64 = 8;
 const TUI_GONIO_FRAME_PTS:    i64 = 32;
+const TUI_ZEN_BAR_W:          i32 = 47;
+
+// Shared button coordinates for Tab 1 Preset Strip (`[Flat] [Warm] [Vocal] [Bass] [Radio] [Bypass] [AutoPre]`).
+const TUI_EQ_PILL_X0: i32[7] = [0, 7, 14, 22, 29, 38, 47];
+const TUI_EQ_PILL_X1: i32[7] = [6, 13, 21, 28, 36, 46, 56];
+
+// Shared button coordinates inside `m.zen_btns_rect` (`[<< Prev ] [Space Play/Pause] [v Tap] [>> Next]`).
+const TUI_ZEN_BTN_X0: i32[4] = [0, 11, 30, 38];
+const TUI_ZEN_BTN_X1: i32[4] = [10, 29, 37, 47];
 
 enum TuiScreen {
     EqAnalysis,
@@ -35,51 +44,58 @@ enum QueueSubFocus {
 }
 
 struct TuiModel {
-    screen:          TuiScreen                       = TuiScreen.EqAnalysis,
-    eq_focus:        EqSubFocus                      = EqSubFocus.BandEdit,
-    q_focus:         QueueSubFocus                   = QueueSubFocus.QueueList,
-    show_presets:    bool                            = false,
-    show_apo_drawer: bool                            = false,
-    selected_band:   i64                             = 0,
-    fader_scroll:    i64                             = 0,
-    selected_gen:    i64                             = 0,
-    show_phase:      bool                            = false,
-    zen_cassette:    bool                            = false,
-    show_help:       bool                            = false,
-    reel_phase:      f64                             = 0.0,
-    clip_hold_l:     u8                              = 0,
-    clip_hold_r:     u8                              = 0,
-    last_area_w:     i32                             = 80,
-    last_area_h:     i32                             = 24,
-    eq_plot_rect:    loon::Rect                      = loon::Rect { .. },
-    eq_body_rect:    loon::Rect                      = loon::Rect { .. },
-    q_list_rect:     loon::Rect                      = loon::Rect { .. },
-    picker_rect:     loon::Rect                      = loon::Rect { .. },
-    eq_y_span:       f64                             = 12.0,
-    gonio_hist_x:    i8[256]                         = [0; 256],
-    gonio_hist_y:    i8[256]                         = [0; 256],
-    gonio_hist_len:  u8[8]                           = [0; 8],
-    gonio_hist_head: i64                             = 0,
-    eq_table:        loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
-    q_table:         loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
-    preset_list:     loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
-    port:            u16                             = 0,
-    connected:       bool                            = false,
-    offline_mode:    bool                            = false,
-    rec_cmds:        kometa_ipc::DaemonCmd[16]       = [kometa_ipc::DaemonCmd { .. }; 16],
-    rec_count:       i64                             = 0,
-    snap:            kometa_ipc::DaemonStateSnapshot = kometa_ipc::DaemonStateSnapshot { .. },
-    vis:             kometa_ipc::DaemonVisPacket     = kometa_ipc::DaemonVisPacket { .. },
-    presets:         kometa_ipc::DaemonPresetList    = kometa_ipc::DaemonPresetList { .. },
-    local_eq:        kometa_dsp::EqualizerRack       = kometa_dsp::EqualizerRack { .. },
-    log_freqs:       f32[128]                        = [0.0; 128],
-    mag_db:          f32[128]                        = [0.0; 128],
-    phase_rad:       f32[128]                        = [0.0; 128],
-    peak_gain_db:    f64                             = 0.0,
-    status_msg:      u8[128]                         = [0; 128],
-    status_len:      u8                              = 0,
-    status_ttl:      u8                              = 0,
-    tick_count:      u64                             = 0,
+    screen:             TuiScreen                       = TuiScreen.EqAnalysis,
+    eq_focus:           EqSubFocus                      = EqSubFocus.BandEdit,
+    q_focus:            QueueSubFocus                   = QueueSubFocus.QueueList,
+    show_presets:       bool                            = false,
+    show_apo_drawer:    bool                            = false,
+    selected_band:      i64                             = 0,
+    fader_scroll:       i64                             = 0,
+    selected_gen:       i64                             = 0,
+    show_phase:         bool                            = false,
+    zen_cassette:       bool                            = false,
+    show_help:          bool                            = false,
+    vu_analog:          bool                            = false,
+    show_spec_eq:       bool                            = false,
+    reel_phase:         f64                             = 0.0,
+    clip_hold_l:        u8                              = 0,
+    clip_hold_r:        u8                              = 0,
+    last_area_w:        i32                             = 80,
+    last_area_h:        i32                             = 24,
+    eq_plot_rect:       loon::Rect                      = loon::Rect { .. },
+    eq_body_rect:       loon::Rect                      = loon::Rect { .. },
+    eq_preset_bar_rect: loon::Rect                      = loon::Rect { .. },
+    meter_mode_rect:    loon::Rect                      = loon::Rect { .. },
+    zen_btns_rect:      loon::Rect                      = loon::Rect { .. },
+    q_list_rect:        loon::Rect                      = loon::Rect { .. },
+    picker_rect:        loon::Rect                      = loon::Rect { .. },
+    url_rect:           loon::Rect                      = loon::Rect { .. },
+    dsp_rect:           loon::Rect                      = loon::Rect { .. },
+    eq_y_span:          f64                             = 12.0,
+    gonio_hist_x:       i8[256]                         = [0; 256],
+    gonio_hist_y:       i8[256]                         = [0; 256],
+    gonio_hist_len:     u8[8]                           = [0; 8],
+    gonio_hist_head:    i64                             = 0,
+    eq_table:           loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
+    q_table:            loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
+    preset_list:        loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
+    port:               u16                             = 0,
+    connected:          bool                            = false,
+    offline_mode:       bool                            = false,
+    rec_cmds:           kometa_ipc::DaemonCmd[16]       = [kometa_ipc::DaemonCmd { .. }; 16],
+    rec_count:          i64                             = 0,
+    snap:               kometa_ipc::DaemonStateSnapshot = kometa_ipc::DaemonStateSnapshot { .. },
+    vis:                kometa_ipc::DaemonVisPacket     = kometa_ipc::DaemonVisPacket { .. },
+    presets:            kometa_ipc::DaemonPresetList    = kometa_ipc::DaemonPresetList { .. },
+    local_eq:           kometa_dsp::EqualizerRack       = kometa_dsp::EqualizerRack { .. },
+    log_freqs:          f32[128]                        = [0.0; 128],
+    mag_db:             f32[128]                        = [0.0; 128],
+    phase_rad:          f32[128]                        = [0.0; 128],
+    peak_gain_db:       f64                             = 0.0,
+    status_msg:         u8[128]                         = [0; 128],
+    status_len:         u8                              = 0,
+    status_ttl:         u8                              = 0,
+    tick_count:         u64                             = 0,
 }
 
 fn tui_u8_to_eq_mode(v: u8) -> kometa_dsp::EqMode {
@@ -198,4 +214,26 @@ fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) 
     } else {
         m.q_table.row = 0;
     }
+}
+
+fn tui_strip_dir(raw: const u8[:]) -> const u8[:] {
+    guard find(raw, "://") < 0 else { return raw; }
+    var last_sep: i64 = -1;
+    for i in raw.len {
+        let ch = raw[i];
+        if ch == '/' || ch == '\\' { last_sep = i; }
+    }
+    if last_sep >= 0 && last_sep + 1 < raw.len {
+        return raw[(last_sep + 1)..];
+    }
+    return raw;
+}
+
+// Extracts a clean display track name from `s`, stripping local filesystem folder prefixes.
+fn tui_track_display_name(s: const kometa_ipc::DaemonStateSnapshot&) -> const u8[:] {
+    if s.icy_title_len > 0 { return kometa_ipc::ipc_text(s.icy_title, s.icy_title_len); }
+    if s.title_len > 0 { return tui_strip_dir(kometa_ipc::ipc_text(s.title, s.title_len)); }
+    if s.uri_len > 0 { return tui_strip_dir(kometa_ipc::ipc_text(s.uri, s.uri_len)); }
+    if s.gen_active { return "Signal Generator"; }
+    return "No cassette inserted";
 }

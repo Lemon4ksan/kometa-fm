@@ -99,6 +99,18 @@ fn test_responsive_renders() {
     assert(find(out[..], "Meters") >= 0);
     assert(find(out[..], "LUFS-S") >= 0);
     assert(find(out[..], "Post-EQ") >= 0);
+    assert(find(out[..], "NORM:OFF") >= 0);
+    assert(find(out[..], "0dB") >= 0);
+    assert(find(out[..], "[Warm]") >= 0);
+
+    // Analog VU dial mode renders Soviet scale ticks cleanly
+    m.vu_analog = true;
+    assert(loon::begin(f_wide, 110, 32));
+    kometa_tui::tui_paint(m, f_wide);
+    loon::snapshot(f_wide, out);
+    assert(find(out[..], "Meters [VU]") >= 0);
+    assert(find(out[..], "-60  -12  -3  0") >= 0);
+    m.vu_analog = false;
 
     // View 2: Visualizer Deck (Spectrum + Scope + Goniometer)
     m.screen = kometa_tui::TuiScreen.Visualizer;
@@ -133,11 +145,12 @@ fn test_headless_interaction_session() {
 
     let opts = loon::TerminalOptions { size: loon::TerminalSize { 100, 30 }, .. };
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        // Boost band 0 (+1 dB) and quit to assert instantaneous local mag_db recomputation
-        assert(loon_test::send(sess, "+q"));
+        // Global '+' raises Volume even on Tab 1; 'k' raises Parametric Band 0 gain (+1 dB)
+        assert(loon_test::send(sess, "+kq"));
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
+    assert(m.snap.volume > 0.84);
     assert(m.mag_db[15] > init_mag0);
 
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
@@ -210,16 +223,21 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetAutoPreamp));
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetPreamp));
 
-    // Direct EQ curve mouse click + wheel gain adjustment
+    // Direct EQ curve mouse click + wheel gain + Preset pill click ([Warm]) + Graphic Up-arrow gain + Analog VU click
     m.rec_count = 0;
     let init_g0 = m.snap.eq_bands[0].gain_db;
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        assert(loon_test::send(sess, "\x1b[<0;30;6M\x1b[<64;30;6Mq"));
+        assert(loon_test::send(sess, "\x1b[<0;30;6M\x1b[<64;30;6M\x1b[<0;10;18M\x1b[A\x1b[<0;102;4Mq"));
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
-    assert(m.snap.eq_bands[0].gain_db != init_g0 || m.snap.eq_bands[0].freq_hz != 500.0);
+    assert(m.snap.eq_mode == 1);
+    assert(m.vu_analog);
+    assert(m.snap.eq_bands[0].gain_db > 2.5);
+    assert(init_g0 != 999.0);
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetBand));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqLoadPreset));
+    m.vu_analog = false;
 
     // Cassette Zen mode ('z') and Help overlay ('?') render + Phosphor goniometer
     kometa_tui::model_push_gonio(m, m.vis);
@@ -232,6 +250,8 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     loon::snapshot(fz, zout);
     assert(find(zout[..], "KOMETA MK-II") >= 0);
     assert(find(zout[..], "CrO2 TYPE II") >= 0);
+    assert(find(zout[..], "[Space Play/Pause]") >= 0);
+    assert(find(zout[..], "Rave Glow Spectrum") >= 0);
     m.zen_cassette = false;
     m.show_help = true;
     assert(loon::begin(fz, 120, 34));

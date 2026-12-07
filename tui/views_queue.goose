@@ -34,7 +34,7 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let n = clamp(m.snap.queue_window_len, 0, kometa_ipc::SNAPSHOT_QUEUE_CAP);
     if n == 0 {
-        loon::text(frame, box, box.x, box.y, "Queue empty. Pick file or enter URL on the right.", tui_dim_style());
+        loon::text(frame, box, box.x, box.y, "Queue empty. Pick a track or enter a URL.", tui_dim_style());
         return;
     }
 
@@ -57,7 +57,13 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
             "(track)"
         };
         tui_fmt_mmss(qv.duration_ms, dur_s);
-        let tag: u8[>..] = if qv.is_stream { " [LIVE]" } else { str(" [", dur_s[..], "]") };
+        let tag: u8[>..] = if qv.is_stream {
+            " [LIVE]"
+        } else if qv.duration_ms == 0 {
+            " [--:--]"
+        } else {
+            str(" [", dur_s[..], "]")
+        };
         let mark = if is_cur && is_sel { ">*" } else if is_cur { " *" } else if is_sel { "> " } else { "  " };
         let prefix = str(mark, abs_idx + 1, ". ");
         let max_lbl = max(4, box.width - prefix.len - tag.len);
@@ -106,6 +112,7 @@ fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let f_url = m.q_focus == QueueSubFocus.UrlInput;
     let u_box = loon::panel(frame, rows[1], " Stream URL / .m3u8 (Enter Open) ", if f_url { tui_cream_style() } else { tui_dim_style() });
+    m.url_rect = rows[1];
     if u_box.width >= 6 && u_box.height >= 1 {
         loon::editor_draw(frame, u_box, g_url_editor, loon::EditorOptions {
             placeholder: "http://host:port/radio.mp3 or .m3u8",
@@ -117,10 +124,11 @@ fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let f_dsp = m.q_focus == QueueSubFocus.DspGen;
     let d_box = loon::panel(frame, rows[2], " DSP & SignalGenerator ", if f_dsp { tui_cream_style() } else { tui_dim_style() });
+    m.dsp_rect = rows[2];
     guard d_box.width >= 10 && d_box.height >= 2 else { return; }
     let s .= m.snap;
     let curve_s = if s.crossfade_curve == 1 { "Lin" } else { "EqPow" };
-    let l1 = str("[w]Pitch:", if s.pitch_preserve { "ON " } else { "OFF" }, " [l]LUFS:", if s.lufs_norm { "ON " } else { "OFF" }, " [k]Lim:", if s.limiter_enabled { "ON" } else { "OFF" });
+    let l1 = str("[w]Pitch:", if s.pitch_preserve { "ON " } else { "OFF" }, " [l]Norm:", if s.lufs_norm { "ON " } else { "OFF" }, " [k]Lim:", if s.limiter_enabled { "ON" } else { "OFF" });
     let l2 = str("[t]Trim:", if s.silence_trim { "ON " } else { "OFF" }, " [c/{/}]XF:", s.crossfade_ms, "ms(", curve_s, ")");
     let l3 = str("[v]Tap:", if s.vis_tap_pre_eq { "Pre " } else { "Post" }, " [g/G]Gen:", tui_gen_label(m.selected_gen), if s.gen_active { "(RUN)" } else { "(STOP)" });
     loon::text(frame, d_box, d_box.x, d_box.y, l1[..], tui_deck_style());
