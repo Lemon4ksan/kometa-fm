@@ -25,7 +25,8 @@ web/dist/
 benches/data/
 
 # Agentic and local tooling
-vendor/
+vendor/*
+!vendor/loon/
 .worktrees/
 reports/
 .lit/cache/

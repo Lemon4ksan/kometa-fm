@@ -1,0 +1,2 @@
+c_sources = ["shim/loon_backend.c"];
+exclude = ["docs", "examples", "tests", "tools"];
