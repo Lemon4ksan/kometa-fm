@@ -9,6 +9,79 @@ import loon from "../vendor/loon";
 import kometa_dsp from "..";
 import kometa_ipc from "../ipc";
 
+fn tui_is_ws(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+// Normalizes pasted/drag-and-dropped paths or URLs (strips quotes, whitespace, and `file:///`).
+fn tui_clean_dropped_uri(raw: const u8[:], out: u8[>..]&) {
+    out.clear();
+    var s: i64 = 0;
+    var e = raw.len;
+    while s < e && tui_is_ws(raw[s]) { s += 1; }
+    while e > s && tui_is_ws(raw[e - 1]) { e -= 1; }
+    if e - s >= 2 && ((raw[s] == '"' && raw[e - 1] == '"') || (raw[s] == '\'' && raw[e - 1] == '\'')) {
+        s += 1;
+        e -= 1;
+        while s < e && tui_is_ws(raw[s]) { s += 1; }
+        while e > s && tui_is_ws(raw[e - 1]) { e -= 1; }
+    }
+    guard s < e else { return; }
+    var sl = raw[s..e];
+    if starts_with(sl, "file://localhost/") {
+        let rest = sl[17..];
+        sl = if rest.len >= 2 && rest[1] == ':' { rest } else { sl[16..] };
+    } else if starts_with(sl, "file:///") {
+        let rest = sl[8..];
+        sl = if rest.len >= 2 && rest[1] == ':' { rest } else { sl[7..] };
+    }
+    out.append(sl);
+}
+
+fn tui_handle_drop_payload(m: TuiModel&, payload: const u8[:]) -> bool {
+    var count: i64     = 0;
+    var i:     i64     = 0;
+    var tok:   u8[>..] = [];
+    while i < payload.len {
+        while i < payload.len && tui_is_ws(payload[i]) { i += 1; }
+        if i >= payload.len { break; }
+        var seg_start = i;
+        var seg_end = i;
+        if payload[i] == '"' || payload[i] == '\'' {
+            let q = payload[i];
+            i += 1;
+            seg_start = i;
+            while i < payload.len && payload[i] != q { i += 1; }
+            seg_end = i;
+            if i < payload.len && payload[i] == q { i += 1; }
+        } else {
+            while i < payload.len && payload[i] != '\r' && payload[i] != '\n' { i += 1; }
+            seg_end = i;
+        }
+        tui_clean_dropped_uri(payload[seg_start..seg_end], tok);
+        if tok.len > 0 && tok.len <= 256 {
+            var cmd = kometa_ipc::DaemonCmd {
+                kind: if count == 0 {
+                    kometa_ipc::DaemonCmdKind.QueueOpenUri
+                } else {
+                    kometa_ipc::DaemonCmdKind.QueueAddUri
+                },
+                ..
+            };
+            kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, tok[..]);
+            tui_emit(m, cmd);
+            count += 1;
+        }
+    }
+    guard count > 0 else { return false; }
+    if count == 1 {
+        model_set_status(m, "Opened dropped track");
+    } else {
+        model_set_status(m, str("Opened + queued ", count));
+    }
+    return true;
+}
+
 fn tui_emit(m: TuiModel&, cmd: kometa_ipc::DaemonCmd) {
     model_record_cmd(m, cmd);
     if !m.offline_mode && m.port > 0 {
@@ -442,10 +515,11 @@ fn tui_handle_queue_key(m: TuiModel&, event: loon_terminal::Event, payload: cons
             return loon_terminal::LoopAction.Draw;
         }
         if key.code == loon_terminal::KeyCode.Enter {
-            let txt = g_url_editor.value[..];
+            var txt: u8[>..] = [];
+            tui_clean_dropped_uri(g_url_editor.value[..], txt);
             if txt.len > 0 && txt.len <= 256 {
                 var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
-                kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, txt);
+                kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, txt[..]);
                 tui_emit(m, cmd);
                 model_set_status(m, "Queued stream URL");
             }
@@ -649,8 +723,12 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if loon::editor_handle(g_apo_editor, event, payload, loon::EditorOptions { multiline: true, focused: true, .. }) {
                     return loon_terminal::LoopAction.Draw;
                 }
-            } else if m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput {
+            } else if !m.zen_cassette && !m.show_presets && !m.show_help && m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput {
                 if loon::editor_handle(g_url_editor, event, payload, loon::EditorOptions { focused: true, .. }) {
+                    return loon_terminal::LoopAction.Draw;
+                }
+            } else if !m.show_presets && !m.show_help {
+                if tui_handle_drop_payload(m, payload) {
                     return loon_terminal::LoopAction.Draw;
                 }
             }

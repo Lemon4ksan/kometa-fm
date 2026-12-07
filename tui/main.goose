@@ -23,8 +23,9 @@ fn parse_u16_cli(s: const u8[:]) -> u16, bool {
 }
 
 fn main() {
-    var port_ovr: u16     = 0;
-    var dir_ovr:  u8[>..] = [];
+    var port_ovr:  u16              = 0;
+    var dir_ovr:   u8[>..]          = [];
+    var open_uris: const u8[:][>..] = [];
     var allow_spawn = true;
 
     let raw = args();
@@ -40,6 +41,8 @@ fn main() {
             dir_ovr.append(raw[i]);
         } else if raw[i] == "--no-spawn" {
             allow_spawn = false;
+        } else if raw[i].len > 0 {
+            open_uris.push(raw[i]);
         }
         i += 1;
     }
@@ -48,6 +51,23 @@ fn main() {
     if !ok_p {
         print("kometa-tui: kometa-d is not running and could not be started\n");
         exit(1);
+    }
+
+    for uri_i in open_uris.len {
+        var clean: u8[>..] = [];
+        kometa_tui::tui_clean_dropped_uri(open_uris[uri_i], clean);
+        if clean.len > 0 && clean.len <= 256 {
+            var cmd = kometa_ipc::DaemonCmd {
+                kind: if uri_i == 0 {
+                    kometa_ipc::DaemonCmdKind.QueueOpenUri
+                } else {
+                    kometa_ipc::DaemonCmdKind.QueueAddUri
+                },
+                ..
+            };
+            kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, clean[..]);
+            let _ = kometa_tui::tui_http_post_cmd(port, cmd);
+        }
     }
 
     var model = kometa_tui::TuiModel { .. };

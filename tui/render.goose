@@ -468,7 +468,7 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let rows: const u8[:][13] = [
+    let rows: const u8[:][14] = [
         "GLOBAL:   1-3 Tab | Space Play/Pause | -/+ Vol | </> Rate | n/N Next/Prev",
         "          z Cassette | v EQ Tap | V Bars/VU | o Rec | O Clip | W Swap | ? Help | q",
         "EQ APO:   m Mode (Param/G10/G15/G31) | b Bypass | a AutoPreamp | u/U Preamp | R Flat",
@@ -481,6 +481,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
         "DSP/GEN:  w WSOLA Pitch | c XF Curve | {/} XF ms | l Norm | k Limiter | t Trim",
         "          g Signal Gen On/Off | G Wave (Sine / Sweep / White / Pink)",
         "REC/DVR:  o Live WAV Rec | O Save 15s DVR Clip | B Cue Deck B | W Swap Decks A<->B",
+        "DROP:     Drag & Drop files/URLs anywhere -> Open 1st & Enqueue rest (or pass CLI args)",
         "MOUSE:    Click EQ Curve/Faders/Presets/Transport/Tabs | Scroll EQ=Gain, Else=Vol",
     ];
     let want_h = min(area.height, (rows.len as i32) + 2);
@@ -496,7 +497,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
     guard box.height >= 2 && box.width >= 20 else { return; }
     let hdr_st = loon::Style { fg: loon::rgb(0x22D3EE), bg: loon::rgb(TUI_BG_SURFACE), bold: true, .. };
     for i in min(rows.len, box.height) {
-        let st = if i == 0 || i == 2 || i == 6 || i == 7 || i == 9 || i == 11 || i == 12 { hdr_st } else { tui_surface_style() };
+        let st = if i == 0 || i == 2 || i == 6 || i == 7 || i == 9 || i == 11 || i == 12 || i == 13 { hdr_st } else { tui_surface_style() };
         loon::text(frame, box, box.x + 1, box.y + (i as i32), rows[i], st);
     }
 }

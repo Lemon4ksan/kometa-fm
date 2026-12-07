@@ -334,6 +334,20 @@ fn test_step4_rec_clip_cue_and_swap() {
     kometa_tui::tui_paint(m, f);
     loon::snapshot(f, out);
     assert(find(out[..], "o Live WAV Rec") >= 0);
+
+    // Drag-and-drop via bracketed paste opens 1st dropped quoted file and queues remaining files
+    m.show_help = false;
+    m.zen_cassette = true;
+    m.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[200~\"D:\\My Music\\track 1.mp3\" \"D:\\My Music\\track 2.flac\"\x1b[201~q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.QueueOpenUri));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.QueueAddUri));
+    assert(kometa_ipc::ipc_text(m.rec_cmds[0].text, m.rec_cmds[0].text_len) == "D:\\My Music\\track 1.mp3");
+    assert(kometa_ipc::ipc_text(m.rec_cmds[1].text, m.rec_cmds[1].text_len) == "D:\\My Music\\track 2.flac");
 }
 
 fn main() {
