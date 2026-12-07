@@ -12,6 +12,8 @@ const TUI_TIMER_ID: i32 = 1;
 
 // Renders the complete responsive `kometa-tui` interface into `frame`.
 fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
+    m.last_area_w = frame.area.width;
+    m.last_area_h = frame.area.height;
     if frame.area.width < 20 || frame.area.height < 8 {
         loon::text(frame, frame.area, 0, 0, "Terminal too small");
         return;
@@ -64,6 +66,8 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
         let vm, ok_vm = qpoll<TuiWsVisMsg>();
         if !ok_vm { break; }
         m.vis = vm.vis;
+        if vm.vis.clip_l { m.clip_hold_l = 40; }
+        if vm.vis.clip_r { m.clip_hold_r = 40; }
         dirty = true;
     }
     return dirty;
@@ -78,8 +82,11 @@ fn tui_update(
     match event {
         Tick _tk => {
             m.tick_count += 1;
+            var decayed = false;
+            if m.clip_hold_l > 0 { m.clip_hold_l -= 1; if m.clip_hold_l == 0 { decayed = true; } }
+            if m.clip_hold_r > 0 { m.clip_hold_r -= 1; if m.clip_hold_r == 0 { decayed = true; } }
             let got = tui_drain_ws_queues(m);
-            return if got { loon_terminal::LoopAction.Draw } else { loon_terminal::LoopAction.Wait };
+            return if got || decayed { loon_terminal::LoopAction.Draw } else { loon_terminal::LoopAction.Wait };
         },
         _ => {
             return tui_handle_event(m, event, payload);
@@ -90,6 +97,7 @@ fn tui_update(
 // Runs the TUI event loop cleanly against either `loon_native::Session` or `loon_test::Session`.
 fn tui_run<Session>(session: Session&, model: TuiModel&, tick_ms: i32 = 33) -> bool {
     tui_widgets_init();
+    tui_ws_drain_queues();
     var ctx = loon_terminal::EventLoop { .. };
     guard loon_terminal::set_timer(ctx, TUI_TIMER_ID, max(5, tick_ms), true) else { return false; }
 
@@ -105,6 +113,7 @@ fn tui_run<Session>(session: Session&, model: TuiModel&, tick_ms: i32 = 33) -> b
             let _ = tui_ws_request_stop();
             let _ = thread_wait(ws_tid);
         }
+        tui_ws_drain_queues();
     };
 
     return loon_terminal::run_loop(session, model, ctx, tui_update, tui_paint);

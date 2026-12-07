@@ -43,6 +43,10 @@ fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiMo
             let pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
             loon::surface_set(g_vis_surface, px, pk_y, loon::pixel(0xFFFFFF));
         }
+        let ei = clamp((px * (TUI_EQ_CURVE_POINTS - 1)) / max(1, pw - 1), 0, TUI_EQ_CURVE_POINTS - 1);
+        let eq_norm = clamp(((m.mag_db[ei] as f64) + 24.0) / 48.0, 0.0, 1.0);
+        let eq_y = clamp(ph - 1 - ((eq_norm * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+        loon::surface_set(g_vis_surface, px, eq_y, loon::pixel(0x38BDF8));
     }
     loon::render_surface(frame, box, g_vis_surface, mode);
 }
@@ -87,11 +91,38 @@ fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
     loon::render_canvas(frame, box, g_gonio_canvas);
 }
 
+fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+    guard area.height >= 1 && area.width >= 20 else { return; }
+    let v .= m.vis;
+    var lp_s: u8[>..] = [];
+    var rp_s: u8[>..] = [];
+    var hl_s: u8[>..] = [];
+    var hr_s: u8[>..] = [];
+    var lu_s: u8[>..] = [];
+    var cr_s: u8[>..] = [];
+    tui_fmt_fixed1(v.l_peak_db, lp_s);
+    tui_fmt_fixed1(v.r_peak_db, rp_s);
+    tui_fmt_fixed1(v.l_hold_db, hl_s);
+    tui_fmt_fixed1(v.r_hold_db, hr_s);
+    tui_fmt_fixed1(v.lufs_s_db, lu_s);
+    tui_fmt_fixed2(v.correlation, cr_s);
+    let cl = if v.clip_l || m.clip_hold_l > 0 { " CLIP-L" } else { "" };
+    let cr = if v.clip_r || m.clip_hold_r > 0 { " CLIP-R" } else { "" };
+    let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
+    let line = str("Pk:", lp_s[..], "/", rp_s[..], " Hold:", hl_s[..], "/", hr_s[..], cl, cr, " | LUFS:", lu_s[..], " | Corr:", cr_s[..], " | ", tap);
+    loon::text(frame, area, area.x, area.y, line[..], if v.clip_l || v.clip_r { tui_clip_style() } else { tui_dim_style() });
+}
+
 // Draws View 2 (`Visualizer Deck`).
 fn tui_draw_vis_view(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     var rows: loon::Rect[>..] = [];
-    let top_h = clamp((area.height * 56) / 100, 4, 24);
-    loon::split(area, loon::Axis.Vertical, [loon::fixed(top_h as! u16), loon::flex()], rows);
+    let top_h = clamp((area.height * 54) / 100, 4, 24);
+    let tel_h: i32 = if area.height >= 12 { 1 } else { 0 };
+    if tel_h > 0 {
+        loon::split(area, loon::Axis.Vertical, [loon::fixed(top_h as! u16), loon::flex(), loon::fixed(1)], rows);
+    } else {
+        loon::split(area, loon::Axis.Vertical, [loon::fixed(top_h as! u16), loon::flex()], rows);
+    }
     tui_draw_spectrum_panel(frame, rows[0], m);
 
     if rows[1].width >= 56 && rows[1].height >= 5 {
@@ -106,5 +137,8 @@ fn tui_draw_vis_view(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) 
         tui_draw_gonio_panel(frame, subs[1], m);
     } else {
         tui_draw_scope_panel(frame, rows[1], m);
+    }
+    if tel_h > 0 && rows.len >= 3 {
+        tui_draw_vis_telemetry(frame, rows[2], m);
     }
 }

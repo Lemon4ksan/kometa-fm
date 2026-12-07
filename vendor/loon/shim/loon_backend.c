@@ -300,37 +300,40 @@ static void l_win_handle_key(const KEY_EVENT_RECORD *ke, uint8_t *dst, int64_t c
         for (int i = 0; i < rep; i++) l_push_utf8(dst, cap, len, code);
         return;
     }
+    uint8_t d = 0;
+    int p = 0;
+    switch (ke->wVirtualKeyCode) {
+        case 0x23: d = 'F'; break; case 0x24: d = 'H'; break;
+        case 0x25: d = 'D'; break; case 0x26: d = 'A'; break;
+        case 0x27: d = 'C'; break; case 0x28: d = 'B'; break;
+        case 0x70: d = 'P'; break; case 0x71: d = 'Q'; break;
+        case 0x72: d = 'R'; break; case 0x73: d = 'S'; break;
+        case 0x21: p = 5; break; case 0x22: p = 6; break;
+        case 0x2D: p = 2; break; case 0x2E: p = 3; break;
+        case 0x74: p = 15; break; case 0x75: p = 17; break;
+        case 0x76: p = 18; break; case 0x77: p = 19; break;
+        case 0x78: p = 20; break; case 0x79: p = 21; break;
+        case 0x7A: p = 23; break; case 0x7B: p = 24; break;
+        default: break;
+    }
     if (g_win_ext) {
-        uint8_t d = 0;
-        int p = 0;
-        switch (ke->wVirtualKeyCode) {
-            case 0x23: d = 'F'; break; case 0x24: d = 'H'; break;
-            case 0x25: d = 'D'; break; case 0x26: d = 'A'; break;
-            case 0x27: d = 'C'; break; case 0x28: d = 'B'; break;
-            case 0x70: d = 'P'; break; case 0x71: d = 'Q'; break;
-            case 0x72: d = 'R'; break; case 0x73: d = 'S'; break;
-            case 0x21: p = 5; break; case 0x22: p = 6; break;
-            case 0x2D: p = 2; break; case 0x2E: p = 3; break;
-            case 0x74: p = 15; break; case 0x75: p = 17; break;
-            case 0x76: p = 18; break; case 0x77: p = 19; break;
-            case 0x78: p = 20; break; case 0x79: p = 21; break;
-            case 0x7A: p = 23; break; case 0x7B: p = 24; break;
-            default: break;
-        }
         if (d) l_win_emit_ext_key(ke, 1, d, dst, cap, len);
         else if (p) l_win_emit_ext_key(ke, p, '~', dst, cap, len);
         return;
     }
-    const char *esc = NULL;
-    switch (ke->wVirtualKeyCode) {
-        case 0x21: esc = "\x1b[5~"; break; case 0x22: esc = "\x1b[6~"; break;
-        case 0x23: esc = "\x1b[F"; break;  case 0x24: esc = "\x1b[H"; break;
-        case 0x25: esc = "\x1b[D"; break;  case 0x26: esc = "\x1b[A"; break;
-        case 0x27: esc = "\x1b[C"; break;  case 0x28: esc = "\x1b[B"; break;
-        case 0x2D: esc = "\x1b[2~"; break; case 0x2E: esc = "\x1b[3~"; break;
-        default: break;
+    int mod = l_win_mods(ke->dwControlKeyState);
+    if (d) {
+        for (int i = 0; i < rep; i++) {
+            if (mod != 0) l_buf_fmt(dst, cap, len, "\x1b[1;%d%c", mod + 1, (char)d);
+            else if (d >= 'P' && d <= 'S') l_buf_fmt(dst, cap, len, "\x1bO%c", (char)d);
+            else l_buf_fmt(dst, cap, len, "\x1b[%c", (char)d);
+        }
+    } else if (p) {
+        for (int i = 0; i < rep; i++) {
+            if (mod != 0) l_buf_fmt(dst, cap, len, "\x1b[%d;%d~", p, mod + 1);
+            else l_buf_fmt(dst, cap, len, "\x1b[%d~", p);
+        }
     }
-    if (esc) { for (int i = 0; i < rep; i++) l_buf_append(dst, cap, len, esc); }
 }
 
 static void l_win_handle_mouse(const MOUSE_EVENT_RECORD *me, uint8_t *dst, int64_t cap, int64_t *len) {
@@ -439,6 +442,10 @@ static sigset_t g_irq_saved_mask;
 static int g_posix_sig_blocking = 0;
 static int32_t g_posix_last_w = 0;
 static int32_t g_posix_last_h = 0;
+static int32_t g_posix_mouse = 0;
+static int32_t g_posix_focus = 0;
+static int32_t g_posix_ext = 0;
+static int32_t g_posix_all = 0;
 
 static sigset_t l_posix_sigset(void) {
     sigset_t s;
@@ -453,9 +460,18 @@ static void l_posix_poll_signals(void) {
     if (g_irq_pending != 0 || !g_posix_sig_blocking) return;
     sigset_t pend;
     if (sigpending(&pend) != 0) return;
-    if (sigismember(&pend, SIGINT) == 1) l_record_irq(1);
-    else if (sigismember(&pend, SIGTERM) == 1) l_record_irq(2);
-    else if (sigismember(&pend, SIGHUP) == 1) l_record_irq(3);
+    static const int sigs[3] = { SIGINT, SIGTERM, SIGHUP };
+    for (int i = 0; i < 3; i++) {
+        if (sigismember(&pend, sigs[i]) == 1) {
+            sigset_t one;
+            int out_sig = 0;
+            sigemptyset(&one);
+            sigaddset(&one, sigs[i]);
+            sigwait(&one, &out_sig);
+            l_record_irq(i + 1);
+            return;
+        }
+    }
 }
 
 static void l_posix_settle(void) {
@@ -522,8 +538,30 @@ static int l_posix_size(int32_t *ow, int32_t *oh) {
     return 1;
 }
 
+static int l_posix_emit_modes(int32_t m, int32_t f, int32_t ek, int32_t ak, int enable) {
+    char buf[128];
+    int64_t len = 0;
+    char sfx = enable ? 'h' : 'l';
+    if (m != 0) {
+        int code = (m == 2) ? 1002 : (m == 3 ? 1003 : 1000);
+        l_buf_fmt((uint8_t *)buf, (int64_t)sizeof(buf), &len, "\x1b[?1006%c\x1b[?%d%c", sfx, code, sfx);
+    }
+    if (f) l_buf_fmt((uint8_t *)buf, (int64_t)sizeof(buf), &len, "\x1b[?1004%c", sfx);
+    l_buf_fmt((uint8_t *)buf, (int64_t)sizeof(buf), &len, "\x1b[?2004%c", sfx);
+    if (ek || ak) {
+        const char *k = !enable ? "\x1b[<u" : (ak ? "\x1b[>27u" : "\x1b[>3u");
+        l_buf_append((uint8_t *)buf, (int64_t)sizeof(buf), &len, k);
+    }
+    int64_t at = 0;
+    while (at < len) {
+        ssize_t n = write(STDOUT_FILENO, buf + at, (size_t)(len - at));
+        if (n < 0) { if (errno == EINTR) continue; return 0; }
+        at += (int64_t)n;
+    }
+    return 1;
+}
+
 int32_t loon_backend_open(int32_t *out_w, int32_t *out_h, int32_t m, int32_t f, int32_t ek, int32_t ak) {
-    (void)m; (void)f; (void)ek; (void)ak;
     if (g_posix_active || !isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return 0;
     if (tcgetattr(STDIN_FILENO, &g_posix_saved) != 0) return 0;
     struct termios raw = g_posix_saved;
@@ -534,6 +572,11 @@ int32_t loon_backend_open(int32_t *out_w, int32_t *out_h, int32_t m, int32_t f, 
     g_posix_active = 1;
     g_posix_last_w = w;
     g_posix_last_h = h;
+    g_posix_mouse = m;
+    g_posix_focus = f;
+    g_posix_ext = ek;
+    g_posix_all = ak;
+    (void)l_posix_emit_modes(m, f, ek, ak, 1);
     *out_w = w;
     *out_h = h;
     return 1;
@@ -541,9 +584,10 @@ int32_t loon_backend_open(int32_t *out_w, int32_t *out_h, int32_t m, int32_t f, 
 
 int32_t loon_backend_close(void) {
     if (!g_posix_active) return 1;
+    int sent = l_posix_emit_modes(g_posix_mouse, g_posix_focus, g_posix_ext, g_posix_all, 0);
     int ok = (tcsetattr(STDIN_FILENO, TCSADRAIN, &g_posix_saved) == 0);
     g_posix_active = 0;
-    return ok ? 1 : 0;
+    return (sent && ok) ? 1 : 0;
 }
 
 int32_t loon_backend_write(LoonRoSlice bytes) {
@@ -597,8 +641,14 @@ int64_t loon_backend_input(LoonMutSlice bytes, int32_t timeout_ms, int32_t *out_
 }
 
 int32_t loon_backend_set_input(int32_t m, int32_t f, int32_t ek, int32_t ak) {
-    (void)m; (void)f; (void)ek; (void)ak;
-    return g_posix_active ? 1 : 0;
+    if (!g_posix_active) return 0;
+    int ok = l_posix_emit_modes(g_posix_mouse, g_posix_focus, g_posix_ext, g_posix_all, 0);
+    g_posix_mouse = m;
+    g_posix_focus = f;
+    g_posix_ext = ek;
+    g_posix_all = ak;
+    if (!l_posix_emit_modes(m, f, ek, ak, 1)) ok = 0;
+    return ok ? 1 : 0;
 }
 
 int32_t loon_backend_queries(void) { return (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) ? 1 : 0; }

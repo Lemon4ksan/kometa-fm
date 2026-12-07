@@ -95,6 +95,13 @@ thread_fn mock_hub_worker(args: MockServerArgs) {
                     if find(head[..], "GET /api/v1/presets") >= 0 {
                         let res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"presets\":[\"Warm\",\"Club\"]}";
                         let _ = net::tcp_send(cfd, res);
+                    } else if find(head[..], "GET /api/v1/eq/apo") >= 0 {
+                        let apo = "Preamp: -1.5 dB\nFilter 1: ON PK Fc 500 Hz Gain 3.0 dB Q 1.2\n";
+                        let res = str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ", apo.len, "\r\nConnection: close\r\n\r\n", apo);
+                        let _ = net::tcp_send(cfd, res[..]);
+                    } else if find(head[..], "POST /api/v1/eq/apo") >= 0 {
+                        let res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                        let _ = net::tcp_send(cfd, res);
                     } else {
                         var cmd = kometa_ipc::DaemonCmd { .. };
                         if cl > 0 && kometa_ipc::cmd_from_json(body[..cl], cmd) {
@@ -176,6 +183,12 @@ fn test_client_ws_and_http() {
     let cap = qget<MockCapturedCmd>();
     assert(cap.cmd.kind == kometa_ipc::DaemonCmdKind.SetVolume && cap.cmd.arg_f64 > 0.67);
 
+    var apo_out: u8[>..] = [];
+    assert(kometa_tui::tui_http_get_apo(ready.port, apo_out));
+    assert(find(apo_out[..], "Preamp: -1.5 dB") >= 0);
+    assert(kometa_tui::tui_http_post_apo(ready.port, apo_out[..]));
+    assert(!kometa_tui::tui_http_post_apo(ready.port, ""));
+
     let tid_ws = thread_spawn(kometa_tui::tui_ws_worker, kometa_tui::TuiWsArgs { port: ready.port });
     var got_s = false;
     var got_v = false;
@@ -195,6 +208,7 @@ fn test_client_ws_and_http() {
 
     assert(qput(kometa_tui::TuiWsStopMsg { stop: true }));
     assert(thread_wait(tid_ws));
+    kometa_tui::tui_ws_drain_queues();
     assert(qput(MockServerStop { stop: true }));
     assert(thread_wait(tid_srv));
 }

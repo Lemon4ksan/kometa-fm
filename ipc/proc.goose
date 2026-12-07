@@ -17,6 +17,7 @@ extern fn native_proc_spawn_detached(
     arg0: const u8[:],
     arg1: const u8[:],
 ) -> i32 = "kometa_proc_spawn_detached";
+extern fn native_proc_cwd(dst: u8[:]) -> i64 = "kometa_proc_cwd";
 
 // Returns the current OS process ID.
 fn proc_pid() -> u64 {
@@ -26,6 +27,16 @@ fn proc_pid() -> u64 {
 // Returns true when `pid` matches a live OS process.
 fn proc_is_alive(pid: u64) -> bool {
     return native_proc_is_alive(pid) != 0;
+}
+
+// Writes the current working directory into `out` with forward slashes.
+fn proc_cwd(out: u8[>..]&) -> bool {
+    out.clear();
+    var buf: u8[1024] = [0; 1024];
+    let n = native_proc_cwd(buf[..]);
+    guard n > 0 && n <= buf.len else { return false; }
+    out.append(buf[..n]);
+    return true;
 }
 
 // Launches `exe` detached in background with up to 2 optional arguments.

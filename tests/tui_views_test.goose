@@ -157,8 +157,79 @@ fn test_headless_interaction_session() {
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.Toggle));
 }
 
+fn test_presets_apo_paste_mouse_and_queue_cmds() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Buttons, paste: true, .. },
+        ..
+    };
+
+    // Presets overlay blocks tab switch '2', saves non-colliding presets, loads Flat (Graphic10)
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "p2ss\rq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.screen == kometa_tui::TuiScreen.EqAnalysis);
+    assert(m.presets.count == 2);
+    assert(m.snap.eq_mode == 1);
+
+    // Graphic-31 labels render unambiguously ("1.2k", "1.6k", "2.5k")
+    var g31 = kometa_dsp::EqualizerRack { .. };
+    g31.init(48000);
+    g31.set_mode(kometa_dsp::EqMode.Graphic31);
+    m.local_eq = g31;
+    kometa_tui::tui_widgets_init();
+    var fg = loon::Frame { .. };
+    assert(loon::begin(fg, 120, 34));
+    m.snap.eq_mode = 3;
+    m.snap.eq_band_count = 31;
+    m.selected_band = 18;
+    for i in 31 {
+        m.snap.eq_bands[i] = kometa_ipc::EqBandDto { freq_hz: g31.bands[i].freq_hz, q: 4.3, .. };
+    }
+    kometa_tui::tui_paint(m, fg);
+    var gout: u8[>..] = [];
+    loon::snapshot(fg, gout);
+    assert(find(gout[..], "1.2k") >= 0);
+    assert(find(gout[..], "1.6k") >= 0);
+
+    // Multi-line APO paste + Ctrl+S, AutoPreamp ('a'), Phase toggle ('h'), Preamp ('u'), Queue/Crossfade/Mouse
+    m.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "A\x1b[200~Preamp: -1.5 dB\nFilter: ON PK Fc 500 Hz Gain 3.0 dB Q 1.2\x1b[201~\x13ahUq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_mode == 0);
+    assert(m.snap.eq_band_count == 1);
+    assert(m.snap.eq_bands[0].freq_hz > 499.0 && m.snap.eq_bands[0].freq_hz < 501.0);
+    assert(!m.show_phase);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetAutoPreamp));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetPreamp));
+
+    // QueueReorder ('J'), Crossfade ('}'), QueueClear ('X'), Mouse Tab-2 click (15,3) & WheelUp (10,10)
+    m.rec_count = 0;
+    m.snap.duration_ms = 60000;
+    m.snap.crossfade_curve = 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "3J}X\x1b[<0;15;3M\x1b[<64;10;10M\x1b[<0;5;2Mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.screen == kometa_tui::TuiScreen.Visualizer);
+    assert(m.snap.crossfade_curve == 1);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.QueueMove));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SetCrossfade));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.QueueClear));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SeekAbsMs));
+}
+
 fn main() {
     test_responsive_renders();
     test_headless_interaction_session();
+    test_presets_apo_paste_mouse_and_queue_cmds();
     print("tui views tests ok\n");
 }

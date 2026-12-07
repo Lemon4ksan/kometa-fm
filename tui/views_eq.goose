@@ -53,29 +53,31 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) 
 
     let plot_h = box.height - 1;
     let plot_area = loon::Rect { box.x, box.y, box.width, plot_h };
-    let bounds = loon::PlotBounds { x_min: 0.0, x_max: 127.0, y_min: -18.0, y_max: 18.0 };
+    let bounds = loon::PlotBounds { x_min: 0.0, x_max: 127.0, y_min: -24.0, y_max: 24.0 };
     guard loon::canvas_begin(g_eq_canvas, plot_area.width, plot_area.height, bounds, loon::Marker.Braille) else { return; }
 
-    // 1. Live FFT spectrum underlay mapped cleanly to bottom half [-18..+6]
+    // 1. Live FFT spectrum underlay mapped cleanly to bottom half [-24..+6]
     let vis_n = clamp(m.vis.band_count as i64, 0, 64);
     for bi in vis_n {
         let lvl_db = ((m.vis.levels_q[bi] as f64) / 255.0) * 60.0 - 60.0;
-        let y_top = clamp(-18.0 + ((lvl_db + 60.0) / 60.0) * 24.0, -18.0, 6.0);
+        let y_top = clamp(-24.0 + ((lvl_db + 60.0) / 60.0) * 30.0, -24.0, 6.0);
         let x_pos = (bi * 127.0) / max(1, vis_n - 1);
-        loon::canvas_line(g_eq_canvas, loon::PlotPoint { x_pos, -18.0 }, loon::PlotPoint { x_pos, y_top }, tui_dim_style());
+        loon::canvas_line(g_eq_canvas, loon::PlotPoint { x_pos, -24.0 }, loon::PlotPoint { x_pos, y_top }, tui_dim_style());
     }
 
     // 2. 0 dB horizontal reference line
     loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { 127.0, 0.0 }, tui_dim_style());
 
-    // 3. Soft phase curve + bright composite magnitude curve
+    // 3. Optional soft phase curve + bright composite magnitude curve
     let line_style = if s.eq_bypass { tui_dim_style() } else { tui_accent_style() };
     for i in TUI_EQ_CURVE_POINTS {
-        let ph_y = clamp((m.phase_rad[i] / 3.14159265) * 12.0, -17.5, 17.5);
-        loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, loon::Style { fg: loon::rgb(0x475569), .. });
+        if m.show_phase {
+            let ph_y = clamp((m.phase_rad[i] / 3.14159265) * 16.0, -23.5, 23.5);
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, loon::Style { fg: loon::rgb(0x475569), .. });
+        }
         if i + 1 < TUI_EQ_CURVE_POINTS {
-            let y0 = clamp(m.mag_db[i] as f64, -17.8, 17.8);
-            let y1 = clamp(m.mag_db[i + 1] as f64, -17.8, 17.8);
+            let y0 = clamp(m.mag_db[i] as f64, -23.8, 23.8);
+            let y1 = clamp(m.mag_db[i + 1] as f64, -23.8, 23.8);
             let seg_st = if !s.eq_bypass && (y0 > 0.5 || y1 > 0.5) { tui_warn_style() } else { line_style };
             loon::canvas_line(g_eq_canvas, loon::PlotPoint { i, y0 }, loon::PlotPoint { i + 1, y1 }, seg_st);
         }
@@ -85,8 +87,8 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) 
     let label_y = box.y + plot_h;
     loon::text(frame, box, box.x, label_y, "20Hz", tui_dim_style());
     if box.width >= 36 {
-        loon::text(frame, box, box.x + box.width / 3, label_y, "300Hz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 2) / 3, label_y, "3kHz", tui_dim_style());
+        loon::text(frame, box, box.x + box.width / 3, label_y, "200Hz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 2) / 3, label_y, "2kHz", tui_dim_style());
     }
     if box.width >= 16 {
         loon::text(frame, box, box.x + box.width - 5, label_y, "20kHz", tui_dim_style());
@@ -107,11 +109,11 @@ fn tui_draw_eq_presets(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 }
 
 fn tui_draw_eq_apo_drawer(frame: loon::Frame&, area: loon::Rect) {
-    let box = loon::panel(frame, area, " Import Equalizer APO Rule (Enter Apply | Esc Cancel) ", tui_warn_style());
+    let box = loon::panel(frame, area, " Equalizer APO Rules (Ctrl+S Apply | Esc Cancel) ", tui_warn_style());
     guard box.height >= 1 && box.width >= 8 else { return; }
     let opts = loon::EditorOptions {
-        multiline:   false,
-        placeholder: "Filter: ON PK Fc 1000 Hz Gain 4.5 dB Q 1.41",
+        multiline:   true,
+        placeholder: "Preamp: -2.0 dB\nFilter: ON PK Fc 1000 Hz Gain 4.5 dB Q 1.41",
         focused:     true,
         ..
     };
@@ -185,16 +187,16 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         tui_fmt_fixed1(b.gain_db, g_s);
         loon::text(frame, loon::Rect { x0, box.y, col_w, 1 }, x0, box.y, g_s[..], if sel { tui_accent_style() } else { tui_dim_style() });
 
-        let norm = clamp((b.gain_db + 18.0) / 36.0, 0.0, 1.0);
+        let norm = clamp((b.gain_db + 24.0) / 48.0, 0.0, 1.0);
         let fill_row = bar_h - 1 - ((norm * (bar_h - 1) + 0.5) as! i32);
         for r in bar_h {
             let y = box.y + 1 + r;
             let glyph = if r == fill_row {
                 if sel { "◆" } else { "━" }
-            } else if (r >= fill_row && r <= mid_row) || (r <= fill_row && r >= mid_row) {
-                "┃"
             } else if r == mid_row {
                 "┼"
+            } else if (r >= fill_row && r <= mid_row) || (r <= fill_row && r >= mid_row) {
+                "┃"
             } else {
                 "│"
             };
@@ -202,7 +204,10 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         }
 
         let hz_lbl = if b.freq_hz >= 1000.0 {
-            str(((b.freq_hz / 1000.0 + 0.05) as! i64), "k")
+            let tenths = ((b.freq_hz / 100.0 + 0.05) as! i64);
+            let whole = tenths / 10;
+            let rem = tenths % 10;
+            if rem == 0 { str(whole, "k") } else { str(whole, ".", rem, "k") }
         } else {
             str((b.freq_hz + 0.5) as! i64)
         };

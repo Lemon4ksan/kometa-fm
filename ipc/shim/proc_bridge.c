@@ -31,7 +31,13 @@ typedef struct {
     int64_t        len;
 } KometaIpcRo;
 
+typedef struct {
+    uint8_t *data;
+    int64_t  len;
+} KometaIpcMut;
+
 _Static_assert(sizeof(KometaIpcRo) == 16, "KometaIpcRo must match Goose slice ABI");
+_Static_assert(sizeof(KometaIpcMut) == 16, "KometaIpcMut must match Goose mut slice ABI");
 
 static int k_ipc_cstr(KometaIpcRo s, char *dst, size_t cap) {
     if (s.len < 0 || (size_t)s.len >= cap) {
@@ -193,5 +199,28 @@ int32_t kometa_proc_spawn_detached(KometaIpcRo exe, KometaIpcRo arg0, KometaIpcR
         _exit(127);
     }
     return 1;
+#endif
+}
+
+int64_t kometa_proc_cwd(KometaIpcMut dst) {
+    if (!dst.data || dst.len <= 1) {
+        return -1;
+    }
+#ifdef _WIN32
+    DWORD n = GetCurrentDirectoryA((DWORD)dst.len, (char *)dst.data);
+    if (n == 0 || (int64_t)n >= dst.len) {
+        return -1;
+    }
+    for (DWORD i = 0; i < n; i++) {
+        if (dst.data[i] == '\\') {
+            dst.data[i] = '/';
+        }
+    }
+    return (int64_t)n;
+#else
+    if (!getcwd((char *)dst.data, (size_t)dst.len)) {
+        return -1;
+    }
+    return (int64_t)strlen((const char *)dst.data);
 #endif
 }

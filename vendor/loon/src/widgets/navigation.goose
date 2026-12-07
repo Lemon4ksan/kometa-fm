@@ -195,6 +195,20 @@ fn picker_handle(picker: FilePicker&, key: loon_terminal::Key, selected: u8[>..]
         return PickerResult.None;
     }
     let entry = picker.entries[picker.state.selected];
+    let is_up = entry.directory && picker.names[entry.start..entry.end] == "..";
+    if is_up {
+        var slash = picker.path.len - 1;
+        while slash > 0 && picker.path[slash] == '/' { slash -= 1; }
+        while slash > 0 && picker.path[slash] != '/' { slash -= 1; }
+        let parent_dir: u8[>..] = if slash > 0 {
+            picker.path[..slash]
+        } else if picker.path.len > 0 && picker.path[0] == '/' {
+            "/"
+        } else {
+            str(picker.path, "/..")
+        };
+        return if picker_open(picker, parent_dir[..], suffix) { PickerResult.OpenedDirectory } else { PickerResult.Error };
+    }
     let path = str(picker.path, "/", picker.names[entry.start..entry.end]);
     if entry.directory { return if picker_open(picker, path, suffix) { PickerResult.OpenedDirectory } else { PickerResult.Error }; }
     if !file_exists(path) { return PickerResult.Error; }

@@ -117,6 +117,14 @@ fn tui_http_get_presets(port: u16, out_list: kometa_ipc::DaemonPresetList&) -> b
     return kometa_ipc::presets_from_json(body[..], out_list);
 }
 
+// Downloads current Equalizer APO config text via HTTP `GET /api/v1/eq/apo`.
+fn tui_http_get_apo(port: u16, out_apo: u8[>..]&) -> bool {
+    out_apo.clear();
+    let wire = str("GET ", kometa_ipc::API_ROUTE_EQ_APO, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    var status: i64 = 0;
+    return tui_http_exchange(port, wire[..], status, out_apo) && status == 200;
+}
+
 // Uploads raw Equalizer APO `.txt` rules via `POST /api/v1/eq/apo`.
 fn tui_http_post_apo(port: u16, apo_txt: const u8[:]) -> bool {
     guard apo_txt.len > 0 && apo_txt.len <= 4096 else { return false; }
@@ -190,6 +198,14 @@ fn tui_ws_dial(port: u16, conn: rt::WsConn&) -> bool {
     return true;
 }
 
+fn tui_ws_drain_queues() {
+    loop { let _, ok = qpoll<TuiWsStopMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsReqMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsStatusMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsStateMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsVisMsg>(); if !ok { break; } }
+}
+
 // Background WebSocket + command queue actor pumping `state` JSON and binary `VIS1` frames.
 thread_fn tui_ws_worker(args: TuiWsArgs) {
     qlimit<TuiWsVisMsg>(4);
@@ -201,13 +217,13 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
 
     loop {
         let _, stop_req = qpoll<TuiWsStopMsg>();
-        if stop_req { break; }
 
         loop {
             let req, has_req = qpoll<TuiWsReqMsg>();
             if !has_req { break; }
             let _ = tui_http_post_cmd(args.port, req.cmd);
         }
+        if stop_req { break; }
 
         if !conn.open {
             if was_open {
