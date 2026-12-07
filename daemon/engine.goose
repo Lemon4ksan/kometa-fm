@@ -11,7 +11,7 @@ import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
 
 const ENGINE_SAMPLE_RATE:       u32 = 48000;
-const ENGINE_SINK_BUF_FRAMES:   u32 = 4096;
+const ENGINE_SINK_BUF_FRAMES:   u32 = 8192;
 const ENGINE_SLOT_RING_FRAMES:  u32 = 65536;
 const ENGINE_PUMP_MIN_FREE_FR:  i64 = 24576;
 const ENGINE_PUMP_STEREO_CHUNK: i64 = 4096;
@@ -697,6 +697,35 @@ fn engine_step_playback_flags(eng: PlayerEngine&, dt_ms: i64) {
     }
 }
 
+fn engine_mix_write_chunk(eng: PlayerEngine&, max_fr: i64) -> i64 {
+    guard max_fr > 0 && max_fr <= 2048 else { return 0; }
+    var mix_buf: f32[4096] = [0.0; 4096];
+    var mixed:   i64       = 0;
+    if eng.gen_active {
+        eng.gen.fill_stereo(mix_buf[..(max_fr * 2)]);
+        mixed = max_fr;
+    } else {
+        mixed = g_bus.render_mix(mix_buf[..(max_fr * 2)]);
+    }
+    guard mixed > 0 else { return 0; }
+    let view = mix_buf[..(mixed * 2)];
+    if eng.cfg.vis_tap_pre_eq {
+        eng.vis.feed_stereo(view, ENGINE_SAMPLE_RATE);
+    }
+    eng.eq.process_stereo(view);
+    if eng.cfg.limiter_enabled {
+        eng.limiter.process_stereo(view);
+    }
+    if !eng.cfg.vis_tap_pre_eq {
+        eng.vis.feed_stereo(view, ENGINE_SAMPLE_RATE);
+    }
+    let wrote = eng.sink.write_f32(view);
+    if wrote > 0 && dvr_push_stereo(eng.dvr, view[..(wrote * 2)]) {
+        eng.state_ver += 1;
+    }
+    return wrote;
+}
+
 // Pumps ingest/decode, Dual-Deck crossfade, DSP chain, Visualizer, and AudioSink for `dt_ms`.
 fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     out_changed = false;
@@ -724,39 +753,32 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
         eng.state_ver += 1;
     }
 
-    let want_fr = clamp((ENGINE_SAMPLE_RATE * max(1, dt_ms)) / 1000, 128, 2048);
-    let sink_free = eng.sink.available_write();
-    let max_fr = min(want_fr, sink_free);
     var total_out: i64 = 0;
-
-    if max_fr > 0 && eng.playing && !eng.paused {
-        var mix_buf: f32[4096] = [0.0; 4096];
-        var mixed:   i64       = 0;
-        if eng.gen_active {
-            eng.gen.fill_stereo(mix_buf[..(max_fr * 2)]);
-            mixed = max_fr;
+    if eng.sink.active_backend == kometa_audio::AudioBackend.Null {
+        let want_fr = clamp((ENGINE_SAMPLE_RATE * max(1, dt_ms)) / 1000, 128, 2048);
+        let sink_free = eng.sink.available_write();
+        let max_fr = min(want_fr, sink_free);
+        if max_fr > 0 && eng.playing && !eng.paused {
+            total_out = engine_mix_write_chunk(eng, max_fr);
         } else {
-            mixed = g_bus.render_mix(mix_buf[..(max_fr * 2)]);
+            let _ = eng.sink.drain_pending(0);
         }
-        if mixed > 0 {
-            let view = mix_buf[..(mixed * 2)];
-            if eng.cfg.vis_tap_pre_eq {
-                eng.vis.feed_stereo(view, ENGINE_SAMPLE_RATE);
+    } else if eng.playing && !eng.paused {
+        // Keep the OS audio ring topped up against the hardware clock rather than throttling to `dt_ms`.
+        var passes: i64 = 0;
+        while passes < 4 && eng.playing && !eng.paused {
+            passes += 1;
+            let sink_free = eng.sink.available_write();
+            let max_fr = min(sink_free, 2048);
+            guard max_fr >= 256 || (passes == 1 && max_fr > 0) else { break; }
+            if passes > 1 && !eng.gen_active {
+                deck_slot_pump(eng.deck_a, eng.cfg, true);
+                deck_slot_pump(eng.deck_b, eng.cfg, eng.crossfading);
             }
-            eng.eq.process_stereo(view);
-            if eng.cfg.limiter_enabled {
-                eng.limiter.process_stereo(view);
-            }
-            if !eng.cfg.vis_tap_pre_eq {
-                eng.vis.feed_stereo(view, ENGINE_SAMPLE_RATE);
-            }
-            total_out = eng.sink.write_f32(view);
-            if total_out > 0 && dvr_push_stereo(eng.dvr, view[..(total_out * 2)]) {
-                eng.state_ver += 1;
-            }
+            let wrote = engine_mix_write_chunk(eng, max_fr);
+            total_out += wrote;
+            if wrote < max_fr { break; }
         }
-    } else if eng.sink.active_backend == kometa_audio::AudioBackend.Null {
-        let _ = eng.sink.drain_pending(0);
     }
 
     eng.vis.step(max(0, dt_ms), eng.last_vis);

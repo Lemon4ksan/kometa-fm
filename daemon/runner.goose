@@ -130,7 +130,7 @@ fn daemon_run(
         if daemon_step_once(eng, meta, dt_ms, last_ver, snap, vis) {
             break;
         }
-        sleep_ms(10);
+        sleep_ms(5);
     }
 
     let _ = qput(kometa_ipc::HubStopMsg { stop: true });

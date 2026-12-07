@@ -400,6 +400,8 @@ typedef struct {
     HANDLE          init_done_event;
     volatile uint32_t init_ok;
     uint32_t        wasapi_buf_frames;
+    uint32_t        wasapi_period_frames;
+    int             had_audio;
     uint64_t        submitted_total;
     uint64_t        accounted_total;
     uint64_t        seg_overflow_audio;
@@ -889,6 +891,7 @@ static void k_wasapi_account_played(KometaAudioSlot *slot, uint32_t padding) {
 }
 
 static void k_wasapi_reset_fifo(KometaWinAudio *win) {
+    win->had_audio = 0;
     win->submitted_total = 0u;
     win->accounted_total = 0u;
     win->seg_overflow_audio = 0u;
@@ -999,8 +1002,18 @@ static DWORD WINAPI k_wasapi_feed_thread(LPVOID param) {
     if (client->lpVtbl->GetDevicePeriod(client, &def_period, &min_period) < 0 || def_period <= 0) {
         def_period = 100000;
     }
+    uint32_t p_fr = (uint32_t)(((uint64_t)slot->sample_rate * (uint64_t)def_period + 5000000ULL) / 10000000ULL);
+    if (p_fr < 64u) {
+        p_fr = 64u;
+    }
+    win->wasapi_period_frames = p_fr;
 
-    hr = k_wasapi_try_init_client(client, slot, def_period);
+    // Request a 4-period (~40ms) shared buffer so OS jitter does not starve the endpoint,
+    // falling back cleanly to 1 period if the driver rejects larger buffers.
+    hr = k_wasapi_try_init_client(client, slot, def_period * 4);
+    if (hr < 0) {
+        hr = k_wasapi_try_init_client(client, slot, def_period);
+    }
     if (hr < 0) {
         goto init_fail;
     }
@@ -1114,36 +1127,60 @@ static DWORD WINAPI k_wasapi_feed_thread(LPVOID param) {
         k_wasapi_account_played(slot, padding);
         uint32_t frames_free = (buf_frames > padding) ? (buf_frames - padding) : 0u;
         if (frames_free > 0u) {
-            uint8_t *p_data = NULL;
-            hr = render->lpVtbl->GetBuffer(render, frames_free, &p_data);
-            if (hr < 0 || !p_data) {
-                if ((uint32_t)hr == KOMETA_WASAPI_E_DEVICE_INVALIDATED) {
-                    device_lost = 1;
+            uint64_t avail = k_ring_available_read(slot);
+            if (avail > 0u) {
+                uint32_t take = (avail < (uint64_t)frames_free) ? (uint32_t)avail : frames_free;
+                uint8_t *p_data = NULL;
+                hr = render->lpVtbl->GetBuffer(render, take, &p_data);
+                if (hr < 0 || !p_data) {
+                    if ((uint32_t)hr == KOMETA_WASAPI_E_DEVICE_INVALIDATED) {
+                        device_lost = 1;
+                    }
+                    WaitForSingleObject(win->wake_event, 20u);
+                    continue;
                 }
-                WaitForSingleObject(win->wake_event, 20u);
-                continue;
-            }
-            uint32_t got = k_ring_pop_converted(slot, p_data, frames_free, 1);
-            uint32_t sil = frames_free - got;
-            if (got == 0u) {
-                hr = render->lpVtbl->ReleaseBuffer(render, frames_free, KOMETA_WASAPI_BUF_SILENT);
-                if (hr >= 0) {
-                    k_wasapi_seg_push(win, frames_free, 0u);
-                    win->submitted_total += (uint64_t)frames_free;
-                }
-            } else {
-                if (sil > 0u) {
+                uint32_t got = k_ring_pop_converted(slot, p_data, take, 1);
+                if (got < take) {
                     size_t off = (size_t)got * (size_t)slot->channels * sizeof(float);
-                    size_t zbytes = (size_t)sil * (size_t)slot->channels * sizeof(float);
+                    size_t zbytes = (size_t)(take - got) * (size_t)slot->channels * sizeof(float);
                     memset(p_data + off, 0, zbytes);
                 }
-                hr = render->lpVtbl->ReleaseBuffer(render, frames_free, 0u);
+                hr = render->lpVtbl->ReleaseBuffer(render, take, 0u);
                 if (hr >= 0) {
-                    k_wasapi_seg_push(win, got, 1u);
-                    if (sil > 0u) {
-                        k_wasapi_seg_push(win, sil, 0u);
+                    if (got > 0u) {
+                        k_wasapi_seg_push(win, got, 1u);
+                        win->had_audio = 1;
                     }
-                    win->submitted_total += (uint64_t)frames_free;
+                    if (got < take) {
+                        k_wasapi_seg_push(win, take - got, 0u);
+                    }
+                    win->submitted_total += (uint64_t)take;
+                }
+            } else {
+                uint32_t period_fr = (win->wasapi_period_frames > 0u) ? win->wasapi_period_frames : 480u;
+                uint32_t low_water = (buf_frames > period_fr * 2u) ? period_fr : buf_frames;
+                if (padding <= low_water) {
+                    uint32_t sil_req = (frames_free < period_fr) ? frames_free : period_fr;
+                    if (sil_req == 0u) {
+                        sil_req = frames_free;
+                    }
+                    uint8_t *p_data = NULL;
+                    hr = render->lpVtbl->GetBuffer(render, sil_req, &p_data);
+                    if (hr < 0 || !p_data) {
+                        if ((uint32_t)hr == KOMETA_WASAPI_E_DEVICE_INVALIDATED) {
+                            device_lost = 1;
+                        }
+                        WaitForSingleObject(win->wake_event, 20u);
+                        continue;
+                    }
+                    hr = render->lpVtbl->ReleaseBuffer(render, sil_req, KOMETA_WASAPI_BUF_SILENT);
+                    if (hr >= 0) {
+                        k_wasapi_seg_push(win, sil_req, 0u);
+                        win->submitted_total += (uint64_t)sil_req;
+                        if (win->had_audio && k_load_u32_acq(&slot->paused) == 0u) {
+                            k_add_u64_rel(&slot->underrun_frames, (uint64_t)sil_req);
+                        }
+                    }
                 }
             }
         }
