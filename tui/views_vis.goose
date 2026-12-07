@@ -43,10 +43,12 @@ fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiMo
             let pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
             loon::surface_set(g_vis_surface, px, pk_y, loon::pixel(0xFFFFFF));
         }
-        let ei = clamp((px * (TUI_EQ_CURVE_POINTS - 1)) / max(1, pw - 1), 0, TUI_EQ_CURVE_POINTS - 1);
-        let eq_norm = clamp(((m.mag_db[ei] as f64) + 24.0) / 48.0, 0.0, 1.0);
-        let eq_y = clamp(ph - 1 - ((eq_norm * (ph - 1) + 0.5) as! i32), 0, ph - 1);
-        loon::surface_set(g_vis_surface, px, eq_y, loon::pixel(0x38BDF8));
+        if !m.snap.eq_bypass && (px % 2 == 0) {
+            let ei = clamp((px * (TUI_EQ_CURVE_POINTS - 1)) / max(1, pw - 1), 0, TUI_EQ_CURVE_POINTS - 1);
+            let eq_norm = clamp(((m.mag_db[ei] as f64) + 24.0) / 48.0, 0.0, 1.0);
+            let eq_y = clamp(ph - 1 - ((eq_norm * (ph - 1) + 0.5) as! i32), 0, ph - 1);
+            loon::surface_set(g_vis_surface, px, eq_y, loon::pixel(0x38BDF8));
+        }
     }
     loon::render_surface(frame, box, g_vis_surface, mode);
 }
@@ -94,6 +96,19 @@ fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
 fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     guard area.height >= 1 && area.width >= 20 else { return; }
     let v .= m.vis;
+    if m.last_area_w >= 90 {
+        var bal_s:  u8[>..] = [];
+        var rate_s: u8[>..] = [];
+        tui_fmt_fixed2(v.balance, bal_s);
+        tui_fmt_fixed2(m.snap.playback_rate, rate_s);
+        let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
+        let line = str("Deck:", if m.snap.active_deck == 0 { "A" } else { "B" },
+            " | Bal:", bal_s[..],
+            " | Rate:", rate_s[..], "x | XF:", m.snap.crossfade_ms, "ms | Tap:", tap,
+            if m.snap.gen_active { " | Gen:RUN" } else { "" });
+        loon::text(frame, area, area.x, area.y, line[..], tui_dim_style());
+        return;
+    }
     var lp_s: u8[>..] = [];
     var rp_s: u8[>..] = [];
     var hl_s: u8[>..] = [];

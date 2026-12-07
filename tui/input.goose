@@ -69,6 +69,7 @@ fn tui_sync_snap_bands_from_local(m: TuiModel&) {
 fn tui_apply_local_band(m: TuiModel&, idx: i64, band_dto: kometa_ipc::EqBandDto) {
     guard idx >= 0 && idx < m.snap.eq_band_count else { return; }
     m.snap.eq_bands[idx] = band_dto;
+    m.snap.eq_preset_len = 0;
     let ch = if band_dto.channel == 1 {
         kometa_dsp::EqChannel.Left
     } else if band_dto.channel == 2 {
@@ -302,6 +303,7 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         let dp = if key.scalar == 'u' { -0.5 } else { 0.5 };
         let next_pre = clamp(m.local_eq.preamp_db + dp, -24.0, 24.0);
         m.snap.eq_auto_preamp = false;
+        m.snap.eq_preset_len = 0;
         m.local_eq.set_preamp(next_pre);
         m.snap.eq_preamp_db = m.local_eq.preamp_db;
         model_recompute_curve(m);
@@ -332,6 +334,7 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         let nb = kometa_dsp::EqBand { enabled: true, channel: kometa_dsp::EqChannel.All, kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 1000.0, q: 1.41, gain_db: 0.0 };
         let idx = m.local_eq.add_band(nb);
         if idx >= 0 {
+            m.snap.eq_preset_len = 0;
             tui_sync_auto_preamp_local(m);
             model_recompute_curve(m);
             tui_sync_snap_bands_from_local(m);

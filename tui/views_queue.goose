@@ -55,9 +55,25 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
             "(track)"
         };
         tui_fmt_mmss(qv.duration_ms, dur_s);
-        let tag = if qv.is_stream { "LIVE" } else { dur_s[..] };
-        let mark = if is_cur { "▶ " } else if is_sel { "> " } else { "  " };
-        let row_txt = str(mark, abs_idx + 1, ". ", lbl, " [", tag, "]");
+        let tag: u8[>..] = if qv.is_stream { " [LIVE]" } else { str(" [", dur_s[..], "]") };
+        let mark = if is_cur && is_sel { ">*" } else if is_cur { " *" } else if is_sel { "> " } else { "  " };
+        let prefix = str(mark, abs_idx + 1, ". ");
+        let max_lbl = max(4, box.width - prefix.len - tag.len);
+        var lbl_fit: u8[>..] = [];
+        if lbl.len <= max_lbl {
+            lbl_fit.append(lbl);
+        } else if max_lbl > 6 {
+            lbl_fit.append("...");
+            lbl_fit.append(lbl[(lbl.len - (max_lbl - 3))..]);
+        } else {
+            lbl_fit.append(lbl[..max_lbl]);
+        }
+        let pad_mid = max(0, box.width - prefix.len - lbl_fit.len - tag.len);
+        var row_txt: u8[>..] = [];
+        row_txt.append(prefix[..]);
+        row_txt.append(lbl_fit[..]);
+        for _ in pad_mid { row_txt.push(' '); }
+        row_txt.append(tag[..]);
         let st = if is_sel && focused {
             loon::Style { fg: loon::rgb(0x0B1120), bg: loon::rgb(0x52D1DC), bold: true, .. }
         } else if is_cur {
@@ -74,7 +90,7 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     var rows: loon::Rect[>..] = [];
     let ed_h:  i32 = 3;
-    let dsp_h: i32 = if area.height >= 14 { 6 } else { 4 };
+    let dsp_h: i32 = if area.height >= 14 { 5 } else { 4 };
     loon::split(area, loon::Axis.Vertical, [loon::flex(), loon::fixed(ed_h as! u16), loon::fixed(dsp_h as! u16)], rows);
 
     let f_picker = m.q_focus == QueueSubFocus.FileBrowser;
@@ -99,11 +115,15 @@ fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
     guard d_box.width >= 10 && d_box.height >= 2 else { return; }
     let s .= m.snap;
     let curve_s = if s.crossfade_curve == 1 { "Lin" } else { "EqPow" };
-    let l1 = str("[w]Pitch:", if s.pitch_preserve { "ON " } else { "OFF" }, " [c/{/}]XF:", s.crossfade_ms, "ms(", curve_s, ") [l]LUFS:", if s.lufs_norm { "ON" } else { "OFF" });
-    let l2 = str("[k]Lim:", if s.limiter_enabled { "ON " } else { "OFF" }, " [t]Trim:", if s.silence_trim { "ON " } else { "OFF" }, " [v]Tap [g]Gen:", tui_gen_label(m.selected_gen), if s.gen_active { "(RUN)" } else { "(STOP)" });
+    let l1 = str("[w]Pitch:", if s.pitch_preserve { "ON " } else { "OFF" }, " [l]LUFS:", if s.lufs_norm { "ON " } else { "OFF" }, " [k]Lim:", if s.limiter_enabled { "ON" } else { "OFF" });
+    let l2 = str("[t]Trim:", if s.silence_trim { "ON " } else { "OFF" }, " [c/{/}]XF:", s.crossfade_ms, "ms(", curve_s, ")");
+    let l3 = str("[v]Tap:", if s.vis_tap_pre_eq { "Pre " } else { "Post" }, " [g/G]Gen:", tui_gen_label(m.selected_gen), if s.gen_active { "(RUN)" } else { "(STOP)" });
     loon::text(frame, d_box, d_box.x, d_box.y, l1[..]);
     if d_box.height >= 2 {
-        loon::text(frame, d_box, d_box.x, d_box.y + 1, l2[..], if s.gen_active { tui_ok_style() } else { loon::Style { .. } });
+        loon::text(frame, d_box, d_box.x, d_box.y + 1, l2[..]);
+    }
+    if d_box.height >= 3 {
+        loon::text(frame, d_box, d_box.x, d_box.y + 2, l3[..], if s.gen_active { tui_ok_style() } else { loon::Style { .. } });
     }
 }
 

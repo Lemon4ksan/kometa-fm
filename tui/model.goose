@@ -64,6 +64,7 @@ struct TuiModel {
     peak_gain_db:    f64                             = 0.0,
     status_msg:      u8[128]                         = [0; 128],
     status_len:      u8                              = 0,
+    status_ttl:      u8                              = 0,
     tick_count:      u64                             = 0,
 }
 
@@ -109,6 +110,7 @@ fn model_init(m: TuiModel&) {
 
 fn model_set_status(m: TuiModel&, msg: const u8[:]) {
     kometa_ipc::ipc_set_text8(m.status_msg, m.status_len, msg);
+    m.status_ttl = if m.status_len > 0 { 120 } else { 0 };
 }
 
 fn model_record_cmd(m: TuiModel&, cmd: const kometa_ipc::DaemonCmd&) {
@@ -119,6 +121,11 @@ fn model_record_cmd(m: TuiModel&, cmd: const kometa_ipc::DaemonCmd&) {
 
 // Synchronizes `m.snap` and rebuilds `m.local_eq` + 128-point composite magnitude/phase curve.
 fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) {
+    if !s.playing && m.vis.playing {
+        m.vis = kometa_ipc::DaemonVisPacket { .. };
+        m.clip_hold_l = 0;
+        m.clip_hold_r = 0;
+    }
     m.snap = s;
     let sr = if s.sample_rate >= 8000 { s.sample_rate } else { 48000 };
     m.local_eq.sample_rate = sr;

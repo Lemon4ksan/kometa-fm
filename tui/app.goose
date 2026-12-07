@@ -85,6 +85,13 @@ fn tui_update(
             var decayed = false;
             if m.clip_hold_l > 0 { m.clip_hold_l -= 1; if m.clip_hold_l == 0 { decayed = true; } }
             if m.clip_hold_r > 0 { m.clip_hold_r -= 1; if m.clip_hold_r == 0 { decayed = true; } }
+            if m.status_ttl > 0 {
+                m.status_ttl -= 1;
+                if m.status_ttl == 0 && m.status_len > 0 {
+                    m.status_len = 0;
+                    decayed = true;
+                }
+            }
             let got = tui_drain_ws_queues(m);
             return if got || decayed { loon_terminal::LoopAction.Draw } else { loon_terminal::LoopAction.Wait };
         },

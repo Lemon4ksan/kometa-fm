@@ -110,7 +110,7 @@ fn tui_db_norm(db: f32) -> f64 {
 fn tui_header_right_ctl(m: const TuiModel&, out: u8[>..]&) {
     out.clear();
     let s .= m.snap;
-    let pos_ms = if m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+    let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
     var pos_s:  u8[>..] = [];
     var dur_s:  u8[>..] = [];
     var rate_s: u8[>..] = [];
@@ -164,14 +164,20 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     loon::text(frame, t_clip, title_x, area.y, title, loon::Style { bold: true, .. });
 
     // Row 2: progress LineGauge + volume + speed
-    let pos_ms = if m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+    let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
     var right_ctl: u8[>..] = [];
     let g_w, rc_w = tui_header_gauge_width(m, area.width, right_ctl);
     if g_w >= 8 {
-        let frac = if s.duration_ms > 0 { clamp((pos_ms * 1.0) / (s.duration_ms * 1.0), 0.0, 1.0) } else { 0.0 };
+        let frac = if s.is_live {
+            if s.playing { 1.0 } else { 0.0 }
+        } else if s.duration_ms > 0 {
+            clamp((pos_ms * 1.0) / (s.duration_ms * 1.0), 0.0, 1.0)
+        } else {
+            0.0
+        };
         loon::line_gauge(frame, loon::Rect { area.x, area.y + 1, g_w, 1 }, frac, loon::LineGauge {
             filled: tui_accent_style(),
-            label:  "",
+            label:  if s.is_live { "LIVE" } else { "" },
             ..
         });
     }
@@ -259,14 +265,14 @@ fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     let hints = match m.screen {
         EqAnalysis => "1-3 Tab | +/- Gain | [/] Q | ←/→ Freq | h Ph | A/E APO | p Pres | v Tap | q Quit",
         Visualizer => "1-3 Tab | Space Play | -/+ Vol | </> Rate | v Pre/Post-EQ | n/N Track | q Quit",
-        QueueSources => "1-3 Tab | Tab Pane | Enter Open | J/K Move | x/X Del/Clr | -/+ XF | q Quit",
+        QueueSources => "1-3 Tab | Tab Pane | Enter Open | J/K Move | x/X Del/Clr | {/} XF | q Quit",
     };
     let status = if m.status_len > 0 { kometa_ipc::ipc_text(m.status_msg, m.status_len) } else { "" };
     if status.len > 0 && area.width > 40 {
-        let sw = min(area.width / 3, (status.len as i32) + 2);
-        let hw = max(0, area.width - sw);
+        let sw = min(area.width / 3, status.len as i32);
+        let hw = max(0, area.width - sw - 2);
         loon::text(frame, loon::Rect { area.x, area.y, hw, 1 }, area.x, area.y, hints, tui_dim_style());
-        loon::text(frame, loon::Rect { area.x + hw, area.y, sw, 1 }, area.x + hw, area.y, status, tui_accent_style());
+        loon::text(frame, loon::Rect { area.x + area.width - sw, area.y, sw, 1 }, area.x + area.width - sw, area.y, status, tui_accent_style());
     } else {
         loon::text(frame, area, area.x, area.y, hints, tui_dim_style());
     }

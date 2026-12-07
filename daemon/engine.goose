@@ -687,12 +687,14 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         eng.eq.set_bypass(next_b);
     } else if k == kometa_ipc::DaemonCmdKind.EqSetPreamp {
         eng.cfg.auto_preamp = false;
+        eng.cfg.active_preset_len = 0;
         eng.eq.set_preamp(cmd.arg_f64);
     } else if k == kometa_ipc::DaemonCmdKind.EqSetAutoPreamp {
         eng.cfg.auto_preamp = cmd.arg_bool;
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqSetMode {
         eng.cfg.eq_mode = cmd.arg_u8;
+        eng.cfg.active_preset_len = 0;
         eng.eq.set_mode(engine_u8_to_eq_mode(cmd.arg_u8));
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqSetBand {
@@ -718,6 +720,7 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         } else {
             guard eng.eq.set_band(cmd.arg_i64, band) else { return false; }
         }
+        eng.cfg.active_preset_len = 0;
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqSetGraphicBand {
         guard cmd.arg_i64 >= 0 && cmd.arg_i64 < eng.eq.band_count else { return false; }
@@ -725,6 +728,7 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         band.gain_db = clamp(cmd.arg_f64, -24.0, 24.0);
         band.enabled = true;
         guard eng.eq.set_band(cmd.arg_i64, band) else { return false; }
+        eng.cfg.active_preset_len = 0;
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqResetFlat {
         eng.eq.reset();
