@@ -102,6 +102,9 @@ fn daemon_run(
     backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
 ) -> bool {
     let _ = net::install_shutdown_signals();
+    if backend != kometa_audio::AudioBackend.Null {
+        let _ = kometa_ipc::proc_boost_audio_priority();
+    }
     var eng = PlayerEngine { .. };
     guard eng.init(data_dir, backend) else { return false; }
 

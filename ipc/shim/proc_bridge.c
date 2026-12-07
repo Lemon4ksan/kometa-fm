@@ -224,3 +224,13 @@ int64_t kometa_proc_cwd(KometaIpcMut dst) {
     return (int64_t)strlen((const char *)dst.data);
 #endif
 }
+
+int32_t kometa_proc_boost_audio_priority(void) {
+#ifdef _WIN32
+    int ok = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) ? 1 : 0;
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    return ok;
+#else
+    return 1;
+#endif
+}

@@ -11,7 +11,7 @@ import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
 
 const ENGINE_SAMPLE_RATE:       u32 = 48000;
-const ENGINE_SINK_BUF_FRAMES:   u32 = 8192;
+const ENGINE_SINK_BUF_FRAMES:   u32 = 16384;
 const ENGINE_SLOT_RING_FRAMES:  u32 = 65536;
 const ENGINE_PUMP_MIN_FREE_FR:  i64 = 24576;
 const ENGINE_PUMP_STEREO_CHUNK: i64 = 4096;
@@ -766,7 +766,7 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     } else if eng.playing && !eng.paused {
         // Keep the OS audio ring topped up against the hardware clock rather than throttling to `dt_ms`.
         var passes: i64 = 0;
-        while passes < 4 && eng.playing && !eng.paused {
+        while passes < 8 && eng.playing && !eng.paused {
             passes += 1;
             let sink_free = eng.sink.available_write();
             let max_fr = min(sink_free, 2048);
@@ -785,7 +785,7 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     eng.vis_seq += 1;
     if eng.playing && !eng.paused {
         eng.pos_persist_acc_ms += max(0, dt_ms);
-        if eng.pos_persist_acc_ms >= 3000 {
+        if eng.pos_persist_acc_ms >= 30000 {
             eng.pos_persist_acc_ms = 0;
             engine_capture_pos(eng);
             let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
@@ -837,6 +837,9 @@ fn engine_seek_active_ms(eng: PlayerEngine&, target_ms: u64) -> bool {
     if cur.slot_opened {
         let _ = g_bus.slot_flush(cur.slot_handle);
         let _ = g_bus.slot_set_played_frames(cur.slot_handle, 0);
+    }
+    if eng.sink.is_open {
+        eng.sink.flush();
     }
     cur.ts.reset();
     eng.state_ver += 1;
@@ -964,6 +967,7 @@ fn engine_start_crossfade_manual(eng: PlayerEngine&, nxt_idx: i64) -> bool {
     guard ok_it else { return false; }
     let cur .= engine_cur_deck(eng);
     if eng.cfg.crossfade_ms == 0 || !cur.active || !eng.playing || eng.paused {
+        if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, nxt_idx, true);
     }
     if eng.crossfading {
@@ -972,6 +976,7 @@ fn engine_start_crossfade_manual(eng: PlayerEngine&, nxt_idx: i64) -> bool {
     let alt_id: u8 = if eng.active_deck == 0 { 1 } else { 0 };
     let alt .= engine_alt_deck(eng);
     guard deck_slot_open(alt, alt_id, nxt_it, nxt_idx, eng.cfg, true, 0.0) else {
+        if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, nxt_idx, true);
     }
     eng.crossfading = true;
@@ -1096,6 +1101,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         }
         let _, ok = g_queue.advance_prev();
         guard ok else { return false; }
+        if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, g_queue.cursor, true);
     }
     if k == kometa_ipc::DaemonCmdKind.SeekAbsMs {
@@ -1157,6 +1163,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         let idx = g_queue.len - 1;
         engine_probe_queue_item(idx);
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
+        if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, idx, true);
     }
     if k == kometa_ipc::DaemonCmdKind.QueueAddUri {
@@ -1183,6 +1190,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         } else if pos == cur_pos {
             let cur .= engine_cur_deck(eng);
             if cur.active {
+                if eng.sink.is_open { eng.sink.flush(); }
                 let _ = engine_open_at_index(eng, g_queue.cursor, eng.playing && !eng.paused);
             }
         } else {
@@ -1220,11 +1228,13 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         eng.crossfading = false;
         eng.next_preopened = false;
         eng.deck_b_cued = false;
+        if eng.sink.is_open { eng.sink.flush(); }
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
         eng.state_ver += 1;
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.QueueJumpIndex {
+        if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, cmd.arg_i64, true);
     }
     if k == kometa_ipc::DaemonCmdKind.GeneratorStart {

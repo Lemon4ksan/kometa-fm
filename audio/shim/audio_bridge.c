@@ -1008,9 +1008,12 @@ static DWORD WINAPI k_wasapi_feed_thread(LPVOID param) {
     }
     win->wasapi_period_frames = p_fr;
 
-    // Request a 4-period (~40ms) shared buffer so OS jitter does not starve the endpoint,
-    // falling back cleanly to 1 period if the driver rejects larger buffers.
-    hr = k_wasapi_try_init_client(client, slot, def_period * 4);
+    // Request an 8-period (~80ms) shared buffer so OS scheduling spikes do not starve the endpoint,
+    // falling back cleanly to 4 periods then 1 period if the driver rejects larger buffers.
+    hr = k_wasapi_try_init_client(client, slot, def_period * 8);
+    if (hr < 0) {
+        hr = k_wasapi_try_init_client(client, slot, def_period * 4);
+    }
     if (hr < 0) {
         hr = k_wasapi_try_init_client(client, slot, def_period);
     }
@@ -1052,6 +1055,9 @@ static DWORD WINAPI k_wasapi_feed_thread(LPVOID param) {
     if (win->wasapi_api.AvSetMmThreadCharacteristicsW) {
         DWORD task_idx = 0u;
         avrt_handle = win->wasapi_api.AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_idx);
+    }
+    if (!avrt_handle) {
+        (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
 
     k_store_u32_rel(&win->init_ok, 1u);
@@ -1262,6 +1268,7 @@ static int k_winmm_load_api(KometaWinmmApi *api) {
 
 static DWORD WINAPI k_winmm_feed_thread(LPVOID param) {
     KometaAudioSlot *slot = (KometaAudioSlot *)param;
+    (void)SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HANDLE handles[2] = { slot->win.done_event, slot->win.wake_event };
 
     while (k_load_u32_acq(&slot->stop_flag) == 0u) {

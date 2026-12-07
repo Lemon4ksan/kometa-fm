@@ -18,6 +18,7 @@ extern fn native_proc_spawn_detached(
     arg1: const u8[:],
 ) -> i32 = "kometa_proc_spawn_detached";
 extern fn native_proc_cwd(dst: u8[:]) -> i64 = "kometa_proc_cwd";
+extern fn native_proc_boost_audio_priority() -> i32 = "kometa_proc_boost_audio_priority";
 
 // Returns the current OS process ID.
 fn proc_pid() -> u64 {
@@ -43,6 +44,11 @@ fn proc_cwd(out: u8[>..]&) -> bool {
 fn proc_spawn_detached(exe: const u8[:], arg0: const u8[:] = "", arg1: const u8[:] = "") -> bool {
     guard exe.len > 0 else { return false; }
     return native_proc_spawn_detached(exe, arg0, arg1) != 0;
+}
+
+// Raises process and current audio thread scheduling priority so CPU spikes do not starve playback.
+fn proc_boost_audio_priority() -> bool {
+    return native_proc_boost_audio_priority() != 0;
 }
 
 fn ipc_path_join(base: const u8[:], leaf: const u8[:], out: u8[>..]&) {
