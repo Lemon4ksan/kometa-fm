@@ -573,7 +573,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
         "          Graphic: Left/Right Band, Up/Down Gain | Param: k/j Gain, Left/Right Freq",
         "          Param: [/] Q | f Filter Type | C Stereo Ch | i Insert Band | e On | x Del",
         "VISUALS:  Left/Right Seek +/-5s | e EQ Overlay | w Picker | t Cycle Theme | T Themes",
-        "          p/P Layout Preset | |/_ Split | x Close | m Cycle Widget | s Swap | f Solo",
+        "          p/P Preset | |/_ Split | x Close | m Widget | s Swap | S Style | Z Zoom | f Solo",
         "          Tab/Alt+Arrows Focus | [/]/Alt+Shift+Arrows Resize | 0 Reset | M Rail | v/V VU",
         "QUEUE:    Tab Switch Pane | Up/Down Select | Enter Open/Jump | a Enqueue | B Cue B",
         "          J/K Reorder | x Del | X Clear | s Shuffle | r Repeat (Off/One/All)",

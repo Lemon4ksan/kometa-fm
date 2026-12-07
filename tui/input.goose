@@ -731,6 +731,60 @@ fn tui_open_vis_picker(m: TuiModel&, tab: u8) {
     }
 }
 
+fn tui_apply_vis_picker_sel(m: TuiModel&) {
+    let total = tui_vis_picker_count(m.vis_picker_tab);
+    let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+    let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
+    if m.vis_picker_tab == 0 {
+        m.vis_layout.nodes[al].widget = vis_widget_from_i64(sel);
+        m.vis_layout.dirty_save = true;
+        model_set_status(m, str("Widget: ", vis_widget_title(m.vis_layout.nodes[al].widget)));
+    } else if m.vis_picker_tab == 1 {
+        let p = vis_preset_from_i64(sel);
+        vis_layout_apply_preset(m.vis_layout, p);
+        model_set_status(m, str("Layout: ", vis_preset_name(p)));
+    } else {
+        tui_set_active_theme(m, sel);
+        model_set_status(m, str("Theme: ", tui_theme_get_name(sel)));
+    }
+    m.show_vis_picker = false;
+}
+
+fn tui_handle_vis_picker_mouse(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) -> loon_terminal::LoopAction {
+    if m.vis_picker_rect.width <= 0 || !tui_in_rect(m.vis_picker_rect, mx, my) {
+        m.show_vis_picker = false;
+        return loon_terminal::LoopAction.Draw;
+    }
+    let box = loon::Rect {
+        m.vis_picker_rect.x + 1,
+        m.vis_picker_rect.y + 1,
+        max(0, m.vis_picker_rect.width - 2),
+        max(0, m.vis_picker_rect.height - 2),
+    };
+    if my == box.y {
+        let rx = mx - box.x;
+        let next_tab: u8 = if rx < 8 { 0 } else if rx < 17 { 1 } else { 2 };
+        tui_open_vis_picker(m, next_tab);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if box.height >= 2 {
+        let has_foot = box.height >= 5;
+        let list_h: i64 = max(1, box.height - (if has_foot { 2 } else { 1 }));
+        let total = tui_vis_picker_count(m.vis_picker_tab);
+        let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
+        let offset = clamp(sel - list_h / 2, 0, max(0, total - list_h));
+        let row = (my - (box.y + 1)) as i64;
+        if row >= 0 && row < list_h {
+            let idx = offset + row;
+            if idx >= 0 && idx < total {
+                m.vis_picker_sel = idx;
+                if is_dbl { tui_apply_vis_picker_sel(m); }
+            }
+        }
+    }
+    return loon_terminal::LoopAction.Draw;
+}
+
 fn tui_handle_vis_picker_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
     let ch = tui_hotkey(key);
     if key.code == loon_terminal::KeyCode.Escape || ch == 'w' {
@@ -755,19 +809,7 @@ fn tui_handle_vis_picker_key(m: TuiModel&, key: loon_terminal::Key) -> loon_term
     let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
     let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
     if key.code == loon_terminal::KeyCode.Enter {
-        if m.vis_picker_tab == 0 {
-            m.vis_layout.nodes[al].widget = vis_widget_from_i64(sel);
-            m.vis_layout.dirty_save = true;
-            model_set_status(m, str("Widget: ", vis_widget_title(m.vis_layout.nodes[al].widget)));
-        } else if m.vis_picker_tab == 1 {
-            let p = vis_preset_from_i64(sel);
-            vis_layout_apply_preset(m.vis_layout, p);
-            model_set_status(m, str("Layout: ", vis_preset_name(p)));
-        } else {
-            tui_set_active_theme(m, sel);
-            model_set_status(m, str("Theme: ", tui_theme_get_name(sel)));
-        }
-        m.show_vis_picker = false;
+        tui_apply_vis_picker_sel(m);
         return loon_terminal::LoopAction.Draw;
     }
     if m.vis_picker_tab == 2 && ch == 'a' {
@@ -1275,7 +1317,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 return loon_terminal::LoopAction.Draw;
             }
             if mv.mouse.action == loon_terminal::MouseAction.Release || mv.mouse.action == loon_terminal::MouseAction.Move {
-                if m.vis_layout.drag_div_idx >= 0 && vis_layout_handle_mouse(m.vis_layout, mv.mouse, m.tick_count) {
+                if !m.show_vis_picker && m.vis_layout.drag_div_idx >= 0 && vis_layout_handle_mouse(m.vis_layout, mv.mouse, m.tick_count) {
                     return loon_terminal::LoopAction.Draw;
                 }
                 return loon_terminal::LoopAction.Wait;
@@ -1283,6 +1325,14 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
             if mv.mouse.action == loon_terminal::MouseAction.Scroll {
                 if mv.mouse.button == loon_terminal::MouseButton.WheelUp || mv.mouse.button == loon_terminal::MouseButton.WheelDown {
                     let up = mv.mouse.button == loon_terminal::MouseButton.WheelUp;
+                    if m.show_vis_picker {
+                        let total = tui_vis_picker_count(m.vis_picker_tab);
+                        if total > 0 {
+                            let d: i64 = if up { -1 } else { 1 };
+                            m.vis_picker_sel = ((m.vis_picker_sel + d) % total + total) % total;
+                        }
+                        return loon_terminal::LoopAction.Draw;
+                    }
                     if !m.zen_cassette && !m.show_help && !m.show_presets && !m.show_apo_drawer && m.screen == TuiScreen.EqAnalysis && m.snap.eq_band_count > 0 {
                         if tui_in_rect(m.eq_plot_rect, mx, my) || tui_in_rect(m.eq_body_rect, mx, my) {
                             if m.snap.eq_mode != 0 && tui_in_rect(m.eq_body_rect, mx, my) {
@@ -1328,18 +1378,23 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if my == 2 {
                     if m.last_area_w >= 72 && mx >= m.last_area_w - 10 {
                         tui_reset_vis_drag(m);
+                        m.show_vis_picker = false;
                         m.show_help = !m.show_help;
                         return loon_terminal::LoopAction.Draw;
                     }
                     if m.last_area_w >= 72 && mx >= m.last_area_w - 20 {
                         tui_reset_vis_drag(m);
+                        m.show_vis_picker = false;
                         m.show_help = false;
                         m.zen_cassette = !m.zen_cassette;
                         return loon_terminal::LoopAction.Draw;
                     }
-                    if mx < 12 { tui_reset_vis_drag(m); m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.EqAnalysis; return loon_terminal::LoopAction.Draw; }
-                    if mx < 26 { tui_reset_vis_drag(m); m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.Visualizer; return loon_terminal::LoopAction.Draw; }
-                    if mx < 46 { tui_reset_vis_drag(m); m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.QueueSources; return loon_terminal::LoopAction.Draw; }
+                    if mx < 12 { tui_reset_vis_drag(m); m.show_vis_picker = false; m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.EqAnalysis; return loon_terminal::LoopAction.Draw; }
+                    if mx < 26 { tui_reset_vis_drag(m); m.show_vis_picker = false; m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.Visualizer; return loon_terminal::LoopAction.Draw; }
+                    if mx < 46 { tui_reset_vis_drag(m); m.show_vis_picker = false; m.show_help = false; m.zen_cassette = false; m.screen = TuiScreen.QueueSources; return loon_terminal::LoopAction.Draw; }
+                }
+                if m.show_vis_picker {
+                    return tui_handle_vis_picker_mouse(m, mx, my, is_dbl);
                 }
                 if my == 1 && m.snap.duration_ms > 0 {
                     var tmp_ctl: u8[>..] = [];

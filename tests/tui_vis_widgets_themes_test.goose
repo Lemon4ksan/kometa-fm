@@ -347,10 +347,107 @@ fn test_picker_hotkeys_drag_reset_and_persistence() {
     assert(m.snap.silence_trim);
 }
 
+fn test_fix_round1_regressions() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_widget_model(m);
+    kometa_tui::tui_widgets_init();
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+
+    // 1. SpecStereo tiny boxes (14x3 -> ph==2, 14x4 -> ph==4) never out-of-bounds
+    var ss_node = kometa_tui::VisSplitNode {
+        kind:   kometa_tui::VisNodeKind.Leaf,
+        widget: kometa_tui::VisWidgetKind.SpecStereo,
+        ..
+    };
+    assert(loon::begin(f, 14, 3));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 14, 3 }, ss_node, m, false);
+    assert(loon::begin(f, 14, 4));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 14, 4 }, ss_node, m, false);
+
+    // 2. VisColorMode.Frequency samples by bin index + TapeDeck honors palette_ovr
+    var freq_pal = kometa_tui::tui_theme_get(0).palette;
+    freq_pal.color_mode = kometa_tui::VisColorMode.Frequency;
+    let c_lo = kometa_tui::tui_theme_sample_band(freq_pal, 0.5, 0, 64);
+    let c_hi = kometa_tui::tui_theme_sample_band(freq_pal, 0.5, 63, 64);
+    assert(c_lo.red != c_hi.red || c_lo.green != c_hi.green || c_lo.blue != c_hi.blue);
+
+    var td_node = kometa_tui::VisSplitNode {
+        kind:        kometa_tui::VisNodeKind.Leaf,
+        widget:      kometa_tui::VisWidgetKind.TapeDeck,
+        palette_ovr: 1,
+        ..
+    };
+    assert(loon::begin(f, 60, 22));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 22 }, td_node, m, false);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Rave Glow Spectrum") >= 0);
+
+    // 3. Multi-pane Oscilloscope preserves previous-frame trail across multiple panes
+    var sc_node = kometa_tui::VisSplitNode {
+        kind:   kometa_tui::VisNodeKind.Leaf,
+        widget: kometa_tui::VisWidgetKind.Oscilloscope,
+        ..
+    };
+    m.vis.seq = 100;
+    for i in 64 { m.vis.scope_q[i] = 20; }
+    assert(loon::begin(f, 60, 14));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 14 }, sc_node, m, false);
+    m.vis.seq = 101;
+    for i in 64 { m.vis.scope_q[i] = 90; }
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 14 }, sc_node, m, false);
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 14 }, sc_node, m, false);
+    assert(kometa_tui::g_vis_scratch.prev_scope_seq == 101);
+    assert(kometa_tui::g_vis_scratch.prev_scope[0] == 20);
+    assert(kometa_tui::g_vis_scratch.curr_scope[0] == 90);
+
+    // 4. Help overlay documents S Style and Z Zoom
+    m.show_help = true;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "S Style") >= 0 && find(out[..], "Z Zoom") >= 0);
+    m.show_help = false;
+
+    // 5. Mouse events while picker open do not bleed into vu_analog, volume, or layout beneath
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    let init_vol = m.snap.volume;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        // Click inside modal (30,12), WheelDown scrolls picker (not volume), click meter_mode_rect (105,4) closes picker without toggling vu_analog
+        assert(loon_test::send(sess, "T\x1b[<0;30;12M\x1b[<65;50;15M\x1b[<0;105;4Mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_vis_picker);
+    assert(!m.vu_analog);
+    assert(abs(m.snap.volume - init_vol) < 0.001);
+
+    // Clicking tab bar at 0-based my==2 (SGR y=3) while picker open switches screen and clears show_vis_picker
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "T\x1b[<0;30;3Mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_vis_picker);
+    assert(m.screen == kometa_tui::TuiScreen.QueueSources);
+
+    // 6. Stop snapshot clears vis_hist via model_clear_vis_hist
+    assert(m.vis_hist_len > 0);
+    var stop_snap = m.snap;
+    stop_snap.playing = false;
+    kometa_tui::model_sync_snapshot(m, stop_snap);
+    assert(m.vis_hist_len == 0 && m.vis_hist_head == 0);
+}
+
 fn main() {
     test_themes_builtin_load_and_sampling();
     test_client_history_ring_safety();
     test_all_widgets_render_and_degrade();
     test_picker_hotkeys_drag_reset_and_persistence();
+    test_fix_round1_regressions();
     print("tui vis widgets and themes tests ok\n");
 }

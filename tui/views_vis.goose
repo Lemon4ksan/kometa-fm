@@ -30,7 +30,7 @@ fn tui_draw_zen_spool(cx: f64, cy: f64, r_tape: f64, angle: f64, is_playing: boo
     }
 }
 
-fn tui_draw_zen_rave_strip(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_zen_rave_strip(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&, pal: const VisPalette&) {
     guard area.height >= 2 && area.width >= 16 else { return; }
     let box = loon::panel(frame, area, " Rave Glow Spectrum ", tui_dim_style());
     guard box.height >= 1 && box.width >= 8 else { return; }
@@ -47,13 +47,13 @@ fn tui_draw_zen_rave_strip(frame: loon::Frame&, area: loon::Rect, m: const TuiMo
         for dy in bar_h {
             let py = ph - 1 - dy;
             let norm_y = (dy * 1.0) / max(1, ph - 1);
-            loon::surface_set(g_vis_surface, px, py, tui_rave_gradient_pixel(norm_y));
+            loon::surface_set(g_vis_surface, px, py, tui_theme_sample_band(pal, norm_y, bi, n_bands));
         }
     }
     loon::render_surface(frame, box, g_vis_surface, loon::SurfaceMode.HalfBlock);
 }
 
-fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_zen: bool, active_border: bool) {
+fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_zen: bool, active_border: bool, pal: const VisPalette&) {
     var top = area;
     var strip = loon::Rect { .. };
     if area.height >= 17 {
@@ -175,12 +175,12 @@ fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_
     }
 
     if strip.height >= 2 {
-        tui_draw_zen_rave_strip(frame, strip, m);
+        tui_draw_zen_rave_strip(frame, strip, m, pal);
     }
 }
 
 fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
-    tui_draw_tape_deck(frame, area, m, true, true);
+    tui_draw_tape_deck(frame, area, m, true, true, g_ui_theme.palette);
 }
 
 fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {

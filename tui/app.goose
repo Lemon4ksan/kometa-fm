@@ -26,6 +26,7 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.picker_rect = loon::Rect { .. };
     m.url_rect = loon::Rect { .. };
     m.dsp_rect = loon::Rect { .. };
+    m.vis_picker_rect = loon::Rect { .. };
     tui_theme_sync_ui(m);
     loon::fill(frame, frame.area, tui_deck_style());
     if frame.area.width < 20 || frame.area.height < 8 {
@@ -111,6 +112,7 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
     if has_snap && !m.snap.playing {
         m.vis = kometa_ipc::DaemonVisPacket { .. };
         model_clear_gonio(m);
+        model_clear_vis_hist(m);
         m.clip_hold_l = 0;
         m.clip_hold_r = 0;
         m.lim_hold = 0;

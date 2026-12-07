@@ -132,6 +132,15 @@ fn tui_theme_sample(pal: const VisPalette&, norm_0_1: f64, mode: VisColorMode) -
     return loon::pixel(pal.stops_rgb[n - 1]);
 }
 
+fn tui_theme_sample_band(pal: const VisPalette&, amp_norm: f64, bin_idx: i64, bin_count: i64) -> loon::Pixel {
+    let norm = if pal.color_mode == VisColorMode.Frequency {
+        (clamp(bin_idx, 0, max(0, bin_count - 1)) * 1.0) / max(1, bin_count - 1)
+    } else {
+        amp_norm
+    };
+    return tui_theme_sample(pal, norm, pal.color_mode);
+}
+
 fn tui_contrast_ink(bg_hex: u32) -> loon::Color {
     let r = (bg_hex >> 16) & 255;
     let g = (bg_hex >> 8) & 255;

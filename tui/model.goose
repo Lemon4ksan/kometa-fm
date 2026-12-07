@@ -108,6 +108,7 @@ struct TuiModel {
     show_vis_picker:    bool                            = false,
     vis_picker_tab:     u8                              = 0,
     vis_picker_sel:     i64                             = 0,
+    vis_picker_rect:    loon::Rect                      = loon::Rect { .. },
     eq_table:           loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
     q_table:            loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
     preset_list:        loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
@@ -267,6 +268,7 @@ fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) 
     if !s.playing && m.vis.playing {
         m.vis = kometa_ipc::DaemonVisPacket { .. };
         model_clear_gonio(m);
+        model_clear_vis_hist(m);
         m.clip_hold_l = 0;
         m.clip_hold_r = 0;
         m.lim_hold = 0;

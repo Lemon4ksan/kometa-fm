@@ -18,8 +18,25 @@ struct VisUiScratch {
     wf_len:         i64      = 0,
     wf_last_seq:    u64      = 0,
     prev_scope:     i8[64]   = [0; 64],
+    curr_scope:     i8[64]   = [0; 64],
     prev_scope_len: i64      = 0,
+    curr_scope_len: i64      = 0,
     prev_scope_seq: u64      = 0,
+}
+
+fn tui_vis_sync_scope_trail(v: const kometa_ipc::DaemonVisPacket&) {
+    let n = clamp(v.scope_len as i64, 2, 64);
+    if v.seq != g_vis_scratch.prev_scope_seq {
+        if g_vis_scratch.curr_scope_len >= 2 {
+            for i in g_vis_scratch.curr_scope_len {
+                g_vis_scratch.prev_scope[i] = g_vis_scratch.curr_scope[i];
+            }
+            g_vis_scratch.prev_scope_len = g_vis_scratch.curr_scope_len;
+        }
+        for i in n { g_vis_scratch.curr_scope[i] = v.scope_q[i]; }
+        g_vis_scratch.curr_scope_len = n;
+        g_vis_scratch.prev_scope_seq = v.seq;
+    }
 }
 
 var g_vis_scratch: VisUiScratch = VisUiScratch { .. };
@@ -132,7 +149,7 @@ fn tui_draw_spec_bars(
                 let arm = clamp((lvl * half + 0.5) as! i32, 0, half);
                 let cy = ph / 2;
                 for dy in arm {
-                    let c = tui_theme_sample(pal, (dy * 1.0) / max(1, half - 1), pal.color_mode);
+                    let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, half - 1), bi, n_bands);
                     if cy - 1 - dy >= 0 { loon::surface_set(g_vis_surface, px, cy - 1 - dy, c); }
                     if cy + dy < ph { loon::surface_set(g_vis_surface, px, cy + dy, c); }
                 }
@@ -141,8 +158,8 @@ fn tui_draw_spec_bars(
                 for dy in bar_h {
                     if style_m == 2 && ph >= 8 && (dy % 3 == 2) { continue; }
                     let py = ph - 1 - dy;
-                    let norm = if pal.color_mode == VisColorMode.Frequency { (bi * 1.0) / max(1, n_bands - 1) } else { (dy * 1.0) / max(1, ph - 1) };
-                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, norm, pal.color_mode));
+                    let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, ph - 1), bi, n_bands);
+                    loon::surface_set(g_vis_surface, px, py, c);
                 }
                 if pk > 0.02 {
                     let raw_pk_y = clamp(ph - 1 - ((pk * (ph - 1) + 0.5) as! i32), 0, ph - 1);
@@ -179,6 +196,8 @@ fn tui_draw_spec_stereo(
         let pw = g_vis_surface.width;
         let ph = g_vis_surface.height;
         let cy = ph / 2;
+        let top_rows = max(0, cy);
+        let bot_rows = max(0, ph - cy - 1);
         let n_bands = clamp(m.vis.band_count as i64, 1, 64);
         let zoom = tui_vis_zoom_mul(node.zoom_gain);
         let base_c = loon::pixel(g_ui_theme.chrome.border_idle);
@@ -188,16 +207,16 @@ fn tui_draw_spec_stereo(
             let q1 = if ms_mode { m.vis.levels_side_q[bi] } else { m.vis.levels_r_q[bi] };
             let l0 = clamp((q0 / 255.0) * zoom, 0.0, 1.0);
             let l1 = clamp((q1 / 255.0) * zoom, 0.0, 1.0);
-            let h0 = clamp((l0 * cy + 0.5) as! i32, 0, cy);
-            let h1 = clamp((l1 * max(1, ph - cy - 1) + 0.5) as! i32, 0, max(1, ph - cy - 1));
+            let h0 = clamp((l0 * top_rows + 0.5) as! i32, 0, top_rows);
+            let h1 = clamp((l1 * bot_rows + 0.5) as! i32, 0, bot_rows);
             loon::surface_set(g_vis_surface, px, cy, base_c);
             for dy in h0 {
-                let norm = (dy * 1.0) / max(1, cy);
-                loon::surface_set(g_vis_surface, px, cy - 1 - dy, tui_theme_sample(pal, norm, pal.color_mode));
+                let norm = (dy * 1.0) / max(1, top_rows - 1);
+                loon::surface_set(g_vis_surface, px, cy - 1 - dy, tui_theme_sample_band(pal, norm, bi, n_bands));
             }
             for dy in h1 {
-                let norm = (dy * 1.0) / max(1, ph - cy);
-                loon::surface_set(g_vis_surface, px, cy + 1 + dy, tui_theme_sample(pal, norm, pal.color_mode));
+                let norm = (dy * 1.0) / max(1, bot_rows - 1);
+                loon::surface_set(g_vis_surface, px, cy + 1 + dy, tui_theme_sample_band(pal, norm, bi, n_bands));
             }
         }
         loon::render_surface(frame, plot_area, g_vis_surface, loon::SurfaceMode.HalfBlock);
@@ -243,7 +262,7 @@ fn tui_draw_spec_curve(
         for i in (n - 1) {
             let y0 = clamp((m.vis.levels_q[i] / 255.0) * zoom, 0.0, 1.0);
             let y1 = clamp((m.vis.levels_q[i + 1] / 255.0) * zoom, 0.0, 1.0);
-            let c_px = tui_theme_sample(pal, max(y0, y1), pal.color_mode);
+            let c_px = tui_theme_sample_band(pal, max(y0, y1), i, n);
             let seg_st = if g_ui_theme.chrome.use_terminal_palette {
                 tui_accent_style()
             } else {
@@ -286,7 +305,7 @@ fn tui_draw_waterfall(
                 let bi = clamp((px * VIS_WF_COLS) / max(1, pw), 0, VIS_WF_COLS - 1);
                 let lvl = clamp((g_vis_scratch.wf_bins[base + bi] / 255.0) * zoom, 0.0, 1.0);
                 if lvl > 0.03 {
-                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, lvl, pal.color_mode));
+                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample_band(pal, lvl, bi, VIS_WF_COLS));
                 }
             }
         }
@@ -326,7 +345,7 @@ fn tui_draw_radial_spec(
         let r_out = r_inner + lvl * 0.68;
         let cx = kometa_dsp::dsp_cos(th);
         let sy = kometa_dsp::dsp_sin(th);
-        let c_px = tui_theme_sample(pal, lvl, pal.color_mode);
+        let c_px = tui_theme_sample_band(pal, lvl, i, n_bands);
         let st = if g_ui_theme.chrome.use_terminal_palette {
             tui_accent_style()
         } else {
@@ -378,7 +397,7 @@ fn tui_draw_octave_blocks(
             for dy in bar_h {
                 if ph >= 6 && (dy % 2 == 1) { continue; }
                 let py = ph - 1 - dy;
-                let c = tui_theme_sample(pal, (dy * 1.0) / max(1, ph - 1), pal.color_mode);
+                let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, ph - 1), ci, cols);
                 for dx in bar_w {
                     if x0 + dx < pw { loon::surface_set(g_vis_surface, x0 + dx, py, c); }
                 }
@@ -405,6 +424,7 @@ fn tui_draw_oscilloscope(
     is_active: bool,
 ) {
     let n = clamp(m.vis.scope_len as i64, 2, 64);
+    tui_vis_sync_scope_trail(m.vis);
     var max_abs: i64 = 0;
     var has_r = false;
     for i in n {
@@ -450,12 +470,6 @@ fn tui_draw_oscilloscope(
         loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, y0 }, loon::PlotPoint { i + 1, y1 }, l_st);
     }
     loon::render_canvas(frame, box, g_scope_canvas);
-
-    if m.vis.seq != g_vis_scratch.prev_scope_seq {
-        for i in n { g_vis_scratch.prev_scope[i] = m.vis.scope_q[i]; }
-        g_vis_scratch.prev_scope_len = n;
-        g_vis_scratch.prev_scope_seq = m.vis.seq;
-    }
 }
 
 // Widget 7: Rolling RGB Waveform (from 128-slot `wf_min`/`wf_max`/`wf_band_rgb`).
@@ -857,7 +871,7 @@ fn tui_draw_vis_widget(
         AnalogVu => { tui_draw_analog_vu_tile(frame, area, m, is_active); },
         LoudnessHist => { tui_draw_loudness_hist(frame, area, m, pal, is_active); },
         ReactiveArt => { tui_draw_reactive_art(frame, area, node, m, pal, is_active); },
-        TapeDeck => { tui_draw_tape_deck(frame, area, m, false, is_active); },
+        TapeDeck => { tui_draw_tape_deck(frame, area, m, false, is_active, pal); },
         WasmPlugin => { tui_draw_slot_placeholder(frame, area, node, is_active); },
         MilkDropSlot => { tui_draw_slot_placeholder(frame, area, node, is_active); },
     }
@@ -871,7 +885,7 @@ fn tui_vis_picker_count(tab: u8) -> i64 {
 }
 
 // Draws the centered 3-tab Picker modal (`0=Widget`, `1=Layout`, `2=Theme`) opened by `w` or `T`.
-fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     tui_theme_sync_ui(m);
     let want_w = min(area.width, 62);
     let want_h = min(area.height, 22);
@@ -882,6 +896,7 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: const Tui
         want_w,
         want_h,
     };
+    m.vis_picker_rect = modal;
     loon::fill(frame, modal, tui_surface_style());
     let box = loon::panel(frame, modal, " Visualizer & Theme Picker (Esc Close) ", tui_cream_style());
     guard box.width >= 16 && box.height >= 4 else { return; }
