@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+c_sources_windows = ["shim/proc_bridge.c"];
+c_sources_linux = ["shim/proc_bridge.c"];
+c_sources_macos = ["shim/proc_bridge.c"];
+c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-mstackrealign"];
+c_flags_msvc = ["/std:c11"];

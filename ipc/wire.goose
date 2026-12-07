@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Binary VIS1 telemetry packet codec and JSON serializers for DaemonCmd, state, and presets.
+namespace kometa_ipc;
+
+import std;
+import binary;
+import json;
+
+const CMD_COUNT: i64 = 39;
+
+const CMD_NAMES: const u8[:][39] = [
+    "none", "play", "pause", "toggle", "next", "prev",
+    "seek_abs_ms", "seek_rel_ms", "volume", "volume_rel", "rate",
+    "pitch", "crossfade", "crossfade_curve", "silence_trim", "repeat",
+    "shuffle", "lufs", "limiter", "vis_tap", "eq_bypass",
+    "eq_preamp", "eq_auto_preamp", "eq_mode", "eq_band", "eq_graphic",
+    "eq_flat", "eq_preset_load", "eq_preset_save", "eq_preset_del",
+    "open", "add", "q_remove", "q_move", "q_clear",
+    "q_jump", "gen_start", "gen_stop", "quit",
+];
+
+const CMD_KINDS: DaemonCmdKind[39] = [
+    DaemonCmdKind.None, DaemonCmdKind.Play, DaemonCmdKind.Pause,
+    DaemonCmdKind.Toggle, DaemonCmdKind.Next, DaemonCmdKind.Prev,
+    DaemonCmdKind.SeekAbsMs, DaemonCmdKind.SeekRelMs, DaemonCmdKind.SetVolume,
+    DaemonCmdKind.SetVolumeRel, DaemonCmdKind.SetRate, DaemonCmdKind.SetPitchPreserve,
+    DaemonCmdKind.SetCrossfade, DaemonCmdKind.SetCrossfadeCurve, DaemonCmdKind.SetSilenceTrim,
+    DaemonCmdKind.SetRepeat, DaemonCmdKind.SetShuffle, DaemonCmdKind.SetLufsNorm,
+    DaemonCmdKind.SetLimiter, DaemonCmdKind.SetVisTapPreEq, DaemonCmdKind.EqSetBypass,
+    DaemonCmdKind.EqSetPreamp, DaemonCmdKind.EqSetAutoPreamp, DaemonCmdKind.EqSetMode,
+    DaemonCmdKind.EqSetBand, DaemonCmdKind.EqSetGraphicBand, DaemonCmdKind.EqResetFlat,
+    DaemonCmdKind.EqLoadPreset, DaemonCmdKind.EqSavePreset, DaemonCmdKind.EqDeletePreset,
+    DaemonCmdKind.QueueOpenUri, DaemonCmdKind.QueueAddUri, DaemonCmdKind.QueueRemoveAt,
+    DaemonCmdKind.QueueMove, DaemonCmdKind.QueueClear, DaemonCmdKind.QueueJumpIndex,
+    DaemonCmdKind.GeneratorStart, DaemonCmdKind.GeneratorStop, DaemonCmdKind.Quit,
+];
+
+fn cmd_kind_name(k: DaemonCmdKind) -> const u8[:] {
+    for i in CMD_COUNT {
+        if CMD_KINDS[i] == k { return CMD_NAMES[i]; }
+    }
+    return "none";
+}
+
+fn cmd_kind_from_name(s: const u8[:]) -> DaemonCmdKind, bool {
+    for i in CMD_COUNT {
+        if CMD_NAMES[i] == s { return CMD_KINDS[i], true; }
+    }
+    return DaemonCmdKind.None, false;
+}
+
+inline fn json_kv_str(out: u8[>..]&, comma: bool, key: const u8[:], val: const u8[:]) {
+    if comma { out.push(','); }
+    json::format_key(out, key);
+    json::format_string(out, val);
+}
+
+inline fn json_kv_bool(out: u8[>..]&, comma: bool, key: const u8[:], val: bool) {
+    if comma { out.push(','); }
+    json::format_key(out, key);
+    json::format_bool(out, val);
+}
+
+inline fn json_kv_int(out: u8[>..]&, comma: bool, key: const u8[:], val: i64) {
+    if comma { out.push(','); }
+    json::format_key(out, key);
+    json::format_int(out, val);
+}
+
+inline fn json_kv_num(out: u8[>..]&, comma: bool, key: const u8[:], val: f64) {
+    if comma { out.push(','); }
+    json::format_key(out, key);
+    json::format_number(out, val);
+}
+
+// Encodes `pkt` as a compact binary `VIS1` frame suitable for 30-60 FPS WS streaming.
+fn vis_encode(pkt: const DaemonVisPacket&, out: u8[>..]&) -> bool {
+    out.clear();
+    out.append(VIS1_MAGIC);
+    binary::write_u8(out, VIS1_VERSION);
+    let flags: u8 = (if pkt.playing { 1 } else { 0 })
+        | (if pkt.paused { 2 } else { 0 })
+        | (if pkt.crossfading { 4 } else { 0 })
+        | (if pkt.clip_l { 8 } else { 0 })
+        | (if pkt.clip_r { 16 } else { 0 });
+    binary::write_u8(out, flags);
+    let n_bands = clamp(pkt.band_count as i64, 0, VIS_BAND_CAP);
+    let n_scope = clamp(pkt.scope_len as i64, 0, VIS_SCOPE_CAP);
+    let n_gonio = clamp(pkt.gonio_len as i64, 0, VIS_GONIO_CAP);
+    binary::write_u8(out, n_bands as! u8);
+    binary::write_u8(out, n_scope as! u8);
+    binary::write_u8(out, n_gonio as! u8);
+    binary::write_u64le(out, pkt.seq);
+    binary::write_u64le(out, pkt.position_ms);
+    binary::write_u64le(out, pkt.duration_ms);
+    binary::write_f32le(out, pkt.crossfade_a);
+    binary::write_f32le(out, pkt.l_peak_db);
+    binary::write_f32le(out, pkt.r_peak_db);
+    binary::write_f32le(out, pkt.l_rms_db);
+    binary::write_f32le(out, pkt.r_rms_db);
+    binary::write_f32le(out, pkt.l_hold_db);
+    binary::write_f32le(out, pkt.r_hold_db);
+    binary::write_f32le(out, pkt.lufs_s_db);
+    binary::write_f32le(out, pkt.correlation);
+    binary::write_f32le(out, pkt.balance);
+    for i in n_bands { binary::write_u8(out, pkt.levels_q[i]); }
+    for i in n_bands { binary::write_u8(out, pkt.peaks_q[i]); }
+    for i in n_scope { binary::write_i8(out, pkt.scope_q[i]); }
+    for i in n_gonio { binary::write_i8(out, pkt.gonio_x[i]); }
+    for i in n_gonio { binary::write_i8(out, pkt.gonio_y[i]); }
+    return true;
+}
+
+// Decodes a binary `VIS1` frame into `out`; validates magic, version, and exact bounds.
+fn vis_decode(raw: const u8[:], out: DaemonVisPacket&) -> bool {
+    out = DaemonVisPacket { .. };
+    var r = binary::reader(raw);
+    let magic, ok_m = binary::read_bytes(r, 4);
+    guard ok_m && magic == VIS1_MAGIC else { return false; }
+    let ver, ok_v = binary::read_u8(r);
+    let flags, ok_f = binary::read_u8(r);
+    let n_b, ok_b = binary::read_u8(r);
+    let n_s, ok_s = binary::read_u8(r);
+    let n_g, ok_g = binary::read_u8(r);
+    guard ok_v && ok_f && ok_b && ok_s && ok_g && ver == VIS1_VERSION else { return false; }
+    guard n_b <= VIS_BAND_CAP && n_s <= VIS_SCOPE_CAP && n_g <= VIS_GONIO_CAP else {
+        return false;
+    }
+
+    out.playing = (flags & 1) != 0;
+    out.paused = (flags & 2) != 0;
+    out.crossfading = (flags & 4) != 0;
+    out.clip_l = (flags & 8) != 0;
+    out.clip_r = (flags & 16) != 0;
+    out.band_count = n_b;
+    out.scope_len = n_s;
+    out.gonio_len = n_g;
+
+    var ok = false;
+    out.seq, ok = binary::read_u64le(r); guard ok else { return false; }
+    out.position_ms, ok = binary::read_u64le(r); guard ok else { return false; }
+    out.duration_ms, ok = binary::read_u64le(r); guard ok else { return false; }
+    out.crossfade_a, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.l_peak_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.r_peak_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.l_rms_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.r_rms_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.l_hold_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.r_hold_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.lufs_s_db, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.correlation, ok = binary::read_f32le(r); guard ok else { return false; }
+    out.balance, ok = binary::read_f32le(r); guard ok else { return false; }
+
+    for i in (n_b as i64) { out.levels_q[i], ok = binary::read_u8(r); guard ok else { return false; } }
+    for i in (n_b as i64) { out.peaks_q[i], ok = binary::read_u8(r); guard ok else { return false; } }
+    for i in (n_s as i64) { out.scope_q[i], ok = binary::read_i8(r); guard ok else { return false; } }
+    for i in (n_g as i64) { out.gonio_x[i], ok = binary::read_i8(r); guard ok else { return false; } }
+    for i in (n_g as i64) { out.gonio_y[i], ok = binary::read_i8(r); guard ok else { return false; } }
+    return r.pos == raw.len;
+}
+
+// Serializes `cmd` to compact JSON for HTTP `POST /api/v1/cmd` or WebSocket dispatch.
+fn cmd_to_json(cmd: const DaemonCmd&, out: u8[>..]&) -> bool {
+    out.clear();
+    out.push('{');
+    json_kv_str(out, false, "cmd", cmd_kind_name(cmd.kind));
+    json_kv_int(out, true, "i64", cmd.arg_i64);
+    json_kv_int(out, true, "i64_b", cmd.arg_i64_b);
+    json_kv_num(out, true, "f64", cmd.arg_f64);
+    json_kv_num(out, true, "f64_b", cmd.arg_f64_b);
+    json_kv_num(out, true, "f32", cmd.arg_f32);
+    json_kv_bool(out, true, "b", cmd.arg_bool);
+    json_kv_int(out, true, "u8", cmd.arg_u8);
+    json_kv_int(out, true, "u8_b", cmd.arg_u8_b);
+    json_kv_int(out, true, "u8_c", cmd.arg_u8_c);
+    json_kv_str(out, true, "text", ipc_text(cmd.text, cmd.text_len));
+    out.push('}');
+    return true;
+}
+
+// Parses JSON command payload into `out`; requires known `"cmd"` string field.
+fn cmd_from_json(raw: const u8[:], out: DaemonCmd&) -> bool {
+    out = DaemonCmd { .. };
+    var r = json::reader(raw);
+    var scratch: u8[>..] = [];
+    var has_cmd = false;
+    json::each_member(r) { key =>
+        if key == "cmd" {
+            let s = json::read_string(r, scratch);
+            let k, ok = cmd_kind_from_name(s);
+            if ok {
+                out.kind = k;
+                has_cmd = true;
+            }
+        } else if key == "i64" {
+            out.arg_i64 = json::read_int(r);
+        } else if key == "i64_b" {
+            out.arg_i64_b = json::read_int(r);
+        } else if key == "f64" {
+            out.arg_f64 = json::read_number(r);
+        } else if key == "f64_b" {
+            out.arg_f64_b = json::read_number(r);
+        } else if key == "f32" {
+            out.arg_f32 = json::read_number(r) as! f32;
+        } else if key == "b" {
+            out.arg_bool = json::read_bool(r);
+        } else if key == "u8" {
+            out.arg_u8 = clamp(json::read_int(r), 0, 255) as! u8;
+        } else if key == "u8_b" {
+            out.arg_u8_b = clamp(json::read_int(r), 0, 255) as! u8;
+        } else if key == "u8_c" {
+            out.arg_u8_c = clamp(json::read_int(r), 0, 255) as! u8;
+        } else if key == "text" {
+            let txt = json::read_string(r, scratch);
+            ipc_set_text16(out.text, out.text_len, txt);
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r) && has_cmd;
+}
+
+// Serializes `snap` to JSON for HTTP `/api/v1/state` and WebSocket `state` broadcasts.
+fn snapshot_to_json(snap: const DaemonStateSnapshot&, out: u8[>..]&) -> bool {
+    out.clear();
+    out.push('{');
+    json_kv_int(out, false, "ver", snap.state_ver as! i64);
+    json_kv_bool(out, true, "playing", snap.playing);
+    json_kv_bool(out, true, "paused", snap.paused);
+    json_kv_bool(out, true, "xfade", snap.crossfading);
+    json_kv_num(out, true, "xf_a", snap.crossfade_alpha);
+    json_kv_int(out, true, "deck", snap.active_deck);
+    json_kv_int(out, true, "pos_ms", snap.position_ms as! i64);
+    json_kv_int(out, true, "dur_ms", snap.duration_ms as! i64);
+    json_kv_bool(out, true, "seekable", snap.seekable);
+    json_kv_bool(out, true, "live", snap.is_live);
+    json_kv_num(out, true, "vol", snap.volume);
+    json_kv_num(out, true, "rate", snap.playback_rate);
+    json_kv_bool(out, true, "pitch", snap.pitch_preserve);
+    json_kv_int(out, true, "repeat", snap.repeat_mode);
+    json_kv_bool(out, true, "shuffle", snap.shuffle);
+    json_kv_int(out, true, "xf_ms", snap.crossfade_ms);
+    json_kv_int(out, true, "xf_curve", snap.crossfade_curve);
+    json_kv_bool(out, true, "trim", snap.silence_trim);
+    json_kv_num(out, true, "trim_db", snap.silence_trim_db);
+    json_kv_bool(out, true, "lufs", snap.lufs_norm);
+    json_kv_bool(out, true, "limiter", snap.limiter_enabled);
+    json_kv_bool(out, true, "vis_pre", snap.vis_tap_pre_eq);
+    json_kv_bool(out, true, "gen_on", snap.gen_active);
+    json_kv_int(out, true, "gen_k", snap.gen_kind);
+    json_kv_num(out, true, "gen_hz", snap.gen_freq_hz);
+    json_kv_num(out, true, "gen_db", snap.gen_gain_db);
+    json_kv_int(out, true, "sr", snap.sample_rate);
+    json_kv_int(out, true, "ch", snap.channels);
+    json_kv_str(out, true, "fmt", ipc_text(snap.format_name, snap.format_len));
+    json_kv_str(out, true, "title", ipc_text(snap.title, snap.title_len));
+    json_kv_str(out, true, "uri", ipc_text(snap.uri, snap.uri_len));
+    json_kv_str(out, true, "icy", ipc_text(snap.icy_title, snap.icy_title_len));
+    json_kv_int(out, true, "eq_mode", snap.eq_mode);
+    json_kv_bool(out, true, "eq_byp", snap.eq_bypass);
+    json_kv_num(out, true, "eq_pre", snap.eq_preamp_db);
+    json_kv_bool(out, true, "eq_auto", snap.eq_auto_preamp);
+    json_kv_num(out, true, "eq_pk", snap.eq_peak_gain_db);
+    json_kv_str(out, true, "eq_name", ipc_text(snap.eq_preset, snap.eq_preset_len));
+
+    let bn = clamp(snap.eq_band_count, 0, 32);
+    out.append(",\"eq_bands\":[");
+    for i in bn {
+        if i > 0 { out.push(','); }
+        let b = snap.eq_bands[i];
+        out.push('{');
+        json_kv_bool(out, false, "on", b.enabled);
+        json_kv_int(out, true, "ch", b.channel);
+        json_kv_int(out, true, "k", b.kind);
+        json_kv_num(out, true, "f", b.freq_hz);
+        json_kv_num(out, true, "q", b.q);
+        json_kv_num(out, true, "g", b.gain_db);
+        out.push('}');
+    }
+    out.push(']');
+
+    json_kv_int(out, true, "q_cnt", snap.queue_count);
+    json_kv_int(out, true, "q_idx", snap.queue_idx);
+    json_kv_int(out, true, "q_win0", snap.queue_window_start);
+    let qn = clamp(snap.queue_window_len, 0, SNAPSHOT_QUEUE_CAP);
+    out.append(",\"q_items\":[");
+    for i in qn {
+        if i > 0 { out.push(','); }
+        let it = snap.queue_items[i];
+        out.push('{');
+        json_kv_str(out, false, "t", ipc_text(it.title, it.title_len));
+        json_kv_str(out, true, "u", ipc_text(it.uri, it.uri_len));
+        json_kv_int(out, true, "d", it.duration_ms as! i64);
+        json_kv_bool(out, true, "s", it.is_stream);
+        out.push('}');
+    }
+    out.append("]}");
+    return true;
+}
+
+// Serializes `list` to JSON (`{"presets":["..."]}`).
+fn presets_to_json(list: const DaemonPresetList&, out: u8[>..]&) {
+    out.clear();
+    out.append("{\"presets\":[");
+    let n = clamp(list.count, 0, 64);
+    for i in n {
+        if i > 0 { out.push(','); }
+        json::format_string(out, ipc_text(list.names[i][..], list.lens[i]));
+    }
+    out.append("]}");
+}
+
+fn wire_read_eq_band(r: json::Reader&) -> EqBandDto {
+    var b = EqBandDto { .. };
+    json::each_member(r) { key =>
+        if key == "on" { b.enabled = json::read_bool(r); }
+        else if key == "ch" { b.channel = clamp(json::read_int(r), 0, 2) as! u8; }
+        else if key == "k" { b.kind = clamp(json::read_int(r), 0, 7) as! u8; }
+        else if key == "f" { b.freq_hz = json::read_number(r); }
+        else if key == "q" { b.q = json::read_number(r); }
+        else if key == "g" { b.gain_db = json::read_number(r); }
+        else { json::skip(r); }
+    };
+    return b;
+}
+
+fn wire_read_q_item(r: json::Reader&, scratch: u8[>..]&) -> QueueEntryView {
+    var it = QueueEntryView { .. };
+    json::each_member(r) { key =>
+        if key == "t" { ipc_set_text8(it.title, it.title_len, json::read_string(r, scratch)); }
+        else if key == "u" { ipc_set_text8(it.uri, it.uri_len, json::read_string(r, scratch)); }
+        else if key == "d" { it.duration_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "s" { it.is_stream = json::read_bool(r); }
+        else { json::skip(r); }
+    };
+    return it;
+}
+
+// Parses a state snapshot JSON payload emitted by `snapshot_to_json`.
+fn snapshot_from_json(raw: const u8[:], out: DaemonStateSnapshot&) -> bool {
+    out = DaemonStateSnapshot { .. };
+    var r = json::reader(raw);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { key =>
+        if key == "ver" { out.state_ver = max(0, json::read_int(r)) as! u64; }
+        else if key == "playing" { out.playing = json::read_bool(r); }
+        else if key == "paused" { out.paused = json::read_bool(r); }
+        else if key == "xfade" { out.crossfading = json::read_bool(r); }
+        else if key == "xf_a" { out.crossfade_alpha = json::read_number(r) as! f32; }
+        else if key == "deck" { out.active_deck = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "pos_ms" { out.position_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "dur_ms" { out.duration_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "seekable" { out.seekable = json::read_bool(r); }
+        else if key == "live" { out.is_live = json::read_bool(r); }
+        else if key == "vol" { out.volume = json::read_number(r); }
+        else if key == "rate" { out.playback_rate = json::read_number(r); }
+        else if key == "pitch" { out.pitch_preserve = json::read_bool(r); }
+        else if key == "repeat" { out.repeat_mode = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "shuffle" { out.shuffle = json::read_bool(r); }
+        else if key == "xf_ms" { out.crossfade_ms = clamp(json::read_int(r), 0, 60000) as! u32; }
+        else if key == "xf_curve" { out.crossfade_curve = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "trim" { out.silence_trim = json::read_bool(r); }
+        else if key == "trim_db" { out.silence_trim_db = json::read_number(r) as! f32; }
+        else if key == "lufs" { out.lufs_norm = json::read_bool(r); }
+        else if key == "limiter" { out.limiter_enabled = json::read_bool(r); }
+        else if key == "vis_pre" { out.vis_tap_pre_eq = json::read_bool(r); }
+        else if key == "gen_on" { out.gen_active = json::read_bool(r); }
+        else if key == "gen_k" { out.gen_kind = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "gen_hz" { out.gen_freq_hz = json::read_number(r); }
+        else if key == "gen_db" { out.gen_gain_db = json::read_number(r); }
+        else if key == "sr" { out.sample_rate = max(0, json::read_int(r)) as! u32; }
+        else if key == "ch" { out.channels = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "fmt" { ipc_set_text8(out.format_name, out.format_len, json::read_string(r, scratch)); }
+        else if key == "title" { ipc_set_text8(out.title, out.title_len, json::read_string(r, scratch)); }
+        else if key == "uri" { ipc_set_text16(out.uri, out.uri_len, json::read_string(r, scratch)); }
+        else if key == "icy" { ipc_set_text8(out.icy_title, out.icy_title_len, json::read_string(r, scratch)); }
+        else if key == "eq_mode" { out.eq_mode = clamp(json::read_int(r), 0, 3) as! u8; }
+        else if key == "eq_byp" { out.eq_bypass = json::read_bool(r); }
+        else if key == "eq_pre" { out.eq_preamp_db = json::read_number(r); }
+        else if key == "eq_auto" { out.eq_auto_preamp = json::read_bool(r); }
+        else if key == "eq_pk" { out.eq_peak_gain_db = json::read_number(r); }
+        else if key == "eq_name" { ipc_set_text8(out.eq_preset, out.eq_preset_len, json::read_string(r, scratch)); }
+        else if key == "eq_bands" {
+            json::each_element(r) {
+                let band = wire_read_eq_band(r);
+                if out.eq_band_count < 32 {
+                    out.eq_bands[out.eq_band_count] = band;
+                    out.eq_band_count += 1;
+                }
+            };
+        } else if key == "q_cnt" { out.queue_count = json::read_int(r); }
+        else if key == "q_idx" { out.queue_idx = json::read_int(r); }
+        else if key == "q_win0" { out.queue_window_start = json::read_int(r); }
+        else if key == "q_items" {
+            json::each_element(r) {
+                let it = wire_read_q_item(r, scratch);
+                if out.queue_window_len < SNAPSHOT_QUEUE_CAP {
+                    out.queue_items[out.queue_window_len] = it;
+                    out.queue_window_len += 1;
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r);
+}
+
+// Parses `{"presets":["..."]}` into `out`.
+fn presets_from_json(raw: const u8[:], out: DaemonPresetList&) -> bool {
+    out = DaemonPresetList { .. };
+    var r = json::reader(raw);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { key =>
+        if key == "presets" {
+            json::each_element(r) {
+                let nm = json::read_string(r, scratch);
+                if out.count < 64 {
+                    var ln: u8 = 0;
+                    ipc_set_text8(out.names[out.count][..], ln, nm);
+                    out.lens[out.count] = ln;
+                    out.count += 1;
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r);
+}
