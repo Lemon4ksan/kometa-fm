@@ -62,7 +62,7 @@ fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiMo
     if box.width >= 44 {
         loon::text(frame, box, box.x + (box.width * 23) / 100, ax_y, "100Hz", tui_dim_style());
         loon::text(frame, box, box.x + (box.width * 56) / 100, ax_y, "1kHz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 85) / 100, ax_y, "10kHz", tui_dim_style());
+        loon::text(frame, box, box.x + (box.width * 88) / 100, ax_y, "10kHz", tui_dim_style());
     }
     if box.width >= 18 {
         loon::text(frame, box, box.x + box.width - 5, ax_y, "20kHz", tui_dim_style());
@@ -78,6 +78,8 @@ fn tui_draw_scope_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
     guard loon::canvas_begin(g_scope_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
 
     loon::canvas_line(g_scope_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { n - 1, 0.0 }, loon::Style { fg: loon::rgb(0x334155), bg: loon::rgb(TUI_BG_DECK), .. });
+    loon::render_canvas(frame, box, g_scope_canvas);
+    loon::canvas_clear(g_scope_canvas);
     for i in (n - 1) {
         let y0 = clamp(m.vis.scope_q[i] / 127.0, -1.0, 1.0);
         let y1 = clamp(m.vis.scope_q[i + 1] / 127.0, -1.0, 1.0);
@@ -101,10 +103,12 @@ fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
     let bounds = loon::PlotBounds { x_min: -1.0, x_max: 1.0, y_min: -1.0, y_max: 1.0 };
     guard loon::canvas_begin(g_gonio_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
 
-    // L/R diagonals and M/S axes
+    // L/R diagonals and M/S axes rendered cleanly underneath phosphor dots
     let ax_st = loon::Style { fg: loon::rgb(0x334155), bg: loon::rgb(TUI_BG_DECK), .. };
     loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -0.9, -0.9 }, loon::PlotPoint { 0.9, 0.9 }, ax_st);
     loon::canvas_line(g_gonio_canvas, loon::PlotPoint { -0.9, 0.9 }, loon::PlotPoint { 0.9, -0.9 }, ax_st);
+    loon::render_canvas(frame, box, g_gonio_canvas);
+    loon::canvas_clear(g_gonio_canvas);
 
     let count = min(m.gonio_hist_head, TUI_GONIO_TRAIL_FRAMES);
     if count > 0 {

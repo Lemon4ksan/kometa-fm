@@ -348,6 +348,40 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.QueueAddUri));
     assert(kometa_ipc::ipc_text(m.rec_cmds[0].text, m.rec_cmds[0].text_len) == "D:\\My Music\\track 1.mp3");
     assert(kometa_ipc::ipc_text(m.rec_cmds[1].text, m.rec_cmds[1].text_len) == "D:\\My Music\\track 2.flac");
+
+    // Two-pass EQ Braille curve avoids merging -12dB grid dots (`⠶`) into flat tail cells
+    var g10 = kometa_dsp::EqualizerRack { .. };
+    g10.init(48000);
+    g10.set_mode(kometa_dsp::EqMode.Graphic10);
+    var b0 = g10.bands[0];
+    b0.gain_db = 11.0;
+    assert(g10.set_band(0, b0));
+    var b2 = g10.bands[2];
+    b2.gain_db = -7.0;
+    assert(g10.set_band(2, b2));
+    var b5 = g10.bands[5];
+    b5.gain_db = 7.0;
+    assert(g10.set_band(5, b5));
+    g10.set_preamp(g10.recommended_preamp_db());
+    var meq = kometa_tui::TuiModel { .. };
+    seed_demo_model(meq);
+    meq.local_eq = g10;
+    meq.snap.eq_mode = 1;
+    meq.snap.eq_band_count = 10;
+    meq.snap.eq_auto_preamp = true;
+    meq.snap.eq_preamp_db = g10.preamp_db;
+    for i in 10 {
+        meq.snap.eq_bands[i] = kometa_ipc::EqBandDto {
+            enabled: true, channel: 0, kind: 5, freq_hz: g10.bands[i].freq_hz, q: g10.bands[i].q, gain_db: g10.bands[i].gain_db,
+        };
+    }
+    kometa_tui::model_recompute_curve(meq);
+    assert(loon::begin(f, 110, 32));
+    kometa_tui::tui_paint(meq, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Graphic-10") >= 0);
+    assert(find(out[..], "Peak:0.0dB") >= 0);
+    assert(find(out[..], "⠶") < 0);
 }
 
 fn main() {

@@ -66,7 +66,8 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let bounds = loon::PlotBounds { x_min: 0.0, x_max: 127.0, y_min: -y_span, y_max: y_span };
     guard loon::canvas_begin(g_eq_canvas, plot_area.width, plot_area.height, bounds, loon::Marker.Braille) else { return; }
 
-    // 1. Subtle log-frequency vertical grid (100Hz / 1kHz / 10kHz) & ±dB reference lines
+    // Pass 1: Subtle log-frequency vertical grid (100Hz / 1kHz / 10kHz), ±dB lines, 0 dB line, & FFT underlay.
+    // Rendered separately so grid/FFT dots never merge into EQ curve Braille cells (`mask |= bit`).
     let grid_st = loon::Style { fg: loon::rgb(0x1E293B), bg: loon::rgb(TUI_BG_DECK), .. };
     let v_lines: f64[3] = [29.6, 71.9, 114.2];
     for vx in v_lines {
@@ -76,7 +77,6 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, h_step }, loon::PlotPoint { 127.0, h_step }, grid_st);
     loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, -h_step }, loon::PlotPoint { 127.0, -h_step }, grid_st);
 
-    // 2. Live FFT spectrum underlay mapped cleanly into lower portion of plot bounds
     let vis_n = clamp(m.vis.band_count as i64, 0, 64);
     let fft_st = loon::Style { fg: loon::rgb(0x334155), bg: loon::rgb(TUI_BG_DECK), .. };
     for bi in vis_n {
@@ -85,39 +85,52 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let x_pos = (bi * 127.0) / max(1, vis_n - 1);
         loon::canvas_line(g_eq_canvas, loon::PlotPoint { x_pos, -y_span }, loon::PlotPoint { x_pos, y_top }, fft_st);
     }
-
-    // 3. 0 dB horizontal reference line & crisp single-row EQ magnitude/phase curve
-    // Note: vertical Braille fill lines are omitted because a terminal cell shares one fg color;
-    // touching the boundary cell from below/above turns dark fill dots into thick cyan blocks.
     loon::canvas_line(g_eq_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { 127.0, 0.0 }, loon::Style { fg: loon::rgb(0x475569), bg: loon::rgb(TUI_BG_DECK), .. });
-    let line_style = if s.eq_bypass { tui_dim_style() } else { tui_accent_style() };
-
-    for i in TUI_EQ_CURVE_POINTS {
-        if m.show_phase {
+    if m.show_phase {
+        let ph_st = loon::Style { fg: loon::rgb(0x64748B), bg: loon::rgb(TUI_BG_DECK), .. };
+        for i in TUI_EQ_CURVE_POINTS {
             let ph_y = clamp((m.phase_rad[i] / 3.14159265) * (y_span * 0.72), -y_span + 0.3, y_span - 0.3);
-            loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, loon::Style { fg: loon::rgb(0x64748B), bg: loon::rgb(TUI_BG_DECK), .. });
-        }
-        if i + 1 < TUI_EQ_CURVE_POINTS {
-            let y0 = clamp(m.mag_db[i] as f64, -y_span + 0.2, y_span - 0.2);
-            let y1 = clamp(m.mag_db[i + 1] as f64, -y_span + 0.2, y_span - 0.2);
-            let seg_st = if !s.eq_bypass && (y0 > 0.5 || y1 > 0.5) { tui_cream_style() } else { line_style };
-            loon::canvas_line(g_eq_canvas, loon::PlotPoint { i, y0 }, loon::PlotPoint { i + 1, y1 }, seg_st);
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { i, ph_y }, ph_st);
         }
     }
+    loon::render_canvas(frame, plot_area, g_eq_canvas);
 
-    // 4. Parametric & active graphic band handles (draw flat 0dB graphic bands only when selected)
+    // Pass 2: Sample EQ curve smoothly at every exact Braille subpixel column (`pw = width * 2`)
+    // so horizontal regions stay a crisp single dot row and slopes avoid irregular X-stretching.
+    let pw = max(2, plot_area.width * 2);
+    let px_bounds = loon::PlotBounds { x_min: 0.0, x_max: pw - 1, y_min: -y_span, y_max: y_span };
+    guard loon::canvas_begin(g_eq_canvas, plot_area.width, plot_area.height, px_bounds, loon::Marker.Braille) else { return; }
+    let line_style = if s.eq_bypass { tui_dim_style() } else { tui_accent_style() };
+    var prev_y: f64 = 0.0;
+    for px in pw {
+        let t = (px * (TUI_EQ_CURVE_POINTS - 1) * 1.0) / ((pw - 1) * 1.0);
+        let i0 = clamp(t as! i64, 0, TUI_EQ_CURVE_POINTS - 1);
+        let i1 = min(TUI_EQ_CURVE_POINTS - 1, i0 + 1);
+        let f = clamp(t - (i0 * 1.0), 0.0, 1.0);
+        let y_raw = m.mag_db[i0] * (1.0 - f) + m.mag_db[i1] * f;
+        let y_cur = clamp(y_raw, -y_span + 0.2, y_span - 0.2);
+        let seg_st = if !s.eq_bypass && y_cur > 0.5 { tui_cream_style() } else { line_style };
+        if px == 0 {
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { 0.0, y_cur }, seg_st);
+        } else {
+            loon::canvas_line(g_eq_canvas, loon::PlotPoint { px - 1, prev_y }, loon::PlotPoint { px, y_cur }, seg_st);
+        }
+        prev_y = y_cur;
+    }
+
+    // Pass 2b: Parametric & active graphic band handles (draw flat 0dB graphic bands only when selected)
     let bc = clamp(s.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
     for bi in bc {
         let b = s.eq_bands[bi];
         if !b.enabled { continue; }
         if s.eq_mode != 0 && bi != m.selected_band && abs(b.gain_db) <= 0.2 { continue; }
-        let fx = clamp(kometa_dsp::dsp_log10(clamp(b.freq_hz, 20.0, 20000.0) / 20.0) / 3.0, 0.0, 1.0) * 127.0;
+        let fx = clamp(kometa_dsp::dsp_log10(clamp(b.freq_hz, 20.0, 20000.0) / 20.0) / 3.0, 0.0, 1.0) * (pw - 1);
         let fy = clamp(b.gain_db + s.eq_preamp_db, -y_span + 0.4, y_span - 0.4);
         let nst = if bi == m.selected_band { tui_magenta_style() } else { tui_amber_style() };
         loon::canvas_point(g_eq_canvas, loon::PlotPoint { fx, fy }, nst);
         if bi == m.selected_band {
-            loon::canvas_point(g_eq_canvas, loon::PlotPoint { clamp(fx - 0.8, 0.0, 127.0), fy }, nst);
-            loon::canvas_point(g_eq_canvas, loon::PlotPoint { clamp(fx + 0.8, 0.0, 127.0), fy }, nst);
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { clamp(fx - 1.0, 0.0, pw - 1), fy }, nst);
+            loon::canvas_point(g_eq_canvas, loon::PlotPoint { clamp(fx + 1.0, 0.0, pw - 1), fy }, nst);
         }
     }
 
