@@ -10,11 +10,12 @@ import loon from "../vendor/loon";
 import kometa_dsp from "..";
 import kometa_ipc from "../ipc";
 
-fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&, active_border: bool = false) {
     loon::fill(frame, area, tui_deck_style());
     let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
     let eq_tag = if !m.snap.eq_bypass && m.show_spec_eq { " | +EQ" } else { "" };
-    let box = loon::panel(frame, area, str(" Spectrum Analyzer (64 Log Bands | Tap:", tap, eq_tag, ") "), tui_accent_style());
+    let border_st = if active_border { tui_cream_style() } else { tui_accent_style() };
+    let box = loon::panel(frame, area, str(" Spectrum Analyzer (64 Log Bands | Tap:", tap, eq_tag, ") "), border_st);
     guard box.width >= 8 && box.height >= 4 else { return; }
 
     let spec_area = loon::Rect { box.x, box.y, box.width, box.height - 1 };
@@ -69,9 +70,10 @@ fn tui_draw_spectrum_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiMo
     }
 }
 
-fn tui_draw_scope_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_scope_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&, active_border: bool = false) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " Triggered Oscilloscope ", tui_dim_style());
+    let border_st = if active_border { tui_cream_style() } else { tui_dim_style() };
+    let box = loon::panel(frame, area, " Triggered Oscilloscope ", border_st);
     guard box.width >= 8 && box.height >= 3 else { return; }
     let n = clamp(m.vis.scope_len as i64, 2, 64);
     let bounds = loon::PlotBounds { x_min: 0.0, x_max: n - 1, y_min: -1.0, y_max: 1.0 };
@@ -88,7 +90,7 @@ fn tui_draw_scope_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
     loon::render_canvas(frame, box, g_scope_canvas);
 }
 
-fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
+fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&, active_border: bool = false) {
     loon::fill(frame, area, tui_deck_style());
     let xfade_lbl: u8[>..] = if m.vis.crossfading {
         var pct_s: u8[>..] = [];
@@ -100,7 +102,8 @@ fn tui_draw_gonio_panel(frame: loon::Frame&, area: loon::Rect, m: const TuiModel
     } else {
         " Lissajous Goniometer "
     };
-    let box = loon::panel(frame, area, xfade_lbl[..], tui_dim_style());
+    let border_st = if active_border { tui_cream_style() } else { tui_dim_style() };
+    let box = loon::panel(frame, area, xfade_lbl[..], border_st);
     guard box.width >= 8 && box.height >= 3 else { return; }
     let bounds = loon::PlotBounds { x_min: -1.0, x_max: 1.0, y_min: -1.0, y_max: 1.0 };
     guard loon::canvas_begin(g_gonio_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
@@ -325,9 +328,21 @@ fn tui_draw_cassette_zen(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
 }
 
+fn tui_draw_vis_placeholder(frame: loon::Frame&, area: loon::Rect, widget: VisWidgetKind, active_border: bool) {
+    loon::fill(frame, area, tui_deck_style());
+    let border_st = if active_border { tui_cream_style() } else { tui_dim_style() };
+    let box = loon::panel(frame, area, str(" ", vis_widget_title(widget), " "), border_st);
+    guard box.width >= 10 && box.height >= 1 else { return; }
+    let hint = "[m] Cycle Widget";
+    let tx = box.x + max(0, (box.width - (hint.len as i32)) / 2);
+    let ty = box.y + box.height / 2;
+    loon::text(frame, box, tx, ty, hint, tui_dim_style());
+}
+
 fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
     guard area.height >= 1 && area.width >= 20 else { return; }
     let v .= m.vis;
+    let rail_vis = m.last_area_w >= 90 && m.vis_layout.show_meter_rail;
     if m.last_area_w >= 90 {
         var bal_s: u8[>..] = [];
         tui_fmt_signed2(v.balance, bal_s);
@@ -344,6 +359,10 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
             if !m.snap.eq_bypass && m.show_spec_eq { " | EQ-ovr:ON" } else { " | [e]EQ-ovr" },
             if m.snap.gen_active { " | Gen:RUN" } else { "" },
         ));
+        if !rail_vis {
+            let tap = if m.snap.vis_tap_pre_eq { "Pre-EQ" } else { "Post-EQ" };
+            line.append(str(" | Tap:", tap));
+        }
         if m.snap.recording {
             line.append(str(" | REC:", m.snap.rec_ms / 1000, "s"));
         } else if m.snap.dvr_secs > 0 {
@@ -375,31 +394,32 @@ fn tui_draw_vis_telemetry(frame: loon::Frame&, area: loon::Rect, m: const TuiMod
 }
 
 // Draws View 2 (`Visualizer Deck`).
-fn tui_draw_vis_view(frame: loon::Frame&, area: loon::Rect, m: const TuiModel&) {
-    var rows: loon::Rect[>..] = [];
-    let top_h = clamp((area.height * 54) / 100, 4, 24);
-    let tel_h: i32 = if area.height >= 12 { 1 } else { 0 };
-    if tel_h > 0 {
-        loon::split(area, loon::Axis.Vertical, [loon::fixed(top_h as! u16), loon::flex(), loon::fixed(1)], rows);
-    } else {
-        loon::split(area, loon::Axis.Vertical, [loon::fixed(top_h as! u16), loon::flex()], rows);
+fn tui_draw_vis_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    var deck_area = area;
+    var tel_area = loon::Rect { .. };
+    let has_tel = area.height >= 12;
+    if has_tel {
+        var rows: loon::Rect[>..] = [];
+        loon::split(area, loon::Axis.Vertical, [loon::flex(), loon::fixed(1)], rows);
+        deck_area = rows[0];
+        tel_area = rows[1];
     }
-    tui_draw_spectrum_panel(frame, rows[0], m);
-
-    if rows[1].width >= 56 && rows[1].height >= 5 {
-        var cols: loon::Rect[>..] = [];
-        loon::split(rows[1], loon::Axis.Horizontal, [loon::flex(6), loon::flex(4)], cols);
-        tui_draw_scope_panel(frame, cols[0], m);
-        tui_draw_gonio_panel(frame, cols[1], m);
-    } else if rows[1].height >= 8 {
-        var subs: loon::Rect[>..] = [];
-        loon::split(rows[1], loon::Axis.Vertical, [loon::flex(), loon::flex()], subs);
-        tui_draw_scope_panel(frame, subs[0], m);
-        tui_draw_gonio_panel(frame, subs[1], m);
-    } else {
-        tui_draw_scope_panel(frame, rows[1], m);
+    vis_layout_compute_rects(m.vis_layout, deck_area);
+    let leaf_count = vis_layout_count_leaves(m.vis_layout);
+    for i in VIS_MAX_NODES {
+        if m.vis_layout.nodes[i].kind != VisNodeKind.Leaf { continue; }
+        let r = m.vis_layout.leaf_rects[i];
+        if r.width <= 0 || r.height <= 0 { continue; }
+        if m.vis_layout.solo_zoom && (i as! i8) != m.vis_layout.active_leaf { continue; }
+        let is_active = leaf_count > 1 && !m.vis_layout.solo_zoom && (i as! i8) == m.vis_layout.active_leaf;
+        match m.vis_layout.nodes[i].widget {
+            SpecBars => { tui_draw_spectrum_panel(frame, r, m, is_active); },
+            Oscilloscope => { tui_draw_scope_panel(frame, r, m, is_active); },
+            Goniometer => { tui_draw_gonio_panel(frame, r, m, is_active); },
+            _ => { tui_draw_vis_placeholder(frame, r, m.vis_layout.nodes[i].widget, is_active); },
+        }
     }
-    if tel_h > 0 && rows.len >= 3 {
-        tui_draw_vis_telemetry(frame, rows[2], m);
+    if has_tel && tel_area.height >= 1 {
+        tui_draw_vis_telemetry(frame, tel_area, m);
     }
 }

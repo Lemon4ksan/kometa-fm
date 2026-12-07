@@ -74,10 +74,22 @@ fn main() {
     kometa_tui::model_init(model);
     model.port = port;
     model.show_welcome = kometa_tui::tui_mark_first_open(dir_ovr[..]);
+    var ddir: u8[>..] = [];
+    if kometa_ipc::resolve_data_dir(dir_ovr[..], ddir) && ddir.len > 0 {
+        var cfg: u8[>..] = [];
+        cfg.append(ddir[..]);
+        if cfg[cfg.len - 1] != '/' && cfg[cfg.len - 1] != '\\' { cfg.push('/'); }
+        cfg.append("tui_vis.json");
+        if cfg.len <= 256 {
+            for ci in cfg.len { model.vis_cfg_path[ci] = cfg[ci]; }
+            model.vis_cfg_len = cfg.len as! u16;
+            let _ = kometa_tui::vis_layout_load_json(model.vis_layout, cfg[..]);
+        }
+    }
 
     var opts = loon_native::options();
     opts.input = loon::InputModes {
-        mouse:         loon::MouseMode.Buttons,
+        mouse:         loon::MouseMode.Drag,
         paste:         true,
         extended_keys: false,
         ..

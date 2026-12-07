@@ -445,7 +445,7 @@ fn tui_draw_analog_vu(frame: loon::Frame&, rect: loon::Rect, v: const kometa_ipc
 
 fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    m.meter_mode_rect = loon::Rect { area.x, area.y, area.width, 1 };
+    m.meter_mode_rect = loon::Rect { area.x + 1, area.y, max(0, area.width - 1), 1 };
     let hdr = if m.vu_analog { " Meters [VU] " } else { " Meters [Bars] " };
     let box = loon::panel(frame, area, hdr, tui_cream_style());
     guard box.height >= 6 && box.width >= 14 else { return; }
@@ -609,7 +609,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
         "          p Presets | A Import APO | E Export APO | h Phase Curve",
         "          Graphic: Left/Right Band, Up/Down Gain | Param: k/j Gain, Left/Right Freq",
         "          Param: [/] Q | f Filter Type | C Stereo Ch | i Insert Band | e On | x Del",
-        "VISUALS:  Left/Right Seek +/-5s | e Toggle +EQ Curve Overlay | v Pre/Post-EQ Tap",
+        "VISUALS:  Left/Right Seek +/-5s | e Toggle EQ Overlay | v Pre/Post-EQ Tap",
         "QUEUE:    Tab Switch Pane | Up/Down Select | Enter Open/Jump | a Enqueue | B Cue B",
         "          J/K Reorder | x Del | X Clear | s Shuffle | r Repeat (Off/One/All)",
         "DSP/GEN:  w WSOLA Pitch | c XF Curve | {/} XF ms | l Norm | k Limiter | t Trim",

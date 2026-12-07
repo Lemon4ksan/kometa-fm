@@ -38,11 +38,15 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     tui_draw_tabs(frame, rows[1], m);
 
     var main_area = rows[2];
-    if !m.zen_cassette && !m.show_help && frame.area.width >= 90 {
+    var rail_rect = loon::Rect { .. };
+    let show_rail = !m.zen_cassette && !m.show_help && frame.area.width >= 90 && m.vis_layout.show_meter_rail;
+    if show_rail {
+        let rail_w = clamp(m.vis_layout.meter_rail_width, VIS_METER_RAIL_MIN, VIS_METER_RAIL_MAX);
         var cols: loon::Rect[>..] = [];
-        loon::split(rows[2], loon::Axis.Horizontal, [loon::flex(), loon::fixed(22)], cols);
+        loon::split(rows[2], loon::Axis.Horizontal, [loon::flex(), loon::fixed(rail_w)], cols);
         main_area = cols[0];
-        tui_draw_meter_rail(frame, cols[1], m);
+        rail_rect = cols[1];
+        tui_draw_meter_rail(frame, rail_rect, m);
     }
 
     if m.show_help || m.show_welcome || m.zen_cassette || m.show_presets || m.show_apo_drawer || m.screen != TuiScreen.EqAnalysis {
@@ -50,6 +54,7 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
         m.num_pristine = false;
     }
 
+    m.vis_layout.divider_count = 0;
     if m.show_help {
         tui_draw_help_overlay(frame, main_area, m);
     } else if m.show_welcome {
@@ -61,6 +66,9 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
             EqAnalysis => { tui_draw_eq_view(frame, main_area, m); },
             Visualizer => { tui_draw_vis_view(frame, main_area, m); },
             QueueSources => { tui_draw_queue_view(frame, main_area, m); },
+        }
+        if show_rail {
+            vis_layout_set_rail_divider(m.vis_layout, rail_rect);
         }
     }
 
@@ -136,6 +144,15 @@ fn tui_update(
                 }
             }
             let got = tui_drain_ws_queues(m);
+            if m.vis_layout.dirty_save && m.vis_cfg_len > 0 {
+                if m.vis_layout.save_dirty_tick == 0 {
+                    m.vis_layout.save_dirty_tick = m.tick_count;
+                } else if m.tick_count >= m.vis_layout.save_dirty_tick && (m.tick_count - m.vis_layout.save_dirty_tick) >= 15 {
+                    let _ = vis_layout_save_json(m.vis_layout, m.vis_cfg_path[..m.vis_cfg_len]);
+                    m.vis_layout.dirty_save = false;
+                    m.vis_layout.save_dirty_tick = 0;
+                }
+            }
             return if got || decayed { loon_terminal::LoopAction.Draw } else { loon_terminal::LoopAction.Wait };
         },
         _ => {
@@ -162,6 +179,10 @@ fn tui_run<Session>(session: Session&, model: TuiModel&, tick_ms: i32 = 33) -> b
         if has_ws {
             let _ = tui_ws_request_stop();
             let _ = thread_wait(ws_tid);
+        }
+        if model.vis_layout.dirty_save && model.vis_cfg_len > 0 {
+            let _ = vis_layout_save_json(model.vis_layout, model.vis_cfg_path[..model.vis_cfg_len]);
+            model.vis_layout.dirty_save = false;
         }
         tui_ws_drain_queues();
     };

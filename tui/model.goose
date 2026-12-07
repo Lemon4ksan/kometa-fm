@@ -117,6 +117,9 @@ struct TuiModel {
     status_len:         u8                              = 0,
     status_ttl:         u8                              = 0,
     tick_count:         u64                             = 0,
+    vis_layout:         VisLayoutState                  = VisLayoutState { .. },
+    vis_cfg_path:       u8[256]                         = [0; 256],
+    vis_cfg_len:        u16                             = 0,
 }
 
 fn tui_u8_to_eq_mode(v: u8) -> kometa_dsp::EqMode {
@@ -156,6 +159,7 @@ fn model_init(m: TuiModel&) {
         m.log_freqs[i] = (20.0 * kometa_dsp::dsp_pow10(t * 3.0)) as f32;
     }
     m.local_eq.init(48000);
+    vis_layout_init(m.vis_layout);
     model_recompute_curve(m);
 }
 

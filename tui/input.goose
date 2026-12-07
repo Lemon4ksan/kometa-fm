@@ -709,12 +709,67 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
 }
 
 fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
-    if tui_hotkey(key) == 'e' {
+    let ch = tui_hotkey(key);
+    if ch == 'e' {
         m.show_spec_eq = !m.show_spec_eq;
         model_set_status(m, if m.show_spec_eq { "Spectrum EQ overlay: ON" } else { "Spectrum EQ overlay: OFF" });
         return loon_terminal::LoopAction.Draw;
     }
-    if key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right {
+    if !m.zen_cassette {
+        if key.modifiers.alt {
+            let dx: i32 = if key.code == loon_terminal::KeyCode.Left { -1 } else if key.code == loon_terminal::KeyCode.Right { 1 } else { 0 };
+            let dy: i32 = if key.code == loon_terminal::KeyCode.Up { -1 } else if key.code == loon_terminal::KeyCode.Down { 1 } else { 0 };
+            if dx != 0 || dy != 0 {
+                let ok = if key.modifiers.shift {
+                    vis_layout_resize_active(m.vis_layout, dx, dy)
+                } else {
+                    vis_layout_focus_dir(m.vis_layout, dx, dy)
+                };
+                if ok { return loon_terminal::LoopAction.Draw; }
+                return loon_terminal::LoopAction.Wait;
+            }
+        }
+        if key.code == loon_terminal::KeyCode.Tab {
+            if vis_layout_focus_cycle(m.vis_layout, if key.modifiers.shift { -1 } else { 1 }) {
+                return loon_terminal::LoopAction.Draw;
+            }
+            return loon_terminal::LoopAction.Wait;
+        }
+        if ch == 'f' || key.code == loon_terminal::KeyCode.Enter {
+            if vis_layout_toggle_solo(m.vis_layout) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == 'p' || ch == 'P' {
+            if vis_layout_cycle_preset(m.vis_layout, if ch == 'P' { -1 } else { 1 }) {
+                model_set_status(m, str("Layout: ", vis_preset_name(m.vis_layout.preset)));
+                return loon_terminal::LoopAction.Draw;
+            }
+        }
+        if ch == '|' {
+            if vis_layout_split(m.vis_layout, loon::Axis.Horizontal) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == '_' {
+            if vis_layout_split(m.vis_layout, loon::Axis.Vertical) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == 'x' {
+            if vis_layout_close(m.vis_layout) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == 'm' {
+            if vis_layout_cycle_widget(m.vis_layout, 1) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == 's' {
+            if vis_layout_swap_next(m.vis_layout) { return loon_terminal::LoopAction.Draw; }
+        }
+        if ch == '[' || ch == ']' {
+            let dir: i32 = if ch == '[' { -1 } else { 1 };
+            if vis_layout_resize_active(m.vis_layout, dir, 0) || vis_layout_resize_active(m.vis_layout, 0, dir) {
+                return loon_terminal::LoopAction.Draw;
+            }
+        }
+        if ch == '0' {
+            if vis_layout_reset_active_split(m.vis_layout) { return loon_terminal::LoopAction.Draw; }
+        }
+    }
+    if (key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right) && !key.modifiers.alt {
         let ms: i64 = if key.code == loon_terminal::KeyCode.Left { -5000 } else { 5000 };
         tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SeekRelMs, arg_i64: ms, .. });
         return loon_terminal::LoopAction.Draw;
@@ -1054,6 +1109,12 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     m.vu_analog = !m.vu_analog;
                     return loon_terminal::LoopAction.Draw;
                 }
+                if ch == 'M' {
+                    m.vis_layout.show_meter_rail = !m.vis_layout.show_meter_rail;
+                    m.vis_layout.dirty_save = true;
+                    model_set_status(m, if m.vis_layout.show_meter_rail { "Meters rail: ON" } else { "Meters rail: OFF" });
+                    return loon_terminal::LoopAction.Draw;
+                }
                 if ch == 'n' {
                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
                     return loon_terminal::LoopAction.Draw;
@@ -1096,6 +1157,12 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
             if m.show_welcome && mv.mouse.action == loon_terminal::MouseAction.Press {
                 m.show_welcome = false;
                 return loon_terminal::LoopAction.Draw;
+            }
+            if mv.mouse.action == loon_terminal::MouseAction.Release || mv.mouse.action == loon_terminal::MouseAction.Move {
+                if m.vis_layout.drag_div_idx >= 0 && vis_layout_handle_mouse(m.vis_layout, mv.mouse, m.tick_count) {
+                    return loon_terminal::LoopAction.Draw;
+                }
+                return loon_terminal::LoopAction.Wait;
             }
             if mv.mouse.action == loon_terminal::MouseAction.Scroll {
                 if mv.mouse.button == loon_terminal::MouseButton.WheelUp || mv.mouse.button == loon_terminal::MouseButton.WheelDown {
@@ -1171,6 +1238,13 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if !m.zen_cassette && !m.show_help && tui_in_rect(m.meter_mode_rect, mx, my) {
                     m.vu_analog = !m.vu_analog;
                     return loon_terminal::LoopAction.Draw;
+                }
+                if !m.zen_cassette && !m.show_help {
+                    if m.screen == TuiScreen.Visualizer || vis_layout_hit_divider(m.vis_layout, mx, my) >= 0 {
+                        if vis_layout_handle_mouse(m.vis_layout, mv.mouse, m.tick_count) {
+                            return loon_terminal::LoopAction.Draw;
+                        }
+                    }
                 }
                 if m.zen_cassette && !m.show_help && tui_in_rect(m.zen_btns_rect, mx, my) {
                     let rx = mx - m.zen_btns_rect.x;
