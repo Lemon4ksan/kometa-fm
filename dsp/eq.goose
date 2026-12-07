@@ -291,8 +291,11 @@ checkfree fn process_stereo(r: EqualizerRack&, interleaved_pcm: f32[:]) {
         return;
     }
     let frames = interleaved_pcm.len / 2;
+    guard frames > 0 && frames * 2 <= interleaved_pcm.len else {
+        return;
+    }
     let active = clamp(r.band_count, 0, EQ_MAX_BANDS);
-    guard frames > 0 && frames * 2 <= interleaved_pcm.len && active <= EQ_MAX_BANDS else {
+    guard active >= 0 && active <= EQ_MAX_BANDS else {
         return;
     }
 
