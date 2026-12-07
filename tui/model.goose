@@ -17,9 +17,9 @@ const TUI_GONIO_FRAME_PTS:    i64 = 32;
 const TUI_ZEN_BAR_W_CORE:     i32 = 47;
 const TUI_ZEN_BAR_W:          i32 = 64;
 
-// Shared button coordinates for Tab 1 Preset Strip (`[Flat] [Warm] [Vocal] [Bass] [Radio] [Bypass] [AutoPre]`).
-const TUI_EQ_PILL_X0: i32[7] = [0, 7, 14, 22, 29, 38, 47];
-const TUI_EQ_PILL_X1: i32[7] = [6, 13, 21, 28, 36, 46, 56];
+// Shared button coordinates for Tab 1 Preset Strip (`[Flat] [Warm] [Vocal] [Bass] [Radio] │ [Byp:--] [Auto:--] │ [m:Param]`).
+const TUI_EQ_PILL_X0: i32[8] = [0, 7, 14, 22, 29, 39, 48, 60];
+const TUI_EQ_PILL_X1: i32[8] = [6, 13, 21, 28, 36, 47, 57, 69];
 
 // Shared button coordinates inside `m.zen_btns_rect` (`[<< Prev ] [Space Play/Pause] [v Tap] [>> Next] [o REC] [O Clip]`).
 const TUI_ZEN_BTN_X0: i32[6] = [0, 11, 30, 38, 48, 56];
@@ -62,9 +62,11 @@ struct TuiModel {
     reel_phase:         f64                             = 0.0,
     clip_hold_l:        u8                              = 0,
     clip_hold_r:        u8                              = 0,
+    lim_hold:           u8                              = 0,
     last_area_w:        i32                             = 80,
     last_area_h:        i32                             = 24,
     eq_plot_rect:       loon::Rect                      = loon::Rect { .. },
+    eq_mode_rect:       loon::Rect                      = loon::Rect { .. },
     eq_body_rect:       loon::Rect                      = loon::Rect { .. },
     eq_preset_bar_rect: loon::Rect                      = loon::Rect { .. },
     meter_mode_rect:    loon::Rect                      = loon::Rect { .. },
@@ -175,6 +177,7 @@ fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) 
         model_clear_gonio(m);
         m.clip_hold_l = 0;
         m.clip_hold_r = 0;
+        m.lim_hold = 0;
     }
     m.snap = s;
     let sr = if s.sample_rate >= 8000 { s.sample_rate } else { 48000 };

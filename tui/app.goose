@@ -15,6 +15,7 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.last_area_w = frame.area.width;
     m.last_area_h = frame.area.height;
     m.eq_plot_rect = loon::Rect { .. };
+    m.eq_mode_rect = loon::Rect { .. };
     m.eq_body_rect = loon::Rect { .. };
     m.eq_preset_bar_rect = loon::Rect { .. };
     m.meter_mode_rect = loon::Rect { .. };
@@ -86,8 +87,9 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
         if m.snap.playing {
             m.vis = vm.vis;
             model_push_gonio(m, vm.vis);
-            if vm.vis.clip_l { m.clip_hold_l = 40; }
-            if vm.vis.clip_r { m.clip_hold_r = 40; }
+            if vm.vis.clip_l { m.clip_hold_l = 18; }
+            if vm.vis.clip_r { m.clip_hold_r = 18; }
+            if vm.vis.lim_active { m.lim_hold = 18; }
         }
         dirty = true;
     }
@@ -96,6 +98,7 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
         model_clear_gonio(m);
         m.clip_hold_l = 0;
         m.clip_hold_r = 0;
+        m.lim_hold = 0;
     }
     return dirty;
 }
@@ -117,6 +120,7 @@ fn tui_update(
             }
             if m.clip_hold_l > 0 { m.clip_hold_l -= 1; if m.clip_hold_l == 0 { decayed = true; } }
             if m.clip_hold_r > 0 { m.clip_hold_r -= 1; if m.clip_hold_r == 0 { decayed = true; } }
+            if m.lim_hold > 0 { m.lim_hold -= 1; if m.lim_hold == 0 { decayed = true; } }
             if m.status_ttl > 0 {
                 m.status_ttl -= 1;
                 if m.status_ttl == 0 && m.status_len > 0 {

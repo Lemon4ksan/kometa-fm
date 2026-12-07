@@ -319,6 +319,16 @@ fn tui_handle_eq_preset_key(m: TuiModel&, key: loon_terminal::Key) -> loon_termi
     return loon_terminal::LoopAction.Wait;
 }
 
+fn tui_cycle_eq_mode(m: TuiModel&) {
+    let next_m: u8 = ((m.snap.eq_mode + 1) % 4);
+    m.snap.eq_mode = next_m;
+    m.local_eq.set_mode(tui_u8_to_eq_mode(next_m));
+    tui_sync_auto_preamp_local(m);
+    model_recompute_curve(m);
+    tui_sync_snap_bands_from_local(m);
+    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: next_m, .. });
+}
+
 fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u8[:], key: loon_terminal::Key) -> loon_terminal::LoopAction {
     let ch = tui_hotkey(key);
     if m.show_presets { return tui_handle_eq_preset_key(m, key); }
@@ -361,13 +371,7 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'm' {
-        let next_m: u8 = ((m.snap.eq_mode + 1) % 4);
-        m.snap.eq_mode = next_m;
-        m.local_eq.set_mode(tui_u8_to_eq_mode(next_m));
-        tui_sync_auto_preamp_local(m);
-        model_recompute_curve(m);
-        tui_sync_snap_bands_from_local(m);
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: next_m, .. });
+        tui_cycle_eq_mode(m);
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'p' || ch == 'P' {
@@ -419,7 +423,7 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'R' {
-        m.local_eq.reset();
+        m.local_eq.flatten();
         m.snap.eq_auto_preamp = false;
         m.snap.eq_preset_len = 0;
         model_recompute_curve(m);
@@ -973,10 +977,15 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     }
                 }
                 if !m.zen_cassette && !m.show_help && m.screen == TuiScreen.EqAnalysis {
+                    if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_mode_rect, mx, my) {
+                        tui_cycle_eq_mode(m);
+                        return loon_terminal::LoopAction.Draw;
+                    }
                     if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_preset_bar_rect, mx, my) {
                         let rx = mx - m.eq_preset_bar_rect.x;
-                        for pi in 7 {
-                            if rx >= TUI_EQ_PILL_X0[pi] && rx < TUI_EQ_PILL_X1[pi] {
+                        for pi in 8 {
+                            let x1 = if pi == 7 { min(TUI_EQ_PILL_X1[7], m.eq_preset_bar_rect.width) } else { TUI_EQ_PILL_X1[pi] };
+                            if rx >= TUI_EQ_PILL_X0[pi] && rx < x1 {
                                 if pi < 5 {
                                     tui_load_builtin_preset(m, pi);
                                 } else if pi == 5 {
@@ -984,13 +993,15 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                                     m.local_eq.set_bypass(m.snap.eq_bypass);
                                     model_recompute_curve(m);
                                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetBypass, arg_u8: 0, arg_bool: m.snap.eq_bypass, .. });
-                                } else {
+                                } else if pi == 6 {
                                     m.snap.eq_auto_preamp = !m.snap.eq_auto_preamp;
                                     if m.snap.eq_auto_preamp {
                                         tui_sync_auto_preamp_local(m);
                                         model_recompute_curve(m);
                                     }
                                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetAutoPreamp, arg_bool: m.snap.eq_auto_preamp, .. });
+                                } else if m.eq_preset_bar_rect.width >= 68 {
+                                    tui_cycle_eq_mode(m);
                                 }
                                 return loon_terminal::LoopAction.Draw;
                             }

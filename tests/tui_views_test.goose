@@ -194,7 +194,7 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
         ..
     };
 
-    // Presets overlay blocks tab switch '2', saves non-colliding presets, loads Flat (Graphic10)
+    // Presets overlay blocks tab switch '2', saves non-colliding presets, loads Flat (keeps Parametric)
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
         assert(loon_test::send(sess, "p2ss\rq"));
         assert(kometa_tui::tui_run(sess, m, 15));
@@ -202,7 +202,9 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     });
     assert(m.screen == kometa_tui::TuiScreen.EqAnalysis);
     assert(m.presets.count == 2);
-    assert(m.snap.eq_mode == 1);
+    assert(m.snap.eq_mode == 0);
+    assert(m.snap.eq_band_count == 2);
+    assert(m.snap.eq_bands[0].gain_db == 0.0 && m.snap.eq_bands[1].gain_db == 0.0);
 
     // Graphic-31 labels render unambiguously ("1.2k", "1.6k", "2.5k")
     var g31 = kometa_dsp::EqualizerRack { .. };
@@ -238,11 +240,20 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetAutoPreamp));
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetPreamp));
 
-    // Direct EQ curve mouse click + wheel gain + Preset pill click ([Warm]) + Graphic Up-arrow gain + Analog VU click
+    // Direct EQ curve mouse click + wheel gain moves band 0 off 500 Hz, then [Warm] switches to Graphic-10 + VU click
     m.rec_count = 0;
     let init_g0 = m.snap.eq_bands[0].gain_db;
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        assert(loon_test::send(sess, "\x1b[<0;30;6M\x1b[<64;30;6M\x1b[<0;10;18M\x1b[A\x1b[<0;102;4Mq"));
+        assert(loon_test::send(sess, "\x1b[<0;30;6M\x1b[<64;30;6Mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    let saved_param_freq = m.snap.eq_bands[0].freq_hz;
+    let saved_param_gain = m.snap.eq_bands[0].gain_db;
+    assert(saved_param_freq > 50.0 && saved_param_freq < 450.0);
+
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[<0;10;18M\x1b[A\x1b[<0;102;4Mq"));
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
@@ -253,6 +264,25 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqSetBand));
     assert(has_cmd(m, kometa_ipc::DaemonCmdKind.EqLoadPreset));
     m.vu_analog = false;
+
+    // Clicking mode pill (63,18) -> Graphic-15, (63,18) -> Graphic-31, header EQ badge (6,4) -> Parametric restores saved band
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[<0;63;18M\x1b[<0;63;18M\x1b[<0;6;4Mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_mode == 0);
+    assert(m.snap.eq_band_count == 1);
+    assert(m.snap.eq_bands[0].freq_hz > saved_param_freq - 0.1 && m.snap.eq_bands[0].freq_hz < saved_param_freq + 0.1);
+    assert(m.snap.eq_bands[0].gain_db > saved_param_gain - 0.1 && m.snap.eq_bands[0].gain_db < saved_param_gain + 0.1);
+
+    // 'R' flattens Parametric gain to 0.0 without leaving Parametric
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Rq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_mode == 0 && m.snap.eq_band_count == 1 && m.snap.eq_bands[0].gain_db == 0.0);
 
     // Cassette Zen mode ('z') and Help overlay ('?') render + Phosphor goniometer
     kometa_tui::model_push_gonio(m, m.vis);
@@ -412,15 +442,25 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(mloc.vu_analog);
     assert(!has_cmd(mloc, kometa_ipc::DaemonCmdKind.Quit));
 
-    // Footer shows q Bg | ^Q Stop without duplicating 'z Tape' (already in top tab bar)
+    // Footer shows q Bg | ^Q Stop and m Mode without duplicating 'z Tape'; clean header badges, pills & LIM:ACT
     mloc.zen_cassette = false;
     mloc.show_help = false;
+    mloc.vis.lim_active = true;
     assert(loon::begin(f, 120, 34));
     kometa_tui::tui_paint(mloc, f);
     loon::snapshot(f, out);
     assert(find(out[..], "[z] Tape") >= 0);
     assert(find(out[..], "z Tape") < 0);
     assert(find(out[..], "q Bg | ^Q Stop") >= 0);
+    assert(find(out[..], "m Mode") >= 0);
+    assert(find(out[..], "[m:Param]") >= 0);
+    assert(find(out[..], "[Byp:--]") >= 0);
+    assert(find(out[..], "[Auto:--]") >= 0);
+    assert(find(out[..], "[PLAY]") < 0 && find(out[..], "PLAY") >= 0);
+    assert(find(out[..], "[WSOLA]") < 0 && find(out[..], "WSOLA") >= 0);
+    assert(find(out[..], "[EQ:ON]") < 0 && find(out[..], "EQ:ON") >= 0);
+    assert(find(out[..], "LIM:ACT") >= 0);
+    mloc.vis.lim_active = false;
 
     // First-open Quick Guide renders q vs Ctrl+Q explanation, marks .tui_welcomed once, and Ctrl+Q emits DaemonCmdKind.Quit
     let wdir = str(".lit/cache/tui_welcome_", kometa_ipc::proc_pid());
