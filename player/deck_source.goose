@@ -641,6 +641,8 @@ fn deck_finish_mp4_init(ds: DeckSource&, dec: kometa_codec::AudioDecoder&) -> De
         Flac => { err = dec.init_raw_flac(info.audio.flac_streaminfo(ds.meta_buf[..])); },
         Mp3 => { err = dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels); },
         Unknown => { return deck_mark_failed(ds); },
+        // Fallback for Stage-1 Mp4AudioCodec variants (Alac/Ac3/Eac3/Pcm) wired in Stage-2.
+        _ => { return deck_mark_failed(ds); },
     }
     guard err.ok() else { return deck_mark_failed(ds); }
 

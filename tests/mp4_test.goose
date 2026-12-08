@@ -1645,6 +1645,702 @@ fn test_mp4_seek_time_us_and_moov_probe() {
     assert(p_ftyp.location == kometa::Mp4MoovLocation.NeedMore && p_ftyp.hint_offset == nf_mdat_off);
 }
 
+fn append_alac_cookie_24<B>(
+    out:         B&,
+    frame_len:   u32,
+    bit_depth:   u8,
+    channels:    u8,
+    max_frame:   u32,
+    avg_bitrate: u32,
+    sample_rate: u32,
+) {
+    push_be_u32(out, frame_len);
+    out.push(0); // compatible_version
+    out.push(bit_depth);
+    out.push(40); // pb
+    out.push(10); // mb
+    out.push(14); // kb
+    out.push(channels);
+    push_be_u16(out, 255); // max_run
+    push_be_u32(out, max_frame);
+    push_be_u32(out, avg_bitrate);
+    push_be_u32(out, sample_rate);
+}
+
+fn append_audio_entry_header<B>(out: B&, tag: const u8[:], version: u16, channels: u16, sample_bits: u16, sr_hz: u32) -> i64 {
+    let b = begin_box(out, tag);
+    for i in 0..6 { out.push(0); }
+    push_be_u16(out, 1);
+    push_be_u16(out, version);
+    push_be_u16(out, 0);
+    push_be_u32(out, 0);
+    push_be_u16(out, channels);
+    push_be_u16(out, sample_bits);
+    push_be_u16(out, 0);
+    push_be_u16(out, 0);
+    push_be_u32(out, sr_hz << 16);
+    if version == 1 {
+        for i in 0..16 { out.push(0); }
+    }
+    return b;
+}
+
+fn append_stbl_two_samples<B>(out: B&, sample0: const u8[:], sample1: const u8[:]) -> i64 {
+    let stts_b = begin_box(out, "stts");
+    append_fullbox_hdr(out, 0, 0);
+    push_be_u32(out, 1);
+    push_be_u32(out, 2);
+    push_be_u32(out, 4096);
+    end_box(out, stts_b);
+
+    let stsc_b = begin_box(out, "stsc");
+    append_fullbox_hdr(out, 0, 0);
+    push_be_u32(out, 1);
+    push_be_u32(out, 1);
+    push_be_u32(out, 2);
+    push_be_u32(out, 1);
+    end_box(out, stsc_b);
+
+    let stsz_b = begin_box(out, "stsz");
+    append_fullbox_hdr(out, 0, 0);
+    push_be_u32(out, 0);
+    push_be_u32(out, 2);
+    push_be_u32(out, sample0.len as! u32);
+    push_be_u32(out, sample1.len as! u32);
+    end_box(out, stsz_b);
+
+    let stco_b = begin_box(out, "stco");
+    append_fullbox_hdr(out, 0, 0);
+    push_be_u32(out, 1);
+    let co_patch = out.len;
+    push_be_u32(out, 0);
+    end_box(out, stco_b);
+    return co_patch;
+}
+
+fn test_alac_and_wave_alac() {
+    // 1. Standard ISO BMFF `alac` sample entry with FullBox header + 24-byte cookie (96 kHz, 24-bit, 2 ch)
+    var buf: u8[..1024] = [];
+    append_ftyp(buf, "ftyp", "M4A ", 0, "isomM4A ");
+    let moov_b = begin_box(buf, "moov");
+    append_mvhd_v0(buf, 96000, 8192);
+    let trk_b = begin_box(buf, "trak");
+    append_tkhd_v0(buf, 1, 8192);
+    let mdia_b = begin_box(buf, "mdia");
+    append_mdhd_v0(buf, 96000, 8192);
+    append_hdlr(buf, "soun", "Apple Lossless");
+    let minf_b = begin_box(buf, "minf");
+    let stbl_b = begin_box(buf, "stbl");
+
+    let stsd_b = begin_box(buf, "stsd");
+    append_fullbox_hdr(buf, 0, 0);
+    push_be_u32(buf, 1);
+    let ent_b = append_audio_entry_header(buf, "alac", 0, 2, 24, 48000);
+    let alac_b = begin_box(buf, "alac");
+    append_fullbox_hdr(buf, 0, 0);
+    let cookie_start = buf.len;
+    append_alac_cookie_24(buf, 4096, 24, 2, 12288, 1411200, 96000);
+    let cookie_end = buf.len;
+    end_box(buf, alac_b);
+    end_box(buf, ent_b);
+    end_box(buf, stsd_b);
+
+    let co_patch = append_stbl_two_samples(buf, "ALAC_PKT0", "ALAC_PKT1");
+    end_box(buf, stbl_b);
+    end_box(buf, minf_b);
+    end_box(buf, mdia_b);
+    end_box(buf, trk_b);
+    end_box(buf, moov_b);
+
+    let mdat_b = begin_box(buf, "mdat");
+    patch_be_u32(buf, co_patch, buf.len as! u32);
+    buf.append("ALAC_PKT0");
+    buf.append("ALAC_PKT1");
+    end_box(buf, mdat_b);
+
+    let info, st = kometa::mp4_parse(buf);
+    assert(st.ok() && info.reject_reason == kometa::Mp4RejectReason.None);
+    assert(info.audio.found && info.audio.codec == kometa::Mp4AudioCodec.Alac);
+    assert(info.audio.is_alac() && !info.audio.is_aac());
+    assert(info.audio.alac.valid && info.audio.alac.frame_length == 4096);
+    assert(info.audio.alac.bit_depth == 24 && info.audio.alac.pb == 40 && info.audio.alac.mb == 10 && info.audio.alac.kb == 14);
+    assert(info.audio.alac.channels == 2 && info.audio.alac.max_run == 255 && info.audio.alac.max_frame_bytes == 12288);
+    assert(info.audio.alac.avg_bitrate == 1411200 && info.audio.alac.sample_rate == 96000);
+    assert(info.audio.channels == 2 && info.audio.sample_rate == 96000 && info.audio.avg_bitrate == 1411200);
+    assert(info.audio.alac_magic_cookie() == buf[cookie_start..cookie_end]);
+    assert(info.audio.alac.bytes() == buf[cookie_start..cookie_end]);
+
+    var cur, ok_c = kometa::mp4_open_samples(buf, info);
+    assert(ok_c);
+    let s0, st0 = cur.next(buf);
+    assert(st0.ok() && s0.slice(buf) == "ALAC_PKT0");
+    let s1, st1 = cur.next(buf);
+    assert(st1.ok() && s1.slice(buf) == "ALAC_PKT1");
+
+    // 2. QuickTime `wave` -> `frma("alac")` -> raw 24-byte `alac` cookie (no FullBox header) + 8-byte zero terminator
+    var qt: u8[..1024] = [];
+    append_ftyp(qt, "ftyp", "qt  ", 0, "qt  ");
+    let qmoov = begin_box(qt, "moov");
+    append_mvhd_v0(qt, 44100, 8192);
+    let qtrk = begin_box(qt, "trak");
+    append_tkhd_v0(qt, 1, 8192);
+    let qmdia = begin_box(qt, "mdia");
+    append_mdhd_v0(qt, 44100, 8192);
+    append_hdlr(qt, "soun", "QT ALAC");
+    let qminf = begin_box(qt, "minf");
+    let qstbl = begin_box(qt, "stbl");
+
+    let qstsd = begin_box(qt, "stsd");
+    append_fullbox_hdr(qt, 0, 0);
+    push_be_u32(qt, 1);
+    let qent = append_audio_entry_header(qt, "alac", 1, 2, 16, 44100);
+    let wave_b = begin_box(qt, "wave");
+    let frma_b = begin_box(qt, "frma");
+    qt.append("alac");
+    end_box(qt, frma_b);
+    let raw_alac_b = begin_box(qt, "alac");
+    append_alac_cookie_24(qt, 4096, 16, 2, 8192, 705600, 44100);
+    end_box(qt, raw_alac_b);
+    push_be_u32(qt, 8);
+    push_be_u32(qt, 0);
+    end_box(qt, wave_b);
+    end_box(qt, qent);
+    end_box(qt, qstsd);
+
+    let qco_patch = append_stbl_two_samples(qt, "QT_A0", "QT_A1");
+    end_box(qt, qstbl);
+    end_box(qt, qminf);
+    end_box(qt, qmdia);
+    end_box(qt, qtrk);
+    end_box(qt, qmoov);
+
+    let qmdat = begin_box(qt, "mdat");
+    patch_be_u32(qt, qco_patch, qt.len as! u32);
+    qt.append("QT_A0");
+    qt.append("QT_A1");
+    end_box(qt, qmdat);
+
+    let qinfo, qst = kometa::mp4_parse(qt);
+    assert(qst.ok() && qinfo.audio.is_alac());
+    assert(qinfo.audio.alac.bit_depth == 16 && qinfo.audio.sample_rate == 44100 && qinfo.audio.channels == 2);
+    assert(qinfo.audio.alac_magic_cookie().len == 24);
+    var qcur, qok = kometa::mp4_open_samples(qt, qinfo);
+    assert(qok);
+    let qs0, qst0 = qcur.next(qt);
+    assert(qst0.ok() && qs0.slice(qt) == "QT_A0");
+
+    // 3. Invalid ALAC bit depth (12) rejected cleanly
+    var bad_alac: u8[..128] = [];
+    let bstsd = begin_box(bad_alac, "stsd");
+    append_fullbox_hdr(bad_alac, 0, 0);
+    push_be_u32(bad_alac, 1);
+    let bent = append_audio_entry_header(bad_alac, "alac", 0, 2, 16, 44100);
+    let balac = begin_box(bad_alac, "alac");
+    append_fullbox_hdr(bad_alac, 0, 0);
+    append_alac_cookie_24(bad_alac, 4096, 12, 2, 4096, 512000, 44100);
+    end_box(bad_alac, balac);
+    end_box(bad_alac, bent);
+    end_box(bad_alac, bstsd);
+    let bbox, bst = kometa::mp4_next_box(bad_alac, 0, bad_alac.len, true);
+    assert(bst.ok());
+    var btrk = kometa::Mp4AudioTrack { found: true, .. };
+    assert(!kometa::mp4_parse_stsd(bad_alac, bbox, btrk));
+}
+
+fn test_ac3_and_eac3() {
+    // 1. AC-3 (`ac-3` + `dac3`): fscod=0 (48000), bsid=8, bsmod=0, acmod=7 (5ch), lfe=1 -> 6ch, 384 kbps
+    var ac3: u8[..1024] = [];
+    append_ftyp(ac3, "ftyp", "mp42", 0, "isommp42");
+    let moov_b = begin_box(ac3, "moov");
+    append_mvhd_v0(ac3, 48000, 3072);
+    let trk_b = begin_box(ac3, "trak");
+    append_tkhd_v0(ac3, 1, 3072);
+    let mdia_b = begin_box(ac3, "mdia");
+    append_mdhd_v0(ac3, 48000, 3072);
+    append_hdlr(ac3, "soun", "Dolby AC3");
+    let minf_b = begin_box(ac3, "minf");
+    let stbl_b = begin_box(ac3, "stbl");
+
+    let stsd_b = begin_box(ac3, "stsd");
+    append_fullbox_hdr(ac3, 0, 0);
+    push_be_u32(ac3, 1);
+    let ent_b = append_audio_entry_header(ac3, "ac-3", 0, 2, 16, 48000);
+    let dac3_b = begin_box(ac3, "dac3");
+    // 0x103DC0: fscod=0, bsid=8, bsmod=0, acmod=7, lfe=1, br_code=14 (384 kbps)
+    ac3.push(0x10);
+    ac3.push(0x3D);
+    ac3.push(0xC0);
+    end_box(ac3, dac3_b);
+    end_box(ac3, ent_b);
+    end_box(ac3, stsd_b);
+
+    let co_patch = append_stbl_two_samples(ac3, "AC3_F0", "AC3_F1");
+    end_box(ac3, stbl_b);
+    end_box(ac3, minf_b);
+    end_box(ac3, mdia_b);
+    end_box(ac3, trk_b);
+    end_box(ac3, moov_b);
+
+    let mdat_b = begin_box(ac3, "mdat");
+    patch_be_u32(ac3, co_patch, ac3.len as! u32);
+    ac3.append("AC3_F0");
+    ac3.append("AC3_F1");
+    end_box(ac3, mdat_b);
+
+    let ainfo, ast = kometa::mp4_parse(ac3);
+    assert(ast.ok() && ainfo.reject_reason == kometa::Mp4RejectReason.None);
+    assert(ainfo.audio.codec == kometa::Mp4AudioCodec.Ac3 && ainfo.audio.is_ac3() && !ainfo.audio.is_eac3());
+    assert(!ainfo.audio.ac3.is_eac3 && ainfo.audio.ac3.valid);
+    assert(ainfo.audio.sample_rate == 48000 && ainfo.audio.channels == 6);
+    assert(ainfo.audio.ac3.bsid == 8 && ainfo.audio.ac3.acmod == 7 && ainfo.audio.ac3.lfe_on);
+    assert(ainfo.audio.ac3.data_rate_kbps == 384 && ainfo.audio.ac3_config_bytes().len == 3);
+    assert(ainfo.audio.ac3.bytes() == "\x10\x3D\xC0");
+
+    // 2. E-AC-3 (`ec-3` + `dec3`): 48000 Hz, 768 kbps, num_ind_sub=1, 5.1 + Lrs/Rrs dependent substream -> 7.1 (8 ch)
+    var eac3: u8[..1024] = [];
+    append_ftyp(eac3, "ftyp", "mp42", 0, "isommp42");
+    let emoov = begin_box(eac3, "moov");
+    append_mvhd_v0(eac3, 48000, 3072);
+    let etrk = begin_box(eac3, "trak");
+    append_tkhd_v0(eac3, 1, 3072);
+    let emdia = begin_box(eac3, "mdia");
+    append_mdhd_v0(eac3, 48000, 3072);
+    append_hdlr(eac3, "soun", "Dolby EAC3");
+    let eminf = begin_box(eac3, "minf");
+    let estbl = begin_box(eac3, "stbl");
+
+    let estsd = begin_box(eac3, "stsd");
+    append_fullbox_hdr(eac3, 0, 0);
+    push_be_u32(eac3, 1);
+    let eent = append_audio_entry_header(eac3, "ec-3", 0, 2, 16, 48000);
+    let dec3_b = begin_box(eac3, "dec3");
+    push_be_u16(eac3, 768 << 3); // data_rate=768, num_ind_sub=1
+    // w = 0x200F02 (fscod=0, bsid=16, bsmod=0, acmod=7, lfe=1, num_dep_sub=1, chan_loc_hi=0) + chan_loc_lo=0x80 (Lrs/Rrs)
+    eac3.push(0x20);
+    eac3.push(0x0F);
+    eac3.push(0x02);
+    eac3.push(0x80);
+    end_box(eac3, dec3_b);
+    end_box(eac3, eent);
+    end_box(eac3, estsd);
+
+    let eco_patch = append_stbl_two_samples(eac3, "EC3_0", "EC3_1");
+    end_box(eac3, estbl);
+    end_box(eac3, eminf);
+    end_box(eac3, emdia);
+    end_box(eac3, etrk);
+    end_box(eac3, emoov);
+
+    let emdat = begin_box(eac3, "mdat");
+    patch_be_u32(eac3, eco_patch, eac3.len as! u32);
+    eac3.append("EC3_0");
+    eac3.append("EC3_1");
+    end_box(eac3, emdat);
+
+    let einfo, est = kometa::mp4_parse(eac3);
+    assert(est.ok() && einfo.reject_reason == kometa::Mp4RejectReason.None);
+    assert(einfo.audio.codec == kometa::Mp4AudioCodec.Eac3 && einfo.audio.is_eac3() && !einfo.audio.is_ac3());
+    assert(einfo.audio.ac3.is_eac3 && einfo.audio.ac3.valid);
+    assert(einfo.audio.sample_rate == 48000 && einfo.audio.channels == 8);
+    assert(einfo.audio.ac3.bsid == 16 && einfo.audio.ac3.data_rate_kbps == 768 && einfo.audio.ac3.num_ind_sub == 1);
+    assert(einfo.audio.ac3_config_bytes().len == 6);
+    var ecur, eok = kometa::mp4_open_samples(eac3, einfo);
+    assert(eok);
+    let es0, est0 = ecur.next(eac3);
+    assert(est0.ok() && es0.slice(eac3) == "EC3_0");
+}
+
+fn parse_single_pcm_stsd(
+    tag:         const u8[:],
+    version:     u16,
+    ch:          u16,
+    hdr_bits:    u16,
+    sr_hz:       u32,
+    v2_f64_bits: u64,
+    v2_bits:     u32,
+    v2_flags:    u32,
+    add_pcmc:    bool,
+    pcmc_flags:  u8,
+    pcmc_bits:   u8,
+    add_enda:    bool,
+    enda_little: u16,
+) -> kometa::Mp4AudioTrack {
+    var stsd: u8[..160] = [];
+    let sb = begin_box(stsd, "stsd");
+    append_fullbox_hdr(stsd, 0, 0);
+    push_be_u32(stsd, 1);
+    if version == 2 {
+        let eb = begin_box(stsd, tag);
+        for i in 0..6 { stsd.push(0); }
+        push_be_u16(stsd, 1);
+        push_be_u16(stsd, 2);
+        push_be_u16(stsd, 0);
+        push_be_u32(stsd, 0);
+        for i in 0..16 { stsd.push(0); }
+        push_be_u64(stsd, v2_f64_bits);
+        push_be_u32(stsd, ch);
+        push_be_u32(stsd, 0x7F000000);
+        push_be_u32(stsd, v2_bits);
+        push_be_u32(stsd, v2_flags);
+        push_be_u32(stsd, 0);
+        push_be_u32(stsd, 0);
+        end_box(stsd, eb);
+    } else {
+        let eb = append_audio_entry_header(stsd, tag, version, ch, hdr_bits, sr_hz);
+        if add_pcmc {
+            let pb = begin_box(stsd, "pcmC");
+            append_fullbox_hdr(stsd, 0, 0);
+            stsd.push(pcmc_flags);
+            stsd.push(pcmc_bits);
+            end_box(stsd, pb);
+        }
+        if add_enda {
+            let nb = begin_box(stsd, "enda");
+            push_be_u16(stsd, enda_little);
+            end_box(stsd, nb);
+        }
+        end_box(stsd, eb);
+    }
+    let box, st = kometa::mp4_next_box(stsd, 0, stsd.len, true);
+    assert(st.ok());
+    var trk = kometa::Mp4AudioTrack { found: true, .. };
+    assert(kometa::mp4_parse_stsd(stsd, box, trk));
+    return trk;
+}
+
+fn test_pcm_variants() {
+    // 1. `lpcm` v2 (96000 Hz f64 BE = 0x40F7_7000_0000_0000, 2 ch, 24-bit signed BE)
+    let t_lpcm = parse_single_pcm_stsd(
+        "lpcm",
+        2,
+        2,
+        16,
+        96000,
+        0x40F7_7000_0000_0000,
+        24,
+        kometa::MP4_LPCM_FLAG_SIGNED | kometa::MP4_LPCM_FLAG_BIG_END,
+        false,
+        0,
+        0,
+        false,
+        0,
+    );
+    assert(t_lpcm.is_pcm() && t_lpcm.pcm.encoding == kometa::Mp4PcmEncoding.Lpcm);
+    assert(t_lpcm.pcm.bits_per_sample == 24 && t_lpcm.channels == 2 && t_lpcm.sample_rate == 96000);
+    assert(t_lpcm.pcm.is_big_endian && t_lpcm.pcm.is_signed && !t_lpcm.pcm.is_float);
+
+    // 2. `ipcm` v0 + `pcmC` (fmt_flags=1 LE, 24-bit)
+    let t_ipcm = parse_single_pcm_stsd("ipcm", 0, 2, 16, 48000, 0, 0, 0, true, 1, 24, false, 0);
+    assert(t_ipcm.is_pcm() && t_ipcm.pcm.encoding == kometa::Mp4PcmEncoding.Ipcm);
+    assert(t_ipcm.pcm.bits_per_sample == 24 && !t_ipcm.pcm.is_big_endian && t_ipcm.pcm.is_signed && !t_ipcm.pcm.is_float);
+
+    // 3. `sowt` LE 16-bit, `twos` + `enda(little=1)` override, `fl32` BE, `fl64` BE, `raw `, `in24`, `in32`, `ulaw`, `alaw`
+    let t_sowt = parse_single_pcm_stsd("sowt", 0, 2, 16, 44100, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_sowt.is_pcm() && t_sowt.pcm.encoding == kometa::Mp4PcmEncoding.Sowt && !t_sowt.pcm.is_big_endian && t_sowt.pcm.is_signed);
+
+    let t_twos = parse_single_pcm_stsd("twos", 0, 2, 16, 44100, 0, 0, 0, false, 0, 0, true, 1);
+    assert(t_twos.is_pcm() && t_twos.pcm.encoding == kometa::Mp4PcmEncoding.Twos && !t_twos.pcm.is_big_endian);
+
+    let t_fl32 = parse_single_pcm_stsd("fl32", 0, 2, 32, 48000, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_fl32.is_pcm() && t_fl32.pcm.encoding == kometa::Mp4PcmEncoding.Fl32 && t_fl32.pcm.bits_per_sample == 32 && t_fl32.pcm.is_float && t_fl32.pcm.is_big_endian);
+
+    let t_fl64 = parse_single_pcm_stsd("fl64", 0, 2, 64, 48000, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_fl64.is_pcm() && t_fl64.pcm.encoding == kometa::Mp4PcmEncoding.Fl64 && t_fl64.pcm.bits_per_sample == 64 && t_fl64.pcm.is_float);
+
+    let t_raw = parse_single_pcm_stsd("raw ", 0, 1, 8, 22050, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_raw.is_pcm() && t_raw.pcm.encoding == kometa::Mp4PcmEncoding.RawU8 && t_raw.pcm.bits_per_sample == 8 && !t_raw.pcm.is_signed);
+
+    let t_in24 = parse_single_pcm_stsd("in24", 0, 2, 24, 48000, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_in24.is_pcm() && t_in24.pcm.encoding == kometa::Mp4PcmEncoding.In24 && t_in24.pcm.bits_per_sample == 24 && t_in24.pcm.is_big_endian);
+
+    let t_in32 = parse_single_pcm_stsd("in32", 0, 2, 32, 48000, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_in32.is_pcm() && t_in32.pcm.encoding == kometa::Mp4PcmEncoding.In32 && t_in32.pcm.bits_per_sample == 32);
+
+    let t_ulaw = parse_single_pcm_stsd("ulaw", 0, 1, 8, 8000, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_ulaw.is_pcm() && t_ulaw.pcm.encoding == kometa::Mp4PcmEncoding.Ulaw && t_ulaw.pcm.bits_per_sample == 8);
+
+    let t_alaw = parse_single_pcm_stsd("alaw", 0, 1, 8, 8000, 0, 0, 0, false, 0, 0, false, 0);
+    assert(t_alaw.is_pcm() && t_alaw.pcm.encoding == kometa::Mp4PcmEncoding.Alaw && t_alaw.pcm.bits_per_sample == 8);
+}
+
+fn test_reject_reasons() {
+    // 1. DrmProtected (`enca` + `sinf`) and `mp4_open_samples` denial
+    var drm: u8[..1024] = [];
+    append_ftyp(drm, "ftyp", "M4P ", 0, "isomM4P ");
+    let dmoov = begin_box(drm, "moov");
+    append_mvhd_v0(drm, 44100, 1024);
+    let dtrk = begin_box(drm, "trak");
+    append_tkhd_v0(drm, 1, 1024);
+    let dmdia = begin_box(drm, "mdia");
+    append_mdhd_v0(drm, 44100, 1024);
+    append_hdlr(drm, "soun", "DRM Audio");
+    let dminf = begin_box(drm, "minf");
+    let dstbl = begin_box(drm, "stbl");
+    let dstsd = begin_box(drm, "stsd");
+    append_fullbox_hdr(drm, 0, 0);
+    push_be_u32(drm, 1);
+    let enca = append_audio_entry_header(drm, "enca", 0, 2, 16, 44100);
+    let sinf = begin_box(drm, "sinf");
+    let frma = begin_box(drm, "frma");
+    drm.append("mp4a");
+    end_box(drm, frma);
+    let schm = begin_box(drm, "schm");
+    append_fullbox_hdr(drm, 0, 0);
+    drm.append("cenc");
+    push_be_u32(drm, 0x00010000);
+    end_box(drm, schm);
+    end_box(drm, sinf);
+    end_box(drm, enca);
+    end_box(drm, dstsd);
+    let dco = append_stbl_two_samples(drm, "ENC0", "ENC1");
+    end_box(drm, dstbl);
+    end_box(drm, dminf);
+    end_box(drm, dmdia);
+    end_box(drm, dtrk);
+    end_box(drm, dmoov);
+    let dmdat = begin_box(drm, "mdat");
+    patch_be_u32(drm, dco, drm.len as! u32);
+    drm.append("ENC0ENC1");
+    end_box(drm, dmdat);
+
+    let dinfo, dst = kometa::mp4_parse(drm);
+    assert(dst.ok() && dinfo.audio.found && dinfo.audio.is_encrypted);
+    assert(dinfo.reject_reason == kometa::Mp4RejectReason.DrmProtected);
+    assert(!dinfo.audio.is_aac());
+    let _, ok_drm_cur = kometa::mp4_open_samples(drm, dinfo);
+    assert(!ok_drm_cur);
+
+    // Also `drms` sample entry triggers DrmProtected
+    var drms: u8[..1024] = [];
+    append_ftyp(drms, "ftyp", "M4P ", 0, "isom");
+    let rmoov = begin_box(drms, "moov");
+    append_mvhd_v0(drms, 44100, 1024);
+    let rtrk = begin_box(drms, "trak");
+    append_tkhd_v0(drms, 1, 1024);
+    let rmdia = begin_box(drms, "mdia");
+    append_mdhd_v0(drms, 44100, 1024);
+    append_hdlr(drms, "soun", "iTunes FairPlay");
+    let rminf = begin_box(drms, "minf");
+    let rstbl = begin_box(drms, "stbl");
+    let rstsd = begin_box(drms, "stsd");
+    append_fullbox_hdr(drms, 0, 0);
+    push_be_u32(drms, 1);
+    let rent = append_audio_entry_header(drms, "drms", 0, 2, 16, 44100);
+    end_box(drms, rent);
+    end_box(drms, rstsd);
+    end_box(drms, rstbl);
+    end_box(drms, rminf);
+    end_box(drms, rmdia);
+    end_box(drms, rtrk);
+    end_box(drms, rmoov);
+    let rinfo, rst = kometa::mp4_parse(drms);
+    assert(rst.ok() && rinfo.reject_reason == kometa::Mp4RejectReason.DrmProtected);
+
+    // 2. UnsupportedCodec (video-only MP4 and unknown audio FourCC `xyz1`)
+    var vid: u8[..512] = [];
+    append_ftyp(vid, "ftyp", "isom", 0, "isom");
+    let vmoov = begin_box(vid, "moov");
+    append_mvhd_v0(vid, 90000, 90000);
+    let vtrk = begin_box(vid, "trak");
+    append_tkhd_v0(vid, 1, 90000);
+    let vmdia = begin_box(vid, "mdia");
+    append_mdhd_v0(vid, 90000, 90000);
+    append_hdlr(vid, "vide", "VideoOnly");
+    let vminf = begin_box(vid, "minf");
+    let vstbl = begin_box(vid, "stbl");
+    end_box(vid, vstbl);
+    end_box(vid, vminf);
+    end_box(vid, vmdia);
+    end_box(vid, vtrk);
+    end_box(vid, vmoov);
+    let vinfo, vst = kometa::mp4_parse(vid);
+    assert(vst.ok() && !vinfo.audio.found && vinfo.reject_reason == kometa::Mp4RejectReason.UnsupportedCodec);
+
+    var unk: u8[..512] = [];
+    append_ftyp(unk, "ftyp", "isom", 0, "isom");
+    let umoov = begin_box(unk, "moov");
+    append_mvhd_v0(unk, 48000, 1024);
+    let utrk = begin_box(unk, "trak");
+    append_tkhd_v0(unk, 1, 1024);
+    let umdia = begin_box(unk, "mdia");
+    append_mdhd_v0(unk, 48000, 1024);
+    append_hdlr(unk, "soun", "Unknown");
+    let uminf = begin_box(unk, "minf");
+    let ustbl = begin_box(unk, "stbl");
+    let ustsd = begin_box(unk, "stsd");
+    append_fullbox_hdr(unk, 0, 0);
+    push_be_u32(unk, 1);
+    let uent = append_audio_entry_header(unk, "xyz1", 0, 2, 16, 48000);
+    end_box(unk, uent);
+    end_box(unk, ustsd);
+    end_box(unk, ustbl);
+    end_box(unk, uminf);
+    end_box(unk, umdia);
+    end_box(unk, utrk);
+    end_box(unk, umoov);
+    let uinfo, ust = kometa::mp4_parse(unk);
+    assert(ust.ok() && uinfo.audio.found && uinfo.reject_reason == kometa::Mp4RejectReason.UnsupportedCodec);
+
+    // 3. InvalidContainer (box size < 8 or unrecognized non-MP4 boxes)
+    let bad_info, bad_st = kometa::mp4_parse("\x00\x00\x00\x05free");
+    assert(bad_st == kometa::Mp4Status.Invalid && bad_info.reject_reason == kometa::Mp4RejectReason.InvalidContainer);
+    let bad_info2, bad_st2 = kometa::mp4_parse("\x00\x00\x00\x08nope");
+    assert(bad_st2 == kometa::Mp4Status.Invalid && bad_info2.reject_reason == kometa::Mp4RejectReason.InvalidContainer);
+
+    // 4. MoovTooLarge from one-shot and streaming compactor
+    var small_out: u8[..64] = [];
+    let rej_small = kometa::mp4_compact_moov(drm, small_out);
+    assert(rej_small == kometa::Mp4RejectReason.MoovTooLarge && small_out.len == 0);
+
+    var comp = kometa::mp4_moov_compactor_init(64);
+    var scratch_out: u8[..1024] = [];
+    let _, cst = comp.feed(drm, scratch_out);
+    assert(cst == kometa::Mp4Status.Invalid && comp.reject_reason == kometa::Mp4RejectReason.MoovTooLarge);
+}
+
+fn test_moov_compactor_large_udta_covr() {
+    // Build >512 KiB `moov` containing:
+    //   ftyp + moov(mvhd + vide trak [dropped] + soun trak(edts[dropped] + mp4a + dinf[dropped] + stbl + ctts[dropped]) + udta/meta/ilst/covr(600 KiB)[skipped]) + mdat
+    var pre: u8[..2048] = [];
+    append_ftyp(pre, "ftyp", "M4A ", 0, "isomM4A ");
+
+    let moov_start = pre.len;
+    let moov_b = begin_box(pre, "moov");
+    append_mvhd_v0(pre, 48000, 2048);
+
+    // Non-audio video track (must be stripped after hdlr!="soun")
+    let v_trak = begin_box(pre, "trak");
+    append_tkhd_v0(pre, 1, 2048);
+    let v_mdia = begin_box(pre, "mdia");
+    append_mdhd_v0(pre, 90000, 3840);
+    append_hdlr(pre, "vide", "VideoTrack");
+    let v_minf = begin_box(pre, "minf");
+    let v_stbl = begin_box(pre, "stbl");
+    end_box(pre, v_stbl);
+    end_box(pre, v_minf);
+    end_box(pre, v_mdia);
+    end_box(pre, v_trak);
+
+    // Audio track (track 2) with edts, dinf, and ctts that should all be stripped
+    let a_trak = begin_box(pre, "trak");
+    append_tkhd_v0(pre, 2, 2048);
+    let edts_b = begin_box(pre, "edts");
+    for i in 0..16 { pre.push(0); }
+    end_box(pre, edts_b);
+    let a_mdia = begin_box(pre, "mdia");
+    append_mdhd_v0(pre, 48000, 2048);
+    append_hdlr(pre, "soun", "AudioTrack");
+    let a_minf = begin_box(pre, "minf");
+    let smhd_b = begin_box(pre, "smhd");
+    append_fullbox_hdr(pre, 0, 0);
+    push_be_u32(pre, 0);
+    end_box(pre, smhd_b);
+    let dinf_b = begin_box(pre, "dinf");
+    for i in 0..12 { pre.push(0); }
+    end_box(pre, dinf_b);
+    let a_stbl = begin_box(pre, "stbl");
+    let asc48: u8[2] = [0x11, 0x90];
+    append_stsd_mp4a(pre, 2, 48000, asc48);
+    let _co_patch = append_stbl_two_samples(pre, "AAC0", "AAC1");
+    let ctts_b = begin_box(pre, "ctts");
+    append_fullbox_hdr(pre, 0, 0);
+    push_be_u32(pre, 1);
+    push_be_u32(pre, 2);
+    push_be_u32(pre, 0);
+    end_box(pre, ctts_b);
+    end_box(pre, a_stbl);
+    end_box(pre, a_minf);
+    end_box(pre, a_mdia);
+    end_box(pre, a_trak);
+
+    // Huge >512 KiB udta -> meta -> ilst -> covr artwork box streamed in chunks
+    let art_bytes: i64 = 600_000;
+    let covr_len:  i64 = 8 + art_bytes;
+    let ilst_len:  i64 = 8 + covr_len;
+    let meta_len:  i64 = 12 + ilst_len; // FullBox(12) + ilst
+    let udta_len:  i64 = 8 + meta_len;
+
+    let udta_start = pre.len;
+    push_be_u32(pre, udta_len as! u32);
+    pre.append("udta");
+    push_be_u32(pre, meta_len as! u32);
+    pre.append("meta");
+    append_fullbox_hdr(pre, 0, 0);
+    push_be_u32(pre, ilst_len as! u32);
+    pre.append("ilst");
+    push_be_u32(pre, covr_len as! u32);
+    pre.append("covr");
+
+    let total_moov_len = (udta_start - moov_start) + udta_len;
+    assert(total_moov_len > kometa::MP4_COMPACT_MOOV_DEFAULT_CAP);
+    patch_be_u32(pre, moov_b, total_moov_len as! u32);
+
+    var comp = kometa::mp4_moov_compactor_init(kometa::MP4_COMPACT_MOOV_DEFAULT_CAP);
+    var compact_out: u8[..4096] = [];
+
+    // Split prefix across odd boundary to exercise header reassembly across feed calls
+    let used0, st0 = comp.feed(pre[..23], compact_out);
+    assert(used0 == 23 && st0 == kometa::Mp4Status.NeedMore && comp.reject_reason == kometa::Mp4RejectReason.None);
+    let used1, st1 = comp.feed(pre[23..], compact_out);
+    assert(used1 == pre.len - 23 && st1 == kometa::Mp4Status.NeedMore && comp.reject_reason == kometa::Mp4RejectReason.None);
+
+    var art_chunk: u8[4096] = [0xAA; 4096];
+    var rem = art_bytes;
+    while rem > 4096 {
+        let u, st_art = comp.feed(art_chunk[..], compact_out);
+        assert(u == 4096 && st_art == kometa::Mp4Status.NeedMore);
+        rem -= 4096;
+    }
+
+    // Final chunk has remaining `covr` bytes PLUS trailing `mdat` bytes; feed must stop cleanly at `moov` end!
+    var tail: u8[..4200] = [];
+    for i in 0..rem { tail.push(0xAA); }
+    let mdat_pos_in_tail = tail.len;
+    let mdat_b = begin_box(tail, "mdat");
+    tail.append("AAC0AAC1");
+    end_box(tail, mdat_b);
+
+    let used_last, st_last = comp.feed(tail, compact_out);
+    assert(st_last == kometa::Mp4Status.Ok);
+    assert(used_last == mdat_pos_in_tail);
+    assert(comp.reject_reason == kometa::Mp4RejectReason.None);
+    assert(compact_out.len > 0 && compact_out.len < 1024);
+
+    // Verify compacted `moov` parses cleanly with track 2 intact and track 1 / udta stripped
+    let cinfo, cst = kometa::mp4_parse(compact_out);
+    assert(cst.ok() && cinfo.has_moov && cinfo.reject_reason == kometa::Mp4RejectReason.None);
+    assert(cinfo.audio.found && cinfo.audio.is_aac() && cinfo.audio.track_id == 2);
+    assert(cinfo.audio.sample_rate == 48000 && cinfo.audio.channels == 2);
+    assert(cinfo.audio.stsz_sample_count == 2);
+
+    // Also test top-level `moov` with size == 0 finalized via `finish()`
+    var open_moov: u8[..512] = [];
+    push_be_u32(open_moov, 0);
+    open_moov.append("moov");
+    append_mvhd_v0(open_moov, 48000, 1024);
+    let otrk = begin_box(open_moov, "trak");
+    append_tkhd_v0(open_moov, 5, 1024);
+    let omdia = begin_box(open_moov, "mdia");
+    append_mdhd_v0(open_moov, 48000, 1024);
+    append_hdlr(open_moov, "soun", "OpenMoov");
+    let ominf = begin_box(open_moov, "minf");
+    let ostbl = begin_box(open_moov, "stbl");
+    append_stsd_mp4a(open_moov, 2, 48000, asc48);
+    let _oco = append_stbl_two_samples(open_moov, "OA0", "OA1");
+    end_box(open_moov, ostbl);
+    end_box(open_moov, ominf);
+    end_box(open_moov, omdia);
+    end_box(open_moov, otrk);
+
+    comp.reset(kometa::MP4_COMPACT_MOOV_DEFAULT_CAP);
+    compact_out.clear();
+    let u_open, st_open = comp.feed(open_moov, compact_out);
+    assert(u_open == open_moov.len && st_open == kometa::Mp4Status.NeedMore);
+    assert(comp.finish(compact_out) == kometa::Mp4Status.Ok);
+    let oinfo, ost = kometa::mp4_parse(compact_out);
+    assert(ost.ok() && oinfo.audio.found && oinfo.audio.track_id == 5 && oinfo.audio.is_aac());
+}
+
 fn main() {
     test_box_headers_and_ftyp();
     test_asc_and_esds_variants();
@@ -1655,5 +2351,10 @@ fn main() {
     test_edge_cases_and_multi_moof();
     test_opus_flac_mp3_codecs();
     test_mp4_seek_time_us_and_moov_probe();
+    test_alac_and_wave_alac();
+    test_ac3_and_eac3();
+    test_pcm_variants();
+    test_reject_reasons();
+    test_moov_compactor_large_udta_covr();
     print("mp4 tests ok\n");
 }

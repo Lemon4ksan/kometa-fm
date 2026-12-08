@@ -340,6 +340,10 @@ fn pipeline_init_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) 
         Unknown => {
             return kometa_codec::CodecError.UnsupportedFormat;
         },
+        // Fallback for Stage-1 Mp4AudioCodec variants (Alac/Ac3/Eac3/Pcm) wired in Stage-2.
+        _ => {
+            return kometa_codec::CodecError.UnsupportedFormat;
+        },
     }
     if !init_err.ok() {
         return init_err;

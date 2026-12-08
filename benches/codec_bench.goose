@@ -399,6 +399,10 @@ fn run_mp4_pass(data: const u8[:]) -> i64, i64, i64, f64 {
         Opus => { err = g_dec.init_raw_opus(info.audio.opus_head_bytes()); },
         Flac => { err = g_dec.init_raw_flac(info.audio.flac_streaminfo(data)); },
         Mp3 => { err = g_dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels); },
+        Alac => { return 0, 44100, 2, 0.0; },
+        Ac3 => { return 0, 44100, 2, 0.0; },
+        Eac3 => { return 0, 44100, 2, 0.0; },
+        Pcm => { return 0, 44100, 2, 0.0; },
         Unknown => { return 0, 44100, 2, 0.0; },
     }
     if !err.ok() {
