@@ -41,6 +41,9 @@ import codec.aac;
 import codec.wma_tables;
 import codec.wma;
 import codec.alac;
+import codec.ac3_tables;
+import codec.ac3;
+import codec.wavpack;
 import codec.mime;
 import codec.decoder;
 

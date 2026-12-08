@@ -1,0 +1,3105 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Pure-Goose ATSC A/52A (AC-3) & A/52B (E-AC-3 / Dolby Digital Plus) audio decoder.
+// Freestanding (`x86_64`, `arm64`, `wasm32`): zero heap allocations, zero libm, UFCS method API.
+namespace kometa_codec;
+
+import std;
+import binary;
+import .types;
+import .bitreader;
+import .ac3_tables;
+
+const AC3_SYNC_WORD:         u16 = 0x0B77;
+const AC3_SYNC_HI:           u8  = 0x0B;
+const AC3_SYNC_LO:           u8  = 0x77;
+const AC3_MIN_HEADER_BYTES:  i64 = 8;
+const AC3_MAX_CHANNELS:      i64 = 8;
+const AC3_BLOCK_SAMPLES:     i64 = 256;
+const AC3_MAX_BLOCKS:        i64 = 6;
+const AC3_MAX_FRAME_SAMPLES: i64 = 1536;
+const AC3_DITH_LFSR_INIT:    u32 = 0x0001;
+
+// E-AC-3 bitstream substream classification (`strmtyp`).
+enum Ac3StreamType {
+    Independent,
+    Dependent,
+    Ac3Convert,
+    Reserved,
+}
+
+// Parsed AC-3 / E-AC-3 syncframe header metadata (`SyncInfo` + `BSI`).
+struct Ac3Header {
+    frame_bytes:       i64           = 0,
+    words:             i64           = 0,
+    sample_rate:       u32           = 0,
+    channels:          u8            = 0,
+    fbw_channels:      u8            = 0,
+    acmod:             u8            = 0,
+    lfe_on:            bool          = false,
+    bsid:              u8            = 0,
+    bsmod:             u8            = 0,
+    stream_type:       Ac3StreamType = Ac3StreamType.Independent,
+    substream_id:      u8            = 0,
+    num_blocks:        i64           = 6,
+    fscod:             u8            = 0,
+    fscod2:            u8            = 0,
+    sr_shift:          u8            = 0,
+    bitrate_kbps:      u32           = 0,
+    dialnorm:          i8            = -31,
+    dialnorm2:         i8            = -31,
+    has_compr:         bool          = false,
+    compr:             u8            = 0,
+    has_compr2:        bool          = false,
+    compr2:            u8            = 0,
+    cmixlev:           u8            = 0,
+    surmixlev:         u8            = 0,
+    dsurmod:           u8            = 0,
+    has_channel_map:   bool          = false,
+    channel_map:       u16           = 0,
+    is_eac3:           bool          = false,
+    eac3_expstr_ac3:   bool          = false,
+    samples_per_frame: i64           = 1536,
+    header_bits:       i64           = 0,
+}
+
+// Computes MSB-first ATSC A/52 CRC-16 (`0x8005` generator polynomial) over `src`.
+//
+// Example:
+//   let crc = ac3_crc16(frame[2..frame_bytes], 0); // == 0 on valid frames
+checkfree fn ac3_crc16(src: const u8[:], init: u16) -> u16 {
+    var crc: u16 = init;
+    for &b in src {
+        let hi:  u8 = (crc >> 8) as! u8;
+        let idx: u8 = hi ^ b;
+        crc = (crc << 8) ^ AC3_CRC16_TAB[idx];
+    }
+    return crc;
+}
+
+// Verifies AC-3 (`crc1` + `crc2`) or E-AC-3 (`crc2`) syncframe integrity over `frame`.
+fn ac3_verify_crc(frame: const u8[:], hdr: const Ac3Header&) -> bool {
+    guard hdr.frame_bytes >= AC3_MIN_HEADER_BYTES && frame.len >= hdr.frame_bytes else {
+        return false;
+    }
+    if !hdr.is_eac3 {
+        let c1_words = (hdr.words >> 1) + (hdr.words >> 3);
+        let c1_bytes = c1_words * 2;
+        if c1_bytes > 2 && c1_bytes <= hdr.frame_bytes {
+            if ac3_crc16(frame[2..c1_bytes], 0) != 0 {
+                return false;
+            }
+        }
+    }
+    return ac3_crc16(frame[2..hdr.frame_bytes], 0) == 0;
+}
+
+inline fn br_bit_pos(r: const BitReader&) -> i64 {
+    return r.byte_pos * 8 - (r.bit_count as i64);
+}
+
+// Skips `n` bits (`0 <= n <= 65536`) in `r`, returning false on stream underflow.
+fn br_skip_bits(r: BitReader&, src: const u8[:], n: i64) -> bool {
+    var rem = n;
+    guard rem >= 0 else { return false; }
+    while rem > 32 {
+        let _, ok = r.read_u32(src, 32);
+        guard ok else { return false; }
+        rem -= 32;
+    }
+    if rem > 0 {
+        let _, ok = r.read_u32(src, rem as! i32);
+        guard ok else { return false; }
+    }
+    return true;
+}
+
+// Parses one AC-3 (`bsid <= 10`) or E-AC-3 (`11 <= bsid <= 16`) syncframe header + BSI.
+// Advances only a temporary BitReader and never touches decoder state on error.
+//
+// Example:
+//   let hdr, err = ac3_parse_header(src);
+fn ac3_parse_header(src: const u8[:]) -> Ac3Header, CodecError {
+    guard src.len >= AC3_MIN_HEADER_BYTES else {
+        return Ac3Header { .. }, CodecError.NeedMoreInput;
+    }
+    guard src[0] == AC3_SYNC_HI && src[1] == AC3_SYNC_LO else {
+        return Ac3Header { .. }, CodecError.InvalidMagic;
+    }
+
+    var br = BitReader {};
+    let _, ok0 = br.read_u32(src, 16);
+    guard ok0 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+
+    let bsid_peek: u8 = src[5] >> 3;
+    var hdr = Ac3Header { bsid: bsid_peek };
+
+    if bsid_peek <= 10 {
+        let _, ok1 = br.read_u32(src, 16); // crc1
+        let fscod, ok2 = br.read_u32(src, 2);
+        let frmsizecod, ok3 = br.read_u32(src, 6);
+        let bsid, ok4 = br.read_u32(src, 5);
+        let bsmod, ok5 = br.read_u32(src, 3);
+        let acmod, ok6 = br.read_u32(src, 3);
+        guard ok1 && ok2 && ok3 && ok4 && ok5 && ok6 else {
+            return Ac3Header { .. }, CodecError.NeedMoreInput;
+        }
+        guard fscod < 3 else { return Ac3Header { .. }, CodecError.UnsupportedSampleRate; }
+        guard frmsizecod < 38 else { return Ac3Header { .. }, CodecError.InvalidHeader; }
+
+        let words:    i64 = AC3_FRAME_SIZE_TAB[(frmsizecod as i64) * 3 + (fscod as i64)];
+        let sr_shift: u8  = if bsid > 8 { (bsid - 8) as! u8 } else { 0 };
+        let sr = AC3_SAMPLE_RATES[fscod as i64] >> (sr_shift as! u32);
+        let br_idx: i64 = (frmsizecod >> 1) as i64;
+        let kbps = (AC3_BITRATES_KBPS[br_idx] as u32) >> (sr_shift as! u32);
+
+        var cmix: u8 = 0;
+        var smix: u8 = 0;
+        var dsur: u8 = 0;
+        if (acmod & 1) != 0 && acmod != 1 {
+            let v, ok = br.read_u32(src, 2);
+            guard ok else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            cmix = v as! u8;
+        }
+        if (acmod & 4) != 0 {
+            let v, ok = br.read_u32(src, 2);
+            guard ok else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            smix = v as! u8;
+        }
+        if acmod == 2 {
+            let v, ok = br.read_u32(src, 2);
+            guard ok else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            dsur = v as! u8;
+        }
+        let lfe, okl = br.read_u32(src, 1);
+        let dn1, okd = br.read_u32(src, 5);
+        guard okl && okd else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+
+        var has_c1 = false;
+        var c1: u8 = 0;
+        let ce1, okce1 = br.read_u32(src, 1);
+        guard okce1 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if ce1 != 0 {
+            let v, ok = br.read_u32(src, 8);
+            guard ok else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            has_c1 = true;
+            c1 = v as! u8;
+        }
+        let le1, okle1 = br.read_u32(src, 1);
+        guard okle1 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if le1 != 0 {
+            guard br_skip_bits(br, src, 8) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+        let ae1, okae1 = br.read_u32(src, 1);
+        guard okae1 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if ae1 != 0 {
+            guard br_skip_bits(br, src, 7) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+
+        var dn2: u32 = dn1;
+        var has_c2 = false;
+        var c2: u8 = 0;
+        if acmod == 0 {
+            let vdn, okv = br.read_u32(src, 5);
+            let ce2, okce2 = br.read_u32(src, 1);
+            guard okv && okce2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            dn2 = vdn;
+            if ce2 != 0 {
+                let v, ok = br.read_u32(src, 8);
+                guard ok else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                has_c2 = true;
+                c2 = v as! u8;
+            }
+            let le2, okle2 = br.read_u32(src, 1);
+            guard okle2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if le2 != 0 {
+                guard br_skip_bits(br, src, 8) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            }
+            let ae2, okae2 = br.read_u32(src, 1);
+            guard okae2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if ae2 != 0 {
+                guard br_skip_bits(br, src, 7) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            }
+        }
+        guard br_skip_bits(br, src, 2) else { return Ac3Header { .. }, CodecError.NeedMoreInput; } // copy/orig
+        let tc1e, okt1 = br.read_u32(src, 1);
+        guard okt1 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if tc1e != 0 {
+            guard br_skip_bits(br, src, 14) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+        let tc2e, okt2 = br.read_u32(src, 1);
+        guard okt2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if tc2e != 0 {
+            guard br_skip_bits(br, src, 14) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+        let addbsie, okab = br.read_u32(src, 1);
+        guard okab else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if addbsie != 0 {
+            let ablen, okal = br.read_u32(src, 6);
+            guard okal else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            guard br_skip_bits(br, src, ((ablen as i64) + 1) * 8) else {
+                return Ac3Header { .. }, CodecError.NeedMoreInput;
+            }
+        }
+
+        let fbw = AC3_NFCHANS[acmod as i64];
+        hdr.frame_bytes = words * 2;
+        hdr.words = words;
+        hdr.sample_rate = sr;
+        hdr.fbw_channels = fbw;
+        hdr.channels = fbw + (lfe as! u8);
+        hdr.acmod = acmod as! u8;
+        hdr.lfe_on = lfe != 0;
+        hdr.bsid = bsid as! u8;
+        hdr.bsmod = bsmod as! u8;
+        hdr.stream_type = Ac3StreamType.Independent;
+        hdr.num_blocks = 6;
+        hdr.fscod = fscod as! u8;
+        hdr.sr_shift = sr_shift;
+        hdr.bitrate_kbps = kbps;
+        hdr.dialnorm = -(dn1 as! i8);
+        hdr.dialnorm2 = -(dn2 as! i8);
+        hdr.has_compr = has_c1;
+        hdr.compr = c1;
+        hdr.has_compr2 = has_c2;
+        hdr.compr2 = c2;
+        hdr.cmixlev = cmix;
+        hdr.surmixlev = smix;
+        hdr.dsurmod = dsur;
+        hdr.is_eac3 = false;
+        hdr.samples_per_frame = 1536;
+        hdr.header_bits = br_bit_pos(br);
+        return hdr, CodecError.None;
+    }
+
+    guard bsid_peek >= 11 && bsid_peek <= 16 else {
+        return Ac3Header { .. }, CodecError.UnsupportedFormat;
+    }
+
+    // E-AC-3 (A/52B) header + BSI parsing
+    let strmtyp, oks = br.read_u32(src, 2);
+    let sub_id, oksub = br.read_u32(src, 3);
+    let frmsiz, okfs = br.read_u32(src, 11);
+    let fscod, okf = br.read_u32(src, 2);
+    guard oks && oksub && okfs && okf else {
+        return Ac3Header { .. }, CodecError.NeedMoreInput;
+    }
+    guard strmtyp != 3 else { return Ac3Header { .. }, CodecError.ReservedField; }
+
+    var numblkscod: u32 = 3;
+    var fscod2:     u32 = 0;
+    var sr:         u32 = 0;
+    var sr_shift:   u8  = 0;
+    var eff_fscod:  u8  = fscod as! u8;
+    if fscod == 3 {
+        let f2, okf2 = br.read_u32(src, 2);
+        guard okf2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        guard f2 < 3 else { return Ac3Header { .. }, CodecError.UnsupportedSampleRate; }
+        fscod2 = f2;
+        sr = EAC3_HALF_RATES[f2 as i64];
+        sr_shift = 1;
+        eff_fscod = f2 as! u8;
+    } else {
+        let nb, oknb = br.read_u32(src, 2);
+        guard oknb else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        numblkscod = nb;
+        sr = AC3_SAMPLE_RATES[fscod as i64];
+    }
+
+    let acmod, oka = br.read_u32(src, 3);
+    let lfe, okl = br.read_u32(src, 1);
+    let bsid, okb = br.read_u32(src, 5);
+    guard oka && okl && okb else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+
+    let num_blks: i64 = EAC3_NUM_BLOCKS[numblkscod as i64];
+    let n_dn:     i64 = if acmod == 0 { 2 } else { 1 };
+    var dn1: u32 = 31;
+    var dn2: u32 = 31;
+    var has_c1 = false;
+    var c1: u8 = 0;
+    var has_c2 = false;
+    var c2: u8 = 0;
+    for i in n_dn {
+        let dn, okdn = br.read_u32(src, 5);
+        let ce, okce = br.read_u32(src, 1);
+        guard okdn && okce else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if i == 0 { dn1 = dn; } else { dn2 = dn; }
+        if ce != 0 {
+            let cv, okcv = br.read_u32(src, 8);
+            guard okcv else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if i == 0 { has_c1 = true; c1 = cv as! u8; } else { has_c2 = true; c2 = cv as! u8; }
+        }
+    }
+
+    var has_cmap = false;
+    var cmap: u16 = 0;
+    if strmtyp == 1 {
+        let cme, okcm = br.read_u32(src, 1);
+        guard okcm else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if cme != 0 {
+            let cmv, okmv = br.read_u32(src, 16);
+            guard okmv else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            has_cmap = true;
+            cmap = cmv as! u16;
+        }
+    }
+
+    var cmix: u8 = 0;
+    var smix: u8 = 0;
+    let mixe, okm = br.read_u32(src, 1);
+    guard okm else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+    if mixe != 0 {
+        if acmod > 2 {
+            guard br_skip_bits(br, src, 2) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if (acmod & 1) != 0 {
+                let _, okl1 = br.read_u32(src, 3);
+                let cl, okl2 = br.read_u32(src, 3);
+                guard okl1 && okl2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                cmix = cl as! u8;
+            }
+            if (acmod & 4) != 0 {
+                let _, oks1 = br.read_u32(src, 3);
+                let sl, oks2 = br.read_u32(src, 3);
+                guard oks1 && oks2 else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                smix = sl as! u8;
+            }
+        }
+        if lfe != 0 {
+            let lm, oklm = br.read_u32(src, 1);
+            guard oklm else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if lm != 0 {
+                guard br_skip_bits(br, src, 5) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            }
+        }
+        if strmtyp == 0 {
+            for _ in n_dn {
+                let pg, okpg = br.read_u32(src, 1);
+                guard okpg else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                if pg != 0 {
+                    guard br_skip_bits(br, src, 6) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                }
+            }
+            let epg, okepg = br.read_u32(src, 1);
+            guard okepg else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if epg != 0 {
+                guard br_skip_bits(br, src, 6) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            }
+            let md, okmd = br.read_u32(src, 2);
+            guard okmd else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if md == 1 {
+                guard br_skip_bits(br, src, 5) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            } else if md == 2 {
+                guard br_skip_bits(br, src, 12) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            } else if md == 3 {
+                let mlen, okml = br.read_u32(src, 5);
+                guard okml else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                guard br_skip_bits(br, src, ((mlen as i64) + 2) * 8) else {
+                    return Ac3Header { .. }, CodecError.NeedMoreInput;
+                }
+            }
+            if acmod < 2 {
+                for _ in n_dn {
+                    let pe, okpe = br.read_u32(src, 1);
+                    guard okpe else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                    if pe != 0 {
+                        guard br_skip_bits(br, src, 14) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                    }
+                }
+            }
+            let fmc, okfmc = br.read_u32(src, 1);
+            guard okfmc else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if fmc != 0 {
+                for _ in num_blks {
+                    var has_cfg = num_blks == 1;
+                    if !has_cfg {
+                        let bcfg, okbc = br.read_u32(src, 1);
+                        guard okbc else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                        has_cfg = bcfg != 0;
+                    }
+                    if has_cfg {
+                        guard br_skip_bits(br, src, 5) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+                    }
+                }
+            }
+        }
+    }
+
+    var bsmod: u8 = 0;
+    var dsur:  u8 = 0;
+    let infe, oki = br.read_u32(src, 1);
+    guard oki else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+    if infe != 0 {
+        let bm, okbm = br.read_u32(src, 3);
+        guard okbm else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        bsmod = bm as! u8;
+        guard br_skip_bits(br, src, 2) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        if acmod == 2 {
+            let ds, okds = br.read_u32(src, 2);
+            guard okds else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            dsur = ds as! u8;
+            guard br_skip_bits(br, src, 2) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+        if acmod >= 6 {
+            guard br_skip_bits(br, src, 2) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+        for _ in n_dn {
+            let ae, okae = br.read_u32(src, 1);
+            guard okae else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            if ae != 0 {
+                guard br_skip_bits(br, src, 8) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            }
+        }
+        if fscod != 3 {
+            guard br_skip_bits(br, src, 1) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+    }
+    if strmtyp == 0 && num_blks != 6 {
+        guard br_skip_bits(br, src, 1) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+    }
+    if strmtyp == 2 {
+        var skip_fs = num_blks == 6;
+        if !skip_fs {
+            let fl, okfl = br.read_u32(src, 1);
+            guard okfl else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+            skip_fs = fl != 0;
+        }
+        if skip_fs {
+            guard br_skip_bits(br, src, 6) else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        }
+    }
+    let addbsie, okab = br.read_u32(src, 1);
+    guard okab else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+    if addbsie != 0 {
+        let ablen, okal = br.read_u32(src, 6);
+        guard okal else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
+        guard br_skip_bits(br, src, ((ablen as i64) + 1) * 8) else {
+            return Ac3Header { .. }, CodecError.NeedMoreInput;
+        }
+    }
+
+    let st: Ac3StreamType = match strmtyp {
+        0 => Ac3StreamType.Independent,
+        1 => Ac3StreamType.Dependent,
+        2 => Ac3StreamType.Ac3Convert,
+        _ => Ac3StreamType.Reserved,
+    };
+    let words = (frmsiz as i64) + 1;
+    guard words >= 4 else { return Ac3Header { .. }, CodecError.InvalidHeader; }
+    let fbytes = words * 2;
+    let fbw = AC3_NFCHANS[acmod as i64];
+    let spf = num_blks * AC3_BLOCK_SAMPLES;
+    let kbps: u32 = if spf > 0 { (((fbytes as u64) * 8 * (sr as u64)) / ((spf as u64) * 1000)) as! u32 } else { 0 };
+
+    hdr.frame_bytes = fbytes;
+    hdr.words = words;
+    hdr.sample_rate = sr;
+    hdr.fbw_channels = fbw;
+    hdr.channels = fbw + (lfe as! u8);
+    hdr.acmod = acmod as! u8;
+    hdr.lfe_on = lfe != 0;
+    hdr.bsid = bsid as! u8;
+    hdr.bsmod = bsmod;
+    hdr.stream_type = st;
+    hdr.substream_id = sub_id as! u8;
+    hdr.num_blocks = num_blks;
+    hdr.fscod = eff_fscod;
+    hdr.fscod2 = fscod2 as! u8;
+    hdr.sr_shift = sr_shift;
+    hdr.bitrate_kbps = kbps;
+    hdr.dialnorm = -(dn1 as! i8);
+    hdr.dialnorm2 = -(dn2 as! i8);
+    hdr.has_compr = has_c1;
+    hdr.compr = c1;
+    hdr.has_compr2 = has_c2;
+    hdr.compr2 = c2;
+    hdr.cmixlev = cmix;
+    hdr.surmixlev = smix;
+    hdr.dsurmod = dsur;
+    hdr.has_channel_map = has_cmap;
+    hdr.channel_map = cmap;
+    hdr.is_eac3 = true;
+    hdr.samples_per_frame = spf;
+    hdr.header_bits = br_bit_pos(br);
+    if src.len >= hdr.frame_bytes {
+        guard hdr.header_bits <= hdr.frame_bytes * 8 else {
+            return Ac3Header { .. }, CodecError.CorruptedBitstream;
+        }
+    }
+    return hdr, CodecError.None;
+}
+
+// Scans `src[start..]` for the next valid `0x0B77` AC-3 / E-AC-3 syncframe header.
+// When the full syncframe is available in `src`, also verifies CRC-16 to reject false syncs.
+// Returns `(byte_offset, hdr, true)` when found, or `(src.len, Ac3Header{}, false)`.
+//
+// Example:
+//   let off, hdr, ok = ac3_find_sync(stream, 0);
+fn ac3_find_sync(src: const u8[:], start: i64) -> i64, Ac3Header, bool {
+    var pos: i64 = if start > 0 { start } else { 0 };
+    while pos + AC3_MIN_HEADER_BYTES <= src.len {
+        if src[pos] == AC3_SYNC_HI && src[pos + 1] == AC3_SYNC_LO {
+            let hdr, err = ac3_parse_header(src[pos..]);
+            if err.ok() {
+                if pos + hdr.frame_bytes <= src.len {
+                    if ac3_verify_crc(src[pos..], hdr) {
+                        return pos, hdr, true;
+                    }
+                } else {
+                    return pos, hdr, true;
+                }
+            }
+        }
+        pos += 1;
+    }
+    return src.len, Ac3Header { .. }, false;
+}
+
+// Stateful zero-allocation AC-3 (A/52A) and E-AC-3 (A/52B) decoder (up to 7.1 / 8 ch).
+// Pass by reference (`Ac3Decoder&`) and call `decode_frame_f32`, `decode_packet_f32`, or `flush`.
+struct Ac3Decoder {
+    sample_rate:     u32  = 0,
+    channels:        u8   = 0,
+    output_channels: u8   = 0,
+    acmod:           u8   = 0,
+    lfe_on:          bool = false,
+    is_eac3:         bool = false,
+    downmix_stereo:  bool = false,
+    apply_drc:       bool = true,
+    cmixlev:         u8   = 0,
+    surmixlev:       u8   = 0,
+    dsurmod:         u8   = 0,
+    dialnorm:        i8   = -31,
+    channel_mask:    u32  = 0,
+    initialized:     bool = false,
+    frames_seen:     u64  = 0,
+    total_frames:    u64  = 0,
+    dith_lfsr:       u32  = AC3_DITH_LFSR_INIT,
+    // Persistent OLA state (up to 8 ch * 256 samples)
+    ola: f32[2048] = [0.0; 2048],
+    // Per-frame / per-block reusable working buffers (zero heap, zero extra data stacks)
+    pre_mant:       i32[10752] = [0; 10752],
+    specs:          f32[2048]  = [0.0; 2048],
+    time_tmp:       f32[512]   = [0.0; 512],
+    fft_re:         f32[128]   = [0.0; 128],
+    fft_im:         f32[128]   = [0.0; 128],
+    blk_pcm:        f32[2048]  = [0.0; 2048],
+    dep_pcm:        f32[12288] = [0.0; 12288],
+    ch_exps:        i8[2048]   = [0; 2048],
+    ch_bap:         u8[2048]   = [0; 2048],
+    cpl_aht_bap:    u8[256]    = [0; 256],
+    psd_tmp:        i16[256]   = [0; 256],
+    bndpsd_tmp:     i16[50]    = [0; 50],
+    excite_tmp:     i16[50]    = [0; 50],
+    mask_tmp:       i16[50]    = [0; 50],
+    gaq_tmp:        u8[256]    = [0; 256],
+    spx_noise:      f32[136]   = [0.0; 136],
+    spx_sig:        f32[136]   = [0.0; 136],
+    cpl_coord:      f32[144]   = [0.0; 144],
+    cpl_bnd_struct: u8[25]     = [0; 25],
+    spx_bnd_struct: u8[25]     = [0; 25],
+    cpl_bnd_sz:     u8[22]     = [0; 22],
+    spx_bnd_sz:     u8[22]     = [0; 22],
+    dba_off:        u8[64]     = [0; 64],
+    dba_len:        u8[64]     = [0; 64],
+    dba_val:        u8[64]     = [0; 64],
+    dba_mode:       u8[8]      = [2; 8],
+    dba_nsegs:      u8[8]      = [0; 8],
+}
+
+// Clears overlap-add delay buffers (call on seek/stream discontinuity) while keeping configuration.
+fn flush(dec: Ac3Decoder&) {
+    for i in 2048 {
+        dec.ola[i] = 0.0;
+    }
+    dec.dith_lfsr = AC3_DITH_LFSR_INIT;
+}
+
+// Resets all AC-3 / E-AC-3 decoder state to uninitialized defaults.
+fn reset(dec: Ac3Decoder&) {
+    dec.flush();
+    dec.sample_rate = 0;
+    dec.channels = 0;
+    dec.output_channels = 0;
+    dec.acmod = 0;
+    dec.lfe_on = false;
+    dec.is_eac3 = false;
+    dec.cmixlev = 0;
+    dec.surmixlev = 0;
+    dec.dsurmod = 0;
+    dec.dialnorm = -31;
+    dec.channel_mask = 0;
+    dec.initialized = false;
+    dec.frames_seen = 0;
+    dec.total_frames = 0;
+}
+
+// Enables or disables automatic ITU/ATSC stereo downmix on multi-channel decode calls.
+inline fn set_downmix_stereo(dec: Ac3Decoder&, enabled: bool) {
+    dec.downmix_stereo = enabled;
+    if dec.initialized {
+        dec.output_channels = if enabled && dec.channels > 2 { 2 } else { dec.channels };
+    }
+}
+
+// Returns unified `AudioStreamInfo` descriptor for the currently decoded AC-3 / E-AC-3 stream.
+fn to_audio_info(dec: const Ac3Decoder&) -> AudioStreamInfo {
+    let ch: u8 = if dec.downmix_stereo && dec.channels > 2 { 2 } else { dec.output_channels };
+    return AudioStreamInfo {
+        format:          AudioFormat.Unknown,
+        sample_rate:     dec.sample_rate,
+        channels:        ch,
+        bits_per_sample: 32,
+        total_frames:    dec.total_frames,
+    };
+}
+
+// Method alias for scanning `src[start..]` to the next valid AC-3 / E-AC-3 syncframe.
+inline fn find_sync(dec: const Ac3Decoder&, src: const u8[:], start: i64) -> i64, Ac3Header, bool {
+    let _ = dec;
+    return ac3_find_sync(src, start);
+}
+
+// Returns canonical WAV/SMPTE channel mask for ATSC `acmod` + `lfe_on` (+ optional 7.1 surround pair).
+inline fn ac3_canon_channel_mask(acmod: u8, lfe_on: bool, total_ch: i64) -> u32 {
+    var mask: u32 = match acmod {
+        1 => 0x0004,
+        3 => 0x0007,
+        4 => 0x0103,
+        5 => 0x0107,
+        6 => 0x0033,
+        7 => 0x0037,
+        _ => 0x0003,
+    };
+    if lfe_on {
+        mask |= 0x0008;
+    }
+    if total_ch >= 8 {
+        mask |= 0x0600;
+    }
+    return mask;
+}
+
+// Maps ATSC coded channel order (`c = 0..n-1`) to canonical SMPTE/WAV output slot (`FL, FR, C, LFE, Ls, Rs`).
+inline fn ac3_canon_slot(acmod: u8, lfe_on: bool, coded_idx: i64) -> i64 {
+    let fbw: i64 = AC3_NFCHANS[acmod as i64];
+    if lfe_on && coded_idx == fbw {
+        return match acmod {
+            1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 2,
+            5 => 3,
+            6 => 2,
+            _ => 3,
+        };
+    }
+    return match acmod {
+        0 => coded_idx,
+        1 => 0,
+        2 => coded_idx,
+        3 => match coded_idx { 0 => 0, 1 => 2, _ => 1 },
+        4 => if lfe_on && coded_idx == 2 { 3 } else { coded_idx },
+        5 => match coded_idx {
+            0 => 0,
+            1 => 2,
+            2 => 1,
+            _ => if lfe_on { 4 } else { 3 },
+        },
+        6 => if coded_idx >= 2 && lfe_on { coded_idx + 1 } else { coded_idx },
+        _ => match coded_idx {
+            0 => 0,
+            1 => 2,
+            2 => 1,
+            3 => if lfe_on { 4 } else { 3 },
+            _ => if lfe_on { 5 } else { 4 },
+        },
+    };
+}
+
+// Computes an IEEE float32 square root using fast bit-level seed + 3 Newton-Raphson iterations.
+inline fn ac3_sqrt_f32(x: f32) -> f32 {
+    guard (x - x) == 0.0 && x > 0.0 else { return 0.0; }
+    var xv = x;
+    var post_scale: f64 = 1.0;
+    let bits0 = binary::bits_of_f32(xv);
+    if bits0 < 0x0080_0000 {
+        xv *= 16777216.0;
+        post_scale = 0.000244140625;
+    }
+    let bits = binary::bits_of_f32(xv);
+    let y0: f64 = binary::f32_of_bits(0x5F37_5A86 - (bits >> 1));
+    let hx: f64 = 0.5 * xv;
+    var y = y0 * (1.5 - hx * y0 * y0);
+    y = y * (1.5 - hx * y * y);
+    y = y * (1.5 - hx * y * y);
+    return ((xv * y) * post_scale) as f32;
+}
+
+// Advances ATSC A/52A 16-bit LFSR (`x^16 + x^14 + x^13 + x^11 + 1`) and returns signed mantissa in `[-0.707, +0.707]`.
+inline fn ac3_dither_next(lfsr: u32&) -> f32 {
+    var st = lfsr;
+    if st == 0 { st = AC3_DITH_LFSR_INIT; }
+    let bit = ((st >> 0) ^ (st >> 2) ^ (st >> 3) ^ (st >> 5)) & 1;
+    st = (st >> 1) | (bit << 15);
+    lfsr = st;
+    // Map unsigned 16-bit LFSR to signed Q15 scaled by 1/sqrt(2) (~0.70710678)
+    let s16: i32 = (st as! i16) as i32;
+    return (s16 as f32) * (0.70710678 / 32768.0);
+}
+
+// ATSC A/52A Section 7.2.2.1 log-addition of two PSD values (`AC3_LATAB`).
+inline fn ac3_logadd(a: i16, b: i16) -> i16 {
+    let diff = if a >= b { a - b } else { b - a };
+    let idx: i64 = (diff as i64) >> 1;
+    let clamped = if idx > 259 { 259 } else { idx };
+    let mx = if a >= b { a } else { b };
+    return mx + AC3_LATAB[clamped];
+}
+
+// ATSC A/52A Section 7.2.2.2 low-frequency compensation helper.
+inline fn ac3_calc_lowcomp1(a: i16, b0: i16, b1: i16, bnd: i64) -> i16 {
+    let c: i16 = if bnd < 7 { 384 } else { 320 };
+    if bnd < 20 {
+        if (b0 + 256) == b1 {
+            return c;
+        }
+        if b0 > b1 {
+            let dec = a - 64;
+            return if dec > 0 { dec } else { 0 };
+        }
+        return a;
+    }
+    let dec = a - 128;
+    return if dec > 0 { dec } else { 0 };
+}
+
+// Downmixes interleaved canonical multi-channel PCM (`in_ch`: 1..8) into interleaved 2ch stereo `out_stereo`.
+// Applies ATSC A/52A `cmixlev` & `surmixlev` Lo/Ro matrix with LFE excluded and optional surround-back (`7.1`) fold.
+//
+// Example:
+//   ac3_downmix_to_stereo(pcm_51, 6, 1536, 0, 0, stereo_out);
+checkfree fn ac3_downmix_to_stereo(
+    in_pcm:    const f32[:],
+    in_ch:     i64,
+    frames:    i64,
+    cmixlev:   u8,
+    surmixlev: u8,
+    acmod:     u8,
+    lfe_on:    bool,
+    out_st:    f32[:],
+) {
+    guard frames > 0 && in_ch >= 1 && in_ch <= AC3_MAX_CHANNELS else { return; }
+    guard in_pcm.len >= frames * in_ch && out_st.len >= frames * 2 else { return; }
+
+    let c_lvl: f32 = AC3_CMIX_LEVELS[(cmixlev & 3) as i64];
+    let s_lvl: f32 = AC3_SMIX_LEVELS[(surmixlev & 3) as i64];
+
+    var base:  i64 = 0;
+    var obase: i64 = 0;
+    for _ in frames {
+        guard base >= 0 && base < in_pcm.len && obase >= 0 && obase + 1 < out_st.len else { break; }
+        var l: f32 = in_pcm[base];
+        var r: f32 = if in_ch >= 2 && acmod != 1 && base + 1 < in_pcm.len { in_pcm[base + 1] } else { l };
+        if in_ch >= 3 {
+            let lfe_off: i64 = if lfe_on { 1 } else { 0 };
+            if (acmod == 3 || acmod == 5 || acmod == 7) && base + 2 < in_pcm.len {
+                let cv = in_pcm[base + 2] * c_lvl;
+                l += cv;
+                r += cv;
+            }
+            if acmod == 4 || acmod == 5 {
+                let s_idx = base + (if acmod == 4 { 2 + lfe_off } else { 3 + lfe_off });
+                if s_idx >= 0 && s_idx < in_pcm.len {
+                    let sv = in_pcm[s_idx] * s_lvl * 0.70710678;
+                    l += sv;
+                    r += sv;
+                }
+            } else if acmod == 6 || acmod == 7 {
+                let ls_idx = base + (if acmod == 6 { 2 } else { 3 }) + lfe_off;
+                if ls_idx >= 0 && ls_idx + 1 < in_pcm.len {
+                    l += in_pcm[ls_idx] * s_lvl;
+                    r += in_pcm[ls_idx + 1] * s_lvl;
+                }
+            }
+            // Fold optional 7.1 back surrounds (`Lrs`, `Rrs` at canonical slots 6, 7)
+            if in_ch >= 8 && base + 7 < in_pcm.len {
+                l += in_pcm[base + 6] * s_lvl;
+                r += in_pcm[base + 7] * s_lvl;
+            }
+        }
+        out_st[obase] = l;
+        out_st[obase + 1] = r;
+        base += in_ch;
+        obase += 2;
+    }
+}
+
+// In-place radix-2 DIT unscaled IFFT of length `m` (`64` or `128`) assuming bit-reversed input.
+checkfree fn ac3_dit_ifft_r2(re: f32[:], im: f32[:], m: i64) {
+    guard (m == 64 || m == 128) && re.len >= m && im.len >= m else { return; }
+    var stage_sz: i64 = 2;
+    while stage_sz <= m {
+        let half = stage_sz >> 1;
+        let stride = 128 / stage_sz;
+        var base: i64 = 0;
+        while base + stage_sz <= m {
+            for k in half {
+                let tw_idx = (k * stride) & 63;
+                let wr = AC3_IFFT_COS_128[tw_idx];
+                let wi = AC3_IFFT_SIN_128[tw_idx];
+                let i0 = base + k;
+                let i1 = i0 + half;
+                if i0 >= 0 && i1 >= 0 && i0 < re.len && i0 < im.len && i1 < re.len && i1 < im.len {
+                    let ur = re[i0];
+                    let ui = im[i0];
+                    let vr = re[i1];
+                    let vi = im[i1];
+                    let tr = vr * wr - vi * wi;
+                    let ti = vr * wi + vi * wr;
+                    re[i0] = ur + tr;
+                    im[i0] = ui + ti;
+                    re[i1] = ur - tr;
+                    im[i1] = ui - ti;
+                }
+            }
+            base += stage_sz;
+        }
+        stage_sz <<= 1;
+    }
+}
+
+// Computes full 512-point AC-3 IMDCT (`spec[0..256]` -> `out_512[0..512]`).
+// Zero heap allocations; `fft_re`/`fft_im` must have length >= 128.
+checkfree fn ac3_imdct_512(
+    spec:    const f32[:],
+    fft_re:  f32[:],
+    fft_im:  f32[:],
+    out_512: f32[:],
+) {
+    guard spec.len >= 256 && fft_re.len >= 128 && fft_im.len >= 128 && out_512.len >= 512 else {
+        return;
+    }
+    for j in 128 {
+        let r: i64 = AC3_BITREV_128[j];
+        guard r >= 0 && r < 128 else { return; }
+        let r2 = r * 2;
+        let ri = 255 - r2;
+        let xr = spec[r2];
+        let xi = -spec[ri];
+        let tr = AC3_TW_RE_128[r];
+        let ti = AC3_TW_IM_128[r];
+        fft_re[j] = xr * tr - xi * ti;
+        fft_im[j] = xr * ti + xi * tr;
+    }
+    ac3_dit_ifft_r2(fft_re, fft_im, 128);
+
+    let scale: f32 = -2.0;
+    for r in 64 {
+        let tr = AC3_TW_RE_128[r];
+        let ti = AC3_TW_IM_128[r];
+        let cr = (fft_re[r] * tr - fft_im[r] * ti) * scale;
+        let ci = (fft_re[r] * ti + fft_im[r] * tr) * scale;
+        let r2 = r * 2;
+        let rev = 127 - r2;
+        out_512[384 + r2] = -cr;
+        out_512[256 + rev] = -cr;
+        out_512[rev] = ci;
+        out_512[128 + r2] = -ci;
+    }
+    for j in 64 {
+        let r = 64 + j;
+        let tr = AC3_TW_RE_128[r];
+        let ti = AC3_TW_IM_128[r];
+        let cr = (fft_re[r] * tr - fft_im[r] * ti) * scale;
+        let ci = (fft_re[r] * ti + fft_im[r] * tr) * scale;
+        let idx = j * 2;
+        let rev = 127 - idx;
+        out_512[idx] = cr;
+        out_512[128 + rev] = -cr;
+        out_512[384 + rev] = -ci;
+        out_512[256 + idx] = -ci;
+    }
+}
+
+// Helper computing one 256-point IMDCT into `out_256[0..256]` for even (`odd = 0`) or odd (`odd = 1`) bins.
+checkfree fn ac3_imdct_256_half(
+    spec:    const f32[:],
+    odd:     i64,
+    fft_re:  f32[:],
+    fft_im:  f32[:],
+    out_256: f32[:],
+) {
+    guard spec.len >= 256 && fft_re.len >= 64 && fft_im.len >= 64 && out_256.len >= 256 else {
+        return;
+    }
+    for j in 64 {
+        let r: i64 = AC3_BITREV_64[j];
+        guard r >= 0 && r < 64 else { return; }
+        let idx_a = r * 4 + odd;
+        let idx_b = (127 - r * 2) * 2 + odd;
+        guard idx_a >= 0 && idx_a < 256 && idx_b >= 0 && idx_b < 256 else { return; }
+        let xr = spec[idx_a];
+        let xi = -spec[idx_b];
+        let tr = AC3_TW_RE_64[r];
+        let ti = AC3_TW_IM_64[r];
+        fft_re[j] = xr * tr - xi * ti;
+        fft_im[j] = xr * ti + xi * tr;
+    }
+    ac3_dit_ifft_r2(fft_re, fft_im, 64);
+
+    let scale: f32 = -2.0;
+    for r in 32 {
+        let tr = AC3_TW_RE_64[r];
+        let ti = AC3_TW_IM_64[r];
+        let cr = (fft_re[r] * tr - fft_im[r] * ti) * scale;
+        let ci = (fft_re[r] * ti + fft_im[r] * tr) * scale;
+        let r2 = r * 2;
+        let rev = 63 - r2;
+        out_256[192 + r2] = -cr;
+        out_256[128 + rev] = -cr;
+        out_256[rev] = ci;
+        out_256[64 + r2] = -ci;
+    }
+    for j in 32 {
+        let r = 32 + j;
+        let tr = AC3_TW_RE_64[r];
+        let ti = AC3_TW_IM_64[r];
+        let cr = (fft_re[r] * tr - fft_im[r] * ti) * scale;
+        let ci = (fft_re[r] * ti + fft_im[r] * tr) * scale;
+        let idx = j * 2;
+        let rev = 63 - idx;
+        out_256[idx] = cr;
+        out_256[64 + rev] = -cr;
+        out_256[192 + rev] = -ci;
+        out_256[128 + idx] = -ci;
+    }
+}
+
+// Computes block-switched (`blksw == 1`) dual 256-point AC-3 IMDCT mapped to `out_512[0..512]`.
+checkfree fn ac3_imdct_256(
+    spec:    const f32[:],
+    fft_re:  f32[:],
+    fft_im:  f32[:],
+    out_512: f32[:],
+) {
+    guard spec.len >= 256 && fft_re.len >= 128 && fft_im.len >= 128 && out_512.len >= 512 else {
+        return;
+    }
+    // Temporarily render x0 into out_512[256..512] and x1 into out_512[0..256], then fold halves in-place.
+    ac3_imdct_256_half(spec, 0, fft_re, fft_im, out_512[256..512]);
+    for i in 128 {
+        out_512[i] = -out_512[256 + 191 - i];
+        out_512[128 + i] = out_512[256 + 64 + i];
+    }
+    // Use fft_re[64..128] & fft_im[64..128] or render x1 directly?
+    // Wait: ac3_imdct_256_half uses fft_re[0..64], fft_im[0..64], writes out_512[256..512] -> x1 fits in out_512[256..512] safely!
+    ac3_imdct_256_half(spec, 1, fft_re, fft_im, out_512[256..512]);
+    // Fold x1[64..191] into out_512[256..512] via fft_re[0..128] staging:
+    for i in 128 {
+        fft_re[i] = out_512[256 + 64 + i];
+    }
+    for i in 128 {
+        out_512[256 + i] = fft_re[i];
+        out_512[384 + i] = fft_re[127 - i];
+    }
+}
+
+// Applies the 256-sample KBD overlap-add window to `time_512[0..512]`, writing 256 PCM samples into `out_pcm` at `ch_slot` stride `out_ch`.
+checkfree fn ac3_window_ola_channel(
+    time_512: const f32[:],
+    ola_256:  f32[:],
+    out_pcm:  f32[:],
+    ch_slot:  i64,
+    out_ch:   i64,
+) {
+    guard time_512.len >= 512 && ola_256.len >= 256 else { return; }
+    guard out_ch > 0 && ch_slot >= 0 && ch_slot < out_ch && out_pcm.len >= 256 * out_ch else { return; }
+    var dst_idx = ch_slot;
+    for i in 256 {
+        let pcm = time_512[i] * AC3_WIN_256[i] + ola_256[i];
+        ola_256[i] = time_512[256 + i] * AC3_WIN_256[255 - i];
+        guard dst_idx >= 0 && dst_idx < out_pcm.len else { break; }
+        out_pcm[dst_idx] = pcm;
+        dst_idx += out_ch;
+    }
+}
+
+// Unpacks `num_grps` 7-bit differential exponent triples (`EXP_UNPACK`) using strategy `exp_str` (`1=D15, 2=D25, 3=D45`).
+//
+// Example:
+//   // D15 (`rep = 1`): code 62 -> deltas [0, 0, 0] -> 3 exponents unchanged
+fn ac3_decode_exponents(
+    br:       BitReader&,
+    src:      const u8[:],
+    exp_str:  i64,
+    num_grps: i64,
+    abs_exp:  i8,
+    dst:      i8[:],
+    start:    i64,
+) -> CodecError {
+    guard exp_str >= 1 && exp_str <= 3 && num_grps >= 0 else {
+        return CodecError.CorruptedBitstream;
+    }
+    let rep: i64 = 1 << ((exp_str - 1) as! u64);
+    var prev: i32 = abs_exp as i32;
+    guard prev >= 0 && prev <= 24 else { return CodecError.CorruptedBitstream; }
+    var idx: i64 = start;
+
+    for _ in num_grps {
+        let code, ok = br.read_u32(src, 7);
+        guard ok else { return CodecError.NeedMoreInput; }
+        guard code < 125 else { return CodecError.CorruptedBitstream; }
+        let base = (code as i64) * 3;
+        for g in 3 {
+            prev += AC3_EXP_UNPACK[base + g] as i32;
+            guard prev >= 0 && prev <= 24 else { return CodecError.CorruptedBitstream; }
+            for _ in rep {
+                if idx < dst.len {
+                    dst[idx] = prev as! i8;
+                }
+                idx += 1;
+            }
+        }
+    }
+    return CodecError.None;
+}
+
+// Decodes AC-3 / E-AC-3 coupling or spectral-extension band structure into `n_bands` and `bnd_sz`.
+fn ac3_decode_band_structure(
+    br:         BitReader&,
+    src:        const u8[:],
+    blk:        i64,
+    is_eac3:    bool,
+    start_sb:   i64,
+    end_sb:     i64,
+    def_struct: const u8[:],
+    bnd_struct: u8[:],
+    bnd_sz:     u8[:],
+) -> i64, CodecError {
+    let n_sb = end_sb - start_sb;
+    guard n_sb >= 1 && n_sb <= 22 && start_sb + n_sb <= bnd_struct.len && bnd_sz.len >= n_sb else {
+        return 0, CodecError.InvalidHeader;
+    }
+    if blk == 0 {
+        for i in bnd_struct.len {
+            bnd_struct[i] = if i < def_struct.len { def_struct[i] } else { 0 };
+        }
+    }
+    var read_bits = !is_eac3;
+    if is_eac3 {
+        let fl, ok = br.read_u32(src, 1);
+        guard ok else { return 0, CodecError.NeedMoreInput; }
+        read_bits = fl != 0;
+    }
+    if read_bits {
+        for s in 0..(n_sb - 1) {
+            let v, ok = br.read_u32(src, 1);
+            guard ok else { return 0, CodecError.NeedMoreInput; }
+            bnd_struct[start_sb + 1 + s] = v as! u8;
+        }
+    }
+    var n_bands = n_sb;
+    var bnd: i64 = 0;
+    bnd_sz[0] = 12;
+    for s in 1..n_sb {
+        if bnd_struct[start_sb + s] != 0 {
+            n_bands -= 1;
+            bnd_sz[bnd] += 12;
+        } else {
+            bnd += 1;
+            bnd_sz[bnd] = 12;
+        }
+    }
+    return n_bands, CodecError.None;
+}
+
+// Runs ATSC A/52A/B Section 7.2 bit allocation (PSD, masking curve, DBA, BAP/HEBAP lookup).
+fn ac3_bit_alloc(
+    dec:      Ac3Decoder&,
+    fscod:    i64,
+    sr_shift: u8,
+    ch_off:   i64,
+    start:    i64,
+    end_bin:  i64,
+    fgain:    i16,
+    snroffst: i32,
+    sdecay:   i16,
+    fdecay:   i16,
+    sgain:    i16,
+    dbknee:   i16,
+    floor:    i16,
+    dba_mode: u8,
+    dba_nseg: u8,
+    dba_off:  const u8[:],
+    dba_len:  const u8[:],
+    dba_val:  const u8[:],
+    is_lfe:   bool,
+    is_cpl:   bool,
+    cplfleak: i32,
+    cplsleak: i32,
+    is_aht:   bool,
+) {
+    guard start >= 0 && end_bin > start && end_bin <= 253 else { return; }
+    guard ch_off >= 0 && ch_off + 256 <= dec.ch_exps.len && ch_off + 256 <= dec.ch_bap.len else { return; }
+
+    let exps = dec.ch_exps[ch_off..ch_off + 256];
+    let bap = dec.ch_bap[ch_off..ch_off + 256];
+
+    if snroffst == -960 && dba_mode != 1 {
+        for k in start..end_bin {
+            bap[k] = 0;
+        }
+        return;
+    }
+
+    let psd = dec.psd_tmp[..];
+    for k in start..end_bin {
+        psd[k] = 3072 - ((exps[k] as i16) << 7);
+    }
+
+    let bnd_start: i64 = AC3_BIN_TO_BAND[start];
+    let bnd_end:   i64 = (AC3_BIN_TO_BAND[end_bin - 1] as i64) + 1;
+    let bndpsd = dec.bndpsd_tmp[..];
+    for bnd in bnd_start..bnd_end {
+        let b_s: i64 = AC3_BAND_START[bnd];
+        let b_e: i64 = AC3_BAND_START[bnd + 1];
+        let k0 = if start > b_s { start } else { b_s };
+        let k1 = if end_bin < b_e { end_bin } else { b_e };
+        var v = psd[k0];
+        for k in (k0 + 1)..k1 {
+            v = ac3_logadd(v, psd[k]);
+        }
+        bndpsd[bnd] = v;
+    }
+
+    let eff_fdecay: i16 = fdecay >> (sr_shift as! u32);
+    let eff_sdecay: i16 = sdecay >> (sr_shift as! u32);
+    let excite = dec.excite_tmp[..];
+    var fastleak: i16 = 0;
+    var slowleak: i16 = 0;
+    var lc:       i16 = 0;
+    var bnd_i:    i64 = bnd_start;
+
+    if start == 0 {
+        let next0 = if bnd_end > 1 { bndpsd[1] } else { 0 };
+        lc = ac3_calc_lowcomp1(0, bndpsd[0], next0, 0);
+        excite[0] = bndpsd[0] - fgain - lc;
+        if bnd_end > 1 {
+            let next1 = if bnd_end > 2 { bndpsd[2] } else { 0 };
+            lc = ac3_calc_lowcomp1(lc, bndpsd[1], next1, 1);
+            excite[1] = bndpsd[1] - fgain - lc;
+        }
+        var begin: i64 = if bnd_end < 7 { bnd_end } else { 7 };
+        for bnd in 2..begin {
+            if !(is_lfe && bnd == 6) {
+                let nb = if bnd + 1 < bnd_end { bndpsd[bnd + 1] } else { 0 };
+                lc = ac3_calc_lowcomp1(lc, bndpsd[bnd], nb, bnd);
+            }
+            fastleak = bndpsd[bnd] - fgain;
+            slowleak = bndpsd[bnd] - sgain;
+            excite[bnd] = fastleak - lc;
+            if !(is_lfe && bnd == 6) && bnd + 1 < bnd_end && bndpsd[bnd] <= bndpsd[bnd + 1] {
+                begin = bnd + 1;
+                break;
+            }
+        }
+        bnd_i = begin;
+    } else {
+        if is_cpl {
+            fastleak = ((cplfleak << 8) + 768) as! i16;
+            slowleak = ((cplsleak << 8) + 768) as! i16;
+        } else {
+            fastleak = bndpsd[bnd_i] - fgain;
+            slowleak = bndpsd[bnd_i] - sgain;
+        }
+    }
+
+    let end1 = if bnd_end < 22 { bnd_end } else { 22 };
+    for bnd in bnd_i..end1 {
+        if is_lfe && bnd == 7 {
+            excite[bnd] = bndpsd[bnd] - fgain;
+            continue;
+        }
+        if !(is_lfe && bnd == 6) {
+            let nb = if bnd + 1 < bnd_end { bndpsd[bnd + 1] } else { 0 };
+            lc = ac3_calc_lowcomp1(lc, bndpsd[bnd], nb, bnd);
+        }
+        let d_fast = fastleak - eff_fdecay;
+        let p_fast = bndpsd[bnd] - fgain;
+        fastleak = if d_fast > p_fast { d_fast } else { p_fast };
+        let d_slow = slowleak - eff_sdecay;
+        let p_slow = bndpsd[bnd] - sgain;
+        slowleak = if d_slow > p_slow { d_slow } else { p_slow };
+        let f_adj = fastleak - lc;
+        excite[bnd] = if f_adj > slowleak { f_adj } else { slowleak };
+    }
+
+    let start22 = if bnd_start > 22 { bnd_start } else { 22 };
+    for bnd in start22..bnd_end {
+        let d_fast = fastleak - eff_fdecay;
+        let p_fast = bndpsd[bnd] - fgain;
+        fastleak = if d_fast > p_fast { d_fast } else { p_fast };
+        let d_slow = slowleak - eff_sdecay;
+        let p_slow = bndpsd[bnd] - sgain;
+        slowleak = if d_slow > p_slow { d_slow } else { p_slow };
+        excite[bnd] = if fastleak > slowleak { fastleak } else { slowleak };
+    }
+
+    let mask = dec.mask_tmp[..];
+    let hth_base = fscod * 50;
+    for bnd in bnd_start..bnd_end {
+        var ex = excite[bnd];
+        if bndpsd[bnd] < dbknee {
+            ex += (dbknee - bndpsd[bnd]) >> 2;
+        }
+        let hth = AC3_HTH_TAB[hth_base + bnd];
+        mask[bnd] = if ex > hth { ex } else { hth };
+    }
+
+    if dba_mode == 0 || dba_mode == 1 {
+        var bnd = bnd_start;
+        let nseg: i64 = if (dba_nseg as i64) < 8 { dba_nseg as i64 } else { 8 };
+        for s in nseg {
+            bnd += dba_off[s] as i64;
+            if bnd >= 50 { break; }
+            let dv:    i16 = dba_val[s] as i16;
+            let delta: i16 = if dv < 4 { (dv - 4) * 128 } else { (dv - 3) * 128 };
+            let slen:  i64 = dba_len[s] as i64;
+            for _ in slen {
+                if bnd < 50 {
+                    mask[bnd] += delta;
+                }
+                bnd += 1;
+            }
+        }
+    }
+
+    for bnd in bnd_start..bnd_end {
+        let b_s: i64 = AC3_BAND_START[bnd];
+        let b_e: i64 = AC3_BAND_START[bnd + 1];
+        let k0 = if start > b_s { start } else { b_s };
+        let k1 = if end_bin < b_e { end_bin } else { b_e };
+        var mv: i32 = (mask[bnd] as i32) - snroffst - (floor as i32);
+        if mv < 0 { mv = 0; }
+        let qm: i32 = (mv & 0x1FE0) + (floor as i32);
+        for k in k0..k1 {
+            var addr: i64 = ((psd[k] as i32) - qm) >> 5;
+            if addr < 0 { addr = 0; }
+            if addr > 63 { addr = 63; }
+            bap[k] = if is_aht { EAC3_HEBAP_TAB[addr] } else { AC3_BAP_TAB[addr] };
+        }
+    }
+}
+
+// Grouped quantized mantissa reservoir shared across channels within one audio block (`bap = 1, 2, 4`).
+struct Ac3MantGroups {
+    b1_cnt: i32 = 0,
+    b2_cnt: i32 = 0,
+    b4_cnt: i32 = 0,
+    b1_0:   u8  = 0,
+    b1_1:   u8  = 0,
+    b2_0:   u8  = 0,
+    b2_1:   u8  = 0,
+    b4_0:   u8  = 0,
+}
+
+// Reads one AC-3 quantized mantissa for `bap` (`1..15`), returning `[-1.0, 1.0)` float scalar.
+fn ac3_read_mant(br: BitReader&, src: const u8[:], mg: Ac3MantGroups&, bap: u8) -> f32, CodecError {
+    if bap == 1 {
+        if mg.b1_cnt == 0 {
+            let v, ok = br.read_u32(src, 5);
+            guard ok else { return 0.0, CodecError.NeedMoreInput; }
+            guard v < 27 else { return 0.0, CodecError.CorruptedBitstream; }
+            let d0 = (v / 9) as! u8;
+            let rem = v % 9;
+            mg.b1_0 = (rem / 3) as! u8;
+            mg.b1_1 = (rem % 3) as! u8;
+            mg.b1_cnt = 2;
+            return AC3_QNT_3[d0 as i64], CodecError.None;
+        }
+        mg.b1_cnt -= 1;
+        let idx: i64 = if mg.b1_cnt == 1 { mg.b1_0 as i64 } else { mg.b1_1 as i64 };
+        return AC3_QNT_3[idx], CodecError.None;
+    }
+    if bap == 2 {
+        if mg.b2_cnt == 0 {
+            let v, ok = br.read_u32(src, 7);
+            guard ok else { return 0.0, CodecError.NeedMoreInput; }
+            guard v < 125 else { return 0.0, CodecError.CorruptedBitstream; }
+            let d0 = (v / 25) as! u8;
+            let rem = v % 25;
+            mg.b2_0 = (rem / 5) as! u8;
+            mg.b2_1 = (rem % 5) as! u8;
+            mg.b2_cnt = 2;
+            return AC3_QNT_5[d0 as i64], CodecError.None;
+        }
+        mg.b2_cnt -= 1;
+        let idx: i64 = if mg.b2_cnt == 1 { mg.b2_0 as i64 } else { mg.b2_1 as i64 };
+        return AC3_QNT_5[idx], CodecError.None;
+    }
+    if bap == 3 {
+        let v, ok = br.read_u32(src, 3);
+        guard ok else { return 0.0, CodecError.NeedMoreInput; }
+        return AC3_QNT_7[v as i64], CodecError.None;
+    }
+    if bap == 4 {
+        if mg.b4_cnt == 0 {
+            let v, ok = br.read_u32(src, 7);
+            guard ok else { return 0.0, CodecError.NeedMoreInput; }
+            guard v < 121 else { return 0.0, CodecError.CorruptedBitstream; }
+            let d0 = (v / 11) as! u8;
+            mg.b4_0 = (v % 11) as! u8;
+            mg.b4_cnt = 1;
+            return AC3_QNT_11[d0 as i64], CodecError.None;
+        }
+        mg.b4_cnt = 0;
+        return AC3_QNT_11[mg.b4_0 as i64], CodecError.None;
+    }
+    if bap == 5 {
+        let v, ok = br.read_u32(src, 4);
+        guard ok else { return 0.0, CodecError.NeedMoreInput; }
+        return AC3_QNT_15[v as i64], CodecError.None;
+    }
+    guard bap >= 6 && bap <= 15 else { return 0.0, CodecError.CorruptedBitstream; }
+    let bits: i32 = AC3_QNT_BITS[bap as i64] as i32;
+    let sval, ok = br.read_i32_signed(src, bits);
+    guard ok else { return 0.0, CodecError.NeedMoreInput; }
+    let denom = ((1 as i32) << ((bits - 1) as! u32)) as f32;
+    return (sval as f32) / denom, CodecError.None;
+}
+
+// Decodes standard AC-3 transform coefficients for `ch_slot` (`0=CPL, 1..5=fbw, 6=LFE`) into `dec.specs`.
+fn ac3_decode_mantissas_ch(
+    dec:     Ac3Decoder&,
+    br:      BitReader&,
+    src:     const u8[:],
+    mg:      Ac3MantGroups&,
+    ch_slot: i64,
+    start:   i64,
+    end_bin: i64,
+    dither:  bool,
+) -> CodecError {
+    guard ch_slot >= 0 && ch_slot < AC3_MAX_CHANNELS else { return CodecError.InvalidHeader; }
+    let off = ch_slot * 256;
+    for k in start..end_bin {
+        let b = dec.ch_bap[off + k];
+        let exp: i64 = dec.ch_exps[off + k] as i64;
+        let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
+        if b == 0 {
+            dec.specs[off + k] = if dither { ac3_dither_next(dec.dith_lfsr) * sc } else { 0.0 };
+        } else {
+            let m, err = ac3_read_mant(br, src, mg, b);
+            if !err.ok() { return err; }
+            dec.specs[off + k] = m * sc;
+        }
+    }
+    return CodecError.None;
+}
+
+// In-place 6-point E-AC-3 AHT IDCT (ATSC A/52B Section E.3.3, 24-bit fixed-point).
+checkfree fn eac3_idct6(pm: i32[:]) {
+    guard pm.len >= 6 else { return; }
+    let C0: i64 = 10273905;
+    let C1: i64 = 11863283;
+    let C2: i64 = 3070444;
+
+    let odd1:   i32 = pm[1] - pm[3] - pm[5];
+    let even2:  i32 = (((pm[2] as i64) * C0) >> 23) as! i32;
+    let tmp1:   i32 = (((pm[4] as i64) * C1) >> 23) as! i32;
+    let odd0_t: i32 = ((((pm[1] + pm[5]) as i64) * C2) >> 23) as! i32;
+
+    var even0: i32 = pm[0] + (tmp1 >> 1);
+    let even1: i32 = pm[0] - tmp1;
+    let tmp2 = even0;
+    even0 = tmp2 + even2;
+    let even2_f: i32 = tmp2 - even2;
+
+    let odd0: i32 = odd0_t + pm[1] + pm[3];
+    let odd2: i32 = odd0_t + pm[5] - pm[3];
+
+    pm[0] = even0 + odd0;
+    pm[1] = even1 + odd1;
+    pm[2] = even2_f + odd2;
+    pm[3] = even2_f - odd2;
+    pm[4] = even1 - odd1;
+    pm[5] = even0 - odd0;
+}
+
+// Decodes E-AC-3 Adaptive Hybrid Transform (AHT) 6-block pre-mantissas for `ch_slot` (`0=CPL, 1..6`).
+fn eac3_decode_aht_ch(
+    dec:       Ac3Decoder&,
+    br:        BitReader&,
+    src:       const u8[:],
+    ch_slot:   i64,
+    start:     i64,
+    end_bin:   i64,
+    nfchans:   i64,
+    ch_in_cpl: const u8[:],
+) -> CodecError {
+    guard ch_slot >= 0 && ch_slot < 7 && start >= 0 && end_bin <= 253 else {
+        return CodecError.InvalidHeader;
+    }
+    let ch_off = ch_slot * 256;
+    if ch_slot == 0 {
+        for k in 256 {
+            dec.cpl_aht_bap[k] = dec.ch_bap[k];
+        }
+    }
+
+    let gaq_mode, okm = br.read_u32(src, 2);
+    guard okm else { return CodecError.NeedMoreInput; }
+    let end_bap: u8 = if gaq_mode < 2 { 12 } else { 17 };
+
+    var gs: i64 = 0;
+    if gaq_mode == 1 || gaq_mode == 2 {
+        let sh: u8 = (gaq_mode - 1) as! u8;
+        for k in start..end_bin {
+            let hb = dec.ch_bap[ch_off + k];
+            if hb > 7 && hb < end_bap {
+                let b, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                guard gs < 256 else { return CodecError.CorruptedBitstream; }
+                dec.gaq_tmp[gs] = (b as! u8) << sh;
+                gs += 1;
+            }
+        }
+    } else if gaq_mode == 3 {
+        var gc: i32 = 2;
+        for k in start..end_bin {
+            let hb = dec.ch_bap[ch_off + k];
+            if hb > 7 && hb < 17 {
+                if gc == 2 {
+                    let gcode, ok = br.read_u32(src, 5);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    let ci: i64 = if gcode > 26 { 26 } else { gcode as i64 };
+                    guard gs + 3 <= 256 else { return CodecError.CorruptedBitstream; }
+                    dec.gaq_tmp[gs] = EAC3_GAQ_UNGROUP[ci * 3];
+                    dec.gaq_tmp[gs + 1] = EAC3_GAQ_UNGROUP[ci * 3 + 1];
+                    dec.gaq_tmp[gs + 2] = EAC3_GAQ_UNGROUP[ci * 3 + 2];
+                    gs += 3;
+                    gc = 0;
+                } else {
+                    gc += 1;
+                }
+            }
+        }
+    }
+
+    gs = 0;
+    for k in start..end_bin {
+        let hb: i64 = dec.ch_bap[ch_off + k] as i64;
+        guard hb >= 0 && hb < 20 else { return CodecError.CorruptedBitstream; }
+        let bits: i32 = EAC3_BITS_VS_HEBAP[hb] as i32;
+        let pm_off = (ch_slot * 256 + k) * 6;
+        if hb == 0 {
+            if ch_slot == 0 {
+                for cc in 1..(nfchans + 1) {
+                    if ch_in_cpl[cc] != 0 {
+                        let c_pm = (cc * 256 + k) * 6;
+                        for b in 6 {
+                            let rnd = (((ac3_dither_next(dec.dith_lfsr) * (8388608.0 / 0.70710678)) as! i32));
+                            dec.pre_mant[c_pm + b] = rnd;
+                        }
+                        eac3_idct6(dec.pre_mant[c_pm..c_pm + 6]);
+                    }
+                }
+            } else {
+                for b in 6 {
+                    dec.pre_mant[pm_off + b] = (ac3_dither_next(dec.dith_lfsr) * (8388608.0 / 0.70710678)) as! i32;
+                }
+                eac3_idct6(dec.pre_mant[pm_off..pm_off + 6]);
+            }
+            continue;
+        }
+        if hb < 8 {
+            let v, ok = br.read_u32(src, bits);
+            guard ok else { return CodecError.NeedMoreInput; }
+            let base = (EAC3_VQ_OFF[hb] as i64) + (v as i64) * 6;
+            let end_off: i64 = EAC3_VQ_OFF[hb + 1];
+            guard base + 6 <= end_off && base + 6 <= EAC3_VQ_DATA.len else { return CodecError.CorruptedBitstream; }
+            for b in 6 {
+                dec.pre_mant[pm_off + b] = (EAC3_VQ_DATA[base + b] as i32) * 256;
+            }
+        } else {
+            var lg: i32 = 0;
+            if gaq_mode != 0 && hb < (end_bap as i64) {
+                guard gs < 256 else { return CodecError.CorruptedBitstream; }
+                lg = dec.gaq_tmp[gs];
+                gs += 1;
+            }
+            let gb: i32 = bits - lg;
+            guard gb >= 1 && gb <= 16 else { return CodecError.CorruptedBitstream; }
+            for b in 6 {
+                var m, ok = br.read_i32_signed(src, gb);
+                guard ok else { return CodecError.NeedMoreInput; }
+                let thresh: i32 = -((1 as i32) << ((gb - 1) as! u32));
+                if lg > 0 && m == thresh {
+                    let mb: i32 = bits - (2 - lg);
+                    guard mb >= 1 && mb <= 16 && lg <= 2 else { return CodecError.CorruptedBitstream; }
+                    let m2, ok2 = br.read_i32_signed(src, mb);
+                    guard ok2 else { return CodecError.NeedMoreInput; }
+                    var m_full: i32 = ((m2 as! u32) << ((24 - mb) as! u32)) as! i32;
+                    let bb: i32 = if m_full >= 0 {
+                        (1 as i32) << ((23 - lg) as! u32)
+                    } else {
+                        (EAC3_GAQ_REMAP_24_B[(hb - 8) * 2 + (lg - 1)] as i32) * 256
+                    };
+                    let a_c: i64 = EAC3_GAQ_REMAP_24_A[(hb - 8) * 2 + (lg - 1)];
+                    m_full += ((a_c * m_full) >> 15) as! i32;
+                    m_full += bb;
+                    dec.pre_mant[pm_off + b] = m_full;
+                } else {
+                    var m_full: i32 = ((m as! u32) << ((24 - bits) as! u32)) as! i32;
+                    if lg == 0 {
+                        let a_c: i64 = EAC3_GAQ_REMAP_1[hb - 8];
+                        m_full += ((a_c * m_full) >> 15) as! i32;
+                    }
+                    dec.pre_mant[pm_off + b] = m_full;
+                }
+            }
+        }
+        eac3_idct6(dec.pre_mant[pm_off..pm_off + 6]);
+    }
+    return CodecError.None;
+}
+
+// Reconstructs coupled channel coefficients (`ch = 1..nfchans`) from decoded `CPL` channel (`dec.specs[0..256]`).
+fn ac3_uncouple_block(
+    dec:        Ac3Decoder&,
+    nfchans:    i64,
+    acmod:      u8,
+    blk:        i64,
+    cpl_start:  i64,
+    n_cpl_bnds: i64,
+    ch_in_cpl:  const u8[:],
+    phsflg:     const u8[:],
+    dithflag:   const u8[:],
+    cpl_aht:    bool,
+) {
+    guard n_cpl_bnds >= 0 && n_cpl_bnds <= 18 else { return; }
+    var k = cpl_start;
+    for bnd in n_cpl_bnds {
+        let bsz: i64 = dec.cpl_bnd_sz[bnd];
+        for cc in 1..(nfchans + 1) {
+            if ch_in_cpl[cc] == 0 { continue; }
+            let ch_off = cc * 256;
+            let coord = dec.cpl_coord[cc * 18 + bnd];
+            let flip = acmod == 2 && cc == 2 && phsflg[bnd] != 0;
+            for kk in k..(k + bsz) {
+                var c_val = dec.specs[kk];
+                let bap = if cpl_aht { dec.cpl_aht_bap[kk] } else { dec.ch_bap[kk] };
+                if bap == 0 {
+                    let exp: i64 = dec.ch_exps[kk] as i64;
+                    let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
+                    if dithflag[cc] == 0 {
+                        c_val = 0.0;
+                    } else if cpl_aht {
+                        let pm = dec.pre_mant[(cc * 256 + kk) * 6 + blk];
+                        c_val = ((pm as f32) * (1.0 / 8388608.0)) * sc;
+                    } else {
+                        c_val = ac3_dither_next(dec.dith_lfsr) * sc;
+                    }
+                }
+                var v = c_val * coord;
+                if flip && (bap != 0 || dithflag[2] != 0) {
+                    v = -v;
+                }
+                dec.specs[ch_off + kk] = v;
+            }
+        }
+        k += bsz;
+    }
+}
+
+// Applies E-AC-3 spectral extension (`SPX`) copy, wrap notch filter, and noise/signal blending.
+fn eac3_apply_spx(
+    dec:           Ac3Decoder&,
+    nfchans:       i64,
+    spx_dst_start: i64,
+    spx_src_start: i64,
+    n_spx_bands:   i64,
+    spx_ch:        const u8[:],
+    spx_atten:     const i8[:],
+) {
+    var copy_sz: i64[22] = [0; 22];
+    var wrapflg: u8[22]  = [0; 22];
+    wrapflg[0] = 1;
+    var n_copies: i64 = 0;
+    var bin = spx_dst_start;
+    let span = spx_src_start - spx_dst_start;
+    guard span > 0 && n_spx_bands > 0 && n_spx_bands <= 17 else { return; }
+
+    for bnd in n_spx_bands {
+        let bsz: i64 = dec.spx_bnd_sz[bnd] as i64;
+        if bin + bsz > spx_src_start {
+            if n_copies < 22 { copy_sz[n_copies] = bin - spx_dst_start; n_copies += 1; }
+            bin = spx_dst_start;
+            wrapflg[bnd] = 1;
+        }
+        var rem = bsz;
+        while rem > 0 {
+            if bin == spx_src_start {
+                if n_copies < 22 { copy_sz[n_copies] = bin - spx_dst_start; n_copies += 1; }
+                bin = spx_dst_start;
+            }
+            let step = if rem < (spx_src_start - bin) { rem } else { spx_src_start - bin };
+            bin += step;
+            rem -= step;
+        }
+    }
+    if n_copies < 22 { copy_sz[n_copies] = bin - spx_dst_start; n_copies += 1; }
+
+    var rms_buf: f32[17] = [0.0; 17];
+    for ch in 1..(nfchans + 1) {
+        if spx_ch[ch] == 0 { continue; }
+        let ch_off = ch * 256;
+        var dst = spx_src_start;
+        for ci in n_copies {
+            let csz = copy_sz[ci];
+            for i in csz {
+                if dst + i < 256 && spx_dst_start + i < 256 {
+                    dec.specs[ch_off + dst + i] = dec.specs[ch_off + spx_dst_start + i];
+                }
+            }
+            dst += csz;
+        }
+        var bp = spx_src_start;
+        for bnd in n_spx_bands {
+            let bsz: i64 = dec.spx_bnd_sz[bnd] as i64;
+            var acc: f32 = 0.0;
+            for _ in bsz {
+                if bp < 256 {
+                    let cv = dec.specs[ch_off + bp];
+                    acc += cv * cv;
+                }
+                bp += 1;
+            }
+            rms_buf[bnd] = ac3_sqrt_f32(acc / (bsz as f32));
+        }
+        let att_c = spx_atten[ch] as i64;
+        if att_c >= 0 && att_c < 32 {
+            let a0 = EAC3_SPX_ATTEN_TAB[att_c * 3];
+            let a1 = EAC3_SPX_ATTEN_TAB[att_c * 3 + 1];
+            let a2 = EAC3_SPX_ATTEN_TAB[att_c * 3 + 2];
+            bp = spx_src_start - 2;
+            for bnd in n_spx_bands {
+                if wrapflg[bnd] != 0 && bp >= 0 && bp + 4 < 256 {
+                    dec.specs[ch_off + bp] *= a0;
+                    dec.specs[ch_off + bp + 1] *= a1;
+                    dec.specs[ch_off + bp + 2] *= a2;
+                    dec.specs[ch_off + bp + 3] *= a1;
+                    dec.specs[ch_off + bp + 4] *= a0;
+                }
+                bp += dec.spx_bnd_sz[bnd] as i64;
+            }
+        }
+        bp = spx_src_start;
+        for bnd in n_spx_bands {
+            let bsz: i64 = dec.spx_bnd_sz[bnd] as i64;
+            let nsc = dec.spx_noise[ch * 17 + bnd] * rms_buf[bnd];
+            let ssc = dec.spx_sig[ch * 17 + bnd];
+            for _ in bsz {
+                if bp < 256 {
+                    let noise = ac3_dither_next(dec.dith_lfsr) * (nsc / 0.70710678);
+                    dec.specs[ch_off + bp] = dec.specs[ch_off + bp] * ssc + noise;
+                }
+                bp += 1;
+            }
+        }
+    }
+}
+
+// Restores L/R channels from M/S rematrixing bands (`acmod == 2`).
+checkfree fn ac3_rematrix_block(
+    specs:     f32[:],
+    n_remat:   i64,
+    rematflg:  const u8[:],
+    endmant_1: i64,
+    endmant_2: i64,
+) {
+    guard specs.len >= 768 && n_remat >= 0 && n_remat <= 4 && rematflg.len >= n_remat else { return; }
+    let min_end = min(min(endmant_1, endmant_2), 253);
+    let starts: i64[5] = [13, 25, 37, 61, 253];
+    for rb in n_remat {
+        if rematflg[rb] == 0 { continue; }
+        let s = starts[rb];
+        let nxt = starts[rb + 1];
+        let e = min(min_end, nxt);
+        if s >= 0 && s < e && e <= 253 {
+            for k in s..e {
+                let l = specs[256 + k];
+                let r = specs[512 + k];
+                specs[256 + k] = l + r;
+                specs[512 + k] = l - r;
+            }
+        }
+    }
+}
+
+// Parses AC-3 / E-AC-3 two-pass delta bit allocation syntax (`dba`) into `dec.dba_*` arrays.
+fn ac3_read_dba_tables(
+    dec:      Ac3Decoder&,
+    br:       BitReader&,
+    src:      const u8[:],
+    ch_start: i64,
+    nfchans:  i64,
+) -> CodecError {
+    for ch in ch_start..(nfchans + 1) {
+        let mode, ok = br.read_u32(src, 2);
+        guard ok else { return CodecError.NeedMoreInput; }
+        guard mode != 3 else { return CodecError.ReservedField; }
+        dec.dba_mode[ch] = mode as! u8;
+    }
+    for ch in ch_start..(nfchans + 1) {
+        if dec.dba_mode[ch] == 1 {
+            let ns, ok = br.read_u32(src, 3);
+            guard ok else { return CodecError.NeedMoreInput; }
+            let nseg: i64 = (ns as i64) + 1;
+            dec.dba_nsegs[ch] = nseg as! u8;
+            for s in nseg {
+                let off, oko = br.read_u32(src, 5);
+                let len, okl = br.read_u32(src, 4);
+                let val, okv = br.read_u32(src, 3);
+                guard oko && okl && okv else { return CodecError.NeedMoreInput; }
+                let idx = ch * 8 + s;
+                dec.dba_off[idx] = off as! u8;
+                dec.dba_len[idx] = len as! u8;
+                dec.dba_val[idx] = val as! u8;
+            }
+        }
+    }
+    return CodecError.None;
+}
+
+// Decodes coupling coordinates for coupled channels (`ch = 1..nfchans`) and optional stereo phase flags.
+fn ac3_read_cpl_coords(
+    dec:        Ac3Decoder&,
+    br:         BitReader&,
+    src:        const u8[:],
+    nfchans:    i64,
+    acmod:      u8,
+    blk:        i64,
+    is_eac3:    bool,
+    n_cpl_bnds: i64,
+    ch_in_cpl:  const u8[:],
+    first_cpl:  u8[:],
+    phs_in_use: bool,
+    phsflg:     u8[:],
+) -> CodecError {
+    guard n_cpl_bnds >= 0 && n_cpl_bnds <= 18 else { return CodecError.CorruptedBitstream; }
+    var any_coe = false;
+    for ch in 1..(nfchans + 1) {
+        if ch_in_cpl[ch] == 0 {
+            first_cpl[ch] = 1;
+            continue;
+        }
+        var has_coe = is_eac3 && first_cpl[ch] != 0;
+        if !has_coe {
+            let fl, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            has_coe = fl != 0;
+        }
+        if has_coe {
+            first_cpl[ch] = 0;
+            any_coe = true;
+            let mc, okm = br.read_u32(src, 2);
+            guard okm else { return CodecError.NeedMoreInput; }
+            let mstr = (mc as i64) * 3;
+            for bnd in n_cpl_bnds {
+                let ce, oke = br.read_u32(src, 4);
+                let cm, okc = br.read_u32(src, 4);
+                guard oke && okc else { return CodecError.NeedMoreInput; }
+                let mant:  f32 = if ce == 15 { (cm as f32) / 16.0 } else { ((cm as f32) + 16.0) / 32.0 };
+                let e_eff: i64 = (if ce == 15 { 14 } else { ce as i64 }) + mstr;
+                // Divide by 2^e_eff (`e_eff <= 24`; split if > 24)
+                var sc: f32 = 8.0;
+                var rem = e_eff;
+                while rem > 24 {
+                    sc *= AC3_INV_POW2[24];
+                    rem -= 24;
+                }
+                if rem > 0 {
+                    sc *= AC3_INV_POW2[rem];
+                }
+                dec.cpl_coord[ch * 18 + bnd] = mant * sc;
+            }
+        } else if blk == 0 {
+            return CodecError.CorruptedBitstream;
+        }
+    }
+    if acmod == 2 && any_coe {
+        for bnd in n_cpl_bnds {
+            if phs_in_use {
+                let ph, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                phsflg[bnd] = ph as! u8;
+            } else {
+                phsflg[bnd] = 0;
+            }
+        }
+    }
+    return CodecError.None;
+}
+
+// Scales spectral coefficients, zeroes unused bins, runs 256/512 IMDCT + KBD OLA, and writes 256 interleaved samples.
+fn ac3_render_block_to_pcm(
+    dec:       Ac3Decoder&,
+    hdr:       const Ac3Header&,
+    nfchans:   i64,
+    nch:       i64,
+    cplinu:    bool,
+    cpl_end:   i64,
+    ch_in_cpl: const u8[:],
+    endmant:   const i64[:],
+    blksw:     const u8[:],
+    dyn_gain:  const f32[:],
+    out_pcm:   f32[:],
+    out_ch:    i64,
+    ch_slots:  const i64[:],
+    ola_base:  i64,
+) {
+    let apply_d = dec.apply_drc;
+    for c_idx in nch {
+        let ch = c_idx + 1;
+        let sp_off = ch * 256;
+        let is_lfe = hdr.lfe_on && c_idx == nfchans;
+        var end_k: i64 = if is_lfe { 7 } else if cplinu && ch_in_cpl[ch] != 0 { cpl_end } else { endmant[ch] };
+        if end_k > 256 { end_k = 256; }
+        for k in end_k..256 {
+            dec.specs[sp_off + k] = 0.0;
+        }
+        if apply_d {
+            let g_idx: i64 = if hdr.acmod == 0 && ch == 2 { 1 } else { 0 };
+            let g = dyn_gain[g_idx];
+            if g != 1.0 {
+                for k in end_k {
+                    dec.specs[sp_off + k] *= g;
+                }
+            }
+        }
+        let is_short = (!is_lfe) && blksw[ch] != 0;
+        if is_short {
+            ac3_imdct_256(dec.specs[sp_off..sp_off + 256], dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..]);
+        } else {
+            ac3_imdct_512(dec.specs[sp_off..sp_off + 256], dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..]);
+        }
+        let ola_off = (ola_base + c_idx) * 256;
+        ac3_window_ola_channel(
+            dec.time_tmp[..],
+            dec.ola[ola_off..ola_off + 256],
+            out_pcm,
+            ch_slots[c_idx],
+            out_ch,
+        );
+    }
+}
+
+// Decodes one standard AC-3 (`bsid <= 10`) 6-block syncframe body into `out_pcm`.
+fn ac3_decode_frame_body(
+    dec:      Ac3Decoder&,
+    br:       BitReader&,
+    src:      const u8[:],
+    hdr:      const Ac3Header&,
+    out_pcm:  f32[:],
+    out_ch:   i64,
+    ch_slots: const i64[:],
+    ola_base: i64,
+) -> CodecError {
+    let nfchans: i64 = hdr.fbw_channels as i64;
+    let nch:     i64 = hdr.channels as i64;
+    let acmod = hdr.acmod;
+    let fscod: i64 = hdr.fscod as i64;
+    let sr_shift = hdr.sr_shift;
+
+    var blksw:     u8[8]  = [0; 8];
+    var dithflag:  u8[8]  = [1; 8];
+    var dyn_gain:  f32[2] = [1.0; 2];
+    var ch_in_cpl: u8[8]  = [0; 8];
+    var first_cpl: u8[8]  = [1; 8];
+    var phsflg:    u8[18] = [0; 18];
+    var rematflg:  u8[4]  = [0; 4];
+    var endmant:   i64[8] = [253; 8];
+    var fgain:     i16[8] = [AC3_FAST_GAIN[4]; 8];
+    var snroffst:  i32[8] = [0; 8];
+    var expstr:    u8[8]  = [0; 8];
+
+    var cplinu = false;
+    var phs_in_use = false;
+    var cpl_start:  i64 = 0;
+    var cpl_end:    i64 = 0;
+    var n_cpl_bnds: i64 = 0;
+    var n_remat:    i64 = 0;
+    var cplfleak:   i32 = 0;
+    var cplsleak:   i32 = 0;
+    var sdecay:     i16 = AC3_SLOW_DECAY[2];
+    var fdecay:     i16 = AC3_FAST_DECAY[1];
+    var sgain:      i16 = AC3_SLOW_GAIN[1];
+    var dbknee:     i16 = AC3_DB_PER_BIT[2];
+    var floor:      i16 = AC3_FLOOR_TAB[7];
+    for i in 8 {
+        dec.dba_mode[i] = 2;
+        dec.dba_nsegs[i] = 0;
+    }
+    for i in 25 {
+        dec.cpl_bnd_struct[i] = if i < EAC3_DEF_CPL_BAND.len { EAC3_DEF_CPL_BAND[i] } else { 0 };
+    }
+
+    for blk in 6 {
+        for ch in 1..(nfchans + 1) {
+            let v, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            blksw[ch] = v as! u8;
+        }
+        for ch in 1..(nfchans + 1) {
+            let v, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            dithflag[ch] = v as! u8;
+        }
+        let n_dyn: i64 = if acmod == 0 { 2 } else { 1 };
+        for i in n_dyn {
+            let de, okd = br.read_u32(src, 1);
+            guard okd else { return CodecError.NeedMoreInput; }
+            if de != 0 {
+                let dv, okv = br.read_u32(src, 8);
+                guard okv else { return CodecError.NeedMoreInput; }
+                dyn_gain[i] = AC3_DYN_RNG_TAB[dv as i64];
+            } else if blk == 0 {
+                dyn_gain[i] = 1.0;
+            }
+        }
+        let cplstre, okcs = br.read_u32(src, 1);
+        guard okcs else { return CodecError.NeedMoreInput; }
+        if cplstre != 0 {
+            let ciu, okc = br.read_u32(src, 1);
+            guard okc else { return CodecError.NeedMoreInput; }
+            cplinu = ciu != 0;
+            if cplinu {
+                guard acmod >= 2 else { return CodecError.CorruptedBitstream; }
+                for ch in 1..(nfchans + 1) {
+                    let v, ok = br.read_u32(src, 1);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    ch_in_cpl[ch] = v as! u8;
+                }
+                if acmod == 2 {
+                    let v, ok = br.read_u32(src, 1);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    phs_in_use = v != 0;
+                } else {
+                    phs_in_use = false;
+                }
+                let sb0, oks0 = br.read_u32(src, 4);
+                let sb1_raw, oks1 = br.read_u32(src, 4);
+                guard oks0 && oks1 else { return CodecError.NeedMoreInput; }
+                let sb1 = (sb1_raw as i64) + 3;
+                guard (sb0 as i64) < sb1 else { return CodecError.CorruptedBitstream; }
+                cpl_start = (sb0 as i64) * 12 + 37;
+                cpl_end = sb1 * 12 + 37;
+                let nb, berr = ac3_decode_band_structure(
+                    br, src, blk, false, sb0 as i64, sb1,
+                    EAC3_DEF_CPL_BAND[..], dec.cpl_bnd_struct[..], dec.cpl_bnd_sz[..],
+                );
+                if !berr.ok() { return berr; }
+                guard nb <= 18 else { return CodecError.CorruptedBitstream; }
+                n_cpl_bnds = nb;
+            } else {
+                for ch in 1..(nfchans + 1) {
+                    ch_in_cpl[ch] = 0;
+                    first_cpl[ch] = 1;
+                }
+                phs_in_use = false;
+            }
+        } else if blk == 0 {
+            return CodecError.CorruptedBitstream;
+        }
+
+        if cplinu {
+            let cerr = ac3_read_cpl_coords(
+                dec, br, src, nfchans, acmod, blk, false, n_cpl_bnds,
+                ch_in_cpl[..], first_cpl[..], phs_in_use, phsflg[..],
+            );
+            if !cerr.ok() { return cerr; }
+        }
+
+        if acmod == 2 {
+            let rematstr, okr = br.read_u32(src, 1);
+            guard okr else { return CodecError.NeedMoreInput; }
+            if rematstr != 0 {
+                n_remat = 4;
+                if cplinu && cpl_start <= 61 {
+                    n_remat -= if cpl_start == 37 { 2 } else { 1 };
+                }
+                for rb in n_remat {
+                    let v, ok = br.read_u32(src, 1);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    rematflg[rb] = v as! u8;
+                }
+            }
+        }
+
+        let ch_begin: i64 = if cplinu { 0 } else { 1 };
+        for ch in ch_begin..(nfchans + 1) {
+            let es, ok = br.read_u32(src, 2);
+            guard ok else { return CodecError.NeedMoreInput; }
+            expstr[ch] = es as! u8;
+        }
+        if hdr.lfe_on {
+            let es, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            expstr[nfchans + 1] = es as! u8;
+        }
+
+        for ch in 1..(nfchans + 1) {
+            if expstr[ch] != 0 {
+                if ch_in_cpl[ch] != 0 {
+                    endmant[ch] = cpl_start;
+                } else {
+                    let cbw, ok = br.read_u32(src, 6);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    guard cbw <= 60 else { return CodecError.CorruptedBitstream; }
+                    endmant[ch] = ((cbw as i64) + 12) * 3 + 37;
+                }
+            } else if ch_in_cpl[ch] != 0 {
+                endmant[ch] = cpl_start;
+            }
+        }
+
+        let ch_end: i64 = nfchans + 1 + (if hdr.lfe_on { 1 } else { 0 });
+        for ch in ch_begin..ch_end {
+            let es: i64 = expstr[ch] as i64;
+            if es == 0 { continue; }
+            let absv, oka = br.read_u32(src, 4);
+            guard oka else { return CodecError.NeedMoreInput; }
+            let ch_off = ch * 256;
+            if ch == 0 {
+                let aexp = (absv << 1) as! i8;
+                let ngrps = (cpl_end - cpl_start) / (3 << ((es - 1) as! u64));
+                let eerr = ac3_decode_exponents(br, src, es, ngrps, aexp, dec.ch_exps[ch_off..ch_off + 256], cpl_start);
+                if !eerr.ok() { return eerr; }
+            } else if hdr.lfe_on && ch == nfchans + 1 {
+                let aexp = absv as! i8;
+                dec.ch_exps[ch_off] = aexp;
+                let eerr = ac3_decode_exponents(br, src, es, 2, aexp, dec.ch_exps[ch_off..ch_off + 256], 1);
+                if !eerr.ok() { return eerr; }
+            } else {
+                let aexp = absv as! i8;
+                dec.ch_exps[ch_off] = aexp;
+                let gsz: i64 = 3 << ((es - 1) as! u64);
+                let ngrps = (endmant[ch] + gsz - 4) / gsz;
+                let eerr = ac3_decode_exponents(br, src, es, ngrps, aexp, dec.ch_exps[ch_off..ch_off + 256], 1);
+                if !eerr.ok() { return eerr; }
+                guard br_skip_bits(br, src, 2) else { return CodecError.NeedMoreInput; }
+            }
+        }
+
+        let baie, okb = br.read_u32(src, 1);
+        guard okb else { return CodecError.NeedMoreInput; }
+        if baie != 0 {
+            let c0, ok0 = br.read_u32(src, 2);
+            let c1, ok1 = br.read_u32(src, 2);
+            let c2, ok2 = br.read_u32(src, 2);
+            let c3, ok3 = br.read_u32(src, 2);
+            let c4, ok4 = br.read_u32(src, 3);
+            guard ok0 && ok1 && ok2 && ok3 && ok4 else { return CodecError.NeedMoreInput; }
+            sdecay = AC3_SLOW_DECAY[c0 as i64];
+            fdecay = AC3_FAST_DECAY[c1 as i64];
+            sgain = AC3_SLOW_GAIN[c2 as i64];
+            dbknee = AC3_DB_PER_BIT[c3 as i64];
+            floor = AC3_FLOOR_TAB[c4 as i64];
+        } else if blk == 0 {
+            return CodecError.CorruptedBitstream;
+        }
+
+        let snre, oksn = br.read_u32(src, 1);
+        guard oksn else { return CodecError.NeedMoreInput; }
+        if snre != 0 {
+            let cs, okcs = br.read_u32(src, 6);
+            guard okcs else { return CodecError.NeedMoreInput; }
+            let csnr: i32 = ((cs as i32) - 15) * 16;
+            for ch in ch_begin..ch_end {
+                let fs, okfs = br.read_u32(src, 4);
+                let fg, okfg = br.read_u32(src, 3);
+                guard okfs && okfg else { return CodecError.NeedMoreInput; }
+                snroffst[ch] = (csnr + (fs as i32)) * 4;
+                fgain[ch] = AC3_FAST_GAIN[fg];
+            }
+        } else if blk == 0 {
+            return CodecError.CorruptedBitstream;
+        }
+
+        if cplinu {
+            let clke, okcl = br.read_u32(src, 1);
+            guard okcl else { return CodecError.NeedMoreInput; }
+            if clke != 0 {
+                let fl, okfl = br.read_u32(src, 3);
+                let sl, oksl = br.read_u32(src, 3);
+                guard okfl && oksl else { return CodecError.NeedMoreInput; }
+                cplfleak = fl as i32;
+                cplsleak = sl as i32;
+            }
+        }
+
+        let dbae, okdb = br.read_u32(src, 1);
+        guard okdb else { return CodecError.NeedMoreInput; }
+        if dbae != 0 {
+            let derr = ac3_read_dba_tables(dec, br, src, ch_begin, nfchans);
+            if !derr.ok() { return derr; }
+        } else if blk == 0 {
+            for ch in 8 { dec.dba_mode[ch] = 2; }
+        }
+
+        let skipe, oksk = br.read_u32(src, 1);
+        guard oksk else { return CodecError.NeedMoreInput; }
+        if skipe != 0 {
+            let skl, oksl = br.read_u32(src, 9);
+            guard oksl else { return CodecError.NeedMoreInput; }
+            guard br_skip_bits(br, src, (skl as i64) * 8) else { return CodecError.NeedMoreInput; }
+        }
+
+        for ch in ch_begin..ch_end {
+            let is_lfe = hdr.lfe_on && ch == nfchans + 1;
+            let is_cpl = ch == 0;
+            let s_bin: i64 = if is_cpl { cpl_start } else { 0 };
+            let e_bin: i64 = if is_cpl { cpl_end } else if is_lfe { 7 } else { endmant[ch] };
+            let db_s = ch * 8;
+            ac3_bit_alloc(
+                dec, fscod, sr_shift, ch * 256, s_bin, e_bin,
+                fgain[ch], snroffst[ch], sdecay, fdecay, sgain, dbknee, floor,
+                dec.dba_mode[ch], dec.dba_nsegs[ch],
+                dec.dba_off[db_s..db_s + 8], dec.dba_len[db_s..db_s + 8], dec.dba_val[db_s..db_s + 8],
+                is_lfe, is_cpl, cplfleak, cplsleak, false,
+            );
+        }
+
+        var mg = Ac3MantGroups {};
+        var got_cpl = false;
+        for ch in 1..ch_end {
+            let is_lfe = hdr.lfe_on && ch == nfchans + 1;
+            let e_m: i64 = if is_lfe { 7 } else { endmant[ch] };
+            let merr = ac3_decode_mantissas_ch(dec, br, src, mg, ch, 0, e_m, !is_lfe && dithflag[ch] != 0);
+            if !merr.ok() { return merr; }
+            if !is_lfe && cplinu && ch_in_cpl[ch] != 0 && !got_cpl {
+                got_cpl = true;
+                let cerr = ac3_decode_mantissas_ch(dec, br, src, mg, 0, cpl_start, cpl_end, false);
+                if !cerr.ok() { return cerr; }
+                ac3_uncouple_block(
+                    dec, nfchans, acmod, blk, cpl_start, n_cpl_bnds,
+                    ch_in_cpl[..], phsflg[..], dithflag[..], false,
+                );
+            }
+        }
+        if acmod == 2 {
+            ac3_rematrix_block(dec.specs[..], n_remat, rematflg[..], endmant[1], endmant[2]);
+        }
+
+        let blk_off = blk * 256 * out_ch;
+        ac3_render_block_to_pcm(
+            dec, hdr, nfchans, nch, cplinu, cpl_end, ch_in_cpl[..],
+            endmant[..], blksw[..], dyn_gain[..],
+            out_pcm[blk_off..blk_off + 256 * out_ch], out_ch, ch_slots, ola_base,
+        );
+    }
+    return CodecError.None;
+}
+
+// Decodes E-AC-3 (`11 <= bsid <= 16`) `audfrm` and 1..6 `audblk` payloads into `out_pcm`.
+fn eac3_decode_frame_body(
+    dec:      Ac3Decoder&,
+    br:       BitReader&,
+    src:      const u8[:],
+    hdr:      const Ac3Header&,
+    out_pcm:  f32[:],
+    out_ch:   i64,
+    ch_slots: const i64[:],
+    ola_base: i64,
+) -> CodecError {
+    let nfchans: i64 = hdr.fbw_channels as i64;
+    let nch:     i64 = hdr.channels as i64;
+    let acmod = hdr.acmod;
+    let fscod: i64 = hdr.fscod as i64;
+    let sr_shift = hdr.sr_shift;
+    let num_blks = hdr.num_blocks;
+    let ch_end: i64 = nfchans + 1 + (if hdr.lfe_on { 1 } else { 0 });
+
+    var ac3_expstr = true;
+    var parse_aht = false;
+    if num_blks == 6 {
+        let ae, okae = br.read_u32(src, 1);
+        let pa, okpa = br.read_u32(src, 1);
+        guard okae && okpa else { return CodecError.NeedMoreInput; }
+        ac3_expstr = ae != 0;
+        parse_aht = pa != 0;
+    }
+
+    let snr_strat, oksn = br.read_u32(src, 2);
+    let tpp_f, oktp = br.read_u32(src, 1);
+    let bsw_f, okbs = br.read_u32(src, 1);
+    let dth_f, okdt = br.read_u32(src, 1);
+    let bai_f, okbi = br.read_u32(src, 1);
+    let fgn_f, okfg = br.read_u32(src, 1);
+    let dba_f, okdb = br.read_u32(src, 1);
+    let skp_f, oksk = br.read_u32(src, 1);
+    let spx_f, oksp = br.read_u32(src, 1);
+    guard oksn && oktp && okbs && okdt && okbi && okfg && okdb && oksk && oksp else {
+        return CodecError.NeedMoreInput;
+    }
+    let blksw_syn = bsw_f != 0;
+    let dith_syn = dth_f != 0;
+    let bai_syn = bai_f != 0;
+    let fgain_syn = fgn_f != 0;
+    let dba_syn = dba_f != 0;
+    let skip_syn = skp_f != 0;
+    let parse_spx_atten = spx_f != 0;
+
+    var blksw:    u8[8] = [0; 8];
+    var dithflag: u8[8] = [0; 8];
+    if !dith_syn {
+        for ch in 1..(nfchans + 1) { dithflag[ch] = 1; }
+    }
+    var dyn_gain: f32[2] = [1.0; 2];
+    var sdecay:   i16    = AC3_SLOW_DECAY[2];
+    var fdecay:   i16    = AC3_FAST_DECAY[1];
+    var sgain:    i16    = AC3_SLOW_GAIN[1];
+    var dbknee:   i16    = AC3_DB_PER_BIT[2];
+    var floor:    i16    = AC3_FLOOR_TAB[7];
+
+    var cpl_stre:   u8[6] = [0; 6];
+    var cpl_in_use: u8[6] = [0; 6];
+    var n_cpl_blks: i64   = 0;
+    if acmod > 1 {
+        for b in num_blks {
+            if b == 0 {
+                cpl_stre[0] = 1;
+            } else {
+                let cs, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                cpl_stre[b] = cs as! u8;
+            }
+            if cpl_stre[b] != 0 {
+                let ci, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                cpl_in_use[b] = ci as! u8;
+            } else {
+                cpl_in_use[b] = cpl_in_use[b - 1];
+            }
+            if cpl_in_use[b] != 0 { n_cpl_blks += 1; }
+        }
+    }
+
+    var expstr_tbl: u8[48] = [0; 48];
+    if ac3_expstr {
+        for b in num_blks {
+            let start_c: i64 = if cpl_in_use[b] != 0 { 0 } else { 1 };
+            for ch in start_c..(nfchans + 1) {
+                let es, ok = br.read_u32(src, 2);
+                guard ok else { return CodecError.NeedMoreInput; }
+                expstr_tbl[b * 8 + ch] = es as! u8;
+            }
+        }
+    } else {
+        let start_c: i64 = if acmod > 1 && n_cpl_blks > 0 { 0 } else { 1 };
+        for ch in start_c..(nfchans + 1) {
+            let fc, ok = br.read_u32(src, 5);
+            guard ok else { return CodecError.NeedMoreInput; }
+            for b in 6 {
+                expstr_tbl[b * 8 + ch] = EAC3_FRM_EXPSTR[(fc as i64) * 6 + b];
+            }
+        }
+    }
+    if hdr.lfe_on {
+        for b in num_blks {
+            let es, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            expstr_tbl[b * 8 + nfchans + 1] = es as! u8;
+        }
+    }
+    if hdr.stream_type == Ac3StreamType.Independent {
+        var skip_conv = num_blks == 6;
+        if !skip_conv {
+            let cv, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            skip_conv = cv != 0;
+        }
+        if skip_conv {
+            guard br_skip_bits(br, src, 5 * nfchans) else { return CodecError.NeedMoreInput; }
+        }
+    }
+
+    var use_aht: bool[8] = [false; 8];
+    if parse_aht {
+        let start_a: i64 = if n_cpl_blks == 6 { 0 } else { 1 };
+        for ch in start_a..ch_end {
+            var aht_ok = true;
+            for b in 1..6 {
+                if expstr_tbl[b * 8 + ch] != 0 || (ch == 0 && cpl_stre[b] != 0) {
+                    aht_ok = false;
+                    break;
+                }
+            }
+            if aht_ok {
+                let v, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                use_aht[ch] = v != 0;
+            }
+        }
+    }
+
+    var snroffst: i32[8] = [0; 8];
+    if snr_strat == 0 {
+        let cs, okc = br.read_u32(src, 6);
+        let fs, okf = br.read_u32(src, 4);
+        guard okc && okf else { return CodecError.NeedMoreInput; }
+        let so: i32 = (((cs as i32) - 15) * 16 + (fs as i32)) * 4;
+        for ch in 8 { snroffst[ch] = so; }
+    }
+    if tpp_f != 0 {
+        for _ in nfchans {
+            let fl, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                guard br_skip_bits(br, src, 18) else { return CodecError.NeedMoreInput; }
+            }
+        }
+    }
+    var spx_atten: i8[8] = [-1; 8];
+    for ch in 1..(nfchans + 1) {
+        if parse_spx_atten {
+            let fl, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                let v, okv = br.read_u32(src, 5);
+                guard okv else { return CodecError.NeedMoreInput; }
+                spx_atten[ch] = v as! i8;
+            }
+        }
+    }
+    if num_blks > 1 {
+        let bsi, okb = br.read_u32(src, 1);
+        guard okb else { return CodecError.NeedMoreInput; }
+        if bsi != 0 {
+            let w_m2: u64 = if hdr.words > 2 { (hdr.words - 2) as! u64 } else { 1 };
+            let lg2:  i64 = 63 - clz(w_m2);
+            let skip_n = (num_blks - 1) * (4 + lg2);
+            guard br_skip_bits(br, src, skip_n) else { return CodecError.NeedMoreInput; }
+        }
+    }
+
+    var first_spx: u8[8] = [1; 8];
+    var first_cpl: u8[8] = [1; 8];
+    var first_cpl_leak = true;
+    var spx_in_use = false;
+    var spx_ch:        u8[8] = [0; 8];
+    var spx_dst_start: i64   = 0;
+    var spx_dst_end:   i64   = 0;
+    var spx_src_start: i64   = 0;
+    var n_spx_bnds:    i64   = 0;
+
+    var ch_in_cpl:  u8[8]  = [0; 8];
+    var phsflg:     u8[18] = [0; 18];
+    var rematflg:   u8[4]  = [0; 4];
+    var endmant:    i64[8] = [253; 8];
+    var fgain:      i16[8] = [AC3_FAST_GAIN[4]; 8];
+    var cpl_start:  i64    = 0;
+    var cpl_end:    i64    = 0;
+    var n_cpl_bnds: i64    = 0;
+    var n_remat:    i64    = 0;
+    var phs_in_use = false;
+    var cplfleak: i32 = 0;
+    var cplsleak: i32 = 0;
+    for i in 8 {
+        dec.dba_mode[i] = 2;
+        dec.dba_nsegs[i] = 0;
+    }
+    for i in 25 {
+        dec.cpl_bnd_struct[i] = if i < EAC3_DEF_CPL_BAND.len { EAC3_DEF_CPL_BAND[i] } else { 0 };
+        dec.spx_bnd_struct[i] = if i < EAC3_DEF_SPX_BAND.len { EAC3_DEF_SPX_BAND[i] } else { 0 };
+    }
+
+    for blk in num_blks {
+        if blksw_syn {
+            for ch in 1..(nfchans + 1) {
+                let v, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                blksw[ch] = v as! u8;
+            }
+        }
+        if dith_syn {
+            for ch in 1..(nfchans + 1) {
+                let v, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                dithflag[ch] = v as! u8;
+            }
+        }
+        let n_dyn: i64 = if acmod == 0 { 2 } else { 1 };
+        for i in n_dyn {
+            let de, okd = br.read_u32(src, 1);
+            guard okd else { return CodecError.NeedMoreInput; }
+            if de != 0 {
+                let dv, okv = br.read_u32(src, 8);
+                guard okv else { return CodecError.NeedMoreInput; }
+                dyn_gain[i] = AC3_DYN_RNG_TAB[dv as i64];
+            } else if blk == 0 {
+                dyn_gain[i] = 1.0;
+            }
+        }
+
+        var read_spx = blk == 0;
+        if !read_spx {
+            let fl, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            read_spx = fl != 0;
+        }
+        if read_spx {
+            let siu, oks = br.read_u32(src, 1);
+            guard oks else { return CodecError.NeedMoreInput; }
+            spx_in_use = siu != 0;
+            if spx_in_use {
+                if acmod == 1 {
+                    spx_ch[1] = 1;
+                } else {
+                    let mask, okm = br.read_u32(src, nfchans as! i32);
+                    guard okm else { return CodecError.NeedMoreInput; }
+                    var m_tmp = mask;
+                    var ch = nfchans;
+                    while ch >= 1 {
+                        spx_ch[ch] = (m_tmp & 1) as! u8;
+                        m_tmp >>= 1;
+                        ch -= 1;
+                    }
+                }
+                let dst_c, okd = br.read_u32(src, 2);
+                let s0_c, oks0 = br.read_u32(src, 3);
+                let s1_c, oks1 = br.read_u32(src, 3);
+                guard okd && oks0 && oks1 else { return CodecError.NeedMoreInput; }
+                var sb0 = (s0_c as i64) + 2;
+                if sb0 > 7 { sb0 += sb0 - 7; }
+                var sb1 = (s1_c as i64) + 5;
+                if sb1 > 7 { sb1 += sb1 - 7; }
+                guard sb0 < sb1 else { return CodecError.CorruptedBitstream; }
+                spx_dst_start = (dst_c as i64) * 12 + 25;
+                spx_src_start = sb0 * 12 + 25;
+                spx_dst_end = sb1 * 12 + 25;
+                guard spx_dst_start < spx_src_start && spx_dst_end <= 253 else {
+                    return CodecError.CorruptedBitstream;
+                }
+                let nb, berr = ac3_decode_band_structure(
+                    br, src, blk, true, sb0, sb1,
+                    EAC3_DEF_SPX_BAND[..], dec.spx_bnd_struct[..], dec.spx_bnd_sz[..],
+                );
+                if !berr.ok() { return berr; }
+                guard nb <= 17 else { return CodecError.CorruptedBitstream; }
+                n_spx_bnds = nb;
+            }
+        }
+        if !spx_in_use {
+            for ch in 1..(nfchans + 1) {
+                spx_ch[ch] = 0;
+                first_spx[ch] = 1;
+            }
+        } else {
+            for ch in 1..(nfchans + 1) {
+                if spx_ch[ch] == 0 {
+                    first_spx[ch] = 1;
+                    continue;
+                }
+                var has_sc = first_spx[ch] != 0;
+                if !has_sc {
+                    let fl, ok = br.read_u32(src, 1);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    has_sc = fl != 0;
+                }
+                if has_sc {
+                    first_spx[ch] = 0;
+                    let bl_c, okb = br.read_u32(src, 5);
+                    let ms_c, okm = br.read_u32(src, 2);
+                    guard okb && okm else { return CodecError.NeedMoreInput; }
+                    let spx_blend: f32 = (bl_c as f32) * (1.0 / 32.0);
+                    let mspx:      i64 = (ms_c as i64) * 3;
+                    var bpos = spx_src_start;
+                    for bnd in n_spx_bnds {
+                        let bsz: i64 = dec.spx_bnd_sz[bnd] as i64;
+                        var nratio: f32 = (((bpos + (bsz >> 1)) as f32) / (spx_dst_end as f32)) - spx_blend;
+                        if nratio < 0.0 { nratio = 0.0; }
+                        if nratio > 1.0 { nratio = 1.0; }
+                        let nblend = ac3_sqrt_f32(3.0 * nratio);
+                        let sblend = ac3_sqrt_f32(1.0 - nratio);
+                        bpos += bsz;
+                        let ce, oke = br.read_u32(src, 4);
+                        let cm, okc = br.read_u32(src, 2);
+                        guard oke && okc else { return CodecError.NeedMoreInput; }
+                        let mant_sc: f32 = if ce == 15 { (cm as f32) * 8.0 } else { ((cm as f32) + 4.0) * 4.0 };
+                        var e_tot: i64 = (ce as i64) + mspx;
+                        var sc:    f32 = mant_sc;
+                        while e_tot > 24 { sc *= AC3_INV_POW2[24]; e_tot -= 24; }
+                        if e_tot > 0 { sc *= AC3_INV_POW2[e_tot]; }
+                        dec.spx_noise[ch * 17 + bnd] = nblend * sc;
+                        dec.spx_sig[ch * 17 + bnd] = sblend * sc;
+                    }
+                }
+            }
+        }
+
+        let cplinu = cpl_in_use[blk] != 0;
+        if cpl_stre[blk] != 0 {
+            if cplinu {
+                guard acmod >= 2 else { return CodecError.CorruptedBitstream; }
+                let ecpl, okec = br.read_u32(src, 1);
+                guard okec else { return CodecError.NeedMoreInput; }
+                guard ecpl == 0 else { return CodecError.UnsupportedFormat; }
+                if acmod == 2 {
+                    ch_in_cpl[1] = 1;
+                    ch_in_cpl[2] = 1;
+                } else {
+                    for ch in 1..(nfchans + 1) {
+                        let v, ok = br.read_u32(src, 1);
+                        guard ok else { return CodecError.NeedMoreInput; }
+                        ch_in_cpl[ch] = v as! u8;
+                    }
+                }
+                if acmod == 2 {
+                    let v, ok = br.read_u32(src, 1);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    phs_in_use = v != 0;
+                } else {
+                    phs_in_use = false;
+                }
+                let sb0, oks0 = br.read_u32(src, 4);
+                guard oks0 else { return CodecError.NeedMoreInput; }
+                var sb1: i64 = 0;
+                if spx_in_use {
+                    sb1 = (spx_src_start - 37) / 12;
+                } else {
+                    let sb1_raw, oks1 = br.read_u32(src, 4);
+                    guard oks1 else { return CodecError.NeedMoreInput; }
+                    sb1 = (sb1_raw as i64) + 3;
+                }
+                guard (sb0 as i64) < sb1 else { return CodecError.CorruptedBitstream; }
+                cpl_start = (sb0 as i64) * 12 + 37;
+                cpl_end = sb1 * 12 + 37;
+                let nb, berr = ac3_decode_band_structure(
+                    br, src, blk, true, sb0 as i64, sb1,
+                    EAC3_DEF_CPL_BAND[..], dec.cpl_bnd_struct[..], dec.cpl_bnd_sz[..],
+                );
+                if !berr.ok() { return berr; }
+                guard nb <= 18 else { return CodecError.CorruptedBitstream; }
+                n_cpl_bnds = nb;
+            } else {
+                for ch in 1..(nfchans + 1) {
+                    ch_in_cpl[ch] = 0;
+                    first_cpl[ch] = 1;
+                }
+                first_cpl_leak = true;
+                phs_in_use = false;
+            }
+        }
+        if cplinu {
+            let cerr = ac3_read_cpl_coords(
+                dec, br, src, nfchans, acmod, blk, true, n_cpl_bnds,
+                ch_in_cpl[..], first_cpl[..], phs_in_use, phsflg[..],
+            );
+            if !cerr.ok() { return cerr; }
+        }
+        if acmod == 2 {
+            var read_rm = blk == 0;
+            if !read_rm {
+                let fl, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                read_rm = fl != 0;
+            }
+            if read_rm {
+                n_remat = 4;
+                if cplinu && cpl_start <= 61 {
+                    n_remat -= if cpl_start == 37 { 2 } else { 1 };
+                } else if spx_in_use && spx_src_start <= 61 {
+                    n_remat -= 1;
+                }
+                for rb in n_remat {
+                    let v, ok = br.read_u32(src, 1);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    rematflg[rb] = v as! u8;
+                }
+            }
+        }
+
+        let ch_begin: i64 = if cplinu { 0 } else { 1 };
+        for ch in 1..(nfchans + 1) {
+            if expstr_tbl[blk * 8 + ch] != 0 {
+                if ch_in_cpl[ch] != 0 {
+                    endmant[ch] = cpl_start;
+                } else if spx_ch[ch] != 0 {
+                    endmant[ch] = spx_src_start;
+                } else {
+                    let cbw, ok = br.read_u32(src, 6);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    guard cbw <= 60 else { return CodecError.CorruptedBitstream; }
+                    endmant[ch] = (cbw as i64) * 3 + 73;
+                }
+            } else if ch_in_cpl[ch] != 0 {
+                endmant[ch] = cpl_start;
+            } else if spx_ch[ch] != 0 {
+                endmant[ch] = spx_src_start;
+            }
+        }
+        for ch in ch_begin..ch_end {
+            let es: i64 = expstr_tbl[blk * 8 + ch] as i64;
+            if es == 0 { continue; }
+            let absv, oka = br.read_u32(src, 4);
+            guard oka else { return CodecError.NeedMoreInput; }
+            let ch_off = ch * 256;
+            if ch == 0 {
+                let aexp = (absv << 1) as! i8;
+                let ngrps = (cpl_end - cpl_start) / (3 << ((es - 1) as! u64));
+                let eerr = ac3_decode_exponents(br, src, es, ngrps, aexp, dec.ch_exps[ch_off..ch_off + 256], cpl_start);
+                if !eerr.ok() { return eerr; }
+            } else if hdr.lfe_on && ch == nfchans + 1 {
+                let aexp = absv as! i8;
+                dec.ch_exps[ch_off] = aexp;
+                let eerr = ac3_decode_exponents(br, src, es, 2, aexp, dec.ch_exps[ch_off..ch_off + 256], 1);
+                if !eerr.ok() { return eerr; }
+            } else {
+                let aexp = absv as! i8;
+                dec.ch_exps[ch_off] = aexp;
+                let gsz: i64 = 3 << ((es - 1) as! u64);
+                let ngrps = (endmant[ch] + gsz - 4) / gsz;
+                let eerr = ac3_decode_exponents(br, src, es, ngrps, aexp, dec.ch_exps[ch_off..ch_off + 256], 1);
+                if !eerr.ok() { return eerr; }
+                guard br_skip_bits(br, src, 2) else { return CodecError.NeedMoreInput; }
+            }
+        }
+
+        if bai_syn {
+            let fl, okb = br.read_u32(src, 1);
+            guard okb else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                let c0, ok0 = br.read_u32(src, 2);
+                let c1, ok1 = br.read_u32(src, 2);
+                let c2, ok2 = br.read_u32(src, 2);
+                let c3, ok3 = br.read_u32(src, 2);
+                let c4, ok4 = br.read_u32(src, 3);
+                guard ok0 && ok1 && ok2 && ok3 && ok4 else { return CodecError.NeedMoreInput; }
+                sdecay = AC3_SLOW_DECAY[c0 as i64];
+                fdecay = AC3_FAST_DECAY[c1 as i64];
+                sgain = AC3_SLOW_GAIN[c2 as i64];
+                dbknee = AC3_DB_PER_BIT[c3 as i64];
+                floor = AC3_FLOOR_TAB[c4 as i64];
+            }
+        }
+        if blk == 0 && snr_strat != 0 {
+            let fl, oks = br.read_u32(src, 1);
+            guard oks else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                let cs, okcs = br.read_u32(src, 6);
+                guard okcs else { return CodecError.NeedMoreInput; }
+                let csnr: i32 = ((cs as i32) - 15) * 16;
+                var cur_so: i32 = 0;
+                for ch in ch_begin..ch_end {
+                    if ch == ch_begin || snr_strat == 2 {
+                        let fs, okfs = br.read_u32(src, 4);
+                        guard okfs else { return CodecError.NeedMoreInput; }
+                        cur_so = (csnr + (fs as i32)) * 4;
+                    }
+                    snroffst[ch] = cur_so;
+                }
+            }
+        }
+        var read_fg = false;
+        if fgain_syn {
+            let fl, okf = br.read_u32(src, 1);
+            guard okf else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                read_fg = true;
+                for ch in ch_begin..ch_end {
+                    let fg, ok = br.read_u32(src, 3);
+                    guard ok else { return CodecError.NeedMoreInput; }
+                    fgain[ch] = AC3_FAST_GAIN[fg as i64];
+                }
+            }
+        }
+        if !read_fg && blk == 0 {
+            for ch in ch_begin..ch_end { fgain[ch] = AC3_FAST_GAIN[4]; }
+        }
+        if hdr.stream_type == Ac3StreamType.Independent {
+            let fl, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                guard br_skip_bits(br, src, 10) else { return CodecError.NeedMoreInput; }
+            }
+        }
+        if cplinu {
+            var read_lk = first_cpl_leak;
+            if !read_lk {
+                let fl, ok = br.read_u32(src, 1);
+                guard ok else { return CodecError.NeedMoreInput; }
+                read_lk = fl != 0;
+            }
+            if read_lk {
+                let fl, ok1 = br.read_u32(src, 3);
+                let sl, ok2 = br.read_u32(src, 3);
+                guard ok1 && ok2 else { return CodecError.NeedMoreInput; }
+                cplfleak = fl as i32;
+                cplsleak = sl as i32;
+            }
+            first_cpl_leak = false;
+        }
+        if dba_syn {
+            let fl, ok = br.read_u32(src, 1);
+            guard ok else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                let derr = ac3_read_dba_tables(dec, br, src, ch_begin, nfchans);
+                if !derr.ok() { return derr; }
+            } else if blk == 0 {
+                for ch in 8 { dec.dba_mode[ch] = 2; }
+            }
+        } else if blk == 0 {
+            for ch in 8 { dec.dba_mode[ch] = 2; }
+        }
+
+        for ch in ch_begin..ch_end {
+            let is_lfe = hdr.lfe_on && ch == nfchans + 1;
+            let is_cpl = ch == 0;
+            let s_bin: i64 = if is_cpl { cpl_start } else { 0 };
+            let e_bin: i64 = if is_cpl { cpl_end } else if is_lfe { 7 } else { endmant[ch] };
+            let db_s = ch * 8;
+            ac3_bit_alloc(
+                dec, fscod, sr_shift, ch * 256, s_bin, e_bin,
+                fgain[ch], snroffst[ch], sdecay, fdecay, sgain, dbknee, floor,
+                dec.dba_mode[ch], dec.dba_nsegs[ch],
+                dec.dba_off[db_s..db_s + 8], dec.dba_len[db_s..db_s + 8], dec.dba_val[db_s..db_s + 8],
+                is_lfe, is_cpl, cplfleak, cplsleak, use_aht[ch],
+            );
+        }
+
+        if skip_syn {
+            let fl, oks = br.read_u32(src, 1);
+            guard oks else { return CodecError.NeedMoreInput; }
+            if fl != 0 {
+                let skl, okl = br.read_u32(src, 9);
+                guard okl else { return CodecError.NeedMoreInput; }
+                guard br_skip_bits(br, src, (skl as i64) * 8) else { return CodecError.NeedMoreInput; }
+            }
+        }
+
+        var mg = Ac3MantGroups {};
+        var got_cpl = false;
+        for ch in 1..ch_end {
+            let is_lfe = hdr.lfe_on && ch == nfchans + 1;
+            let e_m: i64 = if is_lfe { 7 } else { endmant[ch] };
+            let ch_off = ch * 256;
+            if !use_aht[ch] {
+                let merr = ac3_decode_mantissas_ch(dec, br, src, mg, ch, 0, e_m, !is_lfe && dithflag[ch] != 0);
+                if !merr.ok() { return merr; }
+            } else {
+                if blk == 0 {
+                    let aerr = eac3_decode_aht_ch(dec, br, src, ch, 0, e_m, nfchans, ch_in_cpl[..]);
+                    if !aerr.ok() { return aerr; }
+                }
+                for k in e_m {
+                    let pm = dec.pre_mant[(ch * 256 + k) * 6 + blk];
+                    let exp: i64 = dec.ch_exps[ch_off + k] as i64;
+                    let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
+                    dec.specs[ch_off + k] = ((pm as f32) * (1.0 / 8388608.0)) * sc;
+                }
+            }
+            if !is_lfe && cplinu && ch_in_cpl[ch] != 0 && !got_cpl {
+                got_cpl = true;
+                if !use_aht[0] {
+                    let cerr = ac3_decode_mantissas_ch(dec, br, src, mg, 0, cpl_start, cpl_end, false);
+                    if !cerr.ok() { return cerr; }
+                } else {
+                    if blk == 0 {
+                        let aerr = eac3_decode_aht_ch(dec, br, src, 0, cpl_start, cpl_end, nfchans, ch_in_cpl[..]);
+                        if !aerr.ok() { return aerr; }
+                    }
+                    for k in cpl_start..cpl_end {
+                        let pm = dec.pre_mant[k * 6 + blk];
+                        let exp: i64 = dec.ch_exps[k] as i64;
+                        let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
+                        dec.specs[k] = ((pm as f32) * (1.0 / 8388608.0)) * sc;
+                    }
+                }
+                ac3_uncouple_block(
+                    dec, nfchans, acmod, blk, cpl_start, n_cpl_bnds,
+                    ch_in_cpl[..], phsflg[..], dithflag[..], use_aht[0],
+                );
+            }
+        }
+        if spx_in_use {
+            eac3_apply_spx(dec, nfchans, spx_dst_start, spx_src_start, n_spx_bnds, spx_ch[..], spx_atten[..]);
+        }
+        if acmod == 2 {
+            ac3_rematrix_block(dec.specs[..], n_remat, rematflg[..], endmant[1], endmant[2]);
+        }
+        let blk_off = blk * 256 * out_ch;
+        ac3_render_block_to_pcm(
+            dec, hdr, nfchans, nch, cplinu, cpl_end, ch_in_cpl[..],
+            endmant[..], blksw[..], dyn_gain[..],
+            out_pcm[blk_off..blk_off + 256 * out_ch], out_ch, ch_slots, ola_base,
+        );
+    }
+    return CodecError.None;
+}
+
+// Advances a BitReader past the parsed header (`hdr.header_bits` bits from byte 0) and decodes one syncframe body.
+fn ac3_decode_syncframe_body(
+    dec:      Ac3Decoder&,
+    frame:    const u8[:],
+    hdr:      const Ac3Header&,
+    out_pcm:  f32[:],
+    out_ch:   i64,
+    ch_slots: const i64[:],
+    ola_base: i64,
+) -> CodecError {
+    var br = BitReader {};
+    guard br_skip_bits(br, frame, hdr.header_bits) else {
+        return CodecError.NeedMoreInput;
+    }
+    if hdr.is_eac3 {
+        return eac3_decode_frame_body(dec, br, frame, hdr, out_pcm, out_ch, ch_slots, ola_base);
+    }
+    return ac3_decode_frame_body(dec, br, frame, hdr, out_pcm, out_ch, ch_slots, ola_base);
+}
+
+// Decodes one complete AC-3 / E-AC-3 access unit (independent frame plus optional trailing E-AC-3 dependent substreams)
+// into interleaved canonical `f32` PCM (`out_pcm`), applying ATSC Lo/Ro stereo downmix when `dec.downmix_stereo` is enabled.
+fn ac3_decode_au_internal(dec: Ac3Decoder&, src: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+    if src.len < AC3_MIN_HEADER_BYTES {
+        return DecodeResult { err: CodecError.NeedMoreInput };
+    }
+
+    let hdr, herr = ac3_parse_header(src);
+    if !herr.ok() {
+        return DecodeResult { err: herr };
+    }
+    if hdr.stream_type == Ac3StreamType.Reserved {
+        return DecodeResult { err: CodecError.ReservedField };
+    }
+    if hdr.stream_type == Ac3StreamType.Dependent {
+        return DecodeResult { err: CodecError.InvalidHeader };
+    }
+    guard hdr.channels >= 1 && hdr.channels <= AC3_MAX_CHANNELS else {
+        return DecodeResult { err: CodecError.UnsupportedChannelLayout };
+    }
+    if src.len < hdr.frame_bytes {
+        return DecodeResult { err: CodecError.NeedMoreInput };
+    }
+    guard ac3_verify_crc(src[..hdr.frame_bytes], hdr) else {
+        return DecodeResult { err: CodecError.ChecksumMismatch };
+    }
+
+    // Check for trailing E-AC-3 dependent substream(s) belonging to the same audio access unit.
+    var au_bytes: i64          = hdr.frame_bytes;
+    var dep_hdrs: Ac3Header[3] = [Ac3Header { .. }; 3];
+    var dep_offs: i64[3]       = [0; 3];
+    var n_dep:    i64          = 0;
+    var total_ch: i64          = hdr.channels;
+
+    if hdr.is_eac3 {
+        while n_dep < 3 && au_bytes + AC3_MIN_HEADER_BYTES <= src.len {
+            if src[au_bytes] != AC3_SYNC_HI || src[au_bytes + 1] != AC3_SYNC_LO {
+                break;
+            }
+            let dhdr, derr = ac3_parse_header(src[au_bytes..]);
+            if !derr.ok() || dhdr.stream_type != Ac3StreamType.Dependent {
+                break;
+            }
+            guard dhdr.sample_rate == hdr.sample_rate && dhdr.samples_per_frame == hdr.samples_per_frame else {
+                return DecodeResult { err: CodecError.InvalidHeader };
+            }
+            if src.len < au_bytes + dhdr.frame_bytes {
+                return DecodeResult { err: CodecError.NeedMoreInput };
+            }
+            guard ac3_verify_crc(src[au_bytes..au_bytes + dhdr.frame_bytes], dhdr) else {
+                return DecodeResult { err: CodecError.ChecksumMismatch };
+            }
+            guard total_ch + dhdr.channels <= AC3_MAX_CHANNELS else {
+                return DecodeResult { err: CodecError.UnsupportedChannelLayout };
+            }
+            dep_hdrs[n_dep] = dhdr;
+            dep_offs[n_dep] = au_bytes;
+            n_dep += 1;
+            total_ch += dhdr.channels;
+            au_bytes += dhdr.frame_bytes;
+        }
+    }
+
+    let eff_out_ch: i64 = if dec.downmix_stereo && total_ch > 2 { 2 } else { total_ch };
+    let spf = hdr.samples_per_frame;
+    let needed = spf * eff_out_ch;
+    guard spf > 0 && spf <= AC3_MAX_FRAME_SAMPLES && out_pcm.len >= needed else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
+    }
+
+    let fmt_changed = dec.initialized && (
+        dec.sample_rate != hdr.sample_rate ||
+        dec.channels != (total_ch as! u8) ||
+        dec.is_eac3 != hdr.is_eac3 ||
+        dec.acmod != hdr.acmod ||
+        dec.lfe_on != hdr.lfe_on
+    );
+    if fmt_changed {
+        dec.flush();
+    }
+
+    var committed = false;
+    defer if !committed {
+        dec.flush();
+    }
+
+    var ch_slots: i64[8] = [0; 8];
+    for c in hdr.channels {
+        ch_slots[c] = ac3_canon_slot(hdr.acmod, hdr.lfe_on, c);
+    }
+
+    let use_scratch = n_dep > 0 || (dec.downmix_stereo && total_ch > 2);
+    if !use_scratch {
+        let berr = ac3_decode_syncframe_body(
+            dec, src[..hdr.frame_bytes], hdr, out_pcm[..spf * total_ch], total_ch, ch_slots[..], 0,
+        );
+        if !berr.ok() {
+            return DecodeResult { err: berr };
+        }
+    } else {
+        let scratch_len = spf * total_ch;
+        guard scratch_len <= dec.dep_pcm.len else {
+            return DecodeResult { err: CodecError.OutputBufferTooSmall };
+        }
+        let berr = ac3_decode_syncframe_body(
+            dec, src[..hdr.frame_bytes], hdr, dec.dep_pcm[..scratch_len], total_ch, ch_slots[..], 0,
+        );
+        if !berr.ok() {
+            return DecodeResult { err: berr };
+        }
+
+        var next_slot: i64 = hdr.channels;
+        var ola_base:  i64 = hdr.channels;
+        for d in n_dep {
+            let dhdr = dep_hdrs[d];
+            let doff = dep_offs[d];
+            var d_slots: i64[8] = [0; 8];
+            for c in dhdr.channels {
+                d_slots[c] = next_slot + c;
+            }
+            let derr = ac3_decode_syncframe_body(
+                dec, src[doff..doff + dhdr.frame_bytes], dhdr,
+                dec.dep_pcm[..scratch_len], total_ch, d_slots[..], ola_base,
+            );
+            if !derr.ok() {
+                return DecodeResult { err: derr };
+            }
+            next_slot += dhdr.channels;
+            ola_base += dhdr.channels;
+        }
+
+        if dec.downmix_stereo && total_ch > 2 {
+            ac3_downmix_to_stereo(
+                dec.dep_pcm[..scratch_len], total_ch, spf,
+                hdr.cmixlev, hdr.surmixlev, hdr.acmod, hdr.lfe_on, out_pcm[..needed],
+            );
+        } else {
+            for i in needed {
+                out_pcm[i] = dec.dep_pcm[i];
+            }
+        }
+    }
+
+    dec.sample_rate = hdr.sample_rate;
+    dec.channels = total_ch as! u8;
+    dec.output_channels = eff_out_ch as! u8;
+    dec.acmod = hdr.acmod;
+    dec.lfe_on = hdr.lfe_on;
+    dec.is_eac3 = hdr.is_eac3;
+    dec.cmixlev = hdr.cmixlev;
+    dec.surmixlev = hdr.surmixlev;
+    dec.dsurmod = hdr.dsurmod;
+    dec.dialnorm = hdr.dialnorm;
+    dec.channel_mask = ac3_canon_channel_mask(hdr.acmod, hdr.lfe_on, total_ch);
+    dec.initialized = true;
+    dec.frames_seen += 1;
+    committed = true;
+
+    return DecodeResult {
+        bytes_consumed: au_bytes,
+        frames_written: spf,
+        err:            CodecError.None,
+    };
+}
+
+// Decodes one streaming AC-3 / E-AC-3 syncframe (and any attached dependent substreams) at `src[0..]`
+// into interleaved canonical `f32` PCM in `out_pcm`.
+//
+// Example:
+//   let res = dec.decode_frame_f32(ac3_bytes[off..], out_pcm);
+fn decode_frame_f32(dec: Ac3Decoder&, src: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+    return ac3_decode_au_internal(dec, src, out_pcm);
+}
+
+// Decodes one container-framed AC-3 / E-AC-3 packet (`ac-3` / `ec-3` sample from MP4/WebM)
+// into interleaved canonical `f32` PCM in `out_pcm`.
+// Fails with `NeedMoreInput` if `pkt` is truncated below the parsed access unit size.
+//
+// Example:
+//   let res = dec.decode_packet_f32(mp4_sample, out_pcm);
+fn decode_packet_f32(dec: Ac3Decoder&, pkt: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+    guard pkt.len >= AC3_MIN_HEADER_BYTES else {
+        return DecodeResult { err: CodecError.NeedMoreInput };
+    }
+    return ac3_decode_au_internal(dec, pkt, out_pcm);
+}
+
+// Seeks inside a raw `.ac3` / `.eac3` byte stream `src` to the access unit containing `target_frame`.
+// Flushes OLA delay lines and returns `(byte_offset, landed_frame, err)`.
+//
+// Example:
+//   let off, landed, err = dec.seek_to_frame(ac3_bytes, 3072);
+fn seek_to_frame(dec: Ac3Decoder&, src: const u8[:], target_frame: u64) -> i64, u64, CodecError {
+    guard src.len >= AC3_MIN_HEADER_BYTES else {
+        return 0, 0, CodecError.NeedMoreInput;
+    }
+    let first_off, _, found_first = ac3_find_sync(src, 0);
+    guard found_first else {
+        return 0, 0, CodecError.InvalidMagic;
+    }
+    if target_frame == 0 {
+        dec.flush();
+        return first_off, 0, CodecError.None;
+    }
+
+    var pos = first_off;
+    var cur_sample: u64 = 0;
+    while pos + AC3_MIN_HEADER_BYTES <= src.len {
+        let hdr, herr = ac3_parse_header(src[pos..]);
+        if !herr.ok() || pos + hdr.frame_bytes > src.len {
+            let next_off, _, found = ac3_find_sync(src, pos + 1);
+            if !found { break; }
+            pos = next_off;
+            continue;
+        }
+        if hdr.stream_type == Ac3StreamType.Dependent {
+            pos += hdr.frame_bytes;
+            continue;
+        }
+        var au_end = pos + hdr.frame_bytes;
+        if hdr.is_eac3 {
+            while au_end + AC3_MIN_HEADER_BYTES <= src.len {
+                if src[au_end] != AC3_SYNC_HI || src[au_end + 1] != AC3_SYNC_LO {
+                    break;
+                }
+                let dhdr, derr = ac3_parse_header(src[au_end..]);
+                if !derr.ok() || dhdr.stream_type != Ac3StreamType.Dependent || au_end + dhdr.frame_bytes > src.len {
+                    break;
+                }
+                au_end += dhdr.frame_bytes;
+            }
+        }
+        let spf = hdr.samples_per_frame as! u64;
+        if cur_sample + spf > target_frame {
+            dec.flush();
+            return pos, cur_sample, CodecError.None;
+        }
+        cur_sample += spf;
+        pos = au_end;
+    }
+
+    dec.flush();
+    return src.len, cur_sample, CodecError.None;
+}
