@@ -408,10 +408,72 @@ fn test_milk_extra_eel_modes_picker_and_cap() {
     assert(find(out[..], "Max 4 active MilkDrop") >= 0);
 }
 
+fn test_milk_extreme_values_and_deep_unary() {
+    var prog = kometa_tui::EelProgram { .. };
+    let ext_src = str(
+        "dx = 1e12; q1 = sin(1e25) + cos(1e25) + tan(1e25);\n",
+        "q2 = 1e20 % 3; q3 = pow(2.0, 1e20) + pow(-2.0, 1e20);\n",
+        "q4 = rand(10); rot = 1e25; zoom = 1e-12; q5 = 1e20;\n",
+    );
+    assert(kometa_tui::eel_compile(ext_src[..], prog));
+    var vars: f64[64] = [0.0; 64];
+    vars[kometa_tui::EEL_VAR_FRAME] = -42.0;
+    vars[kometa_tui::EEL_VAR_TIME] = -1e20;
+    kometa_tui::eel_eval(prog, vars[..]);
+    for i in 5 {
+        assert(kometa_dsp::dsp_is_finite(vars[kometa_tui::EEL_VAR_Q1 + i]));
+    }
+    assert(approx_eq(vars[kometa_tui::EEL_VAR_Q1], 1.0, 1e-6));
+    assert(vars[kometa_tui::EEL_VAR_Q2] == 0.0);
+    assert(vars[kometa_tui::EEL_VAR_Q4] >= 0.0 && vars[kometa_tui::EEL_VAR_Q4] < 10.0);
+
+    // Extreme EEL2 warp, wave, and shape values render cleanly without UB/NaN/crash
+    let ext_milk = str(
+        "[preset00]\n",
+        "wavecode_0_enabled=1\n",
+        "shapecode_0_enabled=1\n",
+        "per_frame_1=dx = 1e12; dy = -1e12; rot = 1e25; zoom = 1e-12; wave_mode = 1e20; wave_x = 1e20;\n",
+        "per_pixel_1=dx = 1e20; rot = 1e25;\n",
+        "wave_0_per_point1=x = 1e20; y = -1e20;\n",
+        "shape_0_per_frame1=sides = 1e20; ang = 1e25; x = 1e20; y = -1e20;\n",
+    );
+    var p = kometa_tui::MilkPreset { .. };
+    assert(kometa_tui::milk_parse_preset(ext_milk[..], p));
+    var st = kometa_tui::MilkSlotState { .. };
+    var vis = kometa_ipc::DaemonVisPacket { .. };
+    seed_milk_vis(vis);
+    var surf = loon::Surface { .. };
+    assert(loon::surface_begin(surf, 32, 16));
+    kometa_tui::milk_render_frame(st, p, vis, 16.6, surf);
+    kometa_tui::milk_render_frame(st, p, vis, 16.6, surf);
+    assert(surf.pixels.len == 32 * 16);
+
+    // Deep unary chains (300 consecutive '-', '+', '!') fail cleanly without stack overflow
+    var bad = kometa_tui::EelProgram { .. };
+    var neg_chain: u8[>..] = [];
+    var pos_chain: u8[>..] = [];
+    var not_chain: u8[>..] = [];
+    neg_chain.append("q1 = ");
+    pos_chain.append("q1 = ");
+    not_chain.append("q1 = ");
+    for _ in 300 {
+        neg_chain.push('-');
+        pos_chain.push('+');
+        not_chain.push('!');
+    }
+    neg_chain.append("1;");
+    pos_chain.append("1;");
+    not_chain.append("1;");
+    assert(!kometa_tui::eel_compile(neg_chain[..], bad));
+    assert(!kometa_tui::eel_compile(pos_chain[..], bad));
+    assert(!kometa_tui::eel_compile(not_chain[..], bad));
+}
+
 fn main() {
     test_eel_vm_eval_and_errors();
     test_milk_preset_parser_and_hlsl_strip();
     test_milk_render_decay_resize_and_ui_cycling();
     test_milk_extra_eel_modes_picker_and_cap();
+    test_milk_extreme_values_and_deep_unary();
     print("tui milkdrop tests ok\n");
 }

@@ -520,44 +520,47 @@ recursive fn eel_parse_call(p: EelParser&, prog: EelProgram&, sym: EelSymTab&, n
 }
 
 recursive fn eel_parse_unary(p: EelParser&, prog: EelProgram&, sym: EelSymTab&) -> bool {
-    if p.tok == EEL_TOK_MINUS {
+    var uops:   u8[48] = [0; 48];
+    var n_uops: i64    = 0;
+    while p.tok == EEL_TOK_MINUS || p.tok == EEL_TOK_PLUS || p.tok == EEL_TOK_NOT {
+        guard n_uops < 48 else { return false; }
+        uops[n_uops] = p.tok;
+        n_uops += 1;
         eel_next(p);
-        guard eel_parse_unary(p, prog, sym) else { return false; }
-        return eel_emit(prog, EEL_OP_NEG, 0, 0);
-    }
-    if p.tok == EEL_TOK_PLUS {
-        eel_next(p);
-        return eel_parse_unary(p, prog, sym);
-    }
-    if p.tok == EEL_TOK_NOT {
-        eel_next(p);
-        guard eel_parse_unary(p, prog, sym) else { return false; }
-        return eel_emit(prog, EEL_OP_BNOT, 0, 0);
     }
     if p.tok == EEL_TOK_NUM {
         let v = p.num_val;
         eel_next(p);
-        return eel_emit_const(prog, v);
-    }
-    if p.tok == EEL_TOK_LPAREN {
+        guard eel_emit_const(prog, v) else { return false; }
+    } else if p.tok == EEL_TOK_LPAREN {
         eel_next(p);
         guard eel_parse_expr(p, prog, sym, 0) else { return false; }
         guard p.tok == EEL_TOK_RPAREN else { return false; }
         eel_next(p);
-        return true;
-    }
-    if p.tok == EEL_TOK_IDENT {
+    } else if p.tok == EEL_TOK_IDENT {
         let id_s = p.id_s;
         let id_e = p.id_e;
         eel_next(p);
         if p.tok == EEL_TOK_LPAREN {
-            return eel_parse_call(p, prog, sym, p.src[id_s..id_e]);
+            guard eel_parse_call(p, prog, sym, p.src[id_s..id_e]) else { return false; }
+        } else {
+            let vidx = eel_sym_intern(sym, p.src[id_s..id_e]);
+            guard vidx >= 0 else { return false; }
+            guard eel_emit(prog, EEL_OP_LOAD, 0, vidx as! i16) else { return false; }
         }
-        let vidx = eel_sym_intern(sym, p.src[id_s..id_e]);
-        guard vidx >= 0 else { return false; }
-        return eel_emit(prog, EEL_OP_LOAD, 0, vidx as! i16);
+    } else {
+        return false;
     }
-    return false;
+    var i = n_uops - 1;
+    while i >= 0 {
+        if uops[i] == EEL_TOK_MINUS {
+            guard eel_emit(prog, EEL_OP_NEG, 0, 0) else { return false; }
+        } else if uops[i] == EEL_TOK_NOT {
+            guard eel_emit(prog, EEL_OP_BNOT, 0, 0) else { return false; }
+        }
+        i -= 1;
+    }
+    return true;
 }
 
 recursive fn eel_parse_expr(p: EelParser&, prog: EelProgram&, sym: EelSymTab&, min_prec: i64) -> bool {
@@ -656,6 +659,7 @@ fn eel_pow_val(x: f64, y: f64) -> f64 {
     if y == 0.0 || x == 1.0 { return 1.0; }
     if x == 0.0 { return 0.0; }
     if x < 0.0 {
+        if y >= 4.5e15 || y <= -4.5e15 { return 0.0; }
         let yi = y as! i64;
         guard yi == y else { return 0.0; }
         let mag = kometa_dsp::dsp_exp2(y * kometa_dsp::dsp_log2(-x));
@@ -686,14 +690,29 @@ fn eel_int_val(x: f64) -> f64 {
     return v as! i64;
 }
 
+inline fn eel_wrap_tau(x_in: f64) -> f64 {
+    let x = eel_finite(x_in);
+    if x >= 1e15 || x <= -1e15 { return 0.0; }
+    if x >= -kometa_dsp::DSP_PI && x <= kometa_dsp::DSP_PI { return x; }
+    return x - eel_floor_val(x / kometa_dsp::DSP_TAU) * kometa_dsp::DSP_TAU;
+}
+
+inline fn eel_seed_u64(v_in: f64) -> u64 {
+    let v = eel_finite(v_in);
+    let av = if v < 0.0 { -v } else { v };
+    let c = clamp(av, 0.0, 4.5e15);
+    return (c as! i64) as! u64;
+}
+
 fn eel_call1(fn_id: u8, x_in: f64, rng: u64&) -> f64 {
     let x = eel_finite(x_in);
-    if fn_id == EEL_FN_SIN { return eel_finite(kometa_dsp::dsp_sin(x)); }
-    if fn_id == EEL_FN_COS { return eel_finite(kometa_dsp::dsp_cos(x)); }
+    if fn_id == EEL_FN_SIN { return eel_finite(kometa_dsp::dsp_sin(eel_wrap_tau(x))); }
+    if fn_id == EEL_FN_COS { return eel_finite(kometa_dsp::dsp_cos(eel_wrap_tau(x))); }
     if fn_id == EEL_FN_TAN {
-        let c = kometa_dsp::dsp_cos(x);
+        let xr = eel_wrap_tau(x);
+        let c = kometa_dsp::dsp_cos(xr);
         if (if c < 0.0 { -c } else { c }) < 1e-12 { return 0.0; }
-        return eel_finite(kometa_dsp::dsp_sin(x) / c);
+        return eel_finite(kometa_dsp::dsp_sin(xr) / c);
     }
     if fn_id == EEL_FN_ASIN {
         let xc = clamp(x, -1.0, 1.0);
@@ -779,7 +798,7 @@ fn eel_eval(prog: const EelProgram&, vars: f64[:]) {
     var ip: i64     = 0;
     let ft = if vars.len > EEL_VAR_TIME { vars[EEL_VAR_TIME] } else { 0.0 };
     let ff = if vars.len > EEL_VAR_FRAME { vars[EEL_VAR_FRAME] } else { 0.0 };
-    var rng: u64 = ((eel_int_val(ff) as! u64) * 1000003) ^ ((eel_int_val(ft * 1000.0) as! u64) * 2654435761) ^ 0x123456789ABCDEF;
+    var rng: u64 = (eel_seed_u64(ff) * 1000003) ^ (eel_seed_u64(ft * 1000.0) * 2654435761) ^ 0x123456789ABCDEF;
 
     let cnt = min(prog.op_count, EEL_MAX_OPS);
     var steps: i64 = 0;
@@ -847,9 +866,15 @@ fn eel_eval(prog: const EelProgram&, vars: f64[:]) {
                 let ab = if b < 0.0 { -b } else { b };
                 r = if ab < 1e-12 { 0.0 } else { a / b };
             } else if op == EEL_OP_MOD {
-                let bi = eel_int_val(b) as! i64;
-                let ai = eel_int_val(a) as! i64;
-                r = if bi == 0 { 0.0 } else { ai % bi };
+                let av = eel_int_val(a);
+                let bv = eel_int_val(b);
+                if bv == 0.0 || av >= 4.5e15 || av <= -4.5e15 || bv >= 4.5e15 || bv <= -4.5e15 {
+                    r = 0.0;
+                } else {
+                    let ai = av as! i64;
+                    let bi = bv as! i64;
+                    r = if bi == 0 { 0.0 } else { ai % bi };
+                }
             } else if op == EEL_OP_POW { r = eel_pow_val(a, b); }
             else if op == EEL_OP_EQ {
                 let d = a - b;

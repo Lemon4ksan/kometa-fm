@@ -64,6 +64,13 @@ var g_milk_preset_1: MilkPreset    = MilkPreset { .. };
 var g_milk_preset_2: MilkPreset    = MilkPreset { .. };
 var g_milk_preset_3: MilkPreset    = MilkPreset { .. };
 
+inline fn milk_clamp_i32(v_in: f64, lo: i32, hi: i32) -> i32 {
+    let v = eel_finite(v_in);
+    let flo: f64 = lo;
+    let fhi: f64 = hi;
+    return clamp(v, flo, fhi) as! i32;
+}
+
 inline fn milk_color_px(r: f64, g: f64, b: f64, a: f64) -> loon::Pixel {
     let rc = (clamp(eel_finite(r), 0.0, 1.0) * 255.0 + 0.5) as! u8;
     let gc = (clamp(eel_finite(g), 0.0, 1.0) * 255.0 + 0.5) as! u8;
@@ -172,14 +179,15 @@ fn milk_draw_shape(
     var min_y: i32     = h - 1;
     var max_y: i32     = 0;
     let step = kometa_dsp::DSP_TAU / sides;
+    let ang_w = eel_wrap_tau(ang);
     for i in sides {
-        let a = ang + i * step;
+        let a = eel_wrap_tau(ang_w + i * step);
         vx[i] = cx + r_px * kometa_dsp::dsp_cos(a);
         vy[i] = cy + r_px * kometa_dsp::dsp_sin(a);
-        min_x = min(min_x, clamp((vx[i] as! i32) - 1, 0, w - 1));
-        max_x = max(max_x, clamp((vx[i] as! i32) + 1, 0, w - 1));
-        min_y = min(min_y, clamp((vy[i] as! i32) - 1, 0, h - 1));
-        max_y = max(max_y, clamp((vy[i] as! i32) + 1, 0, h - 1));
+        min_x = min(min_x, milk_clamp_i32(vx[i] - 1.0, 0, w - 1));
+        max_x = max(max_x, milk_clamp_i32(vx[i] + 1.0, 0, w - 1));
+        min_y = min(min_y, milk_clamp_i32(vy[i] - 1.0, 0, h - 1));
+        max_y = max(max_y, milk_clamp_i32(vy[i] + 1.0, 0, h - 1));
     }
     if c_in.alpha > 0 || c_out.alpha > 0 {
         let inv_r2 = 1.0 / max(1.0, r_px * r_px);
@@ -212,7 +220,12 @@ fn milk_draw_shape(
     if c_border.alpha > 0 {
         for i in sides {
             let j = (i + 1) % sides;
-            milk_draw_line(dst, w, h, vx[i] as! i32, vy[i] as! i32, vx[j] as! i32, vy[j] as! i32, c_border, additive, thick);
+            milk_draw_line(
+                dst, w, h,
+                milk_clamp_i32(vx[i], -w, w * 2), milk_clamp_i32(vy[i], -h, h * 2),
+                milk_clamp_i32(vx[j], -w, w * 2), milk_clamp_i32(vy[j], -h, h * 2),
+                c_border, additive, thick,
+            );
         }
     }
 }
@@ -277,13 +290,14 @@ fn milk_warp_build_grid(
             let isy = if (if vsy < 0.0 { -vsy } else { vsy }) > 1e-4 { 1.0 / vsy } else { 1.0 };
             let px = (vx - vcx) * iz * isx;
             let py = (vy - vcy) * iz * isy;
-            let cs = kometa_dsp::dsp_cos(vr);
-            let sn = kometa_dsp::dsp_sin(vr);
+            let vr_w = eel_wrap_tau(vr);
+            let cs = kometa_dsp::dsp_cos(vr_w);
+            let sn = kometa_dsp::dsp_sin(vr_w);
             var u = (px * cs - py * sn) + vcx - vdx;
             var v = (px * sn + py * cs) + vcy - vdy;
             if (if vw < 0.0 { -vw } else { vw }) > 1e-6 {
-                u += vw * 0.0035 * kometa_dsp::dsp_sin(t_sec * 2.1 + vy * 12.0);
-                v += vw * 0.0035 * kometa_dsp::dsp_cos(t_sec * 1.7 + vx * 12.0);
+                u += vw * 0.0035 * kometa_dsp::dsp_sin(eel_wrap_tau(t_sec * 2.1 + vy * 12.0));
+                v += vw * 0.0035 * kometa_dsp::dsp_cos(eel_wrap_tau(t_sec * 1.7 + vx * 12.0));
             }
             let vi = gy * MILK_GRID_STRIDE + gx;
             state.grid_u[vi] = eel_finite(u);
@@ -328,14 +342,16 @@ fn milk_warp_resample(
             let v1 = gv[c01] + (gv[c11] - gv[c01]) * fx;
             let v = v0 + (v1 - v0) * fy;
 
-            let sxf = u * wf - 0.5;
-            let syf = v * hf - 0.5;
-            let sx0 = clamp(eel_floor_val(sxf) as! i32, 0, max_x);
-            let sy0 = clamp(eel_floor_val(syf) as! i32, 0, max_y);
+            let f_max_x: f64 = max_x;
+            let f_max_y: f64 = max_y;
+            let sxf = clamp(eel_finite(u * wf - 0.5), 0.0, f_max_x);
+            let syf = clamp(eel_finite(v * hf - 0.5), 0.0, f_max_y);
+            let sx0 = milk_clamp_i32(eel_floor_val(sxf), 0, max_x);
+            let sy0 = milk_clamp_i32(eel_floor_val(syf), 0, max_y);
             let sx1 = min(max_x, sx0 + 1);
             let sy1 = min(max_y, sy0 + 1);
-            let wx = clamp(((sxf - sx0) * 256.0) as! i32, 0, 256);
-            let wy = clamp(((syf - sy0) * 256.0) as! i32, 0, 256);
+            let wx = milk_clamp_i32((sxf - sx0) * 256.0, 0, 256);
+            let wy = milk_clamp_i32((syf - sy0) * 256.0, 0, 256);
             let ix = 256 - wx;
             let iy = 256 - wy;
             let w00 = ix * iy;
@@ -433,7 +449,7 @@ fn milk_draw_custom_shapes(state: MilkSlotState&, preset: const MilkPreset&, dst
             );
             let add_f = milk_sym_get(state.vars[..], si.additive, if sh.additive { 1.0 } else { 0.0 }) > 0.5;
             let thk_f = milk_sym_get(state.vars[..], si.thick, if sh.thick_outline { 1.0 } else { 0.0 }) > 0.5;
-            let sides_v = milk_sym_get(state.vars[..], si.sides, sh.sides) as! i32;
+            let sides_v = milk_clamp_i32(milk_sym_get(state.vars[..], si.sides, sh.sides), 3, 64);
             milk_draw_shape(
                 dst, w, h, state.vars[EEL_VAR_X], state.vars[EEL_VAR_Y],
                 state.vars[EEL_VAR_RAD], state.vars[EEL_VAR_ANG], sides_v,
@@ -498,8 +514,8 @@ fn milk_draw_custom_waves(
             milk_sym_set(state.vars[..], si.b, fb);
             milk_sym_set(state.vars[..], si.a, fa);
             if wv.per_point.compiled { eel_eval(wv.per_point, state.vars[..]); }
-            let px = clamp((eel_finite(state.vars[EEL_VAR_X]) * (w - 1) + 0.5) as! i32, -w, w * 2);
-            let py = clamp(((1.0 - eel_finite(state.vars[EEL_VAR_Y])) * (h - 1) + 0.5) as! i32, -h, h * 2);
+            let px = milk_clamp_i32(eel_finite(state.vars[EEL_VAR_X]) * (w - 1) + 0.5, -w, w * 2);
+            let py = milk_clamp_i32((1.0 - eel_finite(state.vars[EEL_VAR_Y])) * (h - 1) + 0.5, -h, h * 2);
             let c = milk_color_px(
                 milk_sym_get(state.vars[..], si.r, fr), milk_sym_get(state.vars[..], si.g, fg),
                 milk_sym_get(state.vars[..], si.b, fb), milk_sym_get(state.vars[..], si.a, fa),
@@ -558,18 +574,18 @@ fn milk_draw_main_wave(
         var ny1: f64 = wy;
         if wm == 0 {
             let rad = 0.25 + 0.1 * mystery + l * 0.8;
-            let ang = t * kometa_dsp::DSP_TAU + time_sec * 0.5;
+            let ang = eel_wrap_tau(t * kometa_dsp::DSP_TAU + time_sec * 0.5);
             nx0 = wx + rad * kometa_dsp::dsp_cos(ang);
             ny0 = wy + rad * kometa_dsp::dsp_sin(ang);
         } else if wm == 1 {
-            let ang = t * kometa_dsp::DSP_TAU * (1.0 + mystery);
+            let ang = eel_wrap_tau(t * kometa_dsp::DSP_TAU * (1.0 + mystery));
             nx0 = wx + (0.28 + l * 0.7) * kometa_dsp::dsp_cos(ang);
-            ny0 = wy + (0.28 + r * 0.7) * kometa_dsp::dsp_sin(ang * 2.0 + time_sec);
+            ny0 = wy + (0.28 + r * 0.7) * kometa_dsp::dsp_sin(eel_wrap_tau(ang * 2.0 + time_sec));
         } else if wm == 2 {
             nx0 = wx + l * 1.1;
             ny0 = wy + r * 1.1;
         } else if wm == 3 {
-            let ang = t * kometa_dsp::DSP_TAU + l * 2.5;
+            let ang = eel_wrap_tau(t * kometa_dsp::DSP_TAU + l * 2.5);
             let rad = 0.05 + (if r < 0.0 { -r } else { r }) * 1.2;
             nx0 = wx + rad * kometa_dsp::dsp_cos(ang);
             ny0 = wy + rad * kometa_dsp::dsp_sin(ang);
@@ -592,8 +608,8 @@ fn milk_draw_main_wave(
             nx1 = wx + 0.22 + r;
             ny1 = t;
         }
-        let x0 = (nx0 * wf + 0.5) as! i32;
-        let y0 = ((1.0 - ny0) * hf + 0.5) as! i32;
+        let x0 = milk_clamp_i32(nx0 * wf + 0.5, -w, w * 2);
+        let y0 = milk_clamp_i32((1.0 - ny0) * hf + 0.5, -h, h * 2);
         if dots || i == 0 {
             milk_blend_px(dst, w, h, x0, y0, px_col, additive);
         } else {
@@ -602,8 +618,8 @@ fn milk_draw_main_wave(
         prev_x0 = x0;
         prev_y0 = y0;
         if dual {
-            let x1 = (nx1 * wf + 0.5) as! i32;
-            let y1 = ((1.0 - ny1) * hf + 0.5) as! i32;
+            let x1 = milk_clamp_i32(nx1 * wf + 0.5, -w, w * 2);
+            let y1 = milk_clamp_i32((1.0 - ny1) * hf + 0.5, -h, h * 2);
             if dots || i == 0 {
                 milk_blend_px(dst, w, h, x1, y1, px_col, additive);
             } else {
@@ -698,7 +714,7 @@ fn milk_render_into(
     let f_wx = milk_sym_get(v[..], si.wave_x, preset.wave_x);
     let f_wy = milk_sym_get(v[..], si.wave_y, preset.wave_y);
     let f_wm = milk_sym_get(v[..], si.wave_mystery, preset.wave_mystery);
-    let f_wmode = milk_sym_get(v[..], si.wave_mode, preset.wave_mode) as! i32;
+    let f_wmode = milk_clamp_i32(milk_sym_get(v[..], si.wave_mode, preset.wave_mode), 0, 7);
     let f_ob_sz = milk_sym_get(v[..], si.ob_size, preset.ob_size);
     let f_ob_px = milk_color_px(
         milk_sym_get(v[..], si.ob_r, preset.ob_r), milk_sym_get(v[..], si.ob_g, preset.ob_g),
