@@ -12,13 +12,20 @@ import .types;
 enum MimeContainer {
     Unknown,
     Wav,
+    Aiff,
     Flac,
     Mp3,
     AacAdts,
     Ogg,
     Mp4,
     Webm,
+    Dsd,
+    Ac3,
+    Eac3,
+    WavPack,
+    Ape,
     Mpc,
+    Asf,
 }
 
 // Specific audio codec identified by `codecs=` parameter or bare WebCodecs string.
@@ -26,13 +33,20 @@ enum MimeCodec {
     Unknown,
     Pcm,
     Flac,
+    Alac,
     Mp3,
     AacLc,
     AacHe,
     AacPs,
     Opus,
     Vorbis,
+    Dsd,
+    Ac3,
+    Eac3,
+    WavPack,
+    Ape,
     Mpc,
+    Wma,
 }
 
 // Structured result of probing a container MIME type and optional `codecs=` parameter.
@@ -43,6 +57,7 @@ struct MimeProbeInfo {
     support:   CodecSupport  = CodecSupport.Unsupported,
     is_mp4:    bool          = false,
     is_webm:   bool          = false,
+    is_asf:    bool          = false,
     is_he_aac: bool          = false,
     is_ps_aac: bool          = false,
 }
@@ -185,6 +200,123 @@ fn mime_probe_mpc(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
             codec:     MimeCodec.Mpc,
             format:    AudioFormat.Mpc,
             support:   CodecSupport.Probably,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+fn mime_is_ac3_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "ac-3") || mime_eq_ci(codec, "ac3") || mime_eq_ci(codec, "mp4a.a5");
+}
+
+fn mime_is_eac3_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "ec-3") || mime_eq_ci(codec, "eac3") || mime_eq_ci(codec, "mp4a.a6");
+}
+
+fn mime_is_pcm_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "lpcm")
+        || mime_eq_ci(codec, "ipcm")
+        || mime_eq_ci(codec, "pcm")
+        || mime_eq_ci(codec, "sowt")
+        || mime_eq_ci(codec, "twos")
+        || mime_eq_ci(codec, "fl32")
+        || mime_eq_ci(codec, "fl64")
+        || mime_eq_ci(codec, "in24")
+        || mime_eq_ci(codec, "in32")
+        || mime_eq_ci(codec, "ulaw")
+        || mime_eq_ci(codec, "alaw");
+}
+
+fn mime_is_wma_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "wma")
+        || mime_eq_ci(codec, "wma1")
+        || mime_eq_ci(codec, "wma2")
+        || mime_eq_ci(codec, "wmapro")
+        || mime_eq_ci(codec, "wmalossless")
+        || mime_eq_ci(codec, "wmav1")
+        || mime_eq_ci(codec, "wmav2")
+        || mime_eq_ci(codec, "wmav3")
+        || mime_eq_ci(codec, "0x0160")
+        || mime_eq_ci(codec, "0x0161")
+        || mime_eq_ci(codec, "0x0162")
+        || mime_eq_ci(codec, "0x0163");
+}
+
+fn mime_is_dsd_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "dsd")
+        || mime_eq_ci(codec, "dsf")
+        || mime_eq_ci(codec, "dff")
+        || mime_eq_ci(codec, "dsdiff");
+}
+
+fn mime_is_wavpack_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "wavpack") || mime_eq_ci(codec, "wv") || mime_eq_ci(codec, "wvpk");
+}
+
+fn mime_is_ape_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "ape") || mime_eq_ci(codec, "mac");
+}
+
+fn mime_probe_simple(
+    has_codecs: bool,
+    ok:         bool,
+    container:  MimeContainer,
+    codec:      MimeCodec,
+    format:     AudioFormat,
+) -> MimeProbeInfo {
+    if !has_codecs || ok {
+        return MimeProbeInfo {
+            container: container,
+            codec:     codec,
+            format:    format,
+            support:   CodecSupport.Probably,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+fn mime_probe_asf(is_wma: bool, has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
+    if !has_codecs {
+        if is_wma {
+            return MimeProbeInfo {
+                container: MimeContainer.Asf,
+                codec:     MimeCodec.Wma,
+                format:    AudioFormat.Wma,
+                support:   CodecSupport.Probably,
+                is_asf:    true,
+            };
+        }
+        return MimeProbeInfo {
+            container: MimeContainer.Asf,
+            support:   CodecSupport.Maybe,
+            is_asf:    true,
+        };
+    }
+    if mime_is_wma_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Asf,
+            codec:     MimeCodec.Wma,
+            format:    AudioFormat.Wma,
+            support:   CodecSupport.Probably,
+            is_asf:    true,
+        };
+    }
+    if !is_wma && mime_is_mp3_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Asf,
+            codec:     MimeCodec.Mp3,
+            format:    AudioFormat.Mp3,
+            support:   CodecSupport.Probably,
+            is_asf:    true,
+        };
+    }
+    if !is_wma && mime_is_pcm_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Asf,
+            codec:     MimeCodec.Pcm,
+            format:    AudioFormat.Pcm,
+            support:   CodecSupport.Probably,
+            is_asf:    true,
         };
     }
     return MimeProbeInfo { .. };
@@ -353,6 +485,42 @@ fn mime_probe_mp4(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
             is_mp4:    true,
         };
     }
+    if mime_eq_ci(codec, "alac") {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Alac,
+            format:    AudioFormat.Alac,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    if mime_is_ac3_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Ac3,
+            format:    AudioFormat.Ac3,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    if mime_is_eac3_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Eac3,
+            format:    AudioFormat.Eac3,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    if mime_is_pcm_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Pcm,
+            format:    AudioFormat.Pcm,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
     return MimeProbeInfo { .. };
 }
 
@@ -416,6 +584,80 @@ fn codec_probe_codec_str(codec_str: const u8[:]) -> MimeProbeInfo {
             codec:     MimeCodec.Mpc,
             format:    AudioFormat.Mpc,
             support:   CodecSupport.Probably,
+        };
+    }
+    if mime_eq_ci(tok, "alac") {
+        return MimeProbeInfo {
+            container: MimeContainer.Mp4,
+            codec:     MimeCodec.Alac,
+            format:    AudioFormat.Alac,
+            support:   CodecSupport.Probably,
+            is_mp4:    true,
+        };
+    }
+    if mime_is_ac3_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Ac3,
+            codec:     MimeCodec.Ac3,
+            format:    AudioFormat.Ac3,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_is_eac3_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Eac3,
+            codec:     MimeCodec.Eac3,
+            format:    AudioFormat.Eac3,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_eq_ci(tok, "aiff") {
+        return MimeProbeInfo {
+            container: MimeContainer.Aiff,
+            codec:     MimeCodec.Pcm,
+            format:    AudioFormat.Aiff,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_is_pcm_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Wav,
+            codec:     MimeCodec.Pcm,
+            format:    AudioFormat.Pcm,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_is_dsd_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Dsd,
+            codec:     MimeCodec.Dsd,
+            format:    AudioFormat.Dsd,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_is_wavpack_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.WavPack,
+            codec:     MimeCodec.WavPack,
+            format:    AudioFormat.WavPack,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_is_ape_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Ape,
+            codec:     MimeCodec.Ape,
+            format:    AudioFormat.Ape,
+            support:   CodecSupport.Probably,
+        };
+    }
+    if mime_is_wma_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Asf,
+            codec:     MimeCodec.Wma,
+            format:    AudioFormat.Wma,
+            support:   CodecSupport.Probably,
+            is_asf:    true,
         };
     }
     return MimeProbeInfo { .. };
@@ -522,6 +764,41 @@ fn codec_probe_container_mime(mime: const u8[:]) -> MimeProbeInfo {
         || mime_eq_ci(essence, "audio/x-musepack")
         || mime_eq_ci(essence, "audio/mpc") {
         return mime_probe_mpc(has_codecs, codec_tok);
+    }
+    if mime_eq_ci(essence, "audio/aiff") || mime_eq_ci(essence, "audio/x-aiff") {
+        let ok = mime_eq_ci(codec_tok, "aiff") || mime_is_pcm_codec(codec_tok);
+        return mime_probe_simple(has_codecs, ok, MimeContainer.Aiff, MimeCodec.Pcm, AudioFormat.Aiff);
+    }
+    if mime_eq_ci(essence, "audio/dsd")
+        || mime_eq_ci(essence, "audio/dsf")
+        || mime_eq_ci(essence, "audio/x-dsf")
+        || mime_eq_ci(essence, "audio/dff")
+        || mime_eq_ci(essence, "audio/x-dff")
+        || mime_eq_ci(essence, "audio/dsdiff") {
+        return mime_probe_simple(has_codecs, mime_is_dsd_codec(codec_tok), MimeContainer.Dsd, MimeCodec.Dsd, AudioFormat.Dsd);
+    }
+    if mime_eq_ci(essence, "audio/ac3") || mime_eq_ci(essence, "audio/x-ac3") {
+        return mime_probe_simple(has_codecs, mime_is_ac3_codec(codec_tok), MimeContainer.Ac3, MimeCodec.Ac3, AudioFormat.Ac3);
+    }
+    if mime_eq_ci(essence, "audio/eac3") || mime_eq_ci(essence, "audio/x-eac3") {
+        return mime_probe_simple(has_codecs, mime_is_eac3_codec(codec_tok), MimeContainer.Eac3, MimeCodec.Eac3, AudioFormat.Eac3);
+    }
+    if mime_eq_ci(essence, "audio/wavpack") || mime_eq_ci(essence, "audio/x-wavpack") {
+        return mime_probe_simple(has_codecs, mime_is_wavpack_codec(codec_tok), MimeContainer.WavPack, MimeCodec.WavPack, AudioFormat.WavPack);
+    }
+    if mime_eq_ci(essence, "audio/ape")
+        || mime_eq_ci(essence, "audio/x-ape")
+        || mime_eq_ci(essence, "audio/monkeys-audio")
+        || mime_eq_ci(essence, "audio/x-monkeys-audio") {
+        return mime_probe_simple(has_codecs, mime_is_ape_codec(codec_tok), MimeContainer.Ape, MimeCodec.Ape, AudioFormat.Ape);
+    }
+    if mime_eq_ci(essence, "audio/x-ms-wma") || mime_eq_ci(essence, "audio/wma") {
+        return mime_probe_asf(true, has_codecs, codec_tok);
+    }
+    if mime_eq_ci(essence, "audio/x-ms-asf")
+        || mime_eq_ci(essence, "video/x-ms-asf")
+        || mime_eq_ci(essence, "application/vnd.ms-asf") {
+        return mime_probe_asf(false, has_codecs, codec_tok);
     }
     return MimeProbeInfo { .. };
 }

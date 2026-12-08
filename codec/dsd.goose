@@ -963,14 +963,13 @@ fn decode_chunk(dec: DsdDecoder&, dsd_bytes: const u8[:], out_f32: f32[:]) -> De
     guard dec.initialized && dec.header.channels > 0 && dec.header.decimation >= 16 else {
         return DecodeResult { err: CodecError.InvalidHeader };
     }
-    let ch:             i64 = dec.header.channels;
+    let ch: i64 = dec.header.channels;
+    if dec.bytes_per_ch_read >= dec.header.valid_bytes_per_ch && dec.tail_frames_remaining <= 0 {
+        return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
+    }
     let out_cap_frames: i64 = out_f32.len / ch;
     guard out_cap_frames > 0 else {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
-    }
-
-    if dec.bytes_per_ch_read >= dec.header.valid_bytes_per_ch && dec.tail_frames_remaining <= 0 {
-        return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
     }
 
     let bytes_per_frame: i64 = (dec.header.decimation as i64) >> 3;

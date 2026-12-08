@@ -3,6 +3,9 @@
 
 // RUN: goose build -O2 -o %t.exe %s
 // RUN: %t.exe
+// RUN: goose build --debug -o %t.dbg.exe %s
+// RUN: %t.dbg.exe
+// CHECK: codec bitreader tests ok
 // CHECK: codec bitreader tests ok
 import std;
 import kometa_codec from "..";
@@ -149,6 +152,49 @@ fn test_types_and_detect_format() {
     assert(kometa_codec::codec_detect_format("OggS") == kometa_codec::AudioFormat.Unknown);
     let garbage: u8[16] = [0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB];
     assert(kometa_codec::codec_detect_format(garbage) == kometa_codec::AudioFormat.Unknown);
+
+    // AIFF / AIFC ("FORM....AIFF" / "FORM....AIFC")
+    let aiff_hdr: u8[12] = ['F', 'O', 'R', 'M', 0, 0, 0, 100, 'A', 'I', 'F', 'F'];
+    let aifc_hdr: u8[12] = ['F', 'O', 'R', 'M', 0, 0, 0, 100, 'A', 'I', 'F', 'C'];
+    let iff_bad:  u8[12] = ['F', 'O', 'R', 'M', 0, 0, 0, 100, '8', 'S', 'V', 'X'];
+    assert(kometa_codec::codec_detect_format(aiff_hdr) == kometa_codec::AudioFormat.Aiff);
+    assert(kometa_codec::codec_detect_format(aifc_hdr) == kometa_codec::AudioFormat.Aiff);
+    assert(kometa_codec::codec_detect_format(aiff_hdr[..11]) == kometa_codec::AudioFormat.Unknown);
+    assert(kometa_codec::codec_detect_format(iff_bad) == kometa_codec::AudioFormat.Unknown);
+
+    // DSD: DSF ("DSD ") and DSDIFF ("FRM8....DSD ")
+    assert(kometa_codec::codec_detect_format("DSD \x1c\x00\x00\x00") == kometa_codec::AudioFormat.Dsd);
+    assert(kometa_codec::codec_detect_format("DSD") == kometa_codec::AudioFormat.Unknown);
+    let dff_hdr: u8[16] = ['F', 'R', 'M', '8', 0, 0, 0, 0, 0, 0, 0, 64, 'D', 'S', 'D', ' '];
+    let dff_bad: u8[16] = ['F', 'R', 'M', '8', 0, 0, 0, 0, 0, 0, 0, 64, 'P', 'R', 'O', 'P'];
+    assert(kometa_codec::codec_detect_format(dff_hdr) == kometa_codec::AudioFormat.Dsd);
+    assert(kometa_codec::codec_detect_format(dff_hdr[..15]) == kometa_codec::AudioFormat.Unknown);
+    assert(kometa_codec::codec_detect_format(dff_bad) == kometa_codec::AudioFormat.Unknown);
+
+    // WavPack ("wvpk"), APE ("MAC "), Musepack ("MP+" / "MPCK"), AC-3 / E-AC-3 (0x0B77), ASF (WMA)
+    assert(kometa_codec::codec_detect_format("wvpk\x20\x00") == kometa_codec::AudioFormat.WavPack);
+    assert(kometa_codec::codec_detect_format("MAC \x86\x0F") == kometa_codec::AudioFormat.Ape);
+    assert(kometa_codec::codec_detect_format("MPCK\x53\x48") == kometa_codec::AudioFormat.Mpc);
+    assert(kometa_codec::codec_detect_format("MP+\x07") == kometa_codec::AudioFormat.Mpc);
+    assert(kometa_codec::codec_detect_format("MP+\x06") == kometa_codec::AudioFormat.Unknown);
+
+    // ID3v2 prefix resolves underlying WavPack / APE / MPC magics (while bare "ID3\x03\x00" keeps Mp3)
+    var id3_wv: u8[16] = ['I', 'D', '3', 3, 0, 0, 0, 0, 0, 0, 'w', 'v', 'p', 'k', 0, 0];
+    assert(kometa_codec::codec_detect_format(id3_wv) == kometa_codec::AudioFormat.WavPack);
+    id3_wv[10] = 'M'; id3_wv[11] = 'A'; id3_wv[12] = 'C'; id3_wv[13] = ' ';
+    assert(kometa_codec::codec_detect_format(id3_wv) == kometa_codec::AudioFormat.Ape);
+    id3_wv[10] = 'M'; id3_wv[11] = 'P'; id3_wv[12] = 'C'; id3_wv[13] = 'K';
+    assert(kometa_codec::codec_detect_format(id3_wv) == kometa_codec::AudioFormat.Mpc);
+
+    let ac3_h:  u8[6] = [0x0B, 0x77, 0x00, 0x00, 0x00, 0x40]; // bsid = 8 -> AC-3
+    let eac3_h: u8[6] = [0x0B, 0x77, 0x00, 0x00, 0x00, 0x80]; // bsid = 16 -> E-AC-3
+    assert(kometa_codec::codec_detect_format(ac3_h) == kometa_codec::AudioFormat.Ac3);
+    assert(kometa_codec::codec_detect_format(eac3_h) == kometa_codec::AudioFormat.Eac3);
+    assert(kometa_codec::codec_detect_format(ac3_h[..5]) == kometa_codec::AudioFormat.Unknown);
+
+    let asf_h: u8[16] = [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C];
+    assert(kometa_codec::codec_detect_format(asf_h) == kometa_codec::AudioFormat.Wma);
+    assert(kometa_codec::codec_detect_format(asf_h[..15]) == kometa_codec::AudioFormat.Unknown);
 }
 
 fn test_endian_helpers() {

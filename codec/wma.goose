@@ -477,7 +477,7 @@ fn wma_v1_init(dec: WmaDecoder&, format_tag: u16, codec_data: const u8[:]) -> Co
     }
 
     let bps:    f64 = (bit_rate as f64) / (ch * dec.sample_rate);
-    let bo_arg: i64 = (bps * dec.frame_len / 8.0 + 0.5) as i64;
+    let bo_arg: i64 = (bps * dec.frame_len / 8.0 + 0.5) as! i64;
     var bo_log: i64 = 0;
     var bo_v:   i64 = bo_arg;
     while bo_v > 1 {
@@ -605,7 +605,7 @@ fn wma_v1_init(dec: WmaDecoder&, format_tag: u16, codec_data: const u8[:]) -> Co
         }
 
         dec.coefs_end[k] = (dec.frame_len - ((dec.frame_len * 9) / 100)) >> k;
-        dec.high_band_start[k] = ((blen * 2) * high_freq / dec.sample_rate + 0.5) as i64;
+        dec.high_band_start[k] = ((blen * 2) * high_freq / dec.sample_rate + 0.5) as! i64;
         let nb_e: i64 = dec.exponent_sizes[k];
         var j_hb:   i64 = 0;
         var pos_hb: i64 = 0;

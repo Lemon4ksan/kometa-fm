@@ -39,7 +39,7 @@ fn wma_exp_f64(x: f64) -> f64 {
     if x < -700.0 {
         return 0.0;
     }
-    let k: i64 = (x / WMA_LN2 + (if x >= 0.0 { 0.5 } else { -0.5 })) as i64;
+    let k: i64 = (x / WMA_LN2 + (if x >= 0.0 { 0.5 } else { -0.5 })) as! i64;
     let r: f64 = x - k * WMA_LN2;
     var term: f64 = 1.0;
     var sum:  f64 = 1.0;
@@ -88,7 +88,7 @@ fn wma_pow10_f64(x: f64) -> f64 {
 
 // Freestanding sin(x) via period reduction and minimax Taylor polynomial.
 fn wma_sin_f64(x: f64) -> f64 {
-    let cycles: i64 = (x / WMA_TAU + (if x >= 0.0 { 0.5 } else { -0.5 })) as i64;
+    let cycles: i64 = (x / WMA_TAU + (if x >= 0.0 { 0.5 } else { -0.5 })) as! i64;
     var t: f64 = x - cycles * WMA_TAU;
     if t > WMA_PI {
         t -= WMA_TAU;

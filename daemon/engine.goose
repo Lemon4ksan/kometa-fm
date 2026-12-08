@@ -69,13 +69,22 @@ inline fn engine_xfade_gains(alpha_in: f64, curve: u8) -> f32, f32 {
 fn engine_format_label(fmt: kometa_codec::AudioFormat) -> const u8[:] {
     return match fmt {
         Wav => "WAV",
+        Pcm => "PCM",
+        Aiff => "AIFF",
         Flac => "FLAC",
+        Alac => "ALAC",
         Mp3 => "MP3",
         OggFlac => "Ogg FLAC",
         OggVorbis => "Vorbis",
         OggOpus => "Opus",
         AacAdts => "AAC",
+        Dsd => "DSD",
+        Ac3 => "AC-3",
+        Eac3 => "E-AC-3",
+        WavPack => "WavPack",
+        Ape => "APE",
         Mpc => "MPC",
+        Wma => "WMA",
         Unknown => "Stream",
     };
 }

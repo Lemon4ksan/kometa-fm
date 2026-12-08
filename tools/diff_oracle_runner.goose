@@ -61,6 +61,7 @@ fn container_name(kind: kometa::StreamContainerKind) -> const u8[:] {
         Elementary => { return "elementary"; },
         Mp4 => { return "mp4"; },
         Webm => { return "webm"; },
+        Asf => { return "asf"; },
     }
 }
 
@@ -68,13 +69,22 @@ fn codec_name(fmt: kometa_codec::AudioFormat) -> const u8[:] {
     match fmt {
         Unknown => { return "unknown"; },
         Wav => { return "wav"; },
+        Pcm => { return "pcm"; },
+        Aiff => { return "aiff"; },
         Flac => { return "flac"; },
+        Alac => { return "alac"; },
         Mp3 => { return "mp3"; },
         AacAdts => { return "aac"; },
         OggOpus => { return "opus"; },
         OggVorbis => { return "vorbis"; },
         OggFlac => { return "ogg_flac"; },
+        Dsd => { return "dsd"; },
+        Ac3 => { return "ac3"; },
+        Eac3 => { return "eac3"; },
+        WavPack => { return "wavpack"; },
+        Ape => { return "ape"; },
         Mpc => { return "mpc"; },
+        Wma => { return "wma"; },
     }
 }
 

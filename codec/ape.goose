@@ -982,11 +982,11 @@ fn decode_chunk(dec: ApeDecoder&, src: const u8[:], out_pcm: f32[:]) -> DecodeRe
     guard ch == 1 || ch == 2 else {
         return DecodeResult { err: CodecError.UnsupportedChannelLayout };
     }
-    guard out_pcm.len >= ch else {
-        return DecodeResult { err: CodecError.OutputBufferTooSmall };
-    }
     if dec.cur_ape_frame >= dec.header.total_ape_frames {
         return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
+    }
+    guard out_pcm.len >= ch else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
 
     let saved_frame_idx = dec.cur_ape_frame;

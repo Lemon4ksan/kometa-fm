@@ -2,17 +2,20 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Sans-IO incremental streaming pipeline bridging HTTP/ICY byte streams, CP1251 metadata
-// normalization, container/raw auto-detection (MP3, ADTS AAC, Ogg, FLAC, WAV, MP4/fMP4, WebM),
-// O(1) sliding-window compaction, `AudioDecoder`, and HLS M3U8 playlist tracking.
+// normalization, container/raw auto-detection (MP3, ADTS AAC, Ogg, FLAC, AIFF, DSD, AC-3,
+// WavPack, APE, MPC, WAV, MP4/fMP4, WebM, ASF/WMA), O(1) sliding-window compaction,
+// `AudioDecoder`, and HLS M3U8 playlist tracking.
 namespace kometa;
 
 import std;
+import media.asf;
 import media.cp1251;
 import media.icy;
 import media.id3v2;
 import media.m3u8;
 import media.mp4;
 import media.webm;
+import codec.aiff;
 import codec.types;
 import codec.decoder;
 
@@ -26,6 +29,7 @@ enum StreamInputMode {
     Auto,
     Mp4,
     Webm,
+    Asf,
     Elementary,
 }
 
@@ -35,6 +39,7 @@ enum StreamContainerKind {
     Elementary,
     Mp4,
     Webm,
+    Asf,
 }
 
 // Configuration passed to `pipeline_init` / `AudioStreamPipeline.reset`.
@@ -89,22 +94,50 @@ struct HlsPlaylistCursor {
 // Sans-IO bounded-memory audio streaming pipeline (`0 data stacks`).
 // Declare locally (`var pipe = kometa::AudioStreamPipeline { .. };`) or globally and drive with `dec: AudioDecoder&`.
 root struct AudioStreamPipeline {
-    cfg:              StreamPipelineConfig = StreamPipelineConfig { .. },
-    container:        StreamContainerKind  = StreamContainerKind.Unprobed,
-    eos:              bool                 = false,
-    decoder_ready:    bool                 = false,
-    raw_buf:          u8[..524288]         = [],
-    icy:              IcyDemuxer           = IcyDemuxer { .. },
-    icy_active:       bool                 = false,
-    meta_pending:     StreamMetaUpdate     = StreamMetaUpdate { .. },
-    has_meta_pending: bool                 = false,
-    mp4_info:         Mp4ContainerInfo     = Mp4ContainerInfo { .. },
-    mp4_cur:          Mp4SampleCursor      = Mp4SampleCursor { .. },
-    mp4_frag_base_ok: bool                 = false,
-    webm_info:        WebmContainerInfo    = WebmContainerInfo { .. },
-    webm_cur:         WebmClusterCursor    = WebmClusterCursor { .. },
-    discarded_bytes:  u64                  = 0,
-    fed_bytes:        u64                  = 0,
+    cfg:                StreamPipelineConfig = StreamPipelineConfig { .. },
+    container:          StreamContainerKind  = StreamContainerKind.Unprobed,
+    eos:                bool                 = false,
+    decoder_ready:      bool                 = false,
+    raw_buf:            u8[..524288]         = [],
+    icy:                IcyDemuxer           = IcyDemuxer { .. },
+    icy_active:         bool                 = false,
+    meta_pending:       StreamMetaUpdate     = StreamMetaUpdate { .. },
+    has_meta_pending:   bool                 = false,
+    mp4_info:           Mp4ContainerInfo     = Mp4ContainerInfo { .. },
+    mp4_cur:            Mp4SampleCursor      = Mp4SampleCursor { .. },
+    mp4_frag_base_ok:   bool                 = false,
+    mp4_cur_sample:     Mp4Sample            = Mp4Sample { .. },
+    mp4_has_sample:     bool                 = false,
+    mp4_pkt_off:        i64                  = 0,
+    webm_info:          WebmContainerInfo    = WebmContainerInfo { .. },
+    webm_cur:           WebmClusterCursor    = WebmClusterCursor { .. },
+    asf_info:           AsfContainerInfo     = AsfContainerInfo { .. },
+    asf_cur:            AsfPacketCursor      = AsfPacketCursor { .. },
+    asf_pkt:            AsfPayload           = AsfPayload { .. },
+    asf_has_pkt:        bool                 = false,
+    asf_pkt_off:        i64                  = 0,
+    asf_need_eof_flush: bool                 = false,
+    discarded_bytes:    u64                  = 0,
+    fed_bytes:          u64                  = 0,
+}
+
+fn pipeline_reset_asf_cursor(cur: AsfPacketCursor&) {
+    cur.done = false;
+    cur.target_stream = 0;
+    cur.data_packets_offset = 0;
+    cur.data_end = -1;
+    cur.min_packet_size = 0;
+    cur.max_packet_size = 0;
+    cur.total_packets = 0;
+    cur.preroll_ms = 0;
+    cur.spread_span = 1;
+    cur.spread_vpkt = 0;
+    cur.spread_vchunk = 0;
+    cur.pkt_pos = 0;
+    cur.pkt_idx = 0;
+    cur.in_packet = false;
+    cur.in_compressed = false;
+    cur.reasm_active = false;
 }
 
 // Resets `p` cleanly for a fresh stream with configuration `cfg`.
@@ -126,8 +159,17 @@ fn reset(p: AudioStreamPipeline&, cfg: StreamPipelineConfig = StreamPipelineConf
     p.mp4_info = Mp4ContainerInfo { .. };
     p.mp4_cur = Mp4SampleCursor { .. };
     p.mp4_frag_base_ok = false;
+    p.mp4_cur_sample = Mp4Sample { .. };
+    p.mp4_has_sample = false;
+    p.mp4_pkt_off = 0;
     p.webm_info = WebmContainerInfo { .. };
     p.webm_cur = WebmClusterCursor { .. };
+    p.asf_info = AsfContainerInfo { .. };
+    pipeline_reset_asf_cursor(p.asf_cur);
+    p.asf_pkt = AsfPayload { .. };
+    p.asf_has_pkt = false;
+    p.asf_pkt_off = 0;
+    p.asf_need_eof_flush = false;
     p.discarded_bytes = 0;
     p.fed_bytes = 0;
 }
@@ -288,6 +330,99 @@ inline fn pipeline_has_webm_magic(src: const u8[:]) -> bool {
     return src[0] == 0x1A && src[1] == 0x45 && src[2] == 0xDF && src[3] == 0xA3;
 }
 
+inline fn pipeline_is_asf_guid_prefix(src: const u8[:]) -> bool {
+    guard src.len > 0 && src.len < ASF_HEADER_MIN_SIZE else { return false; }
+    let n = if src.len < 16 { src.len } else { 16 };
+    for i in n {
+        if src[i] != ASF_GUID_HEADER[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn pipeline_mp4_pcm_encoding(pcm: const Mp4PcmConfig&) -> kometa_codec::PcmSampleEncoding {
+    let bps = pcm.bits_per_sample;
+    match pcm.encoding {
+        Lpcm, Ipcm => {
+            if pcm.is_float {
+                if bps == 32 {
+                    return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float32Be } else { kometa_codec::PcmSampleEncoding.Float32Le };
+                }
+                if bps == 64 {
+                    return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float64Be } else { kometa_codec::PcmSampleEncoding.Float64Le };
+                }
+                return kometa_codec::PcmSampleEncoding.Unknown;
+            }
+            if bps == 8 {
+                return if pcm.is_signed { kometa_codec::PcmSampleEncoding.PcmI8 } else { kometa_codec::PcmSampleEncoding.PcmU8 };
+            }
+            if bps == 16 {
+                return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI16Be } else { kometa_codec::PcmSampleEncoding.PcmI16Le };
+            }
+            if bps == 24 {
+                return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI24Be } else { kometa_codec::PcmSampleEncoding.PcmI24Le };
+            }
+            if bps == 32 {
+                return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI32Be } else { kometa_codec::PcmSampleEncoding.PcmI32Le };
+            }
+            return kometa_codec::PcmSampleEncoding.Unknown;
+        },
+        Sowt => {
+            if bps == 24 { return kometa_codec::PcmSampleEncoding.PcmI24Le; }
+            if bps == 32 { return kometa_codec::PcmSampleEncoding.PcmI32Le; }
+            return kometa_codec::PcmSampleEncoding.PcmI16Le;
+        },
+        Twos => {
+            if bps == 8 { return kometa_codec::PcmSampleEncoding.PcmI8; }
+            if bps == 24 { return kometa_codec::PcmSampleEncoding.PcmI24Be; }
+            if bps == 32 { return kometa_codec::PcmSampleEncoding.PcmI32Be; }
+            return kometa_codec::PcmSampleEncoding.PcmI16Be;
+        },
+        Fl32 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float32Be } else { kometa_codec::PcmSampleEncoding.Float32Le };
+        },
+        Fl64 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float64Be } else { kometa_codec::PcmSampleEncoding.Float64Le };
+        },
+        RawU8 => {
+            return kometa_codec::PcmSampleEncoding.PcmU8;
+        },
+        In24 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI24Be } else { kometa_codec::PcmSampleEncoding.PcmI24Le };
+        },
+        In32 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI32Be } else { kometa_codec::PcmSampleEncoding.PcmI32Le };
+        },
+        Ulaw => {
+            return kometa_codec::PcmSampleEncoding.G711Ulaw;
+        },
+        Alaw => {
+            return kometa_codec::PcmSampleEncoding.G711Alaw;
+        },
+        Unknown => {
+            return kometa_codec::PcmSampleEncoding.Unknown;
+        },
+    }
+}
+
+fn pipeline_asf_pcm_encoding(format_tag: u16, bits_per_sample: u16) -> kometa_codec::PcmSampleEncoding {
+    if format_tag == 0x0001 {
+        if bits_per_sample == 8 { return kometa_codec::PcmSampleEncoding.PcmU8; }
+        if bits_per_sample == 16 { return kometa_codec::PcmSampleEncoding.PcmI16Le; }
+        if bits_per_sample == 24 { return kometa_codec::PcmSampleEncoding.PcmI24Le; }
+        if bits_per_sample == 32 { return kometa_codec::PcmSampleEncoding.PcmI32Le; }
+    } else if format_tag == 0x0003 {
+        if bits_per_sample == 32 { return kometa_codec::PcmSampleEncoding.Float32Le; }
+        if bits_per_sample == 64 { return kometa_codec::PcmSampleEncoding.Float64Le; }
+    } else if format_tag == 0x0006 {
+        return kometa_codec::PcmSampleEncoding.G711Alaw;
+    } else if format_tag == 0x0007 {
+        return kometa_codec::PcmSampleEncoding.G711Ulaw;
+    }
+    return kometa_codec::PcmSampleEncoding.Unknown;
+}
+
 inline fn pipeline_has_mp4_magic(src: const u8[:]) -> bool {
     guard src.len >= 8 else { return false; }
     let t0 = src[4];
@@ -334,14 +469,23 @@ fn pipeline_init_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) 
         Flac => {
             init_err = dec.init_raw_flac(info.audio.flac_streaminfo(src));
         },
+        Alac => {
+            init_err = dec.init_raw_alac(info.audio.alac_magic_cookie());
+        },
+        Ac3 => {
+            init_err = dec.init_raw_ac3(false, info.audio.sample_rate, info.audio.channels);
+        },
+        Eac3 => {
+            init_err = dec.init_raw_ac3(true, info.audio.sample_rate, info.audio.channels);
+        },
+        Pcm => {
+            let enc = pipeline_mp4_pcm_encoding(info.audio.pcm);
+            init_err = dec.init_raw_pcm(enc, info.audio.sample_rate, info.audio.channels, info.audio.pcm.bits_per_sample);
+        },
         Mp3 => {
             init_err = dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels);
         },
         Unknown => {
-            return kometa_codec::CodecError.UnsupportedFormat;
-        },
-        // Fallback for Stage-1 Mp4AudioCodec variants (Alac/Ac3/Eac3/Pcm) wired in Stage-2.
-        _ => {
             return kometa_codec::CodecError.UnsupportedFormat;
         },
     }
@@ -427,6 +571,84 @@ fn pipeline_init_webm(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&)
     p.webm_info = info;
     p.webm_cur = cur;
     p.container = StreamContainerKind.Webm;
+    p.decoder_ready = true;
+    return kometa_codec::CodecError.None;
+}
+
+fn pipeline_open_asf_cursor_inplace(p: AudioStreamPipeline&, info: const AsfContainerInfo&) {
+    pipeline_reset_asf_cursor(p.asf_cur);
+    p.asf_cur.target_stream = info.audio.stream_number;
+    p.asf_cur.data_packets_offset = info.data_packets_offset;
+    p.asf_cur.data_end = info.data_end;
+    p.asf_cur.min_packet_size = info.file_props.min_packet_size;
+    p.asf_cur.max_packet_size = info.file_props.max_packet_size;
+    p.asf_cur.total_packets = info.total_data_packets;
+    p.asf_cur.preroll_ms = info.file_props.preroll_ms;
+    p.asf_cur.spread_span = if info.audio.has_audio_spread { info.audio.spread_span } else { 1 };
+    p.asf_cur.spread_vpkt = info.audio.spread_virtual_pkt_len;
+    p.asf_cur.spread_vchunk = info.audio.spread_virtual_chunk_len;
+    p.asf_cur.pkt_pos = info.data_packets_offset;
+}
+
+fn pipeline_init_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> kometa_codec::CodecError {
+    let src = p.raw_buf[..];
+    let info, st = asf_parse(src);
+    if st == AsfStatus.NeedMore {
+        if !p.eos && p.raw_buf.len < p.raw_buf.cap {
+            return kometa_codec::CodecError.NeedMoreInput;
+        }
+        return kometa_codec::CodecError.InvalidHeader;
+    }
+    guard st.ok() && info.has_data && info.audio.found else {
+        return kometa_codec::CodecError.InvalidHeader;
+    }
+    guard !info.audio.encrypted else {
+        return kometa_codec::CodecError.UnsupportedFormat;
+    }
+
+    if p.cfg.downmix_stereo {
+        dec.set_downmix_stereo(true);
+    }
+
+    var init_err = kometa_codec::CodecError.UnsupportedFormat;
+    match info.audio.codec {
+        WmaV1, WmaV2, WmaPro, WmaLossless => {
+            init_err = dec.init_raw_wma(
+                info.audio.format_tag,
+                info.audio.channels,
+                info.audio.sample_rate,
+                info.audio.avg_bytes_per_sec,
+                info.audio.block_align,
+                info.audio.bits_per_sample,
+                info.audio.codec_data_bytes(),
+            );
+        },
+        Mp3 => {
+            init_err = dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels as! u8);
+        },
+        Pcm => {
+            let enc = pipeline_asf_pcm_encoding(info.audio.format_tag, info.audio.bits_per_sample);
+            init_err = dec.init_raw_pcm(
+                enc,
+                info.audio.sample_rate,
+                info.audio.channels as! u8,
+                info.audio.bits_per_sample as! u8,
+            );
+        },
+        Unknown, Other => {
+            return kometa_codec::CodecError.UnsupportedFormat;
+        },
+    }
+    if !init_err.ok() {
+        return init_err;
+    }
+
+    p.asf_info = info;
+    p.asf_has_pkt = false;
+    p.asf_pkt_off = 0;
+    p.asf_need_eof_flush = false;
+    pipeline_open_asf_cursor_inplace(p, info);
+    p.container = StreamContainerKind.Asf;
     p.decoder_ready = true;
     return kometa_codec::CodecError.None;
 }
@@ -536,6 +758,24 @@ fn pipeline_compact_webm(p: AudioStreamPipeline&, force: bool) {
     }
 }
 
+fn pipeline_compact_asf(p: AudioStreamPipeline&, force: bool) {
+    guard !p.asf_has_pkt && !p.asf_cur.in_packet && !p.asf_cur.in_compressed else { return; }
+    var drop = p.asf_cur.pkt_pos;
+    if drop > p.raw_buf.len {
+        drop = p.raw_buf.len;
+    }
+    guard drop > 0 else { return; }
+    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (p.raw_buf.cap >> 1) {
+        return;
+    }
+    pipeline_shift_prefix(p, drop);
+    p.asf_cur.pkt_pos -= drop;
+    p.asf_cur.data_packets_offset = max(0, p.asf_cur.data_packets_offset - drop);
+    if p.asf_cur.data_end >= 0 {
+        p.asf_cur.data_end = max(0, p.asf_cur.data_end - drop);
+    }
+}
+
 fn pipeline_compact_elementary(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, force: bool) -> i64 {
     let drop = dec.cursor_offset();
     guard drop > 0 else { return 0; }
@@ -554,6 +794,7 @@ fn compact(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> i64 {
     match p.container {
         Elementary => { return pipeline_compact_elementary(p, dec, true); },
         Mp4 => {
+            if p.mp4_has_sample { return 0; }
             let before = p.raw_buf.len;
             pipeline_compact_mp4_fragment(p, true);
             return before - p.raw_buf.len;
@@ -561,6 +802,12 @@ fn compact(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> i64 {
         Webm => {
             let before = p.raw_buf.len;
             pipeline_compact_webm(p, true);
+            return before - p.raw_buf.len;
+        },
+        Asf => {
+            if p.asf_has_pkt { return 0; }
+            let before = p.raw_buf.len;
+            pipeline_compact_asf(p, true);
             return before - p.raw_buf.len;
         },
         Unprobed => { return 0; },
@@ -618,46 +865,141 @@ fn pipeline_mp4_frag_needs_more(src: const u8[:], start_pos: i64) -> bool {
 
 fn pipeline_step_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
     loop {
-        let saved_cur = p.mp4_cur;
-        let sample, st = p.mp4_cur.next(p.raw_buf[..]);
-        if st == Mp4Status.NeedMore {
-            if p.eos {
-                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
-            }
-            pipeline_compact_mp4_fragment(p, true);
-            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
-        }
-        if st == Mp4Status.Invalid && !p.eos && p.mp4_cur.kind == Mp4CursorKind.Fragment
-            && pipeline_mp4_frag_needs_more(p.raw_buf[..], p.mp4_cur.moof_scan_pos) {
-            pipeline_compact_mp4_fragment(p, true);
-            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
-        }
-        if st == Mp4Status.End {
-            if !p.eos && p.mp4_cur.kind == Mp4CursorKind.Fragment {
-                p.mp4_cur.done = false;
+        var saved_cur = p.mp4_cur;
+        var sample = p.mp4_cur_sample;
+        if !p.mp4_has_sample {
+            var st = Mp4Status.Ok;
+            sample, st = p.mp4_cur.next(p.raw_buf[..]);
+            if st == Mp4Status.NeedMore {
+                if p.eos {
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+                }
                 pipeline_compact_mp4_fragment(p, true);
                 return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
             }
-            return kometa_codec::DecodeResult {
-                bytes_consumed: 0,
-                frames_written: 0,
-                err:            kometa_codec::CodecError.None,
-            };
-        }
-        if !st.ok() {
-            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+            if st == Mp4Status.Invalid && !p.eos && p.mp4_cur.kind == Mp4CursorKind.Fragment
+                && pipeline_mp4_frag_needs_more(p.raw_buf[..], p.mp4_cur.moof_scan_pos) {
+                pipeline_compact_mp4_fragment(p, true);
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+            }
+            if st == Mp4Status.End {
+                if !p.eos && p.mp4_cur.kind == Mp4CursorKind.Fragment {
+                    p.mp4_cur.done = false;
+                    pipeline_compact_mp4_fragment(p, true);
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+                }
+                return kometa_codec::DecodeResult {
+                    bytes_consumed: 0,
+                    frames_written: 0,
+                    err:            kometa_codec::CodecError.None,
+                };
+            }
+            if !st.ok() {
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+            }
         }
 
-        let pkt = sample.slice(p.raw_buf[..]);
+        var pkt = sample.slice(p.raw_buf[..]);
+        if p.mp4_has_sample && p.mp4_pkt_off > 0 {
+            pkt = pkt[p.mp4_pkt_off..];
+        }
         let res = dec.decode_raw_packet(pkt, out_pcm);
         if !res.err.ok() {
-            if res.err == kometa_codec::CodecError.OutputBufferTooSmall {
+            if res.err == kometa_codec::CodecError.OutputBufferTooSmall && !p.mp4_has_sample {
                 p.mp4_cur = saved_cur;
             }
             return res;
         }
+        if dec.format == kometa_codec::AudioFormat.Pcm && res.bytes_consumed > 0 && res.bytes_consumed < pkt.len {
+            p.mp4_cur_sample = sample;
+            p.mp4_has_sample = true;
+            p.mp4_pkt_off += res.bytes_consumed;
+            return res;
+        }
+        p.mp4_has_sample = false;
+        p.mp4_pkt_off = 0;
         pipeline_compact_mp4_fragment(p, false);
-        if res.frames_written > 0 || p.eos {
+        if res.frames_written > 0 {
+            return res;
+        }
+    }
+}
+
+fn pipeline_step_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
+    loop {
+        if !p.asf_has_pkt {
+            let pkt_n, st = p.asf_cur.next_incremental(p.raw_buf[..]);
+            if st == AsfStatus.NeedMore {
+                if p.eos {
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+                }
+                pipeline_compact_asf(p, true);
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+            }
+            if st == AsfStatus.End {
+                let pkt_limit_done = p.asf_cur.total_packets > 0 && p.asf_cur.pkt_idx >= p.asf_cur.total_packets;
+                let live_need_more = !p.eos
+                    && !pkt_limit_done
+                    && (p.asf_cur.data_end < 0 || p.asf_cur.total_packets == 0)
+                    && p.asf_cur.pkt_pos >= p.raw_buf.len;
+                if live_need_more {
+                    p.asf_cur.done = false;
+                    pipeline_compact_asf(p, true);
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+                }
+                if dec.format == kometa_codec::AudioFormat.Wma && p.asf_need_eof_flush {
+                    p.asf_need_eof_flush = false;
+                    let fres = dec.decode_raw_packet(p.raw_buf[0..0], out_pcm);
+                    if !fres.err.ok() {
+                        if fres.err == kometa_codec::CodecError.OutputBufferTooSmall {
+                            p.asf_need_eof_flush = true;
+                        }
+                        return fres;
+                    }
+                    if fres.frames_written > 0 {
+                        return fres;
+                    }
+                }
+                return kometa_codec::DecodeResult {
+                    bytes_consumed: 0,
+                    frames_written: 0,
+                    err:            kometa_codec::CodecError.None,
+                };
+            }
+            if !st.ok() {
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+            }
+            p.asf_pkt = pkt_n;
+            p.asf_has_pkt = true;
+            p.asf_pkt_off = 0;
+        }
+
+        let full_pkt = p.asf_pkt.slice(p.asf_cur, p.raw_buf[..]);
+        if p.asf_pkt_off >= full_pkt.len {
+            p.asf_has_pkt = false;
+            p.asf_pkt_off = 0;
+            pipeline_compact_asf(p, false);
+            continue;
+        }
+        let pkt_slice = if p.asf_pkt_off > 0 { full_pkt[p.asf_pkt_off..] } else { full_pkt };
+        let res = dec.decode_raw_packet(pkt_slice, out_pcm);
+        if !res.err.ok() {
+            return res;
+        }
+        if dec.format == kometa_codec::AudioFormat.Wma {
+            p.asf_need_eof_flush = true;
+        }
+        if dec.format == kometa_codec::AudioFormat.Wma && res.bytes_consumed == 0 && res.frames_written > 0 {
+            return res;
+        }
+        if res.bytes_consumed > 0 && res.bytes_consumed < pkt_slice.len {
+            p.asf_pkt_off += res.bytes_consumed;
+            return res;
+        }
+        p.asf_has_pkt = false;
+        p.asf_pkt_off = 0;
+        pipeline_compact_asf(p, false);
+        if res.frames_written > 0 {
             return res;
         }
     }
@@ -730,8 +1072,13 @@ fn decode_step(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pc
             }
             return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
         }
-        if !p.eos && p.raw_buf.len < 12 && p.cfg.input_mode == StreamInputMode.Auto {
-            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+        if !p.eos && p.cfg.input_mode == StreamInputMode.Auto {
+            if p.raw_buf.len < 12 {
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+            }
+            if pipeline_is_asf_guid_prefix(p.raw_buf[..]) {
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+            }
         }
 
         let want_mp4 = p.cfg.input_mode == StreamInputMode.Mp4
@@ -750,7 +1097,16 @@ fn decode_step(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pc
                     return kometa_codec::DecodeResult { err: perr };
                 }
             } else {
-                p.container = StreamContainerKind.Elementary;
+                let want_asf = p.cfg.input_mode == StreamInputMode.Asf
+                    || (p.cfg.input_mode == StreamInputMode.Auto && asf_probe(p.raw_buf[..]));
+                if want_asf {
+                    let perr = pipeline_init_asf(p, dec);
+                    if !perr.ok() {
+                        return kometa_codec::DecodeResult { err: perr };
+                    }
+                } else {
+                    p.container = StreamContainerKind.Elementary;
+                }
             }
         }
     }
@@ -787,6 +1143,9 @@ fn decode_step(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pc
         Webm => {
             return pipeline_step_webm(p, dec, out_pcm);
         },
+        Asf => {
+            return pipeline_step_asf(p, dec, out_pcm);
+        },
         Unprobed => {
             return kometa_codec::DecodeResult { err: kometa_codec::CodecError.InvalidHeader };
         },
@@ -811,6 +1170,8 @@ fn seek_to_ms(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, target_
             guard mp4_seek_time_us(p.mp4_cur, p.raw_buf[..], p.mp4_info, target_us) else {
                 return kometa_codec::CodecError.NeedMoreInput;
             }
+            p.mp4_has_sample = false;
+            p.mp4_pkt_off = 0;
             let _ = dec.flush_raw_state();
             return kometa_codec::CodecError.None;
         },
@@ -824,6 +1185,17 @@ fn seek_to_ms(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, target_
             guard webm_seek_time_ns(p.webm_cur, p.raw_buf[..], p.webm_info, target_ns) else {
                 return kometa_codec::CodecError.NeedMoreInput;
             }
+            let _ = dec.flush_raw_state();
+            return kometa_codec::CodecError.None;
+        },
+        Asf => {
+            guard p.discarded_bytes == 0 else { return kometa_codec::CodecError.NeedMoreInput; }
+            guard asf_seek_time_ms(p.asf_cur, p.raw_buf[..], p.asf_info, target_ms) else {
+                return kometa_codec::CodecError.NeedMoreInput;
+            }
+            p.asf_has_pkt = false;
+            p.asf_pkt_off = 0;
+            p.asf_need_eof_flush = false;
             let _ = dec.flush_raw_state();
             return kometa_codec::CodecError.None;
         },

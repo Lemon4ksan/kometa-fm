@@ -70,7 +70,16 @@ fn init_dec_from_mp4_track(track: const kometa::Mp4AudioTrack&, src: const u8[:]
         Mp3 => {
             err = g_dec.init_raw_mp3(track.sample_rate, track.channels);
         },
-        Unknown => {
+        Alac => {
+            err = g_dec.init_raw_alac(track.alac_magic_cookie());
+        },
+        Ac3 => {
+            err = g_dec.init_raw_ac3(false, track.sample_rate, track.channels);
+        },
+        Eac3 => {
+            err = g_dec.init_raw_ac3(true, track.sample_rate, track.channels);
+        },
+        Pcm, Unknown => {
             return false;
         },
     }
