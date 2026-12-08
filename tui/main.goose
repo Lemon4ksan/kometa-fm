@@ -85,6 +85,8 @@ fn main() {
         let _ = kometa_tui::tui_theme_load_dir(kometa_tui::g_theme_reg, themes_dir[..]);
         let plugins_dir = str(base[..], "plugins");
         let _ = kometa_tui::vis_plugin_scan_dir(kometa_tui::g_wasm_reg, plugins_dir[..]);
+        let milk_dir = str(base[..], "milk");
+        let _ = kometa_tui::milk_scan_dir(kometa_tui::g_milk_reg, milk_dir[..]);
         let cfg = str(base[..], "tui_vis.json");
         if cfg.len <= 256 {
             for ci in cfg.len { model.vis_cfg_path[ci] = cfg[ci]; }
@@ -95,6 +97,7 @@ fn main() {
         }
     }
     defer kometa_tui::vis_plugin_free_all(kometa_tui::g_wasm_pool);
+    defer kometa_tui::milk_pool_free_all(kometa_tui::g_milk_pool);
 
     var opts = loon_native::options();
     opts.input = loon::InputModes {

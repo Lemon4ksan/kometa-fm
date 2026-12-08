@@ -251,6 +251,7 @@ fn tui_draw_vis_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     vis_layout_compute_rects(m.vis_layout, deck_area);
     let leaf_count = vis_layout_count_leaves(m.vis_layout);
     vis_plugin_begin_frame(g_wasm_pool, m.vis_layout);
+    milk_begin_frame(g_milk_pool, m.vis_layout);
     for i in VIS_MAX_NODES {
         if m.vis_layout.nodes[i].kind != VisNodeKind.Leaf { continue; }
         let r = m.vis_layout.leaf_rects[i];

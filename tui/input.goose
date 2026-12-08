@@ -728,8 +728,12 @@ fn tui_open_vis_picker(m: TuiModel&, tab: u8) {
         m.vis_picker_sel = clamp(m.active_theme, 0, max(0, g_theme_reg.count - 1));
     } else {
         let cur_n = m.vis_layout.nodes[al];
-        if cur_n.widget == VisWidgetKind.WasmPlugin && cur_n.plugin_idx >= 0 && cur_n.plugin_idx < g_wasm_reg.count {
+        let w_cnt = clamp(g_wasm_reg.count, 0, VIS_PLUGIN_MAX_FILES);
+        let m_cnt = clamp(g_milk_reg.count, 0, MILK_MAX_PRESETS);
+        if cur_n.widget == VisWidgetKind.WasmPlugin && cur_n.plugin_idx >= 0 && cur_n.plugin_idx < w_cnt {
             m.vis_picker_sel = VIS_WIDGET_COUNT + cur_n.plugin_idx;
+        } else if cur_n.widget == VisWidgetKind.MilkDropSlot && cur_n.milk_idx >= 0 && cur_n.milk_idx < m_cnt {
+            m.vis_picker_sel = VIS_WIDGET_COUNT + w_cnt + cur_n.milk_idx;
         } else {
             m.vis_picker_sel = vis_widget_to_i64(cur_n.widget);
         }
@@ -741,16 +745,23 @@ fn tui_apply_vis_picker_sel(m: TuiModel&) {
     let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
     let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
     if m.vis_picker_tab == 0 {
+        let w_cnt = clamp(g_wasm_reg.count, 0, VIS_PLUGIN_MAX_FILES);
         if sel < VIS_WIDGET_COUNT {
             m.vis_layout.nodes[al].widget = vis_widget_from_i64(sel);
             m.vis_layout.dirty_save = true;
             model_set_status(m, str("Widget: ", vis_widget_title(m.vis_layout.nodes[al].widget)));
-        } else {
+        } else if sel < VIS_WIDGET_COUNT + w_cnt {
             let pidx = sel - VIS_WIDGET_COUNT;
             m.vis_layout.nodes[al].widget = VisWidgetKind.WasmPlugin;
             m.vis_layout.nodes[al].plugin_idx = pidx as! i16;
             m.vis_layout.dirty_save = true;
             model_set_status(m, str("WASM: ", vis_plugin_entry_name(g_wasm_reg.entries[pidx])));
+        } else {
+            let midx = sel - VIS_WIDGET_COUNT - w_cnt;
+            m.vis_layout.nodes[al].widget = VisWidgetKind.MilkDropSlot;
+            m.vis_layout.nodes[al].milk_idx = midx as! i16;
+            m.vis_layout.dirty_save = true;
+            model_set_status(m, str("MilkDrop: ", milk_preset_entry_name(g_milk_reg.entries[midx])));
         }
     } else if m.vis_picker_tab == 1 {
         let p = vis_preset_from_i64(sel);
@@ -920,8 +931,8 @@ fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::L
         }
         if ch == '(' || ch == ')' || key.code == loon_terminal::KeyCode.PageUp || key.code == loon_terminal::KeyCode.PageDown {
             let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
+            let delta: i64 = if ch == '(' || key.code == loon_terminal::KeyCode.PageUp { -1 } else { 1 };
             if m.vis_layout.nodes[al].kind == VisNodeKind.Leaf && m.vis_layout.nodes[al].widget == VisWidgetKind.WasmPlugin {
-                let delta: i64 = if ch == '(' || key.code == loon_terminal::KeyCode.PageUp { -1 } else { 1 };
                 if g_wasm_reg.count > 0 {
                     let cnt = g_wasm_reg.count;
                     let cur = m.vis_layout.nodes[al].plugin_idx as i64;
@@ -931,6 +942,19 @@ fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::L
                     model_set_status(m, str("WASM: ", vis_plugin_entry_name(g_wasm_reg.entries[next])));
                 } else {
                     model_set_status(m, "No .wasm plugins in plugins/");
+                }
+                return loon_terminal::LoopAction.Draw;
+            }
+            if m.vis_layout.nodes[al].kind == VisNodeKind.Leaf && m.vis_layout.nodes[al].widget == VisWidgetKind.MilkDropSlot {
+                if g_milk_reg.count > 0 {
+                    let cnt = g_milk_reg.count;
+                    let cur = m.vis_layout.nodes[al].milk_idx as i64;
+                    let next = ((cur + delta) % cnt + cnt) % cnt;
+                    m.vis_layout.nodes[al].milk_idx = next as! i16;
+                    m.vis_layout.dirty_save = true;
+                    model_set_status(m, str("MilkDrop: ", milk_preset_entry_name(g_milk_reg.entries[next])));
+                } else {
+                    model_set_status(m, "No .milk presets in milk/");
                 }
                 return loon_terminal::LoopAction.Draw;
             }
