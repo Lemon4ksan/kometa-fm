@@ -2631,7 +2631,7 @@ checkfree fn aac_window_overlap_channel(
                 let d1 = d0 + short_len;
                 let s1 = short_len + i;
                 let r_idx = short_len - 1 - i;
-                guard d0 >= 0 && d1 >= 0 && d1 < full_len && s1 < 256 && r_idx >= 0 && r_idx < short_len else { break; }
+                guard d0 >= 0 && d0 < time_buf.len && d1 >= 0 && d1 < time_buf.len && s1 >= 0 && s1 < 256 && r_idx >= 0 && r_idx < swin_cur.len else { break; }
                 time_buf[d0] += short_buf[i] * w_left[i];
                 time_buf[d1] += short_buf[s1] * swin_cur[r_idx];
             }
@@ -2673,15 +2673,18 @@ checkfree fn aac_window_overlap_channel(
                 time_buf[i] = 0.0;
             }
             for i in short_len {
-                time_buf[pad_len + i] *= swin_prev[i];
+                let dst = pad_len + i;
+                guard dst >= 0 && dst < time_buf.len else { break; }
+                time_buf[dst] *= swin_prev[i];
             }
         }
 
         if window_seq != AAC_WIN_LONG_START {
             for i in half_len {
+                let dst = half_len + i;
                 let r_idx = half_len - 1 - i;
-                guard r_idx >= 0 && r_idx < half_len else { break; }
-                time_buf[half_len + i] *= lwin_cur[r_idx];
+                guard dst >= 0 && dst < time_buf.len && r_idx >= 0 && r_idx < lwin_cur.len else { break; }
+                time_buf[dst] *= lwin_cur[r_idx];
             }
         } else {
             let start_s = half_len + pad_len;
@@ -2712,7 +2715,9 @@ checkfree fn aac_window_overlap_channel(
         }
     }
     for i in half_len {
-        overlap[i] = time_buf[half_len + i];
+        let src_i = half_len + i;
+        guard src_i >= 0 && src_i < time_buf.len else { break; }
+        overlap[i] = time_buf[src_i];
     }
 }
 

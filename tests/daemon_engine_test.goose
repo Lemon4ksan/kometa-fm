@@ -645,6 +645,274 @@ fn test_utf8_cyrillic_and_em_dash_local_paths() {
     assert(kometa_ipc::ipc_text(snap.uri, snap.uri_len) == mp3_path[..]);
 }
 
+fn m4a_push_be32(out: u8[>..]&, v: u32) {
+    binary::write_u32be(out, v);
+}
+
+fn m4a_push_be16(out: u8[>..]&, v: u16) {
+    binary::write_u16be(out, v);
+}
+
+fn m4a_begin(out: u8[>..]&, tag: const u8[:]) -> i64 {
+    let start = out.len;
+    m4a_push_be32(out, 0);
+    out.append(tag);
+    return start;
+}
+
+fn m4a_end(out: u8[>..]&, start: i64) {
+    let sz = (out.len - start) as! u32;
+    out[start] = ((sz >> 24) & 0xFF) as! u8;
+    out[start + 1] = ((sz >> 16) & 0xFF) as! u8;
+    out[start + 2] = ((sz >> 8) & 0xFF) as! u8;
+    out[start + 3] = (sz & 0xFF) as! u8;
+}
+
+fn m4a_fullbox(out: u8[>..]&) {
+    m4a_push_be32(out, 0);
+}
+
+fn write_test_m4a_stage2(
+    path:        const u8[:],
+    drm_enca:    bool,
+    covr_bytes:  i64,
+    pcm_frames:  i64,
+    sample_rate: u32,
+) {
+    var out: u8[>..] = [];
+    let ft = m4a_begin(out, "ftyp");
+    out.append("M4A ");
+    m4a_push_be32(out, 0);
+    out.append("M4A isom");
+    m4a_end(out, ft);
+
+    let mv = m4a_begin(out, "moov");
+    let mh = m4a_begin(out, "mvhd");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, sample_rate);
+    m4a_push_be32(out, pcm_frames as! u32);
+    m4a_push_be32(out, 0x00010000);
+    m4a_push_be16(out, 0x0100);
+    for _ in 70 { out.push(0); }
+    m4a_push_be32(out, 2);
+    m4a_end(out, mh);
+
+    let tk = m4a_begin(out, "trak");
+    let th = m4a_begin(out, "tkhd");
+    out.push(0); out.push(0); out.push(0); out.push(7);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, pcm_frames as! u32);
+    for _ in 60 { out.push(0); }
+    m4a_end(out, th);
+
+    let md = m4a_begin(out, "mdia");
+    let mdh = m4a_begin(out, "mdhd");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, sample_rate);
+    m4a_push_be32(out, pcm_frames as! u32);
+    m4a_push_be16(out, 0x55C4);
+    m4a_push_be16(out, 0);
+    m4a_end(out, mdh);
+
+    let hd = m4a_begin(out, "hdlr");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 0);
+    out.append("soun");
+    for _ in 13 { out.push(0); }
+    m4a_end(out, hd);
+
+    let mf = m4a_begin(out, "minf");
+    let sb = m4a_begin(out, "stbl");
+    let sd = m4a_begin(out, "stsd");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 1);
+    let ent = m4a_begin(out, if drm_enca { "enca" } else { "sowt" });
+    for _ in 6 { out.push(0); }
+    m4a_push_be16(out, 1);
+    for _ in 8 { out.push(0); }
+    m4a_push_be16(out, 2);
+    m4a_push_be16(out, 16);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, sample_rate << 16);
+    if drm_enca {
+        let sinf = m4a_begin(out, "sinf");
+        let frma = m4a_begin(out, "frma");
+        out.append("mp4a");
+        m4a_end(out, frma);
+        m4a_end(out, sinf);
+    }
+    m4a_end(out, ent);
+    m4a_end(out, sd);
+
+    let tt = m4a_begin(out, "stts");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, pcm_frames as! u32);
+    m4a_end(out, tt);
+
+    let sc = m4a_begin(out, "stsc");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, 1);
+    m4a_end(out, sc);
+
+    let sz = m4a_begin(out, "stsz");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, 1);
+    m4a_push_be32(out, (pcm_frames * 4) as! u32);
+    m4a_end(out, sz);
+
+    let co = m4a_begin(out, "stco");
+    m4a_fullbox(out);
+    m4a_push_be32(out, 1);
+    let co_patch = out.len;
+    m4a_push_be32(out, 0);
+    m4a_end(out, co);
+
+    m4a_end(out, sb);
+    m4a_end(out, mf);
+    m4a_end(out, md);
+    m4a_end(out, tk);
+
+    if covr_bytes > 0 {
+        let ud = m4a_begin(out, "udta");
+        let mt = m4a_begin(out, "meta");
+        m4a_fullbox(out);
+        let il = m4a_begin(out, "ilst");
+        let cv = m4a_begin(out, "covr");
+        for _ in covr_bytes { out.push(0x5A); }
+        m4a_end(out, cv);
+        m4a_end(out, il);
+        m4a_end(out, mt);
+        m4a_end(out, ud);
+    }
+    m4a_end(out, mv);
+
+    let dt = m4a_begin(out, "mdat");
+    let mdat_off = out.len as! u32;
+    out[co_patch] = ((mdat_off >> 24) & 0xFF) as! u8;
+    out[co_patch + 1] = ((mdat_off >> 16) & 0xFF) as! u8;
+    out[co_patch + 2] = ((mdat_off >> 8) & 0xFF) as! u8;
+    out[co_patch + 3] = (mdat_off & 0xFF) as! u8;
+    for _ in pcm_frames {
+        binary::write_i16le(out, 12000);
+        binary::write_i16le(out, -12000);
+    }
+    m4a_end(out, dt);
+    assert(write_file_atomic(path, out[..]));
+}
+
+fn write_test_aiff_51(path: const u8[:], sample_rate: u32, frames: i64, amp: i16) {
+    var out: u8[>..] = [];
+    let ch:         i64 = 6;
+    let ssnd_bytes: u32 = (frames * ch * 2) as! u32;
+    let form_sz:    u32 = 4 + (8 + 18) + (8 + 8 + ssnd_bytes);
+    out.append("FORM");
+    m4a_push_be32(out, form_sz);
+    out.append("AIFFCOMM");
+    m4a_push_be32(out, 18);
+    m4a_push_be16(out, ch as! u16);
+    m4a_push_be32(out, frames as! u32);
+    m4a_push_be16(out, 16);
+    // IEEE 80-bit float for 48000 Hz: 0x400E 0xBB80 0000 0000 0000
+    assert(sample_rate == 48000);
+    m4a_push_be16(out, 0x400E);
+    m4a_push_be16(out, 0xBB80);
+    for _ in 6 { out.push(0); }
+    out.append("SSND");
+    m4a_push_be32(out, 8 + ssnd_bytes);
+    m4a_push_be32(out, 0);
+    m4a_push_be32(out, 0);
+    for _ in frames {
+        // L, R, C, LFE, Ls, Rs
+        binary::write_i16be(out, amp);
+        binary::write_i16be(out, -amp);
+        binary::write_i16be(out, amp / 2);
+        binary::write_i16be(out, 0);
+        binary::write_i16be(out, amp / 4);
+        binary::write_i16be(out, -(amp / 4));
+    }
+    assert(write_file_atomic(path, out[..]));
+}
+
+fn test_stage2_mp4_reject_large_moov_and_downmix() {
+    let dir = str(".lit/cache/daemon_stage2_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+
+    // 1. feeder_decode_step surfaces explicit MP4 `enca` DRM rejection instead of "Local file read error"
+    let drm_path = str(dir[..], "/drm_track.m4a");
+    write_test_m4a_stage2(drm_path[..], true, 0, 1024, 44100);
+    var feeder = kometa_daemon::DeckFeeder { slot_id: 0, .. };
+    assert(kometa_daemon::feeder_open_uri(feeder, drm_path[..]));
+    var tmp_pcm: f32[512] = [0.0; 512];
+    let _, dst_drm = kometa_daemon::feeder_decode_step(feeder, tmp_pcm[..]);
+    assert(dst_drm == kometa::DeckSourceStatus.Error);
+    assert(feeder.stream_err);
+    assert(kometa_ipc::ipc_text(feeder.last_err, feeder.last_err_len) == "MP4 DRM encrypted (enca/drms)");
+    kometa_daemon::feeder_close(feeder);
+
+    // 2. ingest_probe_local_info succeeds on an .m4a with > 1.6 MiB embedded artwork (exercises Mp4MoovCompactor + max_iters=128)
+    let big_art_path = str(dir[..], "/big_artwork.m4a");
+    write_test_m4a_stage2(big_art_path[..], false, 1_700_000, 4800, 48000);
+    var big_dur_ms: u64     = 0;
+    var big_title:  u8[>..] = [];
+    assert(kometa_daemon::ingest_probe_local_info(big_art_path[..], big_dur_ms, big_title));
+    assert(big_dur_ms == 100 && big_title[..] == "big_artwork.m4a");
+
+    // 3. Stage-2 format labels
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Pcm) == "PCM");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Aiff) == "AIFF");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Alac) == "ALAC");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Dsd) == "DSD");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Ac3) == "AC-3");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Eac3) == "E-AC-3");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.WavPack) == "WavPack");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Ape) == "APE");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Mpc) == "MPC");
+    assert(kometa_daemon::engine_format_label(kometa_codec::AudioFormat.Wma) == "WMA");
+
+    // 4. Multi-channel 5.1 AIFF plays downmixed to stereo in PlayerEngine with format label "AIFF"
+    let aiff_51 = str(dir[..], "/surround51.aiff");
+    write_test_aiff_51(aiff_51[..], 48000, 24000, 12000);
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    var open_51 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(open_51.text, open_51.text_len, aiff_51[..]);
+    assert(eng.apply_cmd(open_51));
+    let played = pump_engine(eng, 15, 10);
+    assert(played > 0);
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.playing && snap.last_error_len == 0);
+    assert(snap.sample_rate == 48000 && snap.channels == 2 && snap.duration_ms == 500);
+    assert(kometa_ipc::ipc_text(snap.format_name, snap.format_len) == "AIFF");
+    var vis = kometa_ipc::DaemonVisPacket { .. };
+    eng.export_vis(vis);
+    assert(vis.playing && vis.l_peak_db > -40.0 && vis.r_peak_db > -40.0);
+
+    // 5. PlayerEngine QueueOpenUri on DRM .m4a surfaces explicit reject reason in snapshot.last_error
+    var open_drm = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(open_drm.text, open_drm.text_len, drm_path[..]);
+    assert(eng.apply_cmd(open_drm));
+    eng.export_snapshot(snap);
+    assert(kometa_ipc::ipc_text(snap.last_error, snap.last_error_len) == "MP4 DRM encrypted (enca/drms)");
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -657,5 +925,6 @@ fn main() {
     test_flac_4608_24bit_playback();
     test_eq_mode_preserve_and_flatten();
     test_utf8_cyrillic_and_em_dash_local_paths();
+    test_stage2_mp4_reject_large_moov_and_downmix();
     print("daemon engine tests ok\n");
 }

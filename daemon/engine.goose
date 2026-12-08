@@ -248,12 +248,15 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
         if slot.slot_opened && g_bus.slot_available_write(slot.slot_handle) < ENGINE_PUMP_MIN_FREE_FR {
             break;
         }
-        let is_wav = slot.feeder.kind == FeederKind.Mmap
+        let is_low_lat_pcm = slot.feeder.kind == FeederKind.Mmap
             && ds.ready
-            && ds.track_info.format == kometa_codec::AudioFormat.Wav;
-        let wav_ch = max(1, slot.channels as i64);
-        let raw_cap = if is_wav {
-            min(kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32, ENGINE_PUMP_STEREO_CHUNK * wav_ch)
+            && (ds.track_info.format == kometa_codec::AudioFormat.Wav
+                || ds.track_info.format == kometa_codec::AudioFormat.Pcm
+                || ds.track_info.format == kometa_codec::AudioFormat.Aiff
+                || ds.track_info.format == kometa_codec::AudioFormat.Dsd);
+        let slot_ch = max(1, slot.channels as i64);
+        let raw_cap = if is_low_lat_pcm {
+            min(kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32, ENGINE_PUMP_STEREO_CHUNK * slot_ch)
         } else {
             kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32
         };
@@ -588,7 +591,15 @@ fn engine_open_at_index(eng: PlayerEngine&, q_idx: i64, start_playing: bool) -> 
         eng.cfg.current_idx = q_idx;
         eng.cfg.current_pos_ms = 0;
         eng.gen_active = false;
-        eng.last_error_len = 0;
+        if eng.deck_a.feeder.stream_err && eng.deck_a.feeder.last_err_len > 0 {
+            kometa_ipc::ipc_set_text8(
+                eng.last_error,
+                eng.last_error_len,
+                eng.deck_a.feeder.last_err[..eng.deck_a.feeder.last_err_len],
+            );
+        } else {
+            eng.last_error_len = 0;
+        }
         eng.last_reconnecting = false;
     } else {
         eng.playing = false;

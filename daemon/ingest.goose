@@ -317,6 +317,15 @@ fn feeder_set_err(f: DeckFeeder&, msg: const u8[:]) {
     kometa_ipc::ipc_set_text8(f.last_err, f.last_err_len, msg);
 }
 
+fn feeder_set_ds_err(f: DeckFeeder&, ds: const kometa::DeckSource&, fallback: const u8[:]) {
+    let rej = ds.reject_message();
+    if rej.len > 0 {
+        feeder_set_err(f, rej);
+    } else {
+        feeder_set_err(f, fallback);
+    }
+}
+
 fn feeder_is_live_net(f: const DeckFeeder&) -> bool {
     if f.kind == FeederKind.TcpIcy || f.kind == FeederKind.WingStream { return true; }
     return f.kind == FeederKind.WingHls && !feeder_hls(f.slot_id).end_list;
@@ -368,7 +377,7 @@ fn feeder_close(f: DeckFeeder&) {
     f.stream_err = false;
     f.ready = false;
     feeder_ds(id).reset(0, true);
-    feeder_pipe(id).reset(kometa::StreamPipelineConfig { .. });
+    feeder_pipe(id).reset(kometa::StreamPipelineConfig { downmix_stereo: true, .. });
     feeder_hls(id).reset();
     feeder_m3u8_buf(id).clear();
     f.icy_len = 0;
@@ -403,7 +412,7 @@ fn feeder_open_tcp_icy(
     feeder_push_req(f.req_buf[..], f.req_len, " HTTP/1.0\r\nHost: ");
     feeder_push_req(f.req_buf[..], f.req_len, host);
     feeder_push_req(f.req_buf[..], f.req_len, "\r\nUser-Agent: kometa-fm/0.1\r\nIcy-MetaData: 1\r\nAccept: */*\r\nConnection: close\r\n\r\n");
-    feeder_pipe(id).reset();
+    feeder_pipe(id).reset(kometa::StreamPipelineConfig { downmix_stereo: true, .. });
     return true;
 }
 
@@ -439,7 +448,7 @@ fn feeder_open_wing(f: DeckFeeder&, uri: const u8[:], allow_local: bool) -> bool
     let id = f.slot_id;
     guard feeder_wing_open_stream(id, uri, allow_local, 40) else { return false; }
     f.kind = FeederKind.WingStream;
-    feeder_pipe(id).reset();
+    feeder_pipe(id).reset(kometa::StreamPipelineConfig { downmix_stereo: true, .. });
     return true;
 }
 
@@ -612,7 +621,7 @@ fn feeder_open_hls_or_m3u(
     guard hls.begin_playlist(mbuf[..]) else { return false; }
     f.kind = FeederKind.WingHls;
     f.hls_reload_ns = clock_ns();
-    feeder_pipe(id).reset();
+    feeder_pipe(id).reset(kometa::StreamPipelineConfig { downmix_stereo: true, .. });
     return feeder_hls_advance_segment(f, false);
 }
 
@@ -634,7 +643,7 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
         }
         let dec .= feeder_dec(id);
         dec.reset();
-        dec.downmix_stereo = true;
+        dec.set_downmix_stereo(true);
         guard cur_uri.len > 0 && cur_uri.len <= 512 else {
             feeder_set_err(f, "Invalid media URI");
             return false;
@@ -709,6 +718,12 @@ fn ingest_pump_mmap_loop(
     out_err:   bool&,
 ) -> kometa::DeckSourceStatus {
     out_err = false;
+    if ds.phase == kometa::DeckPhase.Failed {
+        return kometa::DeckSourceStatus.Error;
+    }
+    if ds.phase == kometa::DeckPhase.Eos {
+        return kometa::DeckSourceStatus.Eos;
+    }
     var st = if ds.need().required || !ds.ready {
         kometa::DeckSourceStatus.NeedRead
     } else {
@@ -745,8 +760,9 @@ fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
     let dec .= feeder_dec(f.slot_id);
     var io_err = false;
     let st = ingest_pump_mmap_loop(ds, dec, f.mf, 16, io_err);
-    if io_err {
+    if io_err || st == kometa::DeckSourceStatus.Error {
         f.stream_err = true;
+        feeder_set_ds_err(f, ds, "Local file read error");
         return kometa::DeckSourceStatus.Error;
     }
     if st == kometa::DeckSourceStatus.Ready || st == kometa::DeckSourceStatus.PcmFrame {
@@ -783,7 +799,7 @@ fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..
     g_probe_ds.reset(mf.size as! i64, false);
     g_probe_dec.reset();
     var io_err = false;
-    let _ = ingest_pump_mmap_loop(g_probe_ds, g_probe_dec, mf, 24, io_err);
+    let _ = ingest_pump_mmap_loop(g_probe_ds, g_probe_dec, mf, 128, io_err);
     let info = g_probe_ds.info();
     g_probe_ds.reset(0, true);
     g_probe_dec.reset();
@@ -942,11 +958,14 @@ fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeRe
     if f.kind == FeederKind.Mmap {
         let st_p = feeder_pump_mmap_read(f);
         if st_p == kometa::DeckSourceStatus.Error {
-            feeder_set_err(f, "Local file read error");
+            feeder_set_ds_err(f, ds, "Local file read error");
             return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream, .. }, st_p;
         }
         if st_p == kometa::DeckSourceStatus.Eos {
             return kometa_codec::DecodeResult { .. }, st_p;
+        }
+        if st_p == kometa::DeckSourceStatus.NeedRead && !ds.ready {
+            return kometa_codec::DecodeResult { .. }, kometa::DeckSourceStatus.NeedRead;
         }
         var res = kometa_codec::DecodeResult { .. };
         var st = st_p;
@@ -954,10 +973,17 @@ fn feeder_decode_step(f: DeckFeeder&, out_pcm: f32[:]) -> kometa_codec::DecodeRe
             res, st = ds.step(dec, out_pcm);
             if st == kometa::DeckSourceStatus.NeedRead {
                 let st2 = feeder_pump_mmap_read(f);
-                if st2 == kometa::DeckSourceStatus.Error || st2 == kometa::DeckSourceStatus.Eos {
+                if st2 == kometa::DeckSourceStatus.Error {
+                    feeder_set_ds_err(f, ds, "Local file read error");
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream, .. }, st2;
+                }
+                if st2 == kometa::DeckSourceStatus.Eos || st2 == kometa::DeckSourceStatus.NeedRead {
                     return res, st2;
                 }
                 continue;
+            }
+            if st == kometa::DeckSourceStatus.Error {
+                feeder_set_ds_err(f, ds, "Local decode error");
             }
             break;
         }
