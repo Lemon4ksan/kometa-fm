@@ -112,11 +112,23 @@ fn vis_plugin_sandbox_limits() -> gosling::SandboxLimits {
     };
 }
 
+inline fn vis_host_wrap_tau(x_in: f64) -> f64 {
+    guard kometa_dsp::dsp_is_finite(x_in) else { return 0.0; }
+    if x_in >= 1e15 || x_in <= -1e15 { return 0.0; }
+    if x_in >= -kometa_dsp::DSP_PI && x_in <= kometa_dsp::DSP_PI { return x_in; }
+    let q = x_in / kometa_dsp::DSP_TAU;
+    let qi = q as! i64;
+    let qf = qi as f64;
+    let fl = if qf > q { qf - 1.0 } else { qf };
+    return x_in - fl * kometa_dsp::DSP_TAU;
+}
+
 fn vis_host_powf(x: f64, y: f64) -> f64 {
     guard kometa_dsp::dsp_is_finite(x) && kometa_dsp::dsp_is_finite(y) else { return 0.0; }
     if y == 0.0 || x == 1.0 { return 1.0; }
     if x == 0.0 { return 0.0; }
     if x < 0.0 {
+        if y >= 4.5e15 || y <= -4.5e15 { return 0.0; }
         let yi = y as! i64;
         guard yi == y else { return 0.0; }
         let mag = kometa_dsp::dsp_exp2(y * kometa_dsp::dsp_log2(-x));
@@ -143,9 +155,9 @@ fn vis_plugin_dispatch_host(inst: gosling::Instance&, handler_id: u32, args_base
         let x, ok = gosling::host_arg_f32(inst, args_base, 0);
         guard ok else { return gosling::TrapCode.ValueStackExhausted; }
         let y: f32 = if handler_id == VIS_HOST_SINF {
-            kometa_dsp::dsp_sin(x) as f32
+            kometa_dsp::dsp_sin(vis_host_wrap_tau(x)) as f32
         } else if handler_id == VIS_HOST_COSF {
-            kometa_dsp::dsp_cos(x) as f32
+            kometa_dsp::dsp_cos(vis_host_wrap_tau(x)) as f32
         } else {
             kometa_dsp::dsp_sqrt(x) as f32
         };
@@ -382,7 +394,7 @@ fn vis_plugin_scan_dir(reg: WasmPluginRegistry&, plugins_dir: const u8[:]) -> i6
 }
 
 inline fn vis_plugin_pack_px_rgba(px: loon::Pixel) -> u32 {
-    return ((px.red as u32) << 24) | ((px.green as u32) << 16) | ((px.blue as u32) << 8) | px.alpha;
+    return px.red | ((px.green as u32) << 8) | ((px.blue as u32) << 16) | ((px.alpha as u32) << 24);
 }
 
 inline fn vis_plugin_finite_f32(v: f32, fallback: f32) -> f32 {

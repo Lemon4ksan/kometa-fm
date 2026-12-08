@@ -160,6 +160,16 @@ fn vis_widget_title(w: VisWidgetKind) -> const u8[:] {
     };
 }
 
+fn vis_widget_has_zoom(w: VisWidgetKind) -> bool {
+    return match w {
+        SpecBars => true, SpecStereo => true, SpecCurve => true, Waterfall => true,
+        RadialSpec => true, OctaveBlocks => true, Oscilloscope => true, RollingWave => true,
+        Goniometer => true, PhaseRadar => true, ReactiveArt => true,
+        MetersTile => false, AnalogVu => false, LoudnessHist => false,
+        TapeDeck => false, WasmPlugin => false, MilkDropSlot => false,
+    };
+}
+
 fn vis_preset_to_i64(p: VisLayoutPreset) -> i64 {
     return match p {
         Solo1x1 => 0, DualCol => 1, DualRow => 2, HeroTop => 3,
@@ -694,12 +704,44 @@ fn vis_layout_resize_active(st: VisLayoutState&, dx: i32, dy: i32) -> bool {
         hops += 1;
     }
     guard anc >= 0 else { return false; }
-    let step: i64 = if dx != 0 { (dx * 48) as i64 } else { (dy * 48) as i64 };
-    let next_r = clamp(st.nodes[anc].ratio_q10 + step, VIS_MIN_RATIO_Q10, VIS_MAX_RATIO_Q10);
-    st.nodes[anc].ratio_q10 = next_r as! u16;
-    if st.last_area.width > 0 && st.last_area.height > 0 {
-        vis_layout_compute_rects(st, st.last_area);
+
+    var min_q10: i64 = VIS_MIN_RATIO_Q10;
+    var max_q10: i64 = VIS_MAX_RATIO_Q10;
+    let p_rect = st.node_rects[anc];
+    let total_len: i64 = if want_axis == loon::Axis.Horizontal { p_rect.width } else { p_rect.height };
+    if total_len > 1 && st.leaf_rects[st.active_leaf].width > 0 && st.leaf_rects[st.active_leaf].height > 0 {
+        let min_c: i64 = if want_axis == loon::Axis.Horizontal { VIS_MIN_CELL_W } else { VIS_MIN_CELL_H };
+        let min_l = vis_subtree_min_len(st, st.nodes[anc].left, want_axis, min_c, 0);
+        let min_r = vis_subtree_min_len(st, st.nodes[anc].right, want_axis, min_c, 0);
+        let slots_l = vis_subtree_min_len(st, st.nodes[anc].left, want_axis, 1, 0);
+        let slots_r = vis_subtree_min_len(st, st.nodes[anc].right, want_axis, 1, 0);
+        var lo_len: i64 = 1;
+        var hi_len: i64 = total_len - 1;
+        if total_len >= min_l + min_r {
+            lo_len = min_l;
+            hi_len = total_len - min_r;
+        } else if total_len >= slots_l + slots_r {
+            lo_len = slots_l;
+            hi_len = total_len - slots_r;
+        }
+        let lo_q10 = (lo_len * 1024 + (total_len / 2)) / total_len;
+        let hi_q10 = (hi_len * 1024 + (total_len / 2)) / total_len;
+        let c_lo = max(VIS_MIN_RATIO_Q10 as i64, lo_q10);
+        let c_hi = min(VIS_MAX_RATIO_Q10 as i64, hi_q10);
+        if c_lo <= c_hi {
+            min_q10 = c_lo;
+            max_q10 = c_hi;
+        } else {
+            let mid_q = clamp((lo_q10 + hi_q10) / 2, VIS_MIN_RATIO_Q10, VIS_MAX_RATIO_Q10);
+            min_q10 = mid_q;
+            max_q10 = mid_q;
+        }
     }
+
+    let step: i64 = if dx != 0 { dx * 48 } else { dy * 48 };
+    let next_r = clamp(st.nodes[anc].ratio_q10 + step, min_q10, max_q10);
+    st.nodes[anc].ratio_q10 = next_r as! u16;
+    vis_recompute_keeping_rail(st);
     st.dirty_save = true;
     return true;
 }

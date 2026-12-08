@@ -137,6 +137,7 @@ fn tui_draw_spec_bars(
         let n_bands = clamp(m.vis.band_count as i64, 1, 64);
         let style_m = node.surface_mode % 4;
         let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let corr_t = tui_vis_corr_norm(m.vis);
 
         tui_vis_draw_eq_overlay(g_vis_surface, m, pw, ph);
         for px in pw {
@@ -149,7 +150,7 @@ fn tui_draw_spec_bars(
                 let arm = clamp((lvl * half + 0.5) as! i32, 0, half);
                 let cy = ph / 2;
                 for dy in arm {
-                    let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, half - 1), bi, n_bands);
+                    let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, half - 1), bi, n_bands, corr_t);
                     if cy - 1 - dy >= 0 { loon::surface_set(g_vis_surface, px, cy - 1 - dy, c); }
                     if cy + dy < ph { loon::surface_set(g_vis_surface, px, cy + dy, c); }
                 }
@@ -158,7 +159,7 @@ fn tui_draw_spec_bars(
                 for dy in bar_h {
                     if style_m == 2 && ph >= 8 && (dy % 3 == 2) { continue; }
                     let py = ph - 1 - dy;
-                    let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, ph - 1), bi, n_bands);
+                    let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, ph - 1), bi, n_bands, corr_t);
                     loon::surface_set(g_vis_surface, px, py, c);
                 }
                 if pk > 0.02 {
@@ -200,6 +201,9 @@ fn tui_draw_spec_stereo(
         let bot_rows = max(0, ph - cy - 1);
         let n_bands = clamp(m.vis.band_count as i64, 1, 64);
         let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let corr_t = tui_vis_corr_norm(m.vis);
+        let top_ph = if ms_mode { 1.0 } else { corr_t };
+        let bot_ph = if ms_mode { 0.0 } else { corr_t };
         let base_c = loon::pixel(g_ui_theme.chrome.border_idle);
         for px in pw {
             let bi = clamp((px * n_bands) / max(1, pw), 0, n_bands - 1);
@@ -212,11 +216,11 @@ fn tui_draw_spec_stereo(
             loon::surface_set(g_vis_surface, px, cy, base_c);
             for dy in h0 {
                 let norm = (dy * 1.0) / max(1, top_rows - 1);
-                loon::surface_set(g_vis_surface, px, cy - 1 - dy, tui_theme_sample_band(pal, norm, bi, n_bands));
+                loon::surface_set(g_vis_surface, px, cy - 1 - dy, tui_theme_sample_band(pal, norm, bi, n_bands, top_ph));
             }
             for dy in h1 {
                 let norm = (dy * 1.0) / max(1, bot_rows - 1);
-                loon::surface_set(g_vis_surface, px, cy + 1 + dy, tui_theme_sample_band(pal, norm, bi, n_bands));
+                loon::surface_set(g_vis_surface, px, cy + 1 + dy, tui_theme_sample_band(pal, norm, bi, n_bands, bot_ph));
             }
         }
         loon::render_surface(frame, plot_area, g_vis_surface, loon::SurfaceMode.HalfBlock);
@@ -231,6 +235,16 @@ fn tui_draw_spec_stereo(
 fn tui_vis_canvas_style(rgb_hex: u32, fallback: loon::Style) -> loon::Style {
     if g_ui_theme.chrome.use_terminal_palette { return fallback; }
     return loon::Style { fg: loon::rgb(rgb_hex), bg: g_ui_styles.deck.bg, .. };
+}
+
+fn tui_vis_canvas_style_px(px: loon::Pixel, fallback: loon::Style) -> loon::Style {
+    if g_ui_theme.chrome.use_terminal_palette { return fallback; }
+    return loon::Style { fg: loon::pixel_color(px), bg: g_ui_styles.deck.bg, .. };
+}
+
+inline fn tui_vis_corr_norm(v: const kometa_ipc::DaemonVisPacket&) -> f64 {
+    let c = if kometa_dsp::dsp_is_finite_f32(v.correlation) { clamp(v.correlation as f64, -1.0, 1.0) } else { 0.0 };
+    return (c + 1.0) * 0.5;
 }
 
 // Widget 2: Braille Spectrum Curve + Peak Trace.
@@ -259,10 +273,11 @@ fn tui_draw_spec_curve(
         }
         loon::render_canvas(frame, plot_area, g_scope_canvas);
         loon::canvas_clear(g_scope_canvas);
+        let corr_t = tui_vis_corr_norm(m.vis);
         for i in (n - 1) {
             let y0 = clamp((m.vis.levels_q[i] / 255.0) * zoom, 0.0, 1.0);
             let y1 = clamp((m.vis.levels_q[i + 1] / 255.0) * zoom, 0.0, 1.0);
-            let c_px = tui_theme_sample_band(pal, max(y0, y1), i, n);
+            let c_px = tui_theme_sample_band(pal, max(y0, y1), i, n, corr_t);
             let seg_st = if g_ui_theme.chrome.use_terminal_palette {
                 tui_accent_style()
             } else {
@@ -296,16 +311,18 @@ fn tui_draw_waterfall(
         let pw = g_vis_surface.width;
         let ph = g_vis_surface.height;
         let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let corr_t = tui_vis_corr_norm(m.vis);
         let rows = min(g_vis_scratch.wf_len, ph);
         for ry in rows {
             let slot = (g_vis_scratch.wf_head - 1 - ry) % VIS_WF_ROWS;
             let base = slot * VIS_WF_COLS;
             let py = if (node.surface_mode % 2) == 0 { (ry as i32) } else { ph - 1 - (ry as i32) };
+            let age_t = if rows > 1 { 1.0 - (ry * 1.0) / ((rows - 1) * 1.0) } else { 1.0 };
             for px in pw {
                 let bi = clamp((px * VIS_WF_COLS) / max(1, pw), 0, VIS_WF_COLS - 1);
                 let lvl = clamp((g_vis_scratch.wf_bins[base + bi] / 255.0) * zoom, 0.0, 1.0);
                 if lvl > 0.03 {
-                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample_band(pal, lvl, bi, VIS_WF_COLS));
+                    loon::surface_set(g_vis_surface, px, py, tui_theme_sample_band(pal, lvl, bi, VIS_WF_COLS, corr_t, age_t));
                 }
             }
         }
@@ -339,13 +356,14 @@ fn tui_draw_radial_spec(
 
     let n_bands = clamp(m.vis.band_count as i64, 4, 64);
     let zoom = tui_vis_zoom_mul(node.zoom_gain);
+    let corr_t = tui_vis_corr_norm(m.vis);
     for i in n_bands {
         let th = ((i * 1.0) / n_bands) * kometa_dsp::DSP_TAU - kometa_dsp::DSP_HALF_PI;
         let lvl = clamp((m.vis.levels_q[i] / 255.0) * zoom, 0.0, 1.0);
         let r_out = r_inner + lvl * 0.68;
         let cx = kometa_dsp::dsp_cos(th);
         let sy = kometa_dsp::dsp_sin(th);
-        let c_px = tui_theme_sample_band(pal, lvl, i, n_bands);
+        let c_px = tui_theme_sample_band(pal, lvl, i, n_bands, corr_t);
         let st = if g_ui_theme.chrome.use_terminal_palette {
             tui_accent_style()
         } else {
@@ -379,6 +397,7 @@ fn tui_draw_octave_blocks(
         let step_px = max(1, pw / cols);
         let bar_w = max(1, step_px - 1);
         let zoom = tui_vis_zoom_mul(node.zoom_gain);
+        let corr_t = tui_vis_corr_norm(m.vis);
         let nb = clamp(m.vis.band_count as i64, 1, 64);
 
         for ci in cols {
@@ -397,7 +416,7 @@ fn tui_draw_octave_blocks(
             for dy in bar_h {
                 if ph >= 6 && (dy % 2 == 1) { continue; }
                 let py = ph - 1 - dy;
-                let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, ph - 1), ci, cols);
+                let c = tui_theme_sample_band(pal, (dy * 1.0) / max(1, ph - 1), ci, cols, corr_t);
                 for dx in bar_w {
                     if x0 + dx < pw { loon::surface_set(g_vis_surface, x0 + dx, py, c); }
                 }
@@ -444,8 +463,14 @@ fn tui_draw_oscilloscope(
     guard loon::canvas_begin(g_scope_canvas, box.width, box.height, bounds, loon::Marker.Braille) else { return; }
 
     loon::canvas_line(g_scope_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { (n - 1) * 1.0, 0.0 }, tui_border_idle_style());
+    let corr_t = tui_vis_corr_norm(m.vis);
     if g_vis_scratch.prev_scope_len >= 2 && g_vis_scratch.prev_scope_len == n {
-        let tr_st = tui_vis_canvas_style(pal.trail_rgb, tui_dim_style());
+        let tr_st = if pal.color_mode == VisColorMode.TrailAge || pal.color_mode == VisColorMode.StereoPhase || pal.color_mode == VisColorMode.Mono {
+            let tm = if pal.color_mode == VisColorMode.Mono { VisColorMode.Mono } else { VisColorMode.TrailAge };
+            tui_vis_canvas_style_px(tui_theme_sample(pal, 0.25, tm), tui_dim_style())
+        } else {
+            tui_vis_canvas_style(pal.trail_rgb, tui_dim_style())
+        };
         for i in (n - 1) {
             let ty0 = clamp((g_vis_scratch.prev_scope[i] / 127.0) * gain, -1.0, 1.0);
             let ty1 = clamp((g_vis_scratch.prev_scope[i + 1] / 127.0) * gain, -1.0, 1.0);
@@ -455,7 +480,15 @@ fn tui_draw_oscilloscope(
     loon::render_canvas(frame, box, g_scope_canvas);
     loon::canvas_clear(g_scope_canvas);
 
-    let r_st = tui_vis_canvas_style(pal.peak_rgb, tui_amber_style());
+    let r_st = if pal.color_mode == VisColorMode.TrailAge {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, 0.70, VisColorMode.TrailAge), tui_amber_style())
+    } else if pal.color_mode == VisColorMode.StereoPhase {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, clamp(corr_t - 0.25, 0.0, 1.0), VisColorMode.StereoPhase), tui_amber_style())
+    } else if pal.color_mode == VisColorMode.Mono {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, 0.65, VisColorMode.Mono), tui_amber_style())
+    } else {
+        tui_vis_canvas_style(pal.peak_rgb, tui_amber_style())
+    };
     if has_r {
         for i in (n - 1) {
             let ry0 = clamp((m.vis.scope_r_q[i] / 127.0) * gain, -1.0, 1.0);
@@ -463,7 +496,13 @@ fn tui_draw_oscilloscope(
             loon::canvas_line(g_scope_canvas, loon::PlotPoint { i, ry0 }, loon::PlotPoint { i + 1, ry1 }, r_st);
         }
     }
-    let l_st = tui_vis_canvas_style(g_ui_theme.chrome.ok, tui_ok_style());
+    let l_st = if pal.color_mode == VisColorMode.TrailAge || pal.color_mode == VisColorMode.Mono {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, 1.0, pal.color_mode), tui_ok_style())
+    } else if pal.color_mode == VisColorMode.StereoPhase {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, corr_t, VisColorMode.StereoPhase), tui_ok_style())
+    } else {
+        tui_vis_canvas_style(g_ui_theme.chrome.ok, tui_ok_style())
+    };
     for i in (n - 1) {
         let y0 = clamp((m.vis.scope_q[i] / 127.0) * gain, -1.0, 1.0);
         let y1 = clamp((m.vis.scope_q[i + 1] / 127.0) * gain, -1.0, 1.0);
@@ -510,8 +549,12 @@ fn tui_draw_rolling_wave(
         }
         let y_top = clamp(cy - ((clamp(hi_v * zoom, -1.0, 1.0) * (ph * 0.48)) as! i32), 0, ph - 1);
         let y_bot = clamp(cy - ((clamp(lo_v * zoom, -1.0, 1.0) * (ph * 0.48)) as! i32), 0, ph - 1);
-        let c = if rgb_v != 0 && !g_ui_theme.chrome.use_terminal_palette {
+        let c = if rgb_v != 0 && !g_ui_theme.chrome.use_terminal_palette && pal.color_mode == VisColorMode.Amplitude {
             loon::pixel(rgb_v)
+        } else if pal.color_mode == VisColorMode.TrailAge {
+            tui_theme_sample(pal, (px * 1.0) / max(1, pw - 1), VisColorMode.TrailAge)
+        } else if pal.color_mode == VisColorMode.StereoPhase {
+            tui_theme_sample(pal, tui_vis_corr_norm(m.vis), VisColorMode.StereoPhase)
         } else {
             tui_theme_sample(pal, clamp(max(abs(lo_v), abs(hi_v)) * zoom, 0.0, 1.0), pal.color_mode)
         };
@@ -566,6 +609,7 @@ fn tui_draw_goniometer(
         if ay > max_xy { max_xy = ay; }
     }
     let gain = (if max_xy >= 2 { clamp((0.85 * 127.0) / (max_xy * 1.0), 1.0, 6.0) } else { 1.0 }) * tui_vis_zoom_mul(node.zoom_gain);
+    let corr_t = tui_vis_corr_norm(m.vis);
     let count = min(m.gonio_hist_head, TUI_GONIO_TRAIL_FRAMES);
     if count > 0 {
         for age_rev in count {
@@ -573,8 +617,19 @@ fn tui_draw_goniometer(
             let slot = (m.gonio_hist_head - 1 - age) % TUI_GONIO_TRAIL_FRAMES;
             let base = slot * TUI_GONIO_FRAME_PTS;
             let gn = clamp(m.gonio_hist_len[slot] as i64, 0, TUI_GONIO_FRAME_PTS);
-            let pst = if age == 0 {
-                if m.clip_hold_l > 0 || m.clip_hold_r > 0 { tui_magenta_style() } else { tui_accent_style() }
+            let age_t = if count > 1 { 1.0 - (age * 1.0) / ((count - 1) * 1.0) } else { 1.0 };
+            let pst = if age == 0 && (m.clip_hold_l > 0 || m.clip_hold_r > 0) {
+                tui_magenta_style()
+            } else if pal.color_mode == VisColorMode.TrailAge || pal.color_mode == VisColorMode.Mono {
+                tui_vis_canvas_style_px(tui_theme_sample(pal, age_t, pal.color_mode), if age == 0 { tui_accent_style() } else { tui_dim_style() })
+            } else if pal.color_mode == VisColorMode.StereoPhase {
+                if age <= 2 {
+                    tui_vis_canvas_style_px(tui_theme_sample(pal, corr_t, VisColorMode.StereoPhase), tui_accent_style())
+                } else {
+                    tui_vis_canvas_style_px(tui_theme_sample(pal, age_t, VisColorMode.TrailAge), tui_dim_style())
+                }
+            } else if age == 0 {
+                tui_accent_style()
             } else if age <= 2 {
                 tui_vis_canvas_style(pal.peak_rgb, tui_warn_style())
             } else {
@@ -587,10 +642,16 @@ fn tui_draw_goniometer(
             }
         }
     } else {
+        let cur_st = if pal.color_mode == VisColorMode.StereoPhase || pal.color_mode == VisColorMode.TrailAge || pal.color_mode == VisColorMode.Mono {
+            let st_t = if pal.color_mode == VisColorMode.StereoPhase { corr_t } else { 1.0 };
+            tui_vis_canvas_style_px(tui_theme_sample(pal, st_t, pal.color_mode), tui_accent_style())
+        } else {
+            tui_accent_style()
+        };
         for i in gn0 {
             let px = clamp((m.vis.gonio_x[i] / 127.0) * gain, -1.0, 1.0);
             let py = clamp((m.vis.gonio_y[i] / 127.0) * gain, -1.0, 1.0);
-            loon::canvas_point(g_gonio_canvas, loon::PlotPoint { px, py }, tui_accent_style());
+            loon::canvas_point(g_gonio_canvas, loon::PlotPoint { px, py }, cur_st);
         }
     }
     loon::render_canvas(frame, box, g_gonio_canvas);
@@ -627,15 +688,25 @@ fn tui_draw_phase_radar(
 
     let zoom = tui_vis_zoom_mul(node.zoom_gain);
     let gn = clamp(m.vis.gonio_len as i64, 0, TUI_GONIO_FRAME_PTS);
-    let dot_st = tui_vis_canvas_style(pal.peak_rgb, tui_accent_style());
+    let bal = clamp(m.vis.balance as f64, -1.0, 1.0);
+    let corr = clamp(m.vis.correlation as f64, -1.0, 1.0);
+    let corr_t = tui_vis_corr_norm(m.vis);
+    let dot_st = if pal.color_mode == VisColorMode.StereoPhase || pal.color_mode == VisColorMode.TrailAge || pal.color_mode == VisColorMode.Mono {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, corr_t, pal.color_mode), tui_accent_style())
+    } else {
+        tui_vis_canvas_style(pal.peak_rgb, tui_accent_style())
+    };
     for i in gn {
         let px = clamp((m.vis.gonio_x[i] / 127.0) * zoom, -0.95, 0.95);
         let py = clamp((m.vis.gonio_y[i] / 127.0) * zoom, -0.95, 0.95);
         loon::canvas_point(g_gonio_canvas, loon::PlotPoint { px, py }, dot_st);
     }
-    let bal = clamp(m.vis.balance as f64, -1.0, 1.0);
-    let corr = clamp(m.vis.correlation as f64, -1.0, 1.0);
-    let vec_st = if corr < -0.05 { tui_magenta_style() } else { tui_ok_style() };
+    let vec_fb = if corr < -0.05 { tui_magenta_style() } else { tui_ok_style() };
+    let vec_st = if pal.color_mode == VisColorMode.StereoPhase || pal.color_mode == VisColorMode.Mono {
+        tui_vis_canvas_style_px(tui_theme_sample(pal, corr_t, pal.color_mode), vec_fb)
+    } else {
+        vec_fb
+    };
     loon::canvas_line(g_gonio_canvas, loon::PlotPoint { 0.0, 0.0 }, loon::PlotPoint { bal * 0.85, corr * 0.85 }, vec_st);
     loon::render_canvas(frame, box, g_gonio_canvas);
     if box.width >= 10 {
@@ -818,7 +889,12 @@ fn tui_draw_reactive_art(
             }
             let intensity = clamp(val * zoom, 0.0, 1.0);
             if intensity > 0.08 {
-                loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, intensity, pal.color_mode));
+                let art_t = if pal.color_mode == VisColorMode.StereoPhase {
+                    clamp((tui_vis_corr_norm(m.vis) + intensity) * 0.5, 0.0, 1.0)
+                } else {
+                    intensity
+                };
+                loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, art_t, pal.color_mode));
             }
         }
     }

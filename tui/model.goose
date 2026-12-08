@@ -218,18 +218,20 @@ fn model_clear_vis_hist(m: TuiModel&) {
 // Pushes one `VIS2` snapshot into the 128-slot client history rings (LUFS, correlation, waveform).
 fn model_push_vis_hist(m: TuiModel&, v: const kometa_ipc::DaemonVisPacket&) {
     let slot = m.vis_hist_head % 128;
-    let lufs_c = if v.lufs_s_db != v.lufs_s_db {
+    let lufs_c = if kometa_dsp::dsp_is_finite_f32(v.lufs_s_db) {
+        let lufs_f = clamp(v.lufs_s_db as f64, -120.0, 20.0);
+        (lufs_f * 10.0) as! i64
+    } else {
         -1200
-    } else {
-        clamp((v.lufs_s_db * 10.0) as! i64, -1200, 200)
     };
-    let corr_c = if v.correlation != v.correlation {
+    let corr_c = if kometa_dsp::dsp_is_finite_f32(v.correlation) {
+        let corr_f = clamp(v.correlation as f64, -1.0, 1.0);
+        (corr_f * 100.0) as! i64
+    } else {
         0
-    } else {
-        clamp((v.correlation * 100.0) as! i64, -100, 100)
     };
-    m.lufs_hist[slot] = lufs_c as! i16;
-    m.corr_hist[slot] = corr_c as! i8;
+    m.lufs_hist[slot] = clamp(lufs_c, -1200, 200) as! i16;
+    m.corr_hist[slot] = clamp(corr_c, -100, 100) as! i8;
 
     let sn = clamp(v.scope_len as i64, 0, 64);
     var lo: i8 = 0;

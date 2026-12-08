@@ -914,7 +914,9 @@ fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::L
         if ch == 'S' {
             let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
             if m.vis_layout.nodes[al].kind == VisNodeKind.Leaf {
-                m.vis_layout.nodes[al].surface_mode = (m.vis_layout.nodes[al].surface_mode + 1) % 4;
+                let w = m.vis_layout.nodes[al].widget;
+                let mod_n: u8 = if w == VisWidgetKind.WasmPlugin || w == VisWidgetKind.MilkDropSlot { 5 } else { 4 };
+                m.vis_layout.nodes[al].surface_mode = (m.vis_layout.nodes[al].surface_mode + 1) % mod_n;
                 m.vis_layout.dirty_save = true;
                 model_set_status(m, str("Pane style #", m.vis_layout.nodes[al].surface_mode));
                 return loon_terminal::LoopAction.Draw;
@@ -1399,6 +1401,34 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                             b.enabled = true;
                             tui_emit_band(m, m.selected_band, b);
                             return loon_terminal::LoopAction.Draw;
+                        }
+                    }
+                    if !m.zen_cassette && !m.show_help && m.screen == TuiScreen.Visualizer {
+                        let has_mod = mv.mouse.modifiers.shift || mv.mouse.modifiers.control || mv.mouse.modifiers.alt;
+                        if !has_mod {
+                            for i in VIS_MAX_NODES {
+                                if m.vis_layout.nodes[i].kind == VisNodeKind.Leaf && loon::contains(m.vis_layout.leaf_rects[i], mx, my) {
+                                    if vis_widget_has_zoom(m.vis_layout.nodes[i].widget) {
+                                        let cur_z = clamp(m.vis_layout.nodes[i].zoom_gain as i64, 0, 3);
+                                        let next_z = clamp(cur_z + (if up { 1 } else { -1 }), 0, 3) as! u8;
+                                        m.vis_layout.nodes[i].zoom_gain = next_z;
+                                        m.vis_layout.active_leaf = i as! i8;
+                                        m.vis_layout.dirty_save = true;
+                                        let z_lbl = if next_z == 1 {
+                                            "Zoom: 1.5x"
+                                        } else if next_z == 2 {
+                                            "Zoom: 2.0x"
+                                        } else if next_z == 3 {
+                                            "Zoom: 3.0x"
+                                        } else {
+                                            "Zoom: 1.0x"
+                                        };
+                                        model_set_status(m, z_lbl);
+                                        return loon_terminal::LoopAction.Draw;
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                     let d = if up { 0.03 } else { -0.03 };

@@ -722,6 +722,15 @@ static bool kpm_gl_init_egl(void) {
     return true;
 }
 
+static volatile int g_kpm_x11_err = 0;
+
+static int kpm_x11_trap_handler(void *dpy, void *ev) {
+    (void)dpy;
+    (void)ev;
+    g_kpm_x11_err = 1;
+    return 0;
+}
+
 static bool kpm_gl_init_glx(void) {
     typedef void *(*x_open_fn)(const char *);
     typedef int (*x_def_scr_fn)(void *);
@@ -730,6 +739,9 @@ static bool kpm_gl_init_glx(void) {
     typedef void *(*glx_ctx_arb_fn)(void *, void *, void *, int, const int *);
     typedef void *(*glx_new_ctx_fn)(void *, void *, int, void *, int);
     typedef void (*x_free_fn)(void *);
+    typedef int (*kpm_x_err_handler_fn)(void *, void *);
+    typedef kpm_x_err_handler_fn (*kpm_x_set_err_fn)(kpm_x_err_handler_fn);
+    typedef int (*kpm_x_sync_fn)(void *, int);
 
     g_kpm.x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
     g_kpm.gl_lib = dlopen("libGL.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -739,12 +751,16 @@ static bool kpm_gl_init_glx(void) {
     x_open_fn xopen = NULL;
     x_def_scr_fn xscr = NULL;
     x_free_fn xfree = NULL;
+    kpm_x_set_err_fn xset_err = NULL;
+    kpm_x_sync_fn xsync = NULL;
     glx_fb_fn choose_fb = NULL;
     glx_pbuf_fn create_pb = NULL;
     glx_new_ctx_fn new_ctx = NULL;
     KPM_LOAD_SYM(xopen, dlsym(g_kpm.x11_lib, "XOpenDisplay"));
     KPM_LOAD_SYM(xscr, dlsym(g_kpm.x11_lib, "XDefaultScreen"));
     KPM_LOAD_SYM(xfree, dlsym(g_kpm.x11_lib, "XFree"));
+    KPM_LOAD_SYM(xset_err, dlsym(g_kpm.x11_lib, "XSetErrorHandler"));
+    KPM_LOAD_SYM(xsync, dlsym(g_kpm.x11_lib, "XSync"));
     KPM_LOAD_SYM(g_kpm.x_close_disp, dlsym(g_kpm.x11_lib, "XCloseDisplay"));
     KPM_LOAD_SYM(choose_fb, dlsym(g_kpm.gl_lib, "glXChooseFBConfig"));
     KPM_LOAD_SYM(create_pb, dlsym(g_kpm.gl_lib, "glXCreatePbuffer"));
@@ -778,9 +794,21 @@ static bool kpm_gl_init_glx(void) {
     if (g_kpm.glx_get_proc) { KPM_LOAD_SYM(ctx_arb, g_kpm.glx_get_proc((const uint8_t *)"glXCreateContextAttribsARB")); }
     if (ctx_arb) {
         const int ca[] = { 0x2091, 3, 0x2092, 3, 0x9126, 1, 0 };
+        g_kpm_x11_err = 0;
+        kpm_x_err_handler_fn prev_err = xset_err ? xset_err(kpm_x11_trap_handler) : NULL;
         g_kpm.context = ctx_arb(dpy, fb, NULL, 1, ca);
+        if (xsync) { (void)xsync(dpy, 0); }
+        if (xset_err) { (void)xset_err(prev_err); }
+        if (g_kpm_x11_err != 0) { g_kpm.context = NULL; }
     }
-    if (!g_kpm.context) { g_kpm.context = new_ctx(dpy, fb, 0x8014 /* RGBA_TYPE */, NULL, 1); }
+    if (!g_kpm.context) {
+        g_kpm_x11_err = 0;
+        kpm_x_err_handler_fn prev_err = xset_err ? xset_err(kpm_x11_trap_handler) : NULL;
+        g_kpm.context = new_ctx(dpy, fb, 0x8014 /* RGBA_TYPE */, NULL, 1);
+        if (xsync) { (void)xsync(dpy, 0); }
+        if (xset_err) { (void)xset_err(prev_err); }
+        if (g_kpm_x11_err != 0) { g_kpm.context = NULL; }
+    }
     if (!g_kpm.context || !g_kpm.glx_make_cur(dpy, g_kpm.glx_pbuf, g_kpm.glx_pbuf, g_kpm.context)) {
         kpm_gl_teardown();
         return false;

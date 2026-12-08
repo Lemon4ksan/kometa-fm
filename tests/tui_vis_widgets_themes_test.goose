@@ -184,6 +184,20 @@ fn test_client_history_ring_safety() {
         kometa_tui::model_push_vis_hist(m, vf);
     }
     assert(m.vis_hist_head == 202 && m.vis_hist_len == 128);
+
+    // +/-Inf LUFS & correlation sanitize safely before i64 cast
+    let pos_inf32 = (1.0 / zero) as f32;
+    let neg_inf32 = (-1.0 / zero) as f32;
+    var v_pinf = kometa_ipc::DaemonVisPacket {
+        seq: 205, playing: true, lufs_s_db: pos_inf32, correlation: pos_inf32, scope_len: 64, ..
+    };
+    kometa_tui::model_push_vis_hist(m, v_pinf);
+    assert(m.lufs_hist[202 % 128] == -1200 && m.corr_hist[202 % 128] == 0);
+    var v_ninf = kometa_ipc::DaemonVisPacket {
+        seq: 206, playing: true, lufs_s_db: neg_inf32, correlation: neg_inf32, scope_len: 64, ..
+    };
+    kometa_tui::model_push_vis_hist(m, v_ninf);
+    assert(m.lufs_hist[203 % 128] == -1200 && m.corr_hist[203 % 128] == 0);
 }
 
 fn has_braille_cells(f: const loon::Frame&, box: loon::Rect) -> bool {
@@ -402,12 +416,13 @@ fn test_fix_round1_regressions() {
     assert(kometa_tui::g_vis_scratch.prev_scope[0] == 20);
     assert(kometa_tui::g_vis_scratch.curr_scope[0] == 90);
 
-    // 4. Help overlay documents S Style and Z Zoom
+    // 4. Help overlay documents S Style, Z Zoom, and (/) PgUp/PgDn Plugin/Milk
     m.show_help = true;
     assert(loon::begin(f, 120, 34));
     kometa_tui::tui_paint(m, f);
     loon::snapshot(f, out);
     assert(find(out[..], "S Style") >= 0 && find(out[..], "Z Zoom") >= 0);
+    assert(find(out[..], "(/) PgUp/PgDn Plugin/Milk") >= 0);
     m.show_help = false;
 
     // 5. Mouse events while picker open do not bleed into vu_analog, volume, or layout beneath
@@ -444,11 +459,82 @@ fn test_fix_round1_regressions() {
     assert(m.vis_hist_len == 0 && m.vis_hist_head == 0);
 }
 
+fn test_color_modes_stereo_trail_mono() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_widget_model(m);
+    kometa_tui::tui_widgets_init();
+    kometa_tui::tui_theme_ensure_init();
+
+    // Multi-stop Mono (CRT Amber has 4 stops) scales luminance along top stop
+    let amber = kometa_tui::tui_theme_get(3).palette;
+    let m0 = kometa_tui::tui_theme_sample(amber, 0.0, kometa_tui::VisColorMode.Mono);
+    let mm = kometa_tui::tui_theme_sample(amber, 0.5, kometa_tui::VisColorMode.Mono);
+    let m1 = kometa_tui::tui_theme_sample(amber, 1.0, kometa_tui::VisColorMode.Mono);
+    assert(m1.red > mm.red && mm.red > m0.red);
+    assert(m1.green > mm.green && mm.green > m0.green);
+    assert(m1.red >= m1.green && m1.green > m1.blue);
+
+    // TrailAge ramps dimmed trail -> trail_rgb -> peak_rgb
+    var base_pal = kometa_tui::tui_theme_get(0).palette;
+    let t0 = kometa_tui::tui_theme_sample(base_pal, 0.0, kometa_tui::VisColorMode.TrailAge);
+    let tm = kometa_tui::tui_theme_sample(base_pal, 0.5, kometa_tui::VisColorMode.TrailAge);
+    let t1 = kometa_tui::tui_theme_sample(base_pal, 1.0, kometa_tui::VisColorMode.TrailAge);
+    assert(t1 == loon::pixel(base_pal.peak_rgb));
+    assert(tm == loon::pixel(base_pal.trail_rgb));
+    assert(t0.blue < tm.blue);
+
+    // StereoPhase maps antiphase warm -> neutral peak_rgb -> cool in-phase
+    let s0 = kometa_tui::tui_theme_sample(base_pal, 0.0, kometa_tui::VisColorMode.StereoPhase);
+    let sm = kometa_tui::tui_theme_sample(base_pal, 0.5, kometa_tui::VisColorMode.StereoPhase);
+    let s1 = kometa_tui::tui_theme_sample(base_pal, 1.0, kometa_tui::VisColorMode.StereoPhase);
+    assert(s0.red > s0.blue);
+    assert(sm == loon::pixel(base_pal.peak_rgb));
+    assert(s1.blue > s1.red);
+
+    // Band sampler honors StereoPhase and TrailAge parameters
+    base_pal.color_mode = kometa_tui::VisColorMode.StereoPhase;
+    let b_anti = kometa_tui::tui_theme_sample_band(base_pal, 0.5, 0, 64, 0.0, 1.0);
+    let b_in = kometa_tui::tui_theme_sample_band(base_pal, 0.5, 0, 64, 1.0, 1.0);
+    assert(b_anti.red > b_anti.blue && b_in.blue > b_in.red);
+
+    // Render Goniometer, Oscilloscope, PhaseRadar, SpecBars, Waterfall under each mode
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    let modes: kometa_tui::VisColorMode[3] = [
+        kometa_tui::VisColorMode.StereoPhase,
+        kometa_tui::VisColorMode.TrailAge,
+        kometa_tui::VisColorMode.Mono,
+    ];
+    let wids: kometa_tui::VisWidgetKind[5] = [
+        kometa_tui::VisWidgetKind.Goniometer,
+        kometa_tui::VisWidgetKind.Oscilloscope,
+        kometa_tui::VisWidgetKind.PhaseRadar,
+        kometa_tui::VisWidgetKind.SpecBars,
+        kometa_tui::VisWidgetKind.Waterfall,
+    ];
+    for mi in 3 {
+        let th_idx = if mi == 2 { 3 } else { 0 };
+        kometa_tui::g_theme_reg.entries[9] = kometa_tui::tui_theme_get(th_idx);
+        kometa_tui::g_theme_reg.entries[9].palette.color_mode = modes[mi];
+        if kometa_tui::g_theme_reg.count < 10 { kometa_tui::g_theme_reg.count = 10; }
+        for wi in 5 {
+            var nd = kometa_tui::VisSplitNode {
+                kind: kometa_tui::VisNodeKind.Leaf, widget: wids[wi], palette_ovr: 9, ..
+            };
+            assert(loon::begin(f, 60, 18));
+            kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 18 }, nd, m, true);
+            loon::snapshot(f, out);
+            assert(out.len > 0);
+        }
+    }
+}
+
 fn main() {
     test_themes_builtin_load_and_sampling();
     test_client_history_ring_safety();
     test_all_widgets_render_and_degrade();
     test_picker_hotkeys_drag_reset_and_persistence();
     test_fix_round1_regressions();
+    test_color_modes_stereo_trail_mono();
     print("tui vis widgets and themes tests ok\n");
 }

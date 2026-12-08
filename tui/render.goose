@@ -567,7 +567,7 @@ fn tui_draw_welcome_overlay(frame: loon::Frame&, area: loon::Rect, _m: const Tui
 
 fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let rows: const u8[:][16] = [
+    let rows: const u8[:][17] = [
         "GLOBAL:   1-3 Tab | Space Play/Pause | -/+ Vol | </> Rate | n/N Next/Prev",
         "          z Tape | v EQ Tap | V Bars/VU | T Theme Picker | q Bg | Ctrl+Q Stop | ? Help",
         "EQ APO:   m Mode (Param/G10/G15/G31) | b Bypass | a AutoPreamp | u/U Preamp | R Flat",
@@ -577,6 +577,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
         "VISUALS:  Left/Right Seek +/-5s | e EQ Overlay | w Picker | t Cycle Theme | T Themes",
         "          p/P Preset | |/_ Split | x Close | m Widget | s Swap | S Style | Z Zoom | f Solo",
         "          Tab/Alt+Arrows Focus | [/]/Alt+Shift+Arrows Resize | 0 Reset | M Rail | v/V VU",
+        "          (/) PgUp/PgDn Plugin/Milk",
         "QUEUE:    Tab Switch Pane | Up/Down Select | Enter Open/Jump | a Enqueue | B Cue B",
         "          J/K Reorder | x Del | X Clear | s Shuffle | r Repeat (Off/One/All)",
         "DSP/GEN:  w WSOLA Pitch | c XF Curve | {/} XF ms | l Norm | k Limiter | t Trim",
@@ -598,7 +599,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
     guard box.height >= 2 && box.width >= 20 else { return; }
     let hdr_st = g_ui_styles.surface_accent;
     for i in min(rows.len, box.height) {
-        let st = if i == 0 || i == 2 || i == 6 || i == 9 || i == 11 || i == 13 || i == 14 || i == 15 { hdr_st } else { tui_surface_style() };
+        let st = if i == 0 || i == 2 || i == 6 || i == 10 || i == 12 || i == 14 || i == 15 || i == 16 { hdr_st } else { tui_surface_style() };
         loon::text(frame, box, box.x + 1, box.y + (i as i32), rows[i], st);
     }
 }

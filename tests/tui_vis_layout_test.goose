@@ -346,10 +346,86 @@ fn test_tui_integration_rail_telemetry_and_hotkeys() {
     assert(m.vis_layout.solo_zoom);
 }
 
+fn test_mouse_scroll_zoom_and_kbd_resize_clamp() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_vis_model(m);
+    kometa_tui::tui_widgets_init();
+    kometa_tui::vis_layout_apply_preset(m.vis_layout, kometa_tui::VisLayoutPreset.DualCol);
+    var f = loon::Frame { .. };
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+
+    let left_leaf = m.vis_layout.nodes[m.vis_layout.root_idx].left;
+    let right_leaf = m.vis_layout.nodes[m.vis_layout.root_idx].right;
+    let lr = m.vis_layout.leaf_rects[left_leaf];
+    let rr = m.vis_layout.leaf_rects[right_leaf];
+    assert(lr.width >= 12 && rr.width >= 12);
+
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+
+    // Scroll WheelUp over zoomable leaf (Oscilloscope) adjusts zoom_gain without changing volume
+    let init_vol = m.snap.volume;
+    m.rec_count = 0;
+    let sx = rr.x + 2 + 1;
+    let sy = rr.y + 2 + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<64;", sx, ";", sy, "Mq")[..]));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.vis_layout.nodes[right_leaf].zoom_gain == 1);
+    assert(m.vis_layout.active_leaf == right_leaf);
+    assert(abs(m.snap.volume - init_vol) < 0.001);
+    assert(!has_cmd(m, kometa_ipc::DaemonCmdKind.SetVolumeRel));
+
+    // Scroll WheelUp with Shift modifier (64 | 4 = 68) falls back to SetVolumeRel
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<68;", sx, ";", sy, "Mq")[..]));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.vis_layout.nodes[right_leaf].zoom_gain == 1);
+    assert(m.snap.volume > init_vol + 0.01);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SetVolumeRel));
+
+    // Scroll WheelUp over non-zoomable widget (MetersTile) falls back to SetVolumeRel
+    m.vis_layout.nodes[left_leaf].widget = kometa_tui::VisWidgetKind.MetersTile;
+    let vol_before_m = m.snap.volume;
+    m.rec_count = 0;
+    let lx = lr.x + 2 + 1;
+    let ly = lr.y + 2 + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<64;", lx, ";", ly, "Mq")[..]));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.vis_layout.nodes[left_leaf].zoom_gain == 0);
+    assert(m.snap.volume > vol_before_m + 0.01);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SetVolumeRel));
+
+    // Keyboard resize '[' clamps against 12-col child minimum with zero dead-zone overshoot
+    var st = kometa_tui::VisLayoutState { .. };
+    kometa_tui::vis_layout_init(st);
+    kometa_tui::vis_layout_apply_preset(st, kometa_tui::VisLayoutPreset.DualCol);
+    kometa_tui::vis_layout_compute_rects(st, loon::Rect { 0, 0, 40, 20 });
+    for _ in 12 { assert(kometa_tui::vis_layout_resize_active(st, -1, 0)); }
+    let l0 = st.nodes[st.root_idx].left;
+    let r0 = st.nodes[st.root_idx].right;
+    assert(st.leaf_rects[l0].width == 12 && st.leaf_rects[r0].width == 28);
+    assert(st.nodes[st.root_idx].ratio_q10 >= 300);
+    assert(kometa_tui::vis_layout_resize_active(st, 1, 0));
+    assert(st.leaf_rects[l0].width > 12);
+}
+
 fn main() {
     test_presets_and_tree_limits();
     test_mouse_drag_clamp_and_dblclick_reset();
     test_solo_focus_swap_and_json_roundtrip();
     test_tui_integration_rail_telemetry_and_hotkeys();
+    test_mouse_scroll_zoom_and_kbd_resize_clamp();
     print("tui vis layout tests ok\n");
 }

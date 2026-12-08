@@ -273,7 +273,14 @@ fn test_pack_input_1408_layout() {
     assert(ok_bt && abs(beat - 1.0) < 0.01);
     rd.pos = 1372;
     let bg, ok_bg = binary::read_u32le(rd);
-    assert(ok_bg && (bg & 0xFF) == 0xFF);
+    let pal0, ok_p0 = binary::read_u32le(rd);
+    assert(ok_bg && ok_p0);
+    // Packed [R, G, B, A] = little-endian 0xAABBGGRR (Kometa Default bg_deck = 0x0E111A, alpha = 0xFF)
+    assert(bg == 0xFF1A110E);
+    assert((bg & 0xFF) == chrome.bg_deck >> 16);
+    assert(((bg >> 24) & 0xFF) == 0xFF);
+    // palette_rgba[0] matches Kometa Default stop 0 (0x22D3EE -> 0xFFEED322)
+    assert(pal0 == 0xFFEED322);
 }
 
 fn test_scan_render_resize_and_fault_isolation() {
@@ -469,11 +476,164 @@ fn test_ui_empty_fault_cycling_and_cap() {
         true
     });
     assert(m.vis_layout.nodes[al].plugin_idx == 0);
+
+    // 'S' wraps % 5 on WasmPlugin so SurfaceMode.Braille (4) is reachable via keyboard
+    m.vis_layout.nodes[al].surface_mode = 3;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Sq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.vis_layout.nodes[al].surface_mode == 4);
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Sq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.vis_layout.nodes[al].surface_mode == 0);
+}
+
+fn append_f32_bits(dst: u8[>..]&, bits: u32) {
+    dst.push(0x43);
+    dst.push((bits & 0xFF) as u8);
+    dst.push(((bits >> 8) & 0xFF) as u8);
+    dst.push(((bits >> 16) & 0xFF) as u8);
+    dst.push(((bits >> 24) & 0xFF) as u8);
+}
+
+fn append_math_store(b: u8[>..]&, fn_idx: u8, off: u8, x_bits: u32, y_bits: u32, two_args: bool) {
+    b.push(0x20); b.push(1);
+    append_f32_bits(b, x_bits);
+    if two_args { append_f32_bits(b, y_bits); }
+    b.push(0x10); b.push(fn_idx);
+    b.push(0x38); b.push(0x02); b.push(off);
+}
+
+fn build_math_test_wasm(out: u8[>..]&, x_bits: u32, y_bits: u32) {
+    out.clear();
+    let hdr: u8[8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    out.append(hdr[..]);
+    let types: u8[31] = [
+        5,
+        0x60, 1, 0x7D, 1, 0x7D,
+        0x60, 0, 1, 0x7F,
+        0x60, 2, 0x7F, 0x7F, 1, 0x7F,
+        0x60, 5, 0x7F, 0x7F, 0x7F, 0x7F, 0x7D, 1, 0x7F,
+        0x60, 2, 0x7D, 0x7D, 1, 0x7D,
+    ];
+    append_wasm_sec(out, 1, types[..]);
+
+    var imp: u8[>..] = [];
+    imp.push(5);
+    let mnames: const u8[:][5] = ["sinf", "cosf", "sqrtf", "powf", "atan2f"];
+    let mtypes: u8[5]          = [0, 0, 0, 4, 4];
+    for i in 5 {
+        imp.push(3); imp.append("env");
+        imp.push(mnames[i].len as u8); imp.append(mnames[i]);
+        imp.push(0x00); imp.push(mtypes[i]);
+    }
+    append_wasm_sec(out, 2, imp[..]);
+    let funcs: u8[7] = [6, 1, 1, 2, 2, 3, 2];
+    append_wasm_sec(out, 3, funcs[..]);
+    let mem: u8[3] = [1, 0x00, 1];
+    append_wasm_sec(out, 5, mem[..]);
+
+    var exp: u8[>..] = [];
+    exp.push(7);
+    exp.push(6); exp.append("memory"); exp.push(0x02); exp.push(0);
+    exp.push(22); exp.append("kometa_vis_api_version"); exp.push(0x00); exp.push(5);
+    exp.push(22); exp.append("kometa_vis_alloc_input"); exp.push(0x00); exp.push(6);
+    exp.push(15); exp.append("kometa_vis_init"); exp.push(0x00); exp.push(7);
+    exp.push(17); exp.append("kometa_vis_resize"); exp.push(0x00); exp.push(8);
+    exp.push(17); exp.append("kometa_vis_render"); exp.push(0x00); exp.push(9);
+    exp.push(15); exp.append("kometa_vis_name"); exp.push(0x00); exp.push(10);
+    append_wasm_sec(out, 7, exp[..]);
+
+    var code: u8[>..] = [];
+    code.push(6);
+    let b0: u8[4] = [0, 0x41, 1, 0x0B];
+    let b1: u8[5] = [0, 0x41, 0x80, 0x10, 0x0B];
+    let b2: u8[5] = [0, 0x41, 0x80, 0x20, 0x0B];
+    gosling::encode_u32_leb(b0.len as! u32, code); code.append(b0[..]);
+    gosling::encode_u32_leb(b1.len as! u32, code); code.append(b1[..]);
+    gosling::encode_u32_leb(b2.len as! u32, code); code.append(b2[..]);
+    gosling::encode_u32_leb(b2.len as! u32, code); code.append(b2[..]);
+
+    var b5: u8[>..] = [];
+    b5.push(0);
+    append_math_store(b5, 0, 0, x_bits, y_bits, false);
+    append_math_store(b5, 1, 4, x_bits, y_bits, false);
+    append_math_store(b5, 2, 8, x_bits, y_bits, false);
+    append_math_store(b5, 3, 12, x_bits, y_bits, true);
+    append_math_store(b5, 4, 16, x_bits, y_bits, true);
+    append_math_store(b5, 3, 20, binary::bits_of_f32(-2.0), x_bits, true);
+    b5.push(0x41); b5.push(0); b5.push(0x0B);
+    gosling::encode_u32_leb(b5.len as! u32, code); code.append(b5[..]);
+
+    let b6: u8[4] = [0, 0x41, 0, 0x0B];
+    gosling::encode_u32_leb(b6.len as! u32, code); code.append(b6[..]);
+    append_wasm_sec(out, 10, code[..]);
+}
+
+fn px_to_f32(px: loon::Pixel) -> f32 {
+    let bits = px.red | ((px.green as u32) << 8) | ((px.blue as u32) << 16) | ((px.alpha as u32) << 24);
+    return binary::f32_of_bits(bits);
+}
+
+fn test_host_math_imports_and_extreme_inputs() {
+    kometa_tui::tui_theme_ensure_init();
+    var m = kometa_tui::TuiModel { .. };
+    seed_plugin_test_model(m);
+    let pal = kometa_tui::tui_theme_get(0).palette;
+    let chrome = kometa_tui::tui_theme_get(0).chrome;
+    let pdir = str(".lit/cache/vis_math_test_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    let _ = make_dir(pdir[..]);
+
+    var w_norm: u8[>..] = [];
+    var w_huge: u8[>..] = [];
+    var w_nan:  u8[>..] = [];
+    build_math_test_wasm(w_norm, binary::bits_of_f32(4.0), binary::bits_of_f32(3.0));
+    build_math_test_wasm(w_huge, binary::bits_of_f32(1e25), binary::bits_of_f32(1e25));
+    build_math_test_wasm(w_nan, 0x7FC00000, 0x7FC00000);
+    assert(write_file_atomic(str(pdir[..], "/01_norm.wasm"), w_norm[..]));
+    assert(write_file_atomic(str(pdir[..], "/02_huge.wasm"), w_huge[..]));
+    assert(write_file_atomic(str(pdir[..], "/03_nan.wasm"), w_nan[..]));
+
+    var reg = kometa_tui::WasmPluginRegistry { .. };
+    assert(kometa_tui::vis_plugin_scan_dir(reg, pdir[..]) == 3);
+    var pool = kometa_tui::WasmSlotPool { .. };
+    var surf = loon::Surface { .. };
+    defer kometa_tui::vis_plugin_free_all(pool);
+
+    for slot_i in 3 {
+        assert(kometa_tui::vis_plugin_render_slot(pool, reg, slot_i, slot_i as! i16, 8, 1, 16.0, 0.5, m.vis, true, chrome, pal, surf));
+        for px_i in 6 {
+            let px, ok = loon::surface_get(surf, px_i as i32, 0);
+            assert(ok && kometa_dsp::dsp_is_finite_f32(px_to_f32(px)));
+        }
+        if slot_i == 0 {
+            assert(abs(px_to_f32(surf.pixels[0]) - (kometa_dsp::dsp_sin(4.0) as f32)) < 0.001);
+            assert(abs(px_to_f32(surf.pixels[1]) - (kometa_dsp::dsp_cos(4.0) as f32)) < 0.001);
+            assert(abs(px_to_f32(surf.pixels[2]) - 2.0) < 0.001);
+            assert(abs(px_to_f32(surf.pixels[3]) - 64.0) < 0.01);
+            assert(abs(px_to_f32(surf.pixels[4]) - (kometa_dsp::biquad_atan2(4.0, 3.0) as f32)) < 0.001);
+            assert(abs(px_to_f32(surf.pixels[5]) - 16.0) < 0.01);
+        } else if slot_i == 1 {
+            assert(abs(px_to_f32(surf.pixels[0])) < 0.001);
+            assert(abs(px_to_f32(surf.pixels[1]) - 1.0) < 0.001);
+            assert(px_to_f32(surf.pixels[2]) > 1e12);
+            assert(abs(px_to_f32(surf.pixels[4]) - (kometa_dsp::DSP_PI / 4.0)) < 0.01);
+            assert(abs(px_to_f32(surf.pixels[5])) < 0.001);
+        }
+    }
 }
 
 fn main() {
     test_pack_input_1408_layout();
     test_scan_render_resize_and_fault_isolation();
     test_ui_empty_fault_cycling_and_cap();
+    test_host_math_imports_and_extreme_inputs();
     print("tui vis plugins tests ok\n");
 }

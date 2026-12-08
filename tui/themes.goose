@@ -111,14 +111,26 @@ fn tui_theme_surface_bg(chrome: const ChromeTheme&) -> loon::Pixel {
 fn tui_theme_sample(pal: const VisPalette&, norm_0_1: f64, mode: VisColorMode) -> loon::Pixel {
     let t = if norm_0_1 != norm_0_1 { 0.0 } else { clamp(norm_0_1, 0.0, 1.0) };
     let n = clamp(pal.stop_count as i64, 0, 6);
-    if n == 0 {
-        if mode == VisColorMode.Mono { return tui_lerp_pixel(0x181818, pal.peak_rgb, 0.25 + 0.75 * t); }
-        return loon::pixel(pal.peak_rgb);
+    if mode == VisColorMode.Mono {
+        let base_rgb = if n > 0 { pal.stops_rgb[n - 1] } else { pal.peak_rgb };
+        return tui_lerp_pixel(0x000000, base_rgb, 0.20 + 0.80 * t);
     }
-    if n == 1 {
-        if mode == VisColorMode.Mono { return tui_lerp_pixel(0x181818, pal.stops_rgb[0], 0.25 + 0.75 * t); }
-        return loon::pixel(pal.stops_rgb[0]);
+    if mode == VisColorMode.TrailAge {
+        let dim_trail = ((((pal.trail_rgb >> 16) & 255) * 3 / 10) << 16)
+            | ((((pal.trail_rgb >> 8) & 255) * 3 / 10) << 8)
+            | ((pal.trail_rgb & 255) * 3 / 10);
+        if t <= 0.5 { return tui_lerp_pixel(dim_trail, pal.trail_rgb, t * 2.0); }
+        return tui_lerp_pixel(pal.trail_rgb, pal.peak_rgb, (t - 0.5) * 2.0);
     }
+    if mode == VisColorMode.StereoPhase {
+        let cool_sum = (pal.trail_rgb & 255) + ((pal.trail_rgb >> 8) & 255);
+        let cool_r = (pal.trail_rgb >> 16) & 255;
+        let cool_rgb = if pal.trail_rgb != 0 && cool_sum > cool_r { pal.trail_rgb } else { 0x22D3EE };
+        if t <= 0.5 { return tui_lerp_pixel(0xF43F5E, pal.peak_rgb, t * 2.0); }
+        return tui_lerp_pixel(pal.peak_rgb, cool_rgb, (t - 0.5) * 2.0);
+    }
+    if n == 0 { return loon::pixel(pal.peak_rgb); }
+    if n == 1 { return loon::pixel(pal.stops_rgb[0]); }
     if t <= pal.stops_pos[0] { return loon::pixel(pal.stops_rgb[0]); }
     for i in (n - 1) {
         let p0: f64 = pal.stops_pos[i];
@@ -132,9 +144,20 @@ fn tui_theme_sample(pal: const VisPalette&, norm_0_1: f64, mode: VisColorMode) -
     return loon::pixel(pal.stops_rgb[n - 1]);
 }
 
-fn tui_theme_sample_band(pal: const VisPalette&, amp_norm: f64, bin_idx: i64, bin_count: i64) -> loon::Pixel {
+fn tui_theme_sample_band(
+    pal:       const VisPalette&,
+    amp_norm:  f64,
+    bin_idx:   i64,
+    bin_count: i64,
+    phase_0_1: f64 = -1.0,
+    age_0_1:   f64 = -1.0,
+) -> loon::Pixel {
     let norm = if pal.color_mode == VisColorMode.Frequency {
         (clamp(bin_idx, 0, max(0, bin_count - 1)) * 1.0) / max(1, bin_count - 1)
+    } else if pal.color_mode == VisColorMode.StereoPhase {
+        if phase_0_1 >= 0.0 { phase_0_1 } else { amp_norm }
+    } else if pal.color_mode == VisColorMode.TrailAge {
+        if age_0_1 >= 0.0 { age_0_1 } else { amp_norm }
     } else {
         amp_norm
     };
