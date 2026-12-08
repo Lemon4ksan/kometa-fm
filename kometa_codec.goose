@@ -9,6 +9,8 @@ import std;
 import codec.types;
 import codec.bitreader;
 import codec.wav;
+import codec.aiff;
+import codec.dsd;
 import codec.flac;
 import codec.mp3_tables;
 import codec.mp3_synth;
