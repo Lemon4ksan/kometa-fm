@@ -27,25 +27,25 @@ fn main() {
     var override_dir: u8[>..] = [];
     var backend = kometa_audio::AudioBackend.Auto;
 
-    let argc = arg_count();
+    let argc = kometa_ipc::proc_arg_count();
     var i: i64 = 1;
     while i < argc {
         var av: u8[>..] = [];
-        arg(i, av);
+        kometa_ipc::proc_arg(i, av);
         if av[..] == "--port" && i + 1 < argc {
             i += 1;
             var pv: u8[>..] = [];
-            arg(i, pv);
+            kometa_ipc::proc_arg(i, pv);
             let p, ok = parse_u16_arg(pv[..]);
             if ok { req_port = p; }
         } else if av[..] == "--dir" && i + 1 < argc {
             i += 1;
             override_dir.clear();
-            arg(i, override_dir);
+            kometa_ipc::proc_arg(i, override_dir);
         } else if av[..] == "--backend" && i + 1 < argc {
             i += 1;
             var bv: u8[>..] = [];
-            arg(i, bv);
+            kometa_ipc::proc_arg(i, bv);
             if bv[..] == "null" {
                 backend = kometa_audio::AudioBackend.Null;
             } else if bv[..] == "native" {

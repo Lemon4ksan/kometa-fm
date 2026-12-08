@@ -19,6 +19,78 @@ extern fn native_proc_spawn_detached(
 ) -> i32 = "kometa_proc_spawn_detached";
 extern fn native_proc_cwd(dst: u8[:]) -> i64 = "kometa_proc_cwd";
 extern fn native_proc_boost_audio_priority() -> i32 = "kometa_proc_boost_audio_priority";
+extern fn native_proc_win_arg_count() -> i64 = "kometa_proc_win_arg_count";
+extern fn native_proc_win_arg(idx: i64, dst: u8[:]) -> i64 = "kometa_proc_win_arg";
+extern fn native_ipc_file_open(
+    path:       const u8[:],
+    out_handle: u64&,
+    out_size:   u64&,
+) -> i32 = "kometa_ipc_file_open";
+extern fn native_ipc_file_read(handle: u64, offset: u64, dst: u8[:]) -> i64 = "kometa_ipc_file_read";
+extern fn native_ipc_file_close(handle: u64) = "kometa_ipc_file_close";
+
+// Read-only UTF-8 path-safe random-access file mapping handle.
+struct MappedFile {
+    handle: u64 = 0,
+    size:   u64 = 0,
+}
+
+// Opens a regular file by UTF-8 path (`CreateFileW` on Windows, `open`+`pread` on POSIX).
+fn file_open(path: const u8[:]) -> MappedFile, bool {
+    guard path.len > 0 && path.len < 4096 else {
+        return MappedFile { .. }, false;
+    }
+    var h:  u64 = 0;
+    var sz: u64 = 0;
+    guard native_ipc_file_open(path, h, sz) == 0 && h != 0 else {
+        return MappedFile { .. }, false;
+    }
+    return MappedFile { handle: h, size: sz }, true;
+}
+
+// Reads up to `dst.len` bytes at `offset` from an open `MappedFile`.
+fn file_read(mf: const MappedFile&, offset: u64, dst: u8[:]) -> i64, bool {
+    guard mf.handle != 0 else { return 0, false; }
+    if dst.len == 0 || offset >= mf.size {
+        return 0, true;
+    }
+    let n = native_ipc_file_read(mf.handle, offset, dst);
+    guard n >= 0 else { return 0, false; }
+    return n, true;
+}
+
+// Closes an open `MappedFile` and releases OS handles/mappings.
+fn file_close(mf: MappedFile&) {
+    if mf.handle != 0 {
+        native_ipc_file_close(mf.handle);
+        mf.handle = 0;
+        mf.size = 0;
+    }
+}
+
+// Returns CLI argument count using lossless UTF-16 `GetCommandLineW()` on Windows or `os::arg_count()` on POSIX.
+fn proc_arg_count() -> i64 {
+    let wn = native_proc_win_arg_count();
+    if wn >= 0 {
+        return wn;
+    }
+    return arg_count();
+}
+
+// Appends UTF-8 CLI argument `idx` into `out` (lossless for Unicode Windows paths).
+fn proc_arg(idx: i64, out: u8[>..]&) {
+    let wn = native_proc_win_arg_count();
+    if wn >= 0 {
+        guard idx >= 0 && idx < wn else { return; }
+        var buf: u8[4096] = [0; 4096];
+        let n = native_proc_win_arg(idx, buf[..]);
+        if n > 0 && n <= buf.len {
+            out.append(buf[..n]);
+        }
+        return;
+    }
+    arg(idx, out);
+}
 
 // Returns the current OS process ID.
 fn proc_pid() -> u64 {

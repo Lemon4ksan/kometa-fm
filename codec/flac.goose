@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Pure-Goose RFC 9639 FLAC streamable-subset decoder (1..6 ch, <= 4608 samples/block).
+// Pure-Goose RFC 9639 FLAC decoder (1..6 ch, block size <= 16384, block_size * ch <= 34560).
 // Zero heap allocations, zero C shims, freestanding `wasm32`-clean.
 namespace kometa_codec;
 
@@ -11,7 +11,8 @@ import .bitreader;
 
 // ---- rfc 9639 constants & compile-time lookup tables -----------------------
 
-const FLAC_MAX_BLOCK_SIZE:        i64 = 4608;
+const FLAC_MAX_BLOCK_SIZE:        i64 = 16384;
+const FLAC_CH_BUF_CAP:            i64 = 34560;
 const FLAC_MAX_CHANNELS:          i64 = 6;
 const FLAC_MAX_LPC_ORDER:         i64 = 32;
 const FLAC_MIN_BITS_SAMPLE:       u8  = 4;
@@ -243,14 +244,14 @@ struct FlacSeekPoint {
     frame_samples: u16 = 0,
 }
 
-// Zero-heap inline FLAC streamable-subset decoder (1..6 ch, <= 4608 samples/block).
+// Zero-heap inline RFC 9639 FLAC decoder (1..6 ch, block_size <= 16384, block_size * ch <= 34560).
 struct FlacDecoder {
     stream_info:     FlacStreamInfo     = FlacStreamInfo { .. },
     has_stream_info: bool               = false,
     first_frame_off: i64                = 0,
     seektable_len:   i64                = 0,
     seektable:       FlacSeekPoint[128] = [FlacSeekPoint { .. }; 128],
-    ch_buf:          i32[27648]         = [0; 27648],
+    ch_buf:          i32[34560]         = [0; 34560],
 }
 
 // Resets FLAC decoder stream metadata and seektable state without touching scratch PCM memory.
@@ -308,6 +309,11 @@ fn flac_parse_streaminfo_bytes(src: const u8[:]) -> FlacStreamInfo, CodecError {
     }
     guard channels >= 1 && channels <= FLAC_MAX_CHANNELS else {
         return FlacStreamInfo { .. }, CodecError.UnsupportedChannelLayout;
+    }
+    let max_bs_i: i64 = max_bs;
+    let ch_i:     i64 = channels;
+    guard max_bs_i * ch_i <= FLAC_CH_BUF_CAP else {
+        return FlacStreamInfo { .. }, CodecError.UnsupportedBlockSize;
     }
     guard bits_per_sample >= FLAC_MIN_BITS_SAMPLE && bits_per_sample <= FLAC_MAX_BITS_SAMPLE else {
         return FlacStreamInfo { .. }, CodecError.UnsupportedBitDepth;
@@ -616,7 +622,9 @@ fn parse_frame_header(dec: const FlacDecoder&, frame_src: const u8[:]) -> FlacFr
         pos += 2;
     }
 
-    guard block_size >= 1 && block_size <= FLAC_MAX_BLOCK_SIZE else {
+    let ch_i: i64 = channels;
+    guard block_size >= 1 && block_size <= FLAC_MAX_BLOCK_SIZE
+        && block_size * ch_i <= FLAC_CH_BUF_CAP else {
         return FlacFrameHeader { .. }, CodecError.UnsupportedBlockSize;
     }
 
@@ -850,40 +858,40 @@ checkfree fn flac_apply_wasted_bits(out: i32[:], block_size: i64, wasted: i32) {
     }
 }
 
-// Applies exact lossless stereo decorrelation inside `ch_buf` (`ch0` at `0`, `ch1` at `FLAC_MAX_BLOCK_SIZE`).
+// Applies exact lossless stereo decorrelation inside `ch_buf` (`ch0` at `0`, `ch1` at `block_size`).
 checkfree fn flac_decorrelate_stereo(
     ch_buf:             i32[:],
     block_size:         i64,
     channel_assignment: u8,
 ) {
     guard block_size >= 0 && block_size <= FLAC_MAX_BLOCK_SIZE
-        && FLAC_MAX_BLOCK_SIZE + block_size <= ch_buf.len else {
+        && block_size <= ch_buf.len - block_size else {
         return;
     }
     if channel_assignment == FLAC_CHAN_LEFT_SIDE {
         for i in 0..block_size {
             let left: i64 = ch_buf[i];
-            let side: i64 = ch_buf[FLAC_MAX_BLOCK_SIZE + i];
-            ch_buf[FLAC_MAX_BLOCK_SIZE + i] = (left - side) as! i32;
+            let side: i64 = ch_buf[block_size + i];
+            ch_buf[block_size + i] = (left - side) as! i32;
         }
     } else if channel_assignment == FLAC_CHAN_RIGHT_SIDE {
         for i in 0..block_size {
             let side:  i64 = ch_buf[i];
-            let right: i64 = ch_buf[FLAC_MAX_BLOCK_SIZE + i];
+            let right: i64 = ch_buf[block_size + i];
             ch_buf[i] = (right + side) as! i32;
         }
     } else if channel_assignment == FLAC_CHAN_MID_SIDE {
         for i in 0..block_size {
             let mid:   i64 = ch_buf[i];
-            let side:  i64 = ch_buf[FLAC_MAX_BLOCK_SIZE + i];
+            let side:  i64 = ch_buf[block_size + i];
             let mid64: i64 = (mid << 1) | (side & 1);
             ch_buf[i] = ((mid64 + side) >> 1) as! i32;
-            ch_buf[FLAC_MAX_BLOCK_SIZE + i] = ((mid64 - side) >> 1) as! i32;
+            ch_buf[block_size + i] = ((mid64 - side) >> 1) as! i32;
         }
     }
 }
 
-// Interleaves decoded channel buffers (`ch * FLAC_MAX_BLOCK_SIZE + i`) into caller-owned `i32` PCM output.
+// Interleaves decoded channel buffers (`ch * block_size + i`) into caller-owned `i32` PCM output.
 checkfree fn flac_interleave_i32(
     ch_buf:     const i32[:],
     channels:   u8,
@@ -897,25 +905,25 @@ checkfree fn flac_interleave_i32(
             out_i32[i] = ch_buf[i];
         }
     } else if channels == 2 {
-        guard FLAC_MAX_BLOCK_SIZE + block_size <= ch_buf.len && block_size * 2 <= out_i32.len else {
+        guard block_size <= ch_buf.len - block_size && block_size * 2 <= out_i32.len else {
             return;
         }
         for i in 0..block_size {
             let base = i * 2;
             if base >= 0 && base + 1 < out_i32.len {
                 out_i32[base] = ch_buf[i];
-                out_i32[base + 1] = ch_buf[FLAC_MAX_BLOCK_SIZE + i];
+                out_i32[base + 1] = ch_buf[block_size + i];
             }
         }
     } else if channels >= 3 && channels <= FLAC_MAX_CHANNELS {
         let nch: i64 = channels;
-        guard nch * FLAC_MAX_BLOCK_SIZE <= ch_buf.len && block_size * nch <= out_i32.len else {
+        guard nch * block_size <= ch_buf.len && block_size * nch <= out_i32.len else {
             return;
         }
         for i in 0..block_size {
             let dst_base = i * nch;
             for c in 0..nch {
-                let src_idx = c * FLAC_MAX_BLOCK_SIZE + i;
+                let src_idx = c * block_size + i;
                 let dst_idx = dst_base + c;
                 if src_idx >= 0 && src_idx < ch_buf.len && dst_idx >= 0 && dst_idx < out_i32.len {
                     out_i32[dst_idx] = ch_buf[src_idx];
@@ -944,23 +952,23 @@ checkfree fn flac_interleave_f32(
             out_f32[i] = ch_buf[i] * scale;
         }
     } else if channels == 2 {
-        guard FLAC_MAX_BLOCK_SIZE + block_size <= ch_buf.len && block_size * 2 <= out_f32.len else {
+        guard block_size <= ch_buf.len - block_size && block_size * 2 <= out_f32.len else {
             return;
         }
         for i in 0..block_size {
             let base = i * 2;
             out_f32[base] = ch_buf[i] * scale;
-            out_f32[base + 1] = ch_buf[FLAC_MAX_BLOCK_SIZE + i] * scale;
+            out_f32[base + 1] = ch_buf[block_size + i] * scale;
         }
     } else if channels >= 3 && channels <= FLAC_MAX_CHANNELS {
         let nch: i64 = channels;
-        guard nch * FLAC_MAX_BLOCK_SIZE <= ch_buf.len && block_size * nch <= out_f32.len else {
+        guard nch * block_size <= ch_buf.len && block_size * nch <= out_f32.len else {
             return;
         }
         for i in 0..block_size {
             let dst_base = i * nch;
             for c in 0..nch {
-                let src_idx = c * FLAC_MAX_BLOCK_SIZE + i;
+                let src_idx = c * block_size + i;
                 let dst_idx = dst_base + c;
                 if src_idx >= 0 && src_idx < ch_buf.len && dst_idx >= 0 && dst_idx < out_f32.len {
                     out_f32[dst_idx] = ch_buf[src_idx] * scale;
@@ -1202,6 +1210,11 @@ fn decode_frame_body(
     frame_src: const u8[:],
     hdr:       const FlacFrameHeader&,
 ) -> i64, CodecError {
+    let ch_i: i64 = hdr.channels;
+    guard hdr.block_size >= 1 && hdr.block_size <= FLAC_MAX_BLOCK_SIZE
+        && hdr.block_size * ch_i <= FLAC_CH_BUF_CAP else {
+        return 0, CodecError.UnsupportedBlockSize;
+    }
     var br = BitReader { byte_pos: hdr.header_len, .. };
 
     if hdr.channels == 2 {
@@ -1213,10 +1226,10 @@ fn decode_frame_body(
         } else if hdr.channel_assignment == FLAC_CHAN_RIGHT_SIDE {
             bps0 += 1;
         }
-        let err0 = flac_decode_subframe(br, frame_src, dec.ch_buf[0..FLAC_MAX_BLOCK_SIZE], hdr.block_size, bps0);
+        let err0 = flac_decode_subframe(br, frame_src, dec.ch_buf[0..hdr.block_size], hdr.block_size, bps0);
         guard err0.ok() else { return 0, err0; }
         let err1 = flac_decode_subframe(
-            br, frame_src, dec.ch_buf[FLAC_MAX_BLOCK_SIZE..FLAC_MAX_BLOCK_SIZE * 2], hdr.block_size, bps1,
+            br, frame_src, dec.ch_buf[hdr.block_size..hdr.block_size * 2], hdr.block_size, bps1,
         );
         guard err1.ok() else { return 0, err1; }
     } else {
@@ -1225,9 +1238,9 @@ fn decode_frame_body(
             return 0, CodecError.UnsupportedChannelLayout;
         }
         for ch in 0..nch {
-            let off = ch * FLAC_MAX_BLOCK_SIZE;
+            let off = ch * hdr.block_size;
             let err = flac_decode_subframe(
-                br, frame_src, dec.ch_buf[off..off + FLAC_MAX_BLOCK_SIZE], hdr.block_size, hdr.bits_per_sample,
+                br, frame_src, dec.ch_buf[off..off + hdr.block_size], hdr.block_size, hdr.bits_per_sample,
             );
             guard err.ok() else { return 0, err; }
         }

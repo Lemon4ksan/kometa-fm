@@ -663,6 +663,87 @@ fn test_fail_closed_errors() {
     assert(r_ok.err.ok());
 }
 
+fn test_high_rate_8192_block_size() {
+    // RFC 9639 >48 kHz subset: 96 kHz stereo 24-bit with 8192-sample blocks (`bs_code = 13`).
+    var w = TestBitWriter { .. };
+    bw_push_byte(w, 'f');
+    bw_push_byte(w, 'L');
+    bw_push_byte(w, 'a');
+    bw_push_byte(w, 'C');
+    bw_push_byte(w, 0x80);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 34);
+    bw_write_bits(w, 8192, 16);
+    bw_write_bits(w, 8192, 16);
+    bw_write_bits(w, 16, 24);
+    bw_write_bits(w, 64, 24);
+    bw_write_bits(w, 96000, 20);
+    bw_write_bits(w, 1, 3);  // 2 ch
+    bw_write_bits(w, 23, 5); // 24-bit
+    bw_write_bits(w, 8192, 36);
+    for _ in 0..16 {
+        bw_push_byte(w, 0x00);
+    }
+
+    var dec = kometa_codec::FlacDecoder { .. };
+    let frame_off, herr = dec.parse_stream_header(w.buf[0..w.len]);
+    assert(herr.ok());
+    assert(dec.stream_info.max_block_size == 8192);
+    assert(dec.stream_info.sample_rate == 96000);
+    assert(dec.stream_info.bits_per_sample == 24);
+
+    // Build one 8192-sample frame (`bs_code = 13`, `sr_code = 11` = 96 kHz, stereo, 24-bit) with CONSTANT subframes.
+    let f_start = w.len;
+    bw_push_byte(w, 0xFF);
+    bw_push_byte(w, 0xF8);
+    bw_push_byte(w, (13 << 4) | 11);
+    bw_push_byte(w, (1 << 4) | (6 << 1));
+    bw_write_utf8_num(w, 0);
+    let crc8 = kometa_codec::flac_crc8(w.buf[f_start..w.len]);
+    bw_push_byte(w, crc8);
+
+    // Ch 0 CONSTANT = +4194304 (+0.5); Ch 1 CONSTANT = -4194304 (-0.5)
+    bw_write_bits(w, 0x00, 8);
+    bw_write_signed(w, 4194304, 24);
+    bw_write_bits(w, 0x00, 8);
+    bw_write_signed(w, -4194304, 24);
+    bw_finish_frame(w, f_start);
+
+    var out_f32: f32[16384] = [0.0; 16384];
+    let res = dec.decode_frame_f32(w.buf[frame_off..w.len], out_f32[..]);
+    assert(res.err.ok());
+    assert(res.frames_written == 8192);
+    assert(approx_f32(out_f32[0], 0.5, 1e-6));
+    assert(approx_f32(out_f32[1], -0.5, 1e-6));
+    assert(approx_f32(out_f32[16382], 0.5, 1e-6));
+    assert(approx_f32(out_f32[16383], -0.5, 1e-6));
+
+    // 6-ch @ 8192 exceeds `FLAC_CH_BUF_CAP` (34560) and fails closed with `UnsupportedBlockSize`.
+    var too_big = TestBitWriter { .. };
+    bw_push_byte(too_big, 'f');
+    bw_push_byte(too_big, 'L');
+    bw_push_byte(too_big, 'a');
+    bw_push_byte(too_big, 'C');
+    bw_push_byte(too_big, 0x80);
+    bw_push_byte(too_big, 0x00);
+    bw_push_byte(too_big, 0x00);
+    bw_push_byte(too_big, 34);
+    bw_write_bits(too_big, 8192, 16);
+    bw_write_bits(too_big, 8192, 16);
+    bw_write_bits(too_big, 16, 24);
+    bw_write_bits(too_big, 64, 24);
+    bw_write_bits(too_big, 96000, 20);
+    bw_write_bits(too_big, 5, 3); // 6 ch
+    bw_write_bits(too_big, 23, 5);
+    bw_write_bits(too_big, 8192, 36);
+    for _ in 0..16 {
+        bw_push_byte(too_big, 0x00);
+    }
+    let _, err_big = dec.parse_stream_header(too_big.buf[0..too_big.len]);
+    assert(err_big == kometa_codec::CodecError.UnsupportedBlockSize);
+}
+
 fn main() {
     test_crc_vectors();
     test_stream_header_metadata();
@@ -672,5 +753,6 @@ fn main() {
     test_lpc_and_wasted_bits();
     test_stereo_decorrelation_modes();
     test_fail_closed_errors();
+    test_high_rate_8192_block_size();
     print("codec flac tests ok\n");
 }

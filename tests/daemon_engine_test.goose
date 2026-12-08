@@ -559,6 +559,92 @@ fn test_eq_mode_preserve_and_flatten() {
     assert(snap.eq_preset_len == 0 && eng.cfg.active_preset_len == 0);
 }
 
+fn write_test_mp3_with_id3(path: const u8[:], frame_count: i64) {
+    var out: u8[>..] = [];
+    // Minimal 10-byte ID3v2.3 header with 16-byte padding payload.
+    out.append("ID3");
+    out.push(3);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(0);
+    out.push(16);
+    for _ in 16 { out.push(0); }
+    // Valid MPEG-1 Layer III 128 kbps 44100 Hz stereo frame = 417 bytes.
+    for _ in frame_count {
+        out.push(0xFF);
+        out.push(0xFB);
+        out.push(0x90);
+        out.push(0x00);
+        for _ in 413 { out.push(0); }
+    }
+    assert(write_file_atomic(path, out[..]));
+}
+
+fn test_utf8_cyrillic_and_em_dash_local_paths() {
+    let base = str(".lit/cache/daemon_utf8_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    assert(kometa_daemon::storage_ensure_dirs(base[..]));
+
+    // Subdirectory and filenames mixing ASCII, U+2014 em-dash '—', and Cyrillic (regression for CreateFileA ACP failure).
+    let sub = str(base[..], "/Мои — Треки");
+    assert(make_dir(sub[..]));
+    let flac_path = str(sub[..], "/CREAM SODA — ГЛАМУР.flac");
+    let mp3_path = str(sub[..], "/HLEB - Чай, сахар.mp3");
+    write_test_flac_4608_24bit(flac_path[..], 10);
+    write_test_mp3_with_id3(mp3_path[..], 24);
+
+    // Invalid UTF-8 and missing paths must fail closed in kometa_ipc::file_open.
+    let bad_utf8: u8[4] = [0xFF, 0xFE, 0x2E, 0x66];
+    let _, ok_bad = kometa_ipc::file_open(bad_utf8[..]);
+    assert(!ok_bad);
+    let _, ok_miss = kometa_ipc::file_open(str(sub[..], "/missing — нет.flac"));
+    assert(!ok_miss);
+
+    let mf, ok_mf = kometa_ipc::file_open(flac_path[..]);
+    assert(ok_mf && mf.size > 40);
+    var head: u8[4] = [0; 4];
+    let rn, ok_r = kometa_ipc::file_read(mf, 0, head[..]);
+    assert(ok_r && rn == 4 && head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C');
+    kometa_ipc::file_close(mf);
+
+    var dur_flac:   u64     = 0;
+    var title_flac: u8[>..] = [];
+    assert(kometa_daemon::ingest_probe_local_info(flac_path[..], dur_flac, title_flac));
+    assert(dur_flac > 900 && title_flac[..] == "CREAM SODA — ГЛАМУР.flac");
+
+    var dur_mp3:   u64     = 0;
+    var title_mp3: u8[>..] = [];
+    assert(kometa_daemon::ingest_probe_local_info(mp3_path[..], dur_mp3, title_mp3));
+    assert(dur_mp3 > 400 && title_mp3[..] == "HLEB - Чай, сахар.mp3");
+
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(base[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    var cmd_flac = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(cmd_flac.text, cmd_flac.text_len, flac_path[..]);
+    assert(eng.apply_cmd(cmd_flac));
+    let played = pump_engine(eng, 30, 20);
+    assert(played > 0);
+
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    assert(snap.playing && !snap.paused && snap.sample_rate == 44100 && snap.last_error_len == 0);
+    assert(kometa_ipc::ipc_text(snap.uri, snap.uri_len) == flac_path[..]);
+
+    var cmd_mp3 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(cmd_mp3.text, cmd_mp3.text_len, mp3_path[..]);
+    assert(eng.apply_cmd(cmd_mp3));
+    let played_mp3 = pump_engine(eng, 20, 20);
+    assert(played_mp3 > 0);
+    eng.export_snapshot(snap);
+    assert(snap.playing && snap.sample_rate == 44100 && snap.last_error_len == 0);
+    assert(kometa_ipc::ipc_text(snap.uri, snap.uri_len) == mp3_path[..]);
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -570,5 +656,6 @@ fn main() {
     test_step3_dvr_clip_rec_and_cue_swap();
     test_flac_4608_24bit_playback();
     test_eq_mode_preserve_and_flatten();
+    test_utf8_cyrillic_and_em_dash_local_paths();
     print("daemon engine tests ok\n");
 }

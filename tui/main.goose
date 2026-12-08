@@ -24,13 +24,27 @@ fn parse_u16_cli(s: const u8[:]) -> u16, bool {
 }
 
 fn main() {
-    var port_ovr:  u16              = 0;
-    var dir_ovr:   u8[>..]          = [];
-    var open_uris: const u8[:][>..] = [];
+    var port_ovr:  u16      = 0;
+    var dir_ovr:   u8[>..]  = [];
+    var arg_text:  u8[>..]  = [];
+    var arg_spans: i64[>..] = [];
     var allow_spawn = true;
 
-    let raw = args();
-    var i: i64 = 1;
+    let argc = kometa_ipc::proc_arg_count();
+    for k in argc {
+        let s = arg_text.len;
+        kometa_ipc::proc_arg(k, arg_text);
+        arg_spans.push(s);
+        arg_spans.push(arg_text.len);
+    }
+
+    var raw: const u8[:][>..] = [];
+    for k in argc {
+        raw.push(arg_text[arg_spans[k * 2]..arg_spans[k * 2 + 1]]);
+    }
+
+    var open_uris: const u8[:][>..] = [];
+    var i:         i64              = 1;
     while i < raw.len {
         if raw[i] == "--port" && i + 1 < raw.len {
             i += 1;

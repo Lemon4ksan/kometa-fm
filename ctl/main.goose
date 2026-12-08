@@ -15,14 +15,22 @@ fn print_usage() {
 }
 
 fn main() {
-    let raw_args = args();
-    if raw_args.len <= 1 {
+    let argc = kometa_ipc::proc_arg_count();
+    if argc <= 1 {
         print_usage();
         exit(2);
     }
+    var arg_text:  u8[>..]  = [];
+    var arg_spans: i64[>..] = [];
+    for k in argc {
+        let s = arg_text.len;
+        kometa_ipc::proc_arg(k, arg_text);
+        arg_spans.push(s);
+        arg_spans.push(arg_text.len);
+    }
     var views: const u8[:][>..] = [];
-    for i in 1..raw_args.len {
-        views.push(raw_args[i]);
+    for i in 1..argc {
+        views.push(arg_text[arg_spans[i * 2]..arg_spans[i * 2 + 1]]);
     }
 
     var req = kometa_ctl::CtlRequest { .. };

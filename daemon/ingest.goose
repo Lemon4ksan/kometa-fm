@@ -287,30 +287,30 @@ inline fn feeder_m3u8_buf(id: u8) -> u8[..65536]& { return if id == 0 { g_m3u8_a
 
 // Unified chunked media feeder supporting MmapFile local seeking and non-blocking HTTP/ICY/HLS.
 struct DeckFeeder {
-    slot_id:            u8             = 0,
-    kind:               FeederKind     = FeederKind.None,
-    uri:                u8[512]        = [0; 512],
-    uri_len:            u16            = 0,
-    allow_local:        bool           = false,
-    mf:                 core::MmapFile = core::MmapFile { .. },
-    sock_fd:            i64            = -1,
-    connect_pending:    bool           = false,
-    hdr_done:           bool           = false,
-    req_buf:            u8[1024]       = [0; 1024],
-    req_len:            i64            = 0,
-    req_off:            i64            = 0,
-    redirects:          u8             = 0,
-    stream_eof:         bool           = false,
-    stream_err:         bool           = false,
-    ready:              bool           = false,
-    icy_title:          u8[128]        = [0; 128],
-    icy_len:            u8             = 0,
-    hls_reload_ns:      i64            = 0,
-    reconnect_attempts: u8             = 0,
-    next_retry_ns:      i64            = 0,
-    reconnecting:       bool           = false,
-    last_err:           u8[96]         = [0; 96],
-    last_err_len:       u8             = 0,
+    slot_id:            u8                     = 0,
+    kind:               FeederKind             = FeederKind.None,
+    uri:                u8[512]                = [0; 512],
+    uri_len:            u16                    = 0,
+    allow_local:        bool                   = false,
+    mf:                 kometa_ipc::MappedFile = kometa_ipc::MappedFile { .. },
+    sock_fd:            i64                    = -1,
+    connect_pending:    bool                   = false,
+    hdr_done:           bool                   = false,
+    req_buf:            u8[1024]               = [0; 1024],
+    req_len:            i64                    = 0,
+    req_off:            i64                    = 0,
+    redirects:          u8                     = 0,
+    stream_eof:         bool                   = false,
+    stream_err:         bool                   = false,
+    ready:              bool                   = false,
+    icy_title:          u8[128]                = [0; 128],
+    icy_len:            u8                     = 0,
+    hls_reload_ns:      i64                    = 0,
+    reconnect_attempts: u8                     = 0,
+    next_retry_ns:      i64                    = 0,
+    reconnecting:       bool                   = false,
+    last_err:           u8[96]                 = [0; 96],
+    last_err_len:       u8                     = 0,
 }
 
 fn feeder_set_err(f: DeckFeeder&, msg: const u8[:]) {
@@ -347,7 +347,7 @@ fn feeder_push_req(dst: u8[:], len: i64&, s: const u8[:]) {
 fn feeder_close(f: DeckFeeder&) {
     let id = f.slot_id;
     if f.kind == FeederKind.Mmap {
-        core::mmap_file_close(f.mf);
+        kometa_ipc::file_close(f.mf);
     } else if f.kind == FeederKind.TcpIcy {
         if f.sock_fd > 0 { net::tcp_close(f.sock_fd); }
     } else if f.kind == FeederKind.WingStream || f.kind == FeederKind.WingHls {
@@ -656,7 +656,7 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
         f.allow_local = allow_initial && is_local;
 
         if scheme == IngestScheme.LocalFile {
-            let mf, ok_m = core::mmap_file_open(cur_uri[..]);
+            let mf, ok_m = kometa_ipc::file_open(cur_uri[..]);
             guard ok_m && mf.size > 0 else {
                 let tail_n = min(cur_uri.len, 64);
                 let tail = cur_uri[(cur_uri.len - tail_n)..];
@@ -704,7 +704,7 @@ fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
 fn ingest_pump_mmap_loop(
     ds:        kometa::DeckSource&,
     dec:       kometa_codec::AudioDecoder&,
-    mf:        const core::MmapFile&,
+    mf:        const kometa_ipc::MappedFile&,
     max_iters: i64,
     out_err:   bool&,
 ) -> kometa::DeckSourceStatus {
@@ -730,7 +730,7 @@ fn ingest_pump_mmap_loop(
             st = ds.feed_read(dec, req.offset, tmp[..0]);
             break;
         }
-        let n, ok_r = core::mmap_file_read(mf, req.offset as! u64, tmp[..max_len]);
+        let n, ok_r = kometa_ipc::file_read(mf, req.offset as! u64, tmp[..max_len]);
         guard ok_r && n > 0 else {
             out_err = true;
             return kometa::DeckSourceStatus.Error;
@@ -776,9 +776,9 @@ fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..
         out_title.append(uri);
     }
 
-    let mf, ok_m = core::mmap_file_open(uri);
+    let mf, ok_m = kometa_ipc::file_open(uri);
     guard ok_m && mf.size > 0 else { return false; }
-    defer core::mmap_file_close(mf);
+    defer kometa_ipc::file_close(mf);
 
     g_probe_ds.reset(mf.size as! i64, false);
     g_probe_dec.reset();

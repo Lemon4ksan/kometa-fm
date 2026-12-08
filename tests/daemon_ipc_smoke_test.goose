@@ -235,6 +235,13 @@ fn test_lockfile_and_proc_pid() {
     assert(kometa_ipc::proc_is_alive(pid));
     assert(!kometa_ipc::proc_is_alive(0));
 
+    var cwd: u8[>..] = [];
+    assert(kometa_ipc::proc_cwd(cwd) && cwd.len > 0);
+    assert(kometa_ipc::proc_arg_count() >= 1);
+    var arg0: u8[>..] = [];
+    kometa_ipc::proc_arg(0, arg0);
+    assert(arg0.len > 0);
+
     var tmp_dir: u8[>..] = [];
     assert(kometa_ipc::resolve_data_dir("", tmp_dir));
     assert(tmp_dir.len > 0);

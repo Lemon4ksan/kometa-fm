@@ -24,6 +24,33 @@ fn tui_is_ws(b: u8) -> bool {
     return b == ' ' || b == '\t' || b == '\r' || b == '\n';
 }
 
+fn tui_hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return b - '0'; }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10; }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10; }
+    return -1;
+}
+
+fn tui_append_pct_decoded(src: const u8[:], out: u8[>..]&) {
+    var i: i64 = 0;
+    while i < src.len {
+        if src[i] == '%' && i + 2 < src.len {
+            let hi = tui_hex_val(src[i + 1]);
+            let lo = tui_hex_val(src[i + 2]);
+            if hi >= 0 && lo >= 0 {
+                let byte = ((hi << 4) | lo) as! u8;
+                if byte != 0 {
+                    out.push(byte);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(src[i]);
+        i += 1;
+    }
+}
+
 // Normalizes pasted/drag-and-dropped paths or URLs (strips quotes, whitespace, and `file:///`).
 fn tui_clean_dropped_uri(raw: const u8[:], out: u8[>..]&) {
     out.clear();
@@ -39,14 +66,21 @@ fn tui_clean_dropped_uri(raw: const u8[:], out: u8[>..]&) {
     }
     guard s < e else { return; }
     var sl = raw[s..e];
+    var is_file_uri = false;
     if starts_with(sl, "file://localhost/") {
         let rest = sl[17..];
         sl = if rest.len >= 2 && rest[1] == ':' { rest } else { sl[16..] };
+        is_file_uri = true;
     } else if starts_with(sl, "file:///") {
         let rest = sl[8..];
         sl = if rest.len >= 2 && rest[1] == ':' { rest } else { sl[7..] };
+        is_file_uri = true;
     }
-    out.append(sl);
+    if is_file_uri {
+        tui_append_pct_decoded(sl, out);
+    } else {
+        out.append(sl);
+    }
     // Recover Windows drive letter (e.g. `C:`) if an external console split it before `\Users\...`.
     if out.len >= 2 && out[0] == '\\' && out[1] != '\\' && !file_exists(out[..]) {
         for d in 'C'..('Z' + 1) {

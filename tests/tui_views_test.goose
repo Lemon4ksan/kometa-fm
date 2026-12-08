@@ -582,6 +582,13 @@ fn test_step4_rec_clip_cue_and_swap() {
         true
     });
     assert(has_cmd(mloc, kometa_ipc::DaemonCmdKind.Quit));
+
+    // UTF-8 Cyrillic + U+2014 em-dash drop normalization and file:/// percent-decoding
+    var cleaned: u8[>..] = [];
+    kometa_tui::tui_clean_dropped_uri("  \"C:\\Music\\CREAM SODA — ГЛАМУР.flac\" \r\n", cleaned);
+    assert(cleaned[..] == "C:\\Music\\CREAM SODA — ГЛАМУР.flac");
+    kometa_tui::tui_clean_dropped_uri("file:///C:/Music/HLEB%20-%20%D0%A7%D0%B0%D0%B9%2C%20%D1%81%D0%B0%D1%85%D0%B0%D1%80.mp3", cleaned);
+    assert(cleaned[..] == "C:/Music/HLEB - Чай, сахар.mp3");
 }
 
 fn test_fixed_width_formatters_and_dedup() {
