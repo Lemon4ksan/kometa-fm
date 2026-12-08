@@ -14,6 +14,7 @@ import .mp3;
 import .vorbis;
 import .opus;
 import .aac;
+import .mpc;
 
 // Minimum `f32` capacity guaranteed to fit one decoded frame/packet of any supported codec
 // (up to 120 ms 48 kHz 6-ch Opus = 5760 * 6 = 34560 samples; covers 6-ch FLAC 27648 & 6-ch HE-AAC SBR 12288).
@@ -42,6 +43,7 @@ root struct AudioDecoder {
     vorbis:           OggVorbisDecoder = OggVorbisDecoder { .. },
     opus:             OggOpusDecoder   = OggOpusDecoder { .. },
     aac:              AacDecoder       = AacDecoder { .. },
+    mpc:              MpcDecoder       = MpcDecoder { .. },
 }
 
 // Scalar cursor snapshot of `OggPacketReader` (~68 bytes) for zero-copy transactional rollback.
@@ -172,6 +174,8 @@ fn codec_probe_stream_format(rem: const u8[:], had_id3: bool, full_src: const u8
             || codec_matches_prefix(rem, "RIFF")
             || codec_matches_prefix(rem, "fLaC")
             || codec_matches_prefix(rem, "OggS")
+            || codec_matches_prefix(rem, "MPCK")
+            || codec_matches_prefix(rem, "MP+")
             || (rem[0] == 0xFF && (rem.len == 1 || (rem[1] & 0xE0) == 0xE0)) {
             return AudioFormat.Unknown, CodecError.NeedMoreInput;
         }
@@ -179,7 +183,7 @@ fn codec_probe_stream_format(rem: const u8[:], had_id3: bool, full_src: const u8
     }
 
     let det = codec_detect_format(rem);
-    if det == AudioFormat.AacAdts || det == AudioFormat.Mp3 {
+    if det == AudioFormat.AacAdts || det == AudioFormat.Mp3 || det == AudioFormat.Mpc {
         return det, CodecError.None;
     }
     if rem[0] == 0xFF && (rem[1] & 0xE0) == 0xE0 {
@@ -231,6 +235,9 @@ fn audio_decoder_clear_stream(dec: AudioDecoder&) {
         },
         AacAdts => {
             dec.aac.reset();
+        },
+        Mpc => {
+            dec.mpc.reset();
         },
         Unknown => {},
     }
@@ -285,6 +292,7 @@ inline fn cursor_offset(dec: const AudioDecoder&) -> i64 {
         OggFlac => { return dec.src_pos + dec.ogg_flac.ogg.safe_discard_pos(); },
         OggVorbis => { return dec.src_pos + dec.vorbis.ogg.safe_discard_pos(); },
         OggOpus => { return dec.src_pos + dec.opus.ogg.safe_discard_pos(); },
+        Mpc => { return dec.src_pos + dec.mpc.safe_discard_pos(); },
         Wav => { return dec.src_pos; },
         Flac => { return dec.src_pos; },
         Mp3 => { return dec.src_pos; },
@@ -326,6 +334,14 @@ fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
         OggOpus => {
             if consumed > dec.src_pos {
                 guard dec.opus.ogg.rebase(consumed - dec.src_pos) else { return false; }
+                dec.src_pos = 0;
+            } else {
+                dec.src_pos -= consumed;
+            }
+        },
+        Mpc => {
+            if consumed > dec.src_pos {
+                guard dec.mpc.rebase(consumed - dec.src_pos) else { return false; }
                 dec.src_pos = 0;
             } else {
                 dec.src_pos -= consumed;
@@ -585,6 +601,17 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
         },
+        Mpc => {
+            let err = dec.mpc.init(rem);
+            if !err.ok() {
+                return err;
+            }
+            dec.format = AudioFormat.Mpc;
+            dec.stream_info = dec.mpc.to_audio_info();
+            audio_sync_stream_channels(dec, dec.stream_info.channels);
+            dec.src_pos = id3_off;
+            dec.data_start_pos = id3_off;
+        },
         Mp3 => {
             var sync_off: i64       = 0;
             var hdr:      Mp3Header = Mp3Header { .. };
@@ -740,6 +767,10 @@ fn flush_raw_state(dec: AudioDecoder&) -> bool {
         },
         AacAdts => {
             dec.aac.flush_for_seek();
+            return true;
+        },
+        Mpc => {
+            dec.mpc.flush();
             return true;
         },
         Unknown => {
@@ -965,6 +996,9 @@ fn decode_raw_packet(dec: AudioDecoder&, pkt: const u8[:], out_interleaved_f32: 
         Wav => {
             return DecodeResult { err: CodecError.UnsupportedFormat };
         },
+        Mpc => {
+            return DecodeResult { err: CodecError.UnsupportedFormat };
+        },
         Unknown => {
             return DecodeResult { err: CodecError.UnsupportedFormat };
         },
@@ -1031,6 +1065,14 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
         },
         OggOpus => {
             let landed, err = dec.opus.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            if !err.ok() { return err; }
+            dec.src_pos = dec.data_start_pos;
+            dec.current_frame = landed;
+            dec.seek_skip_frames = if target_frame > landed { (target_frame - landed) as! i64 } else { 0 };
+            return CodecError.None;
+        },
+        Mpc => {
+            let _, landed, err = dec.mpc.seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos;
             dec.current_frame = landed;
@@ -1194,6 +1236,7 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
     let entry_ogg_flac = ogg_save_cursor(dec.ogg_flac.ogg);
     let entry_opus_ogg = ogg_save_cursor(dec.opus.ogg);
     let entry_opus_skip = dec.opus.skip_remaining;
+    let entry_mpc = mpc_save_cursor(dec.mpc);
 
     var total_consumed: i64 = 0;
     loop {
@@ -1208,6 +1251,7 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
         let iter_vorbis_pn = dec.vorbis.prev_n;
         let iter_opus_ogg = ogg_save_cursor(dec.opus.ogg);
         let iter_opus_skip = dec.opus.skip_remaining;
+        let iter_mpc = mpc_save_cursor(dec.mpc);
 
         var eof_early = false;
         match dec.format {
@@ -1306,6 +1350,9 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                     res = dec.opus.decode_packet(src[dec.src_pos..], out_interleaved_f32);
                 }
             },
+            Mpc => {
+                res = dec.mpc.decode_chunk(src[dec.src_pos..], out_interleaved_f32);
+            },
             Unknown => {
                 return DecodeResult { err: CodecError.UnsupportedFormat };
             },
@@ -1333,6 +1380,9 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                 }
                 ogg_restore_cursor(dec.opus.ogg, entry_opus_ogg);
                 dec.opus.skip_remaining = entry_opus_skip;
+                if dec.format == AudioFormat.Mpc {
+                    mpc_restore_cursor(dec.mpc, entry_mpc);
+                }
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
             dec.src_pos = iter_src_pos;
@@ -1344,6 +1394,9 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
             dec.vorbis.prev_n = iter_vorbis_pn;
             ogg_restore_cursor(dec.opus.ogg, iter_opus_ogg);
             dec.opus.skip_remaining = iter_opus_skip;
+            if dec.format == AudioFormat.Mpc {
+                mpc_restore_cursor(dec.mpc, iter_mpc);
+            }
             return DecodeResult { bytes_consumed: total_consumed, err: res.err };
         }
 

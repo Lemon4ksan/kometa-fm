@@ -23,6 +23,7 @@ enum AudioFormat {
     OggOpus,
     OggVorbis,
     OggFlac,
+    Mpc,
 }
 
 // Explicit fail-closed error status across all decoders (mirrors `CompressError` in `goose-wing`).
@@ -134,7 +135,39 @@ fn codec_detect_format(src: const u8[:]) -> AudioFormat {
             return AudioFormat.OggFlac;
         }
     }
+    if src.len >= 4 && src[0] == 'M' && src[1] == 'P' && src[2] == 'C' && src[3] == 'K' {
+        return AudioFormat.Mpc;
+    }
+    if src.len >= 4 && src[0] == 'M' && src[1] == 'P' && src[2] == '+' && (src[3] == 0x07 || src[3] == 0x17) {
+        return AudioFormat.Mpc;
+    }
     if src.len >= 3 && src[0] == 'I' && src[1] == 'D' && src[2] == '3' {
+        var pos: i64 = 0;
+        while pos + 10 <= src.len && src[pos] == 'I' && src[pos + 1] == 'D' && src[pos + 2] == '3' {
+            let b6 = src[pos + 6];
+            let b7 = src[pos + 7];
+            let b8 = src[pos + 8];
+            let b9 = src[pos + 9];
+            if ((b6 | b7 | b8 | b9) & 0x80) != 0 {
+                break;
+            }
+            let body: i64 = ((b6 as i64) << 21) | ((b7 as i64) << 14) | ((b8 as i64) << 7) | b9;
+            let ftr:  i64 = if (src[pos + 5] & 0x10) != 0 { 10 } else { 0 };
+            let next_pos = pos + 10 + body + ftr;
+            if next_pos <= pos || next_pos > src.len {
+                break;
+            }
+            pos = next_pos;
+        }
+        if pos + 4 <= src.len {
+            if src[pos] == 'M' && src[pos + 1] == 'P' && src[pos + 2] == 'C' && src[pos + 3] == 'K' {
+                return AudioFormat.Mpc;
+            }
+            if src[pos] == 'M' && src[pos + 1] == 'P' && src[pos + 2] == '+' &&
+               (src[pos + 3] == 0x07 || src[pos + 3] == 0x17) {
+                return AudioFormat.Mpc;
+            }
+        }
         return AudioFormat.Mp3;
     }
     if src.len >= 2 && src[0] == 0xFF {

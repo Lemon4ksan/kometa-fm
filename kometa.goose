@@ -45,6 +45,8 @@ import codec.ac3_tables;
 import codec.ac3;
 import codec.wavpack;
 import codec.ape;
+import codec.mpc_tables;
+import codec.mpc;
 import codec.mime;
 import codec.decoder;
 

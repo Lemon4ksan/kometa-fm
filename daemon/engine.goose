@@ -75,6 +75,7 @@ fn engine_format_label(fmt: kometa_codec::AudioFormat) -> const u8[:] {
         OggVorbis => "Vorbis",
         OggOpus => "Opus",
         AacAdts => "AAC",
+        Mpc => "MPC",
         Unknown => "Stream",
     };
 }

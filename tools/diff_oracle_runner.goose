@@ -74,6 +74,7 @@ fn codec_name(fmt: kometa_codec::AudioFormat) -> const u8[:] {
         OggOpus => { return "opus"; },
         OggVorbis => { return "vorbis"; },
         OggFlac => { return "ogg_flac"; },
+        Mpc => { return "mpc"; },
     }
 }
 

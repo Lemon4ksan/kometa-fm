@@ -18,6 +18,7 @@ enum MimeContainer {
     Ogg,
     Mp4,
     Webm,
+    Mpc,
 }
 
 // Specific audio codec identified by `codecs=` parameter or bare WebCodecs string.
@@ -31,6 +32,7 @@ enum MimeCodec {
     AacPs,
     Opus,
     Vorbis,
+    Mpc,
 }
 
 // Structured result of probing a container MIME type and optional `codecs=` parameter.
@@ -163,6 +165,25 @@ fn mime_probe_flac(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
             container: MimeContainer.Flac,
             codec:     MimeCodec.Flac,
             format:    AudioFormat.Flac,
+            support:   CodecSupport.Probably,
+        };
+    }
+    return MimeProbeInfo { .. };
+}
+
+fn mime_is_mpc_codec(codec: const u8[:]) -> bool {
+    return mime_eq_ci(codec, "mpc")
+        || mime_eq_ci(codec, "mpc7")
+        || mime_eq_ci(codec, "mpc8")
+        || mime_eq_ci(codec, "mp+");
+}
+
+fn mime_probe_mpc(has_codecs: bool, codec: const u8[:]) -> MimeProbeInfo {
+    if !has_codecs || mime_is_mpc_codec(codec) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mpc,
+            codec:     MimeCodec.Mpc,
+            format:    AudioFormat.Mpc,
             support:   CodecSupport.Probably,
         };
     }
@@ -389,6 +410,14 @@ fn codec_probe_codec_str(codec_str: const u8[:]) -> MimeProbeInfo {
             support:   CodecSupport.Probably,
         };
     }
+    if mime_is_mpc_codec(tok) {
+        return MimeProbeInfo {
+            container: MimeContainer.Mpc,
+            codec:     MimeCodec.Mpc,
+            format:    AudioFormat.Mpc,
+            support:   CodecSupport.Probably,
+        };
+    }
     return MimeProbeInfo { .. };
 }
 
@@ -488,6 +517,11 @@ fn codec_probe_container_mime(mime: const u8[:]) -> MimeProbeInfo {
         || mime_eq_ci(essence, "audio/m4a")
         || mime_eq_ci(essence, "audio/x-m4a") {
         return mime_probe_mp4(has_codecs, codec_tok);
+    }
+    if mime_eq_ci(essence, "audio/musepack")
+        || mime_eq_ci(essence, "audio/x-musepack")
+        || mime_eq_ci(essence, "audio/mpc") {
+        return mime_probe_mpc(has_codecs, codec_tok);
     }
     return MimeProbeInfo { .. };
 }
