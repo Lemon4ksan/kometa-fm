@@ -30,6 +30,7 @@ import codec.aac_tables;
 import codec.aac;
 import codec.wma_tables;
 import codec.wma;
+import codec.alac;
 import codec.mime;
 import codec.decoder;
 
