@@ -28,6 +28,8 @@ import codec.opus_silk;
 import codec.opus;
 import codec.aac_tables;
 import codec.aac;
+import codec.wma_tables;
+import codec.wma;
 import codec.mime;
 import codec.decoder;
 

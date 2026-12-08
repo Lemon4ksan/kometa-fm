@@ -14,6 +14,7 @@ import media.id3v2;
 import media.ogg;
 import media.mp4;
 import media.webm;
+import media.asf;
 
 import codec.types;
 import codec.bitreader;
@@ -37,6 +38,8 @@ import codec.opus_silk;
 import codec.opus;
 import codec.aac_tables;
 import codec.aac;
+import codec.wma_tables;
+import codec.wma;
 import codec.mime;
 import codec.decoder;
 
