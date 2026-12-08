@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-c_flags_cc = ["-mstackrealign"];
-c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,33554432"];
+c_sources_windows = ["shim/projectm_bridge.c"];
+c_sources_linux = ["shim/projectm_bridge.c"];
+c_sources_macos = ["shim/projectm_bridge.c"];
+c_libs_linux = ["dl", "pthread"];
+c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-mstackrealign"];
+c_flags_cc_windows = ["-std=c11", "-Wall", "-Wextra", "-mstackrealign", "-Wl,--stack,33554432"];
+c_flags_msvc = ["/std:c11"];

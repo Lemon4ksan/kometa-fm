@@ -469,11 +469,95 @@ fn test_milk_extreme_values_and_deep_unary() {
     assert(!kometa_tui::eel_compile(not_chain[..], bad));
 }
 
+fn test_milk_projectm_bridge_probe_and_fallback() {
+    assert(!kometa_tui::pm_bridge_probe("/nonexistent/kometa_no_projectm"));
+    assert(kometa_tui::g_pm_bridge.probed);
+    assert(!kometa_tui::g_pm_bridge.available);
+    assert(kometa_tui::g_pm_bridge.handle == 0);
+
+    var vis = kometa_ipc::DaemonVisPacket { .. };
+    seed_milk_vis(vis);
+    var surf = loon::Surface { .. };
+    assert(loon::surface_begin(surf, 64, 32));
+    assert(!kometa_tui::pm_bridge_try_render(kometa_tui::g_pm_bridge, 0, "b_hlsl2.milk", vis, surf));
+    assert(!kometa_tui::pm_bridge_try_render(kometa_tui::g_pm_bridge, -1, "b_hlsl2.milk", vis, surf));
+
+    // Safe PCM interleaving: pcm_len == 0, normal count, and pcm_len > 512 clamped
+    var lr_buf: i16[1024] = [0; 1024];
+    var zero_vis = kometa_ipc::DaemonVisPacket { .. };
+    zero_vis.pcm_len = 0;
+    assert(kometa_tui::pm_bridge_interleave_pcm(zero_vis, lr_buf[..]) == 0);
+    assert(!kometa_tui::pm_bridge_feed_pcm(0, zero_vis));
+
+    vis.pcm_len = 4;
+    vis.pcm_l_q[0] = 111;
+    vis.pcm_r_q[0] = -222;
+    vis.pcm_l_q[3] = 333;
+    vis.pcm_r_q[3] = -444;
+    assert(kometa_tui::pm_bridge_interleave_pcm(vis, lr_buf[..]) == 4);
+    assert(lr_buf[0] == 111 && lr_buf[1] == -222 && lr_buf[6] == 333 && lr_buf[7] == -444);
+
+    vis.pcm_len = 9999;
+    assert(kometa_tui::pm_bridge_interleave_pcm(vis, lr_buf[..]) == 512);
+    assert(!kometa_tui::pm_bridge_feed_pcm(0, vis));
+
+    kometa_tui::pm_bridge_shutdown(kometa_tui::g_pm_bridge);
+    assert(kometa_tui::g_pm_bridge.handle == 0);
+    assert(!kometa_tui::g_pm_bridge.available);
+
+    let _ = kometa_tui::pm_bridge_init("/nonexistent/kometa_no_projectm", "/nonexistent/kometa-tui.exe");
+    kometa_tui::pm_bridge_shutdown(kometa_tui::g_pm_bridge);
+    assert(!kometa_tui::g_pm_bridge.probed);
+    assert(!kometa_tui::g_pm_bridge.available);
+    assert(kometa_tui::g_pm_bridge.handle == 0);
+
+    // Transparent CPU 1.x fallback on HLSL preset when projectM bridge is unavailable
+    var m = kometa_tui::TuiModel { .. };
+    kometa_tui::model_init(m);
+    m.offline_mode = true;
+    m.screen = kometa_tui::TuiScreen.Visualizer;
+    seed_milk_vis(m.vis);
+    kometa_tui::tui_widgets_init();
+    kometa_tui::g_milk_reg = kometa_tui::MilkPresetRegistry { .. };
+    kometa_tui::milk_pool_free_all(kometa_tui::g_milk_pool);
+    defer kometa_tui::milk_pool_free_all(kometa_tui::g_milk_pool);
+
+    let base = str(".lit/cache/milk_pm_fb_", kometa_ipc::proc_pid());
+    let mdir = str(base[..], "/milk");
+    let _ = make_dir(".lit");
+    let _ = make_dir(".lit/cache");
+    let _ = make_dir(base[..]);
+    let _ = make_dir(mdir[..]);
+    let hlsl_raw = str(
+        "[preset00]\n",
+        "fDecay=0.96\n",
+        "nWaveMode=4\n",
+        "fWaveA=1.0\n",
+        "per_frame_1=zoom = 1.03;\n",
+        "warp_1=`shader_body { ret = 0; }\n",
+    );
+    assert(write_file(str(mdir[..], "/hlsl_fb.milk"), hlsl_raw[..]));
+    assert(kometa_tui::milk_scan_dir(kometa_tui::g_milk_reg, mdir[..]) == 1);
+
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    kometa_tui::vis_layout_apply_preset(m.vis_layout, kometa_tui::VisLayoutPreset.Solo1x1);
+    let al = m.vis_layout.active_leaf as i64;
+    m.vis_layout.nodes[al].widget = kometa_tui::VisWidgetKind.MilkDropSlot;
+    m.vis_layout.nodes[al].milk_idx = 0;
+    assert(loon::begin(f, 70, 20));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "[1.x]") >= 0);
+    assert(count_non_black_pixels(kometa_tui::g_vis_surface) > 0);
+}
+
 fn main() {
     test_eel_vm_eval_and_errors();
     test_milk_preset_parser_and_hlsl_strip();
     test_milk_render_decay_resize_and_ui_cycling();
     test_milk_extra_eel_modes_picker_and_cap();
     test_milk_extreme_values_and_deep_unary();
+    test_milk_projectm_bridge_probe_and_fallback();
     print("tui milkdrop tests ok\n");
 }

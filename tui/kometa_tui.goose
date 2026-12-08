@@ -19,6 +19,7 @@ import .vis_layout;
 import .vis_plugins;
 import .milk_eel;
 import .milk_preset;
+import .milk_projectm;
 import .milk_render;
 import .vis_widgets;
 import .client;

@@ -42,6 +42,7 @@ struct MilkSlotMeta {
     fault_msg:     u8[64] = [0; 64],
     fault_len:     u8     = 0,
     has_hlsl:      bool   = false,
+    pm_active:     bool   = false,
     last_tick:     u64    = 0,
     last_used_seq: u64    = 0,
     last_frame:    u64    = 0,
@@ -808,6 +809,7 @@ fn milk_state_reset(st: MilkSlotState&) {
 fn milk_pool_free_slot(pool: MilkSlotPool&, slot_idx: i64) {
     guard slot_idx >= 0 && slot_idx < MILK_MAX_ACTIVE else { return; }
     pool.slots[slot_idx] = MilkSlotMeta { .. };
+    pm_bridge_release_slot(g_pm_bridge, slot_idx);
     if slot_idx == 0 { milk_state_reset(g_milk_state_0); g_milk_preset_0 = MilkPreset { .. }; }
     else if slot_idx == 1 { milk_state_reset(g_milk_state_1); g_milk_preset_1 = MilkPreset { .. }; }
     else if slot_idx == 2 { milk_state_reset(g_milk_state_2); g_milk_preset_2 = MilkPreset { .. }; }
@@ -917,7 +919,15 @@ fn milk_slot_step_and_render(
     return true;
 }
 
-// Renders a `VisWidgetKind.MilkDropSlot` leaf panel, with `[1.x]` tag when `has_hlsl` is set.
+fn milk_slot_title(entry: const MilkPresetEntry&, used_pm: bool) -> u8[>..] {
+    let p_name = milk_preset_entry_name(entry);
+    if entry.has_hlsl && !used_pm {
+        return str(" MilkDrop [1.x]: ", p_name, " ");
+    }
+    return str(" MilkDrop: ", p_name, " ");
+}
+
+// Renders a `VisWidgetKind.MilkDropSlot` leaf panel, preferring `projectM` when available and falling back to CPU 1.x.
 fn milk_render_slot(
     frame:     loon::Frame&,
     area:      loon::Rect,
@@ -945,17 +955,17 @@ fn milk_render_slot(
     let cnt = g_milk_reg.count;
     let midx = ((node.milk_idx % cnt) + cnt) % cnt;
     let entry .= g_milk_reg.entries[midx];
-    let p_name = milk_preset_entry_name(entry);
-    let title = if entry.has_hlsl {
-        str(" MilkDrop [1.x]: ", p_name, " ")
-    } else {
-        str(" MilkDrop: ", p_name, " ")
-    };
-    let box = tui_vis_panel(frame, area, title[..], is_active, false);
-    guard box.width >= 4 && box.height >= 1 else { return; }
+    let inner_box = loon::inner(area, loon::Insets { 1, 1, 1, 1 });
+    if inner_box.width < 4 || inner_box.height < 1 {
+        let title = milk_slot_title(entry, false);
+        let _ = tui_vis_panel(frame, area, title[..], is_active, false);
+        return;
+    }
 
     let slot_idx, ok_slot = milk_acquire_slot(g_milk_pool, pane_idx, midx as! i16);
     if !ok_slot {
+        let title = milk_slot_title(entry, false);
+        let box = tui_vis_panel(frame, area, title[..], is_active, false);
         let busy = if box.width >= 28 { "Max 4 active MilkDrop panes" } else { "4/4 Milk busy" };
         let tx = box.x + max(0, (box.width - (busy.len as i32)) / 2);
         loon::text(frame, box, tx, box.y + box.height / 2, busy, tui_warn_style());
@@ -973,8 +983,36 @@ fn milk_render_slot(
         dt_ms = 16.667;
     }
     let smode = tui_vis_surface_mode(node.surface_mode);
-    let sw, sh = loon::surface_size_for(box, smode);
+    let sw, sh = loon::surface_size_for(inner_box, smode);
     guard loon::surface_begin(g_vis_surface, max(1, sw), max(1, sh)) else { return; }
+
+    var used_pm = false;
+    if g_pm_bridge.available {
+        let p_path = kometa_ipc::ipc_text(entry.path[..], entry.path_len);
+        if pm_bridge_try_render(g_pm_bridge, slot_idx, p_path, m.vis, g_vis_surface) {
+            if !slot.loaded || slot.milk_idx != (midx as! i16) {
+                g_milk_pool.load_count += 1;
+                slot.milk_idx = midx as! i16;
+                slot.has_hlsl = entry.has_hlsl;
+                slot.loaded = true;
+                slot.faulted = false;
+                slot.fault_len = 0;
+            }
+            slot.pm_active = true;
+            used_pm = true;
+        }
+    }
+
+    let title = milk_slot_title(entry, used_pm);
+    let box = tui_vis_panel(frame, area, title[..], is_active, false);
+    if used_pm {
+        loon::render_surface(frame, box, g_vis_surface, smode);
+        return;
+    }
+    if slot.pm_active {
+        slot.pm_active = false;
+        slot.loaded = false;
+    }
 
     let ok_r = if slot_idx == 0 {
         milk_slot_step_and_render(slot, g_milk_state_0, g_milk_preset_0, g_milk_pool.load_count, entry, midx as! i16, m.vis, dt_ms, g_vis_surface)

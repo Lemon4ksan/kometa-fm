@@ -96,8 +96,11 @@ fn main() {
             }
         }
     }
+    let exe_arg = if raw.len > 0 { raw[0] } else { "" };
+    let _ = kometa_tui::pm_bridge_init(ddir[..], exe_arg);
     defer kometa_tui::vis_plugin_free_all(kometa_tui::g_wasm_pool);
     defer kometa_tui::milk_pool_free_all(kometa_tui::g_milk_pool);
+    defer kometa_tui::pm_bridge_shutdown(kometa_tui::g_pm_bridge);
 
     var opts = loon_native::options();
     opts.input = loon::InputModes {
