@@ -131,7 +131,6 @@ typedef void (*kpm_pm_load_preset_fn)(kpm_pm_handle, const char *, bool);
 typedef void (*kpm_pm_pcm_int16_fn)(kpm_pm_handle, const int16_t *, unsigned int, int);
 typedef unsigned int (*kpm_pm_pcm_max_fn)(void);
 typedef void (*kpm_pm_set_win_fn)(kpm_pm_handle, size_t, size_t);
-typedef void (*kpm_pm_render_fn)(kpm_pm_handle);
 typedef void (*kpm_pm_render_fbo_fn)(kpm_pm_handle, uint32_t);
 typedef void (*kpm_pm_set_fail_cb_fn)(kpm_pm_handle, kpm_pm_switch_failed_cb, void *);
 
@@ -220,7 +219,6 @@ typedef struct {
     kpm_pm_pcm_int16_fn     pm_pcm_add_int16;
     kpm_pm_pcm_max_fn       pm_pcm_get_max_samples;
     kpm_pm_set_win_fn       pm_set_window_size;
-    kpm_pm_render_fn        pm_opengl_render_frame;
     kpm_pm_render_fbo_fn    pm_opengl_render_frame_fbo;
     kpm_pm_set_fail_cb_fn   pm_set_preset_fail_cb;
     uint32_t                next_gen;
@@ -486,14 +484,48 @@ static void kpm_gl_teardown(void) {
 }
 
 #ifdef _WIN32
+static bool kpm_wgl_create_ctx(HDC hdc) {
+    typedef HGLRC (WINAPI *wgl_create_fn)(HDC);
+    typedef HGLRC (WINAPI *wgl_attribs_fn)(HDC, HGLRC, const int *);
+
+    wgl_create_fn wcreate = NULL;
+    KPM_LOAD_SYM(wcreate, GetProcAddress(g_kpm.opengl32_lib, "wglCreateContext"));
+    KPM_LOAD_SYM(g_kpm.wgl_del_ctx, GetProcAddress(g_kpm.opengl32_lib, "wglDeleteContext"));
+    KPM_LOAD_SYM(g_kpm.wgl_make_cur, GetProcAddress(g_kpm.opengl32_lib, "wglMakeCurrent"));
+    KPM_LOAD_SYM(g_kpm.wgl_get_proc, GetProcAddress(g_kpm.opengl32_lib, "wglGetProcAddress"));
+    if (!wcreate || !g_kpm.wgl_del_ctx || !g_kpm.wgl_make_cur || !g_kpm.wgl_get_proc) {
+        return false;
+    }
+
+    HGLRC temp = wcreate(hdc);
+    if (!temp || !g_kpm.wgl_make_cur(hdc, temp)) {
+        if (temp) { (void)g_kpm.wgl_del_ctx(temp); }
+        return false;
+    }
+    g_kpm.hglrc = temp;
+    g_kpm.gl_kind = KPM_GL_WGL;
+
+    wgl_attribs_fn create_attribs = NULL;
+    KPM_LOAD_SYM(create_attribs, g_kpm.wgl_get_proc("wglCreateContextAttribsARB"));
+    if (create_attribs) {
+        const int attribs[] = { 0x2091, 3, 0x2092, 3, 0x9126, 1, 0 };
+        HGLRC core = create_attribs(hdc, NULL, attribs);
+        if (core && g_kpm.wgl_make_cur(hdc, core)) {
+            (void)g_kpm.wgl_del_ctx(temp);
+            g_kpm.hglrc = core;
+        } else if (core) {
+            (void)g_kpm.wgl_del_ctx(core);
+        }
+    }
+    return true;
+}
+
 static bool kpm_gl_init(void) {
     typedef ATOM (WINAPI *reg_cls_fn)(const WNDCLASSEXA *);
     typedef HWND (WINAPI *create_win_fn)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
     typedef HDC (WINAPI *get_dc_fn)(HWND);
     typedef int (WINAPI *choose_pf_fn)(HDC, const PIXELFORMATDESCRIPTOR *);
     typedef BOOL (WINAPI *set_pf_fn)(HDC, int, const PIXELFORMATDESCRIPTOR *);
-    typedef HGLRC (WINAPI *wgl_create_fn)(HDC);
-    typedef HGLRC (WINAPI *wgl_attribs_fn)(HDC, HGLRC, const int *);
 
     g_kpm.user32_lib = LoadLibraryA("user32.dll");
     g_kpm.gdi32_lib = LoadLibraryA("gdi32.dll");
@@ -509,19 +541,13 @@ static bool kpm_gl_init(void) {
     get_dc_fn gdc = NULL;
     choose_pf_fn cpf = NULL;
     set_pf_fn spf = NULL;
-    wgl_create_fn wcreate = NULL;
     KPM_LOAD_SYM(rc, GetProcAddress(g_kpm.user32_lib, "RegisterClassExA"));
     KPM_LOAD_SYM(def_wp, GetProcAddress(g_kpm.user32_lib, "DefWindowProcA"));
     KPM_LOAD_SYM(cw, GetProcAddress(g_kpm.user32_lib, "CreateWindowExA"));
     KPM_LOAD_SYM(gdc, GetProcAddress(g_kpm.user32_lib, "GetDC"));
     KPM_LOAD_SYM(cpf, GetProcAddress(g_kpm.gdi32_lib, "ChoosePixelFormat"));
     KPM_LOAD_SYM(spf, GetProcAddress(g_kpm.gdi32_lib, "SetPixelFormat"));
-    KPM_LOAD_SYM(wcreate, GetProcAddress(g_kpm.opengl32_lib, "wglCreateContext"));
-    KPM_LOAD_SYM(g_kpm.wgl_del_ctx, GetProcAddress(g_kpm.opengl32_lib, "wglDeleteContext"));
-    KPM_LOAD_SYM(g_kpm.wgl_make_cur, GetProcAddress(g_kpm.opengl32_lib, "wglMakeCurrent"));
-    KPM_LOAD_SYM(g_kpm.wgl_get_proc, GetProcAddress(g_kpm.opengl32_lib, "wglGetProcAddress"));
-    if (!rc || !def_wp || !cw || !gdc || !cpf || !spf || !wcreate ||
-        !g_kpm.wgl_del_ctx || !g_kpm.wgl_make_cur || !g_kpm.wgl_get_proc) {
+    if (!rc || !def_wp || !cw || !gdc || !cpf || !spf) {
         kpm_gl_teardown();
         return false;
     }
@@ -539,11 +565,7 @@ static bool kpm_gl_init(void) {
     g_kpm.hwnd = cw(0, "KometaPmOffscreenWnd", "kometa_pm",
                     WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                     0, 0, 64, 64, NULL, NULL, hinst, NULL);
-    if (!g_kpm.hwnd) {
-        kpm_gl_teardown();
-        return false;
-    }
-    g_kpm.hdc = gdc(g_kpm.hwnd);
+    g_kpm.hdc = g_kpm.hwnd ? gdc(g_kpm.hwnd) : NULL;
     if (!g_kpm.hdc) {
         kpm_gl_teardown();
         return false;
@@ -561,33 +583,7 @@ static bool kpm_gl_init(void) {
     pfd.iLayerType = PFD_MAIN_PLANE;
 
     int pf = cpf(g_kpm.hdc, &pfd);
-    if (pf == 0 || !spf(g_kpm.hdc, pf, &pfd)) {
-        kpm_gl_teardown();
-        return false;
-    }
-
-    HGLRC temp = wcreate(g_kpm.hdc);
-    if (!temp || !g_kpm.wgl_make_cur(g_kpm.hdc, temp)) {
-        if (temp) { (void)g_kpm.wgl_del_ctx(temp); }
-        kpm_gl_teardown();
-        return false;
-    }
-    g_kpm.hglrc = temp;
-    g_kpm.gl_kind = KPM_GL_WGL;
-
-    wgl_attribs_fn create_attribs = NULL;
-    KPM_LOAD_SYM(create_attribs, g_kpm.wgl_get_proc("wglCreateContextAttribsARB"));
-    if (create_attribs) {
-        const int attribs[] = { 0x2091, 3, 0x2092, 3, 0x9126, 1, 0 };
-        HGLRC core = create_attribs(g_kpm.hdc, NULL, attribs);
-        if (core && g_kpm.wgl_make_cur(g_kpm.hdc, core)) {
-            (void)g_kpm.wgl_del_ctx(temp);
-            g_kpm.hglrc = core;
-        } else if (core) {
-            (void)g_kpm.wgl_del_ctx(core);
-        }
-    }
-    if (!kpm_resolve_gl_funcs()) {
+    if (pf == 0 || !spf(g_kpm.hdc, pf, &pfd) || !kpm_wgl_create_ctx(g_kpm.hdc) || !kpm_resolve_gl_funcs()) {
         kpm_gl_teardown();
         return false;
     }
@@ -817,7 +813,6 @@ static void kpm_pm_unload_lib(void) {
     g_kpm.pm_pcm_add_int16 = NULL;
     g_kpm.pm_pcm_get_max_samples = NULL;
     g_kpm.pm_set_window_size = NULL;
-    g_kpm.pm_opengl_render_frame = NULL;
     g_kpm.pm_opengl_render_frame_fbo = NULL;
     g_kpm.pm_set_preset_fail_cb = NULL;
 }
@@ -885,13 +880,12 @@ static bool kpm_pm_load_lib(const char *search_dir) {
     KPM_PM_SYM(g_kpm.pm_pcm_add_int16, "projectm_pcm_add_int16");
     KPM_PM_SYM(g_kpm.pm_pcm_get_max_samples, "projectm_pcm_get_max_samples");
     KPM_PM_SYM(g_kpm.pm_set_window_size, "projectm_set_window_size");
-    KPM_PM_SYM(g_kpm.pm_opengl_render_frame, "projectm_opengl_render_frame");
     KPM_PM_SYM(g_kpm.pm_opengl_render_frame_fbo, "projectm_opengl_render_frame_fbo");
     KPM_PM_SYM(g_kpm.pm_set_preset_fail_cb, "projectm_set_preset_switch_failed_event_callback");
 #undef KPM_PM_SYM
 
     if (!g_kpm.pm_create || !g_kpm.pm_destroy || !g_kpm.pm_load_preset_file ||
-        !g_kpm.pm_pcm_add_int16 || !g_kpm.pm_set_window_size || !g_kpm.pm_opengl_render_frame) {
+        !g_kpm.pm_pcm_add_int16 || !g_kpm.pm_set_window_size || !g_kpm.pm_opengl_render_frame_fbo) {
         kpm_pm_unload_lib();
         return false;
     }
@@ -1179,13 +1173,7 @@ int32_t kometa_pm_bridge_render_rgba(uint64_t handle, int32_t w, int32_t h, Kome
         s->scratch_cap = total_bytes;
     }
 
-    if (g_kpm.pm_opengl_render_frame_fbo) {
-        g_kpm.pm_opengl_render_frame_fbo(s->pm, s->fbo);
-    } else {
-        g_kpm.glBindFramebuffer(KPM_GL_FRAMEBUFFER, s->fbo);
-        g_kpm.glViewport(0, 0, w, h);
-        g_kpm.pm_opengl_render_frame(s->pm);
-    }
+    g_kpm.pm_opengl_render_frame_fbo(s->pm, s->fbo);
     g_kpm.glBindFramebuffer(KPM_GL_FRAMEBUFFER, s->fbo);
     g_kpm.glPixelStorei(KPM_GL_PACK_ALIGNMENT, 1);
     g_kpm.glReadPixels(0, 0, w, h, KPM_GL_RGBA, KPM_GL_UNSIGNED_BYTE, s->scratch);
