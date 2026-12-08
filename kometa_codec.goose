@@ -34,6 +34,7 @@ import codec.alac;
 import codec.ac3_tables;
 import codec.ac3;
 import codec.wavpack;
+import codec.ape;
 import codec.mime;
 import codec.decoder;
 
