@@ -12,3 +12,4 @@ import json;
 import .types;
 import .proc;
 import .wire;
+import .source_plugin;

@@ -8,9 +8,9 @@ import std;
 import binary;
 import json;
 
-const CMD_COUNT: i64 = 47;
+const CMD_COUNT: i64 = 54;
 
-const CMD_NAMES: const u8[:][47] = [
+const CMD_NAMES: const u8[:][54] = [
     "none", "play", "pause", "toggle", "next", "prev",
     "seek_abs_ms", "seek_rel_ms", "volume", "volume_rel", "rate",
     "pitch", "crossfade", "crossfade_curve", "silence_trim", "repeat",
@@ -21,9 +21,11 @@ const CMD_NAMES: const u8[:][47] = [
     "q_jump", "gen_start", "gen_stop", "rec_toggle", "clip",
     "cue", "swap", "quit",
     "playlist_load", "playlist_save", "playlist_new", "playlist_delete",
+    "src_activate", "src_deactivate", "src_restart",
+    "out_device", "refresh_devices", "playlist_new_preserve", "src_ui",
 ];
 
-const CMD_KINDS: DaemonCmdKind[47] = [
+const CMD_KINDS: DaemonCmdKind[54] = [
     DaemonCmdKind.None, DaemonCmdKind.Play, DaemonCmdKind.Pause,
     DaemonCmdKind.Toggle, DaemonCmdKind.Next, DaemonCmdKind.Prev,
     DaemonCmdKind.SeekAbsMs, DaemonCmdKind.SeekRelMs, DaemonCmdKind.SetVolume,
@@ -42,6 +44,9 @@ const CMD_KINDS: DaemonCmdKind[47] = [
     DaemonCmdKind.Quit,
     DaemonCmdKind.PlaylistLoad, DaemonCmdKind.PlaylistSave,
     DaemonCmdKind.PlaylistNew, DaemonCmdKind.PlaylistDelete,
+    DaemonCmdKind.SourceActivate, DaemonCmdKind.SourceDeactivate, DaemonCmdKind.SourceRestart,
+    DaemonCmdKind.SetOutputDevice, DaemonCmdKind.RefreshAudioDevices,
+    DaemonCmdKind.PlaylistNewPreserve, DaemonCmdKind.SourceUiAction,
 ];
 
 fn cmd_kind_name(k: DaemonCmdKind) -> const u8[:] {
@@ -376,6 +381,50 @@ fn snapshot_to_json(snap: const DaemonStateSnapshot&, out: u8[>..]&) -> bool {
     }
     if snap.bitrate_kbps > 0 { json_kv_int(out, true, "br", snap.bitrate_kbps); }
     if snap.bit_depth > 0 { json_kv_int(out, true, "bd", snap.bit_depth); }
+    if snap.ext_active { json_kv_bool(out, true, "ext_active", true); }
+    if snap.ext_id_len > 0 { json_kv_str(out, true, "ext_id", ipc_text(snap.ext_id, snap.ext_id_len)); }
+    if snap.ext_name_len > 0 { json_kv_str(out, true, "ext_name", ipc_text(snap.ext_name, snap.ext_name_len)); }
+    if snap.ext_artist_len > 0 { json_kv_str(out, true, "ext_artist", ipc_text(snap.ext_artist, snap.ext_artist_len)); }
+    if snap.ext_album_len > 0 { json_kv_str(out, true, "ext_album", ipc_text(snap.ext_album, snap.ext_album_len)); }
+    if snap.ext_attrib_label_len > 0 {
+        json_kv_str(out, true, "ext_attrib_label", ipc_text(snap.ext_attrib_label, snap.ext_attrib_label_len));
+    }
+    if snap.ext_attrib_url_len > 0 {
+        json_kv_str(out, true, "ext_attrib_url", ipc_text(snap.ext_attrib_url, snap.ext_attrib_url_len));
+    }
+    if snap.ext_url_len > 0 { json_kv_str(out, true, "ext_url", ipc_text(snap.ext_url, snap.ext_url_len)); }
+    if snap.ext_cover_url_len > 0 {
+        json_kv_str(out, true, "ext_cover_url", ipc_text(snap.ext_cover_url, snap.ext_cover_url_len));
+    }
+    if snap.ext_audio_badge_len > 0 {
+        json_kv_str(out, true, "ext_audio_badge", ipc_text(snap.ext_audio_badge, snap.ext_audio_badge_len));
+    }
+    if snap.ext_device_name_len > 0 {
+        json_kv_str(out, true, "ext_device_name", ipc_text(snap.ext_device_name, snap.ext_device_name_len));
+    }
+    if snap.ext_notice_len > 0 { json_kv_str(out, true, "ext_notice", ipc_text(snap.ext_notice, snap.ext_notice_len)); }
+    if snap.ext_route_mode > 0 { json_kv_int(out, true, "ext_route_mode", snap.ext_route_mode); }
+    if snap.ext_connected { json_kv_bool(out, true, "ext_connected", true); }
+    if snap.ext_logged_in { json_kv_bool(out, true, "ext_logged_in", true); }
+    if snap.ext_is_active { json_kv_bool(out, true, "ext_is_active", true); }
+    if snap.ext_shuffle { json_kv_bool(out, true, "ext_shuffle", true); }
+    if snap.ext_repeat > 0 { json_kv_int(out, true, "ext_repeat", snap.ext_repeat); }
+    if snap.ext_volume > 0 { json_kv_int(out, true, "ext_volume", snap.ext_volume); }
+    if snap.ext_pos_ms > 0 { json_kv_int(out, true, "ext_pos_ms", snap.ext_pos_ms as! i64); }
+    if snap.ext_sync_mono_ms > 0 { json_kv_int(out, true, "ext_sync_mono_ms", snap.ext_sync_mono_ms as! i64); }
+    if snap.ext_active || snap.ext_speed != 1.0 { json_kv_num(out, true, "ext_speed", snap.ext_speed); }
+    if snap.ext_dur_ms > 0 { json_kv_int(out, true, "ext_dur_ms", snap.ext_dur_ms as! i64); }
+    if snap.ext_actions_mask > 0 { json_kv_int(out, true, "ext_actions_mask", snap.ext_actions_mask); }
+    if snap.policy_no_dvr { json_kv_bool(out, true, "policy_no_dvr", true); }
+    if snap.policy_no_record { json_kv_bool(out, true, "policy_no_record", true); }
+    if snap.policy_no_restream { json_kv_bool(out, true, "policy_no_restream", true); }
+    if snap.policy_no_crossfade { json_kv_bool(out, true, "policy_no_crossfade", true); }
+    if snap.out_dev_id_len > 0 { json_kv_str(out, true, "out_dev_id", ipc_text(snap.out_dev_id, snap.out_dev_id_len)); }
+    if snap.out_dev_fallback { json_kv_bool(out, true, "out_dev_fallback", true); }
+    if snap.meta_track_num > 0 { json_kv_int(out, true, "meta_track_num", snap.meta_track_num); }
+    if snap.meta_genre_len > 0 { json_kv_str(out, true, "meta_genre", ipc_text(snap.meta_genre, snap.meta_genre_len)); }
+    if snap.meta_codec_len > 0 { json_kv_str(out, true, "meta_codec", ipc_text(snap.meta_codec, snap.meta_codec_len)); }
+    if snap.meta_lufs_db != 0.0 { json_kv_num(out, true, "meta_lufs_db", snap.meta_lufs_db); }
     out.push('}');
     return true;
 }
@@ -549,6 +598,50 @@ fn snapshot_from_json(raw: const u8[:], out: DaemonStateSnapshot&) -> bool {
         else if key == "pl" { ipc_set_text8(out.active_playlist, out.active_playlist_len, json::read_string(r, scratch)); }
         else if key == "br" { out.bitrate_kbps = clamp(json::read_int(r), 0, 0xFFFF_FFFF) as! u32; }
         else if key == "bd" { out.bit_depth = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "ext_active" { out.ext_active = json::read_bool(r); }
+        else if key == "ext_id" { ipc_set_text8(out.ext_id, out.ext_id_len, json::read_string(r, scratch)); }
+        else if key == "ext_name" { ipc_set_text8(out.ext_name, out.ext_name_len, json::read_string(r, scratch)); }
+        else if key == "ext_artist" { ipc_set_text8(out.ext_artist, out.ext_artist_len, json::read_string(r, scratch)); }
+        else if key == "ext_album" { ipc_set_text8(out.ext_album, out.ext_album_len, json::read_string(r, scratch)); }
+        else if key == "ext_attrib_label" {
+            ipc_set_text8(out.ext_attrib_label, out.ext_attrib_label_len, json::read_string(r, scratch));
+        } else if key == "ext_attrib_url" {
+            ipc_set_text8(out.ext_attrib_url, out.ext_attrib_url_len, json::read_string(r, scratch));
+        } else if key == "ext_url" {
+            ipc_set_text8(out.ext_url, out.ext_url_len, json::read_string(r, scratch));
+        } else if key == "ext_cover_url" {
+            ipc_set_text8(out.ext_cover_url, out.ext_cover_url_len, json::read_string(r, scratch));
+        } else if key == "ext_audio_badge" {
+            ipc_set_text8(out.ext_audio_badge, out.ext_audio_badge_len, json::read_string(r, scratch));
+        } else if key == "ext_device_name" {
+            ipc_set_text8(out.ext_device_name, out.ext_device_name_len, json::read_string(r, scratch));
+        } else if key == "ext_notice" {
+            ipc_set_text8(out.ext_notice, out.ext_notice_len, json::read_string(r, scratch));
+        } else if key == "ext_route_mode" { out.ext_route_mode = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "ext_connected" { out.ext_connected = json::read_bool(r); }
+        else if key == "ext_logged_in" { out.ext_logged_in = json::read_bool(r); }
+        else if key == "ext_is_active" { out.ext_is_active = json::read_bool(r); }
+        else if key == "ext_shuffle" { out.ext_shuffle = json::read_bool(r); }
+        else if key == "ext_repeat" { out.ext_repeat = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "ext_volume" { out.ext_volume = clamp(json::read_int(r), 0, 255) as! u8; }
+        else if key == "ext_pos_ms" { out.ext_pos_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "ext_sync_mono_ms" { out.ext_sync_mono_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "ext_speed" { out.ext_speed = json::read_number(r) as! f32; }
+        else if key == "ext_dur_ms" { out.ext_dur_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "ext_actions_mask" { out.ext_actions_mask = clamp(json::read_int(r), 0, 65535) as! u16; }
+        else if key == "policy_no_dvr" { out.policy_no_dvr = json::read_bool(r); }
+        else if key == "policy_no_record" { out.policy_no_record = json::read_bool(r); }
+        else if key == "policy_no_restream" { out.policy_no_restream = json::read_bool(r); }
+        else if key == "policy_no_crossfade" { out.policy_no_crossfade = json::read_bool(r); }
+        else if key == "out_dev_id" {
+            ipc_set_text8(out.out_dev_id, out.out_dev_id_len, json::read_string(r, scratch));
+        } else if key == "out_dev_fallback" { out.out_dev_fallback = json::read_bool(r); }
+        else if key == "meta_track_num" { out.meta_track_num = clamp(json::read_int(r), 0, 65535) as! u16; }
+        else if key == "meta_genre" {
+            ipc_set_text8(out.meta_genre, out.meta_genre_len, json::read_string(r, scratch));
+        } else if key == "meta_codec" {
+            ipc_set_text8(out.meta_codec, out.meta_codec_len, json::read_string(r, scratch));
+        } else if key == "meta_lufs_db" { out.meta_lufs_db = json::read_number(r) as! f32; }
         else {
             json::skip(r);
         }

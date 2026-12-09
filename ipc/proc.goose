@@ -28,6 +28,38 @@ extern fn native_ipc_file_open(
 ) -> i32 = "kometa_ipc_file_open";
 extern fn native_ipc_file_read(handle: u64, offset: u64, dst: u8[:]) -> i64 = "kometa_ipc_file_read";
 extern fn native_ipc_file_close(handle: u64) = "kometa_ipc_file_close";
+extern fn native_proc_platform() -> i32 = "kometa_proc_platform";
+extern fn native_proc_exe_dir(dst: u8[:]) -> i64 = "kometa_proc_exe_dir";
+extern fn native_ipc_canonical_path(path: const u8[:], dst: u8[:], out_kind: i32&) -> i64 = "kometa_ipc_canonical_path";
+extern fn native_ipc_random_bytes(dst: u8[:]) -> i32 = "kometa_ipc_random_bytes";
+extern fn native_ipc_write_file_private(path: const u8[:], data: const u8[:]) -> i32 = "kometa_ipc_write_file_private";
+extern fn native_proc_spawn_supervised(
+    exe:        const u8[:],
+    args_nul:   const u8[:],
+    env_kv_nul: const u8[:],
+    work_dir:   const u8[:],
+) -> u64 = "kometa_proc_spawn_supervised";
+extern fn native_proc_supervised_pid(handle: u64) -> u64 = "kometa_proc_supervised_pid";
+extern fn native_proc_read_log(handle: u64, dst: u8[:]) -> i64 = "kometa_proc_read_log";
+extern fn native_proc_poll_exit(handle: u64, out_code: i32&) -> i32 = "kometa_proc_poll_exit";
+extern fn native_proc_terminate(handle: u64) = "kometa_proc_terminate";
+
+const HEX_LOWER_DIGITS: const u8[:] = "0123456789abcdef";
+
+// Host OS platform detected at compile time in `proc_bridge.c`.
+enum ProcPlatform {
+    Windows,
+    Linux,
+    MacOS,
+}
+
+// Canonical path object classification returned by `proc_canonical_path`.
+enum PathKind {
+    Missing,
+    File,
+    Dir,
+    Other,
+}
 
 // Read-only UTF-8 path-safe random-access file mapping handle.
 struct MappedFile {
@@ -223,4 +255,175 @@ fn lockfile_remove(dir: const u8[:]) {
     var path: u8[>..] = [];
     ipc_path_join(dir, LOCKFILE_NAME, path);
     let _ = delete_file(path[..]);
+}
+
+// Returns the host operating system platform.
+fn proc_platform() -> ProcPlatform {
+    let p = native_proc_platform();
+    if p == 0 { return ProcPlatform.Windows; }
+    if p == 2 { return ProcPlatform.MacOS; }
+    return ProcPlatform.Linux;
+}
+
+// Writes the parent directory of the running executable into `out` with forward slashes.
+fn proc_exe_dir(out: u8[>..]&) -> bool {
+    out.clear();
+    var buf: u8[4096] = [0; 4096];
+    let n = native_proc_exe_dir(buf[..]);
+    guard n > 0 && n <= buf.len else { return false; }
+    out.append(buf[..n]);
+    return true;
+}
+
+// Resolves `path` to its canonical normalized path and object classification.
+fn proc_canonical_path(path: const u8[:], out: u8[>..]&, out_kind: PathKind&) -> bool {
+    out.clear();
+    out_kind = PathKind.Missing;
+    guard path.len > 0 && path.len < 4096 else { return false; }
+    var buf:  u8[4096] = [0; 4096];
+    var kind: i32      = 0;
+    let n = native_ipc_canonical_path(path, buf[..], kind);
+    guard n > 0 && n <= buf.len else { return false; }
+    out.append(buf[..n]);
+    out_kind = if kind == 1 {
+        PathKind.File
+    } else if kind == 2 {
+        PathKind.Dir
+    } else if kind == 3 {
+        PathKind.Other
+    } else {
+        PathKind.Missing
+    };
+    return out_kind != PathKind.Missing;
+}
+
+// Atomically writes `data` to `path` with private permissions (POSIX `0600`, Windows current-user-only DACL).
+fn write_file_private(path: const u8[:], data: const u8[:]) -> bool {
+    guard path.len > 0 && path.len < 3800 else { return false; }
+    return native_ipc_write_file_private(path, data) != 0;
+}
+
+// Fills `dst` with CSPRNG bytes from `BCryptGenRandom` (Windows) or `/dev/urandom` (POSIX).
+fn random_bytes_os(dst: u8[:]) -> bool {
+    guard dst.len > 0 && dst.len <= 65536 else { return false; }
+    return native_ipc_random_bytes(dst) != 0;
+}
+
+// Appends `2 * num_bytes` lowercase CSPRNG hex characters into `out` (default 32 bytes -> 64 hex chars).
+fn random_token_hex(out: u8[>..]&, num_bytes: i64 = 32) -> bool {
+    out.clear();
+    guard num_bytes > 0 && num_bytes <= 256 else { return false; }
+    var raw: u8[256] = [0; 256];
+    guard random_bytes_os(raw[..num_bytes]) else { return false; }
+    for i in num_bytes {
+        let b = raw[i] as i64;
+        out.push(HEX_LOWER_DIGITS[(b >> 4) & 15]);
+        out.push(HEX_LOWER_DIGITS[b & 15]);
+    }
+    return true;
+}
+
+// Generates and returns `2 * num_bytes` lowercase CSPRNG hex characters (default 32 bytes -> 64 hex chars).
+fn random_token_hex(num_bytes: i64 = 32) -> u8[>..], bool {
+    var out: u8[>..] = [];
+    let ok = random_token_hex(out, num_bytes);
+    return out, ok;
+}
+
+// Encodes `parts` into a NUL-separated byte buffer, failing closed if any item contains NUL.
+fn proc_pack_nul(parts: const u8[:][:], out: u8[>..]&) -> bool {
+    out.clear();
+    for &p in parts {
+        for b in p {
+            guard b != 0 else {
+                out.clear();
+                return false;
+            }
+        }
+        out.append(p);
+        out.push(0);
+    }
+    return true;
+}
+
+fn proc_has_ctrl_or_nul(s: const u8[:]) -> bool {
+    for b in s {
+        if b == 0 || b == '\r' || b == '\n' { return true; }
+    }
+    return false;
+}
+
+// Formats NUL-delimited plugin environment overrides (`KOMETA_HUB_PORT`, `KOMETA_PLUGIN_TOKEN`, `KOMETA_PLUGIN_DATA_DIR`).
+fn proc_build_plugin_env(port: u16, token: const u8[:], data_dir: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    guard port > 0 && token.len > 0 && data_dir.len > 0 else { return false; }
+    guard !proc_has_ctrl_or_nul(token) && !proc_has_ctrl_or_nul(data_dir) else { return false; }
+    out.append("KOMETA_HUB_PORT=");
+    format(out, port);
+    out.push(0);
+    out.append("KOMETA_PLUGIN_TOKEN=");
+    out.append(token);
+    out.push(0);
+    out.append("KOMETA_PLUGIN_DATA_DIR=");
+    out.append(data_dir);
+    out.push(0);
+    return true;
+}
+
+// Spawns a supervised child process with NUL-delimited `args_nul` and `env_kv_nul` merged over OS env.
+// Returns an opaque non-zero handle on success, or `0` on failure.
+fn proc_spawn_supervised(
+    exe:        const u8[:],
+    args_nul:   const u8[:],
+    env_kv_nul: const u8[:],
+    data_dir:   const u8[:],
+) -> u64 {
+    guard exe.len > 0 && exe.len < 4096 else { return 0; }
+    guard data_dir.len < 4096 else { return 0; }
+    return native_proc_spawn_supervised(exe, args_nul, env_kv_nul, data_dir);
+}
+
+// Spawns a supervised child process from string slices `args` and `env_kv` (`"KEY=VAL"`).
+fn proc_spawn_supervised(
+    exe:      const u8[:],
+    args:     const u8[:][:],
+    env_kv:   const u8[:][:],
+    data_dir: const u8[:],
+) -> u64 {
+    var args_nul: u8[>..] = [];
+    var env_nul:  u8[>..] = [];
+    guard proc_pack_nul(args, args_nul) else { return 0; }
+    guard proc_pack_nul(env_kv, env_nul) else { return 0; }
+    return proc_spawn_supervised(exe, args_nul[..], env_nul[..], data_dir);
+}
+
+// Returns the OS PID of a supervised process handle, or `0` when invalid.
+fn proc_supervised_pid(handle: u64) -> u64 {
+    guard handle != 0 else { return 0; }
+    return native_proc_supervised_pid(handle);
+}
+
+// Non-blocking drain of unread stdout/stderr log bytes from `handle`, appending into `out`.
+// Returns the number of bytes appended (`0` when empty, `-1` on invalid handle).
+fn proc_read_log(handle: u64, out: u8[>..]&) -> i64 {
+    guard handle != 0 else { return -1; }
+    var buf: u8[4096] = [0; 4096];
+    let n = native_proc_read_log(handle, buf[..]);
+    if n > 0 && n <= buf.len {
+        out.append(buf[..n]);
+    }
+    return n;
+}
+
+// Non-blocking exit check; returns `true` if exited (setting `out_code`) or handle invalid (`out_code = -1`).
+fn proc_poll_exit(handle: u64, out_code: i32&) -> bool {
+    out_code = 0;
+    return native_proc_poll_exit(handle, out_code) != 0;
+}
+
+// Terminates the supervised process (and job/process group) if running, closes pipes/handles, and frees state.
+fn proc_terminate(handle: u64) {
+    if handle != 0 {
+        native_proc_terminate(handle);
+    }
 }
