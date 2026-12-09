@@ -18,6 +18,7 @@ import .model;
 import .themes;
 import .marquee;
 import .cover_art;
+import .ui_kit;
 import .vis_layout;
 import .vis_plugins;
 import .milk_eel;
