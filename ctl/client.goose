@@ -8,53 +8,54 @@ import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 namespace core = wing_core;
+namespace http = wing_http;
 namespace net = wing_net;
+namespace wire = wing_wire;
 
-fn ctl_parse_http_status(head: const u8[:]) -> i64, bool {
-    guard head.len >= 12 else { return 0, false; }
-    guard starts_with(head, "HTTP/1.") else { return 0, false; }
-    var sp = find(head, " ");
-    guard sp > 0 && sp + 4 <= head.len else { return 0, false; }
-    let d0 = head[sp + 1];
-    let d1 = head[sp + 2];
-    let d2 = head[sp + 3];
-    guard d0 >= '0' && d0 <= '9' && d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' else {
-        return 0, false;
-    }
-    let c0: i64 = d0 - '0';
-    let c1: i64 = d1 - '0';
-    let c2: i64 = d2 - '0';
-    return c0 * 100 + c1 * 10 + c2, true;
-}
-
-fn ctl_http_exchange(
-    port:       u16,
-    req_wire:   const u8[:],
-    out_status: i64&,
-    out_body:   u8[>..]&,
+// Executes one loopback HTTP/1.1 request against `127.0.0.1:<port>` via `wing_wire`.
+//
+// Example:
+//   ctl_http_request(port, "GET", "/api/v1/state", "", "", status, body)
+//   returns: true, status = 200, body = "{...}"
+fn ctl_http_request(
+    port:         u16,
+    method:       const u8[:],
+    route:        const u8[:],
+    content_type: const u8[:],
+    req_body:     const u8[:],
+    out_status:   i64&,
+    out_body:     u8[>..]&,
 ) -> bool {
     out_status = 0;
     out_body.clear();
+    guard port > 0 else { return false; }
     let fd = net::tcp_connect("127.0.0.1", port, 2000);
     guard fd > 0 else { return false; }
-    defer net::tcp_close(fd);
-    guard net::tcp_send(fd, req_wire) == req_wire.len else { return false; }
+    var stream = wire::H1StreamTransport<net::Transport> {
+        io:         net::Transport.Tcp { fd: fd },
+        timeout_ms: 2000,
+    };
+    defer core::stream_close(stream.io);
 
-    var raw:   u8[>..]  = [];
-    var chunk: u8[4096] = [0; 4096];
-    for _ in 64 {
-        let n = net::tcp_recv_slice(fd, chunk[..], 2000);
-        if n <= 0 { break; }
-        raw.append(chunk[..n]);
-        if raw.len >= 262144 { break; }
+    let url = str("http://127.0.0.1:", port, route);
+    var req = http::new_request(method, url[..]);
+    http::set_header(req, "Connection", "close");
+    if content_type.len > 0 {
+        http::set_header(req, "Content-Type", content_type);
     }
-    let hdr_end = core::fast_find_crlfcrlf(raw[..]);
-    guard hdr_end > 0 else { return false; }
-    let code, ok_c = ctl_parse_http_status(raw[..hdr_end]);
-    guard ok_c else { return false; }
-    out_status = code;
-    if hdr_end + 4 < raw.len {
-        out_body.append(raw[(hdr_end + 4)..]);
+    if req_body.len > 0 {
+        http::set_request_body(req, req_body);
+    } else if method == "POST" {
+        http::set_header(req, "Content-Length", "0");
+    }
+
+    var res = http::Response { .. };
+    guard wire::send_exchange(stream, req, res) == core::LayerVerdict.Continue else {
+        return false;
+    }
+    out_status = res.status_code;
+    if res.body.len > 0 {
+        out_body.append(res.body[..]);
     }
     return true;
 }
@@ -140,8 +141,7 @@ fn ctl_execute(req: const CtlRequest&, out_msg: u8[>..]&) -> bool {
     var status: i64     = 0;
     var body:   u8[>..] = [];
     if req.action == CtlAction.Status {
-        let req_wire = str("GET ", kometa_ipc::API_ROUTE_STATE, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        guard ctl_http_exchange(port, req_wire[..], status, body) && status == 200 else {
+        guard ctl_http_request(port, "GET", kometa_ipc::API_ROUTE_STATE, "", "", status, body) && status == 200 else {
             out_msg.append("failed to query daemon state");
             return false;
         }
@@ -163,15 +163,8 @@ fn ctl_execute(req: const CtlRequest&, out_msg: u8[>..]&) -> bool {
         out_msg.append("failed to encode command");
         return false;
     }
-    let post_wire = str(
-        "POST ",
-        kometa_ipc::API_ROUTE_CMD,
-        " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ",
-        json_cmd.len,
-        "\r\nConnection: close\r\n\r\n",
-        json_cmd[..],
-    );
-    guard ctl_http_exchange(port, post_wire[..], status, body) && status == 200 else {
+    guard ctl_http_request(port, "POST", kometa_ipc::API_ROUTE_CMD, "application/json", json_cmd[..], status, body)
+        && status == 200 else {
         out_msg.append("daemon rejected command");
         return false;
     }

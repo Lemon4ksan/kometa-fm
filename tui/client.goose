@@ -11,9 +11,12 @@ import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 namespace core = wing_core;
+namespace http = wing_http;
 namespace net = wing_net;
-namespace rt = wing_realtime;
 namespace rfc = wing_rfc;
+namespace rt = wing_realtime;
+namespace wcli = wing_client;
+namespace wire = wing_wire;
 
 struct TuiWsArgs {
     port: u16 = 0,
@@ -56,129 +59,93 @@ fn tui_ws_request_stop() -> bool {
     return qput(TuiWsStopMsg { stop: true });
 }
 
-fn tui_parse_status(head: const u8[:]) -> i64, bool {
-    guard head.len >= 12 && starts_with(head, "HTTP/1.") else { return 0, false; }
-    let sp = find(head, " ");
-    guard sp > 0 && sp + 4 <= head.len else { return 0, false; }
-    let d0 = head[sp + 1];
-    let d1 = head[sp + 2];
-    let d2 = head[sp + 3];
-    guard d0 >= '0' && d0 <= '9' && d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' else {
-        return 0, false;
-    }
-    let c0: i64 = d0 - '0';
-    let c1: i64 = d1 - '0';
-    let c2: i64 = d2 - '0';
-    return c0 * 100 + c1 * 10 + c2, true;
-}
-
-fn tui_parse_content_length(head: const u8[:]) -> i64, bool {
-    let cl_val, cl_cnt = rt::find_http1_header_counted(head, "Content-Length");
-    guard cl_cnt == 1 && cl_val.len > 0 else { return 0, false; }
-    var v: i64 = 0;
-    for b in cl_val {
-        guard b >= '0' && b <= '9' else { return 0, false; }
-        v = v * 10 + (b - '0');
-        guard v <= 262144 else { return 0, false; }
-    }
-    return v, true;
-}
-
-fn tui_http_exchange(port: u16, req_wire: const u8[:], out_status: i64&, out_body: u8[>..]&) -> bool {
+// Executes one loopback HTTP/1.1 request against `127.0.0.1:<port>` via `wing_wire`.
+//
+// Example:
+//   tui_http_request(port, "GET", "/api/v1/presets", "", "", status, body)
+//   returns: true, status = 200, body = "{\"presets\":...}"
+fn tui_http_request(
+    port:         u16,
+    method:       const u8[:],
+    route:        const u8[:],
+    content_type: const u8[:],
+    req_body:     const u8[:],
+    out_status:   i64&,
+    out_body:     u8[>..]&,
+) -> bool {
     out_status = 0;
     out_body.clear();
     guard port > 0 else { return false; }
     let fd = net::tcp_connect("127.0.0.1", port, 1500);
     guard fd > 0 else { return false; }
-    defer net::tcp_close(fd);
-    guard net::tcp_send(fd, req_wire) == req_wire.len else { return false; }
+    var stream = wire::H1StreamTransport<net::Transport> {
+        io:         net::Transport.Tcp { fd: fd },
+        timeout_ms: 1500,
+    };
+    defer core::stream_close(stream.io);
 
-    var raw:    u8[>..]  = [];
-    var chunk:  u8[8192] = [0; 8192];
-    var hdr_at: i64      = -1;
-    var cl:     i64      = 0;
-    var has_cl: bool     = false;
-    for _ in 512 {
-        let n = net::tcp_recv_slice(fd, chunk[..], 1500);
-        if n <= 0 { break; }
-        raw.append(chunk[..n]);
-        if hdr_at < 0 {
-            let he = core::fast_find_crlfcrlf(raw[..]);
-            if he > 0 {
-                hdr_at = he;
-                cl, has_cl = tui_parse_content_length(raw[..(he + 2)]);
-            }
-        }
-        if hdr_at > 0 && has_cl && raw.len >= hdr_at + 4 + cl {
-            break;
-        }
-        if raw.len >= 262144 { break; }
+    let url = str("http://127.0.0.1:", port, route);
+    var req = http::new_request(method, url[..]);
+    http::set_header(req, "Connection", "close");
+    if content_type.len > 0 {
+        http::set_header(req, "Content-Type", content_type);
     }
-    if hdr_at < 0 {
-        hdr_at = core::fast_find_crlfcrlf(raw[..]);
+    if req_body.len > 0 {
+        http::set_request_body(req, req_body);
+    } else if method == "POST" {
+        http::set_header(req, "Content-Length", "0");
     }
-    guard hdr_at > 0 else { return false; }
-    let code, ok_c = tui_parse_status(raw[..hdr_at]);
-    guard ok_c else { return false; }
-    if has_cl {
-        guard raw.len >= hdr_at + 4 + cl else { return false; }
+
+    var res = http::Response { .. };
+    guard wire::send_exchange(stream, req, res) == core::LayerVerdict.Continue else {
+        return false;
     }
-    out_status = code;
-    let body_end = if has_cl { hdr_at + 4 + cl } else { raw.len };
-    if hdr_at + 4 < body_end {
-        out_body.append(raw[(hdr_at + 4)..body_end]);
+    out_status = res.status_code;
+    if res.body.len > 0 {
+        out_body.append(res.body[..]);
     }
     return true;
+}
+
+fn tui_http_get_ok(port: u16, route: const u8[:], out_body: u8[>..]&) -> bool {
+    var status: i64 = 0;
+    return tui_http_request(port, "GET", route, "", "", status, out_body) && status == 200;
+}
+
+fn tui_http_post_ok(
+    port:         u16,
+    route:        const u8[:],
+    content_type: const u8[:],
+    req_body:     const u8[:],
+) -> bool {
+    var status: i64     = 0;
+    var body:   u8[>..] = [];
+    return tui_http_request(port, "POST", route, content_type, req_body, status, body) && status == 200;
 }
 
 // Sends `cmd` synchronously via HTTP `POST /api/v1/cmd`.
 fn tui_http_post_cmd(port: u16, cmd: const kometa_ipc::DaemonCmd&) -> bool {
     var json_cmd: u8[>..] = [];
     guard kometa_ipc::cmd_to_json(cmd, json_cmd) else { return false; }
-    let wire = str(
-        "POST ",
-        kometa_ipc::API_ROUTE_CMD,
-        " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ",
-        json_cmd.len,
-        "\r\nConnection: close\r\n\r\n",
-        json_cmd[..],
-    );
-    var status: i64     = 0;
-    var body:   u8[>..] = [];
-    return tui_http_exchange(port, wire[..], status, body) && status == 200;
+    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_CMD, "application/json", json_cmd[..]);
 }
 
 // Fetches saved EQ preset names via HTTP `GET /api/v1/presets`.
 fn tui_http_get_presets(port: u16, out_list: kometa_ipc::DaemonPresetList&) -> bool {
-    let wire = str("GET ", kometa_ipc::API_ROUTE_PRESETS, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    var status: i64     = 0;
-    var body:   u8[>..] = [];
-    guard tui_http_exchange(port, wire[..], status, body) && status == 200 else { return false; }
+    var body: u8[>..] = [];
+    guard tui_http_get_ok(port, kometa_ipc::API_ROUTE_PRESETS, body) else { return false; }
     return kometa_ipc::presets_from_json(body[..], out_list);
 }
 
 // Downloads current Equalizer APO config text via HTTP `GET /api/v1/eq/apo`.
 fn tui_http_get_apo(port: u16, out_apo: u8[>..]&) -> bool {
-    out_apo.clear();
-    let wire = str("GET ", kometa_ipc::API_ROUTE_EQ_APO, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    var status: i64 = 0;
-    return tui_http_exchange(port, wire[..], status, out_apo) && status == 200;
+    return tui_http_get_ok(port, kometa_ipc::API_ROUTE_EQ_APO, out_apo);
 }
 
 // Uploads raw Equalizer APO `.txt` rules via `POST /api/v1/eq/apo`.
 fn tui_http_post_apo(port: u16, apo_txt: const u8[:]) -> bool {
     guard apo_txt.len > 0 && apo_txt.len <= 4096 else { return false; }
-    let wire = str(
-        "POST ",
-        kometa_ipc::API_ROUTE_EQ_APO,
-        " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Length: ",
-        apo_txt.len,
-        "\r\nConnection: close\r\n\r\n",
-        apo_txt,
-    );
-    var status: i64     = 0;
-    var body:   u8[>..] = [];
-    return tui_http_exchange(port, wire[..], status, body) && status == 200;
+    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_EQ_APO, "text/plain", apo_txt);
 }
 
 fn tui_parse_queue_rev_json(raw: const u8[:], out_rev: u64&) -> bool {
@@ -197,10 +164,8 @@ fn tui_parse_queue_rev_json(raw: const u8[:], out_rev: u64&) -> bool {
 // Fetches full queue JSON snapshot via HTTP `GET /api/v1/queue` (up to `QUEUE_TEXT_CAP` bytes).
 fn tui_http_get_queue(port: u16, out_q: kometa_ipc::DaemonQueueText&) -> bool {
     out_q = kometa_ipc::DaemonQueueText { .. };
-    let wire = str("GET ", kometa_ipc::API_ROUTE_QUEUE, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    var status: i64     = 0;
-    var body:   u8[>..] = [];
-    guard tui_http_exchange(port, wire[..], status, body) && status == 200 else { return false; }
+    var body: u8[>..] = [];
+    guard tui_http_get_ok(port, kometa_ipc::API_ROUTE_QUEUE, body) else { return false; }
     guard body.len > 0 && body.len <= kometa_ipc::QUEUE_TEXT_CAP else { return false; }
     var rev: u64 = 0;
     guard tui_parse_queue_rev_json(body[..], rev) else { return false; }
@@ -211,10 +176,8 @@ fn tui_http_get_queue(port: u16, out_q: kometa_ipc::DaemonQueueText&) -> bool {
 
 // Fetches saved playlist names and active playlist via HTTP `GET /api/v1/playlists`.
 fn tui_http_get_playlists(port: u16, out_list: kometa_ipc::DaemonPlaylistList&) -> bool {
-    let wire = str("GET ", kometa_ipc::API_ROUTE_PLAYLISTS, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    var status: i64     = 0;
-    var body:   u8[>..] = [];
-    guard tui_http_exchange(port, wire[..], status, body) && status == 200 else { return false; }
+    var body: u8[>..] = [];
+    guard tui_http_get_ok(port, kometa_ipc::API_ROUTE_PLAYLISTS, body) else { return false; }
     return kometa_ipc::playlists_from_json(body[..], out_list);
 }
 
@@ -227,17 +190,7 @@ fn tui_http_post_playlist(port: u16, action: const u8[:], name: const u8[:]) -> 
     json_body.append(",\"name\":");
     json::format_string(json_body, name);
     json_body.push('}');
-    let wire = str(
-        "POST ",
-        kometa_ipc::API_ROUTE_PLAYLISTS,
-        " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ",
-        json_body.len,
-        "\r\nConnection: close\r\n\r\n",
-        json_body[..],
-    );
-    var status: i64     = 0;
-    var body:   u8[>..] = [];
-    return tui_http_exchange(port, wire[..], status, body) && status == 200;
+    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_PLAYLISTS, "application/json", json_body[..]);
 }
 // Marks and reports whether this is the first launch under `<data_dir>`.
 fn tui_mark_first_open(override_dir: const u8[:]) -> bool {
@@ -281,34 +234,20 @@ fn tui_discover_or_spawn(override_dir: const u8[:], port_override: u16, allow_sp
 }
 
 fn tui_ws_dial(port: u16, conn: rt::WsConn&) -> bool {
+    guard port > 0 else { return false; }
     let fd = net::tcp_connect("127.0.0.1", port, 1500);
     guard fd > 0 else { return false; }
-    let req = str(
-        "GET ",
-        kometa_ipc::API_ROUTE_WS,
-        " HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
-    );
-    guard net::tcp_send(fd, req[..]) == req.len else {
-        net::tcp_close(fd);
-        return false;
-    }
     let tr = net::Transport.Tcp { fd: fd };
-    var head:     u8[..8192] = [];
-    var leftover: u8[>..]    = [];
-    guard rt::read_http1_head(tr, head, leftover, 1500) else {
-        tr.close();
+    let host = str("127.0.0.1:", port);
+    guard wcli::complete_ws_upgrade_on_transport(
+        tr,
+        host[..],
+        kometa_ipc::API_ROUTE_WS,
+        1500,
+        conn,
+    ) else {
         return false;
     }
-    let code, ok_c = rt::parse_http1_status_code(head[..]);
-    guard ok_c && code == 101 else {
-        tr.close();
-        return false;
-    }
-    conn.tr = tr;
-    conn.ws = rt::new_websocket_session(true);
-    conn.rx_buf.clear();
-    if leftover.len > 0 { conn.rx_buf.append(leftover[..]); }
-    conn.open = true;
     let _ = rt::ws_send_text(conn, "sub:state");
     let _ = rt::ws_send_text(conn, "sub:vis");
     return true;

@@ -13,9 +13,11 @@ import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 namespace core = wing_core;
+namespace http = wing_http;
 namespace net = wing_net;
-namespace rt = wing_realtime;
 namespace rfc = wing_rfc;
+namespace rt = wing_realtime;
+namespace wire = wing_wire;
 
 const HUB_MAX_CONNS: i64         = 16;
 const HUB_RX_CAP:    i64         = 16384;
@@ -67,36 +69,12 @@ fn hub_send_http(
     body:         const u8[:],
     close_conn:   bool = true,
 ) -> bool {
-    let reason = if status == 200 {
-        "OK"
-    } else if status == 400 {
-        "Bad Request"
-    } else if status == 404 {
-        "Not Found"
-    } else {
-        "Error"
-    };
-    var hdr: u8[..1024] = [];
-    let status_i:   i64 = status;
-    let body_len_i: i64 = body.len;
-    let _ = hdr.try_append("HTTP/1.1 ");
-    var num_buf: u8[>..] = [];
-    format(num_buf, status_i);
-    let _ = hdr.try_append(num_buf[..]);
-    let _ = hdr.try_append(" ");
-    let _ = hdr.try_append(reason);
-    let _ = hdr.try_append("\r\nContent-Type: ");
-    let _ = hdr.try_append(content_type);
-    let _ = hdr.try_append("\r\nContent-Length: ");
-    num_buf.clear();
-    format(num_buf, body_len_i);
-    let _ = hdr.try_append(num_buf[..]);
-    let _ = hdr.try_append(if close_conn { "\r\nConnection: close\r\n\r\n" } else { "\r\nConnection: keep-alive\r\n\r\n" });
-    guard hub_send_all(fd, hdr[..]) else { return false; }
-    if body.len > 0 {
-        return hub_send_all(fd, body);
-    }
-    return true;
+    var hdrs = http::HeaderMap { .. };
+    http::set_header(hdrs, "Content-Type", content_type);
+    http::set_header(hdrs, "Connection", if close_conn { "close" } else { "keep-alive" });
+    var resp: u8[>..] = [];
+    guard wire::encode_h1_response(status, "", "", hdrs, body, false, resp) else { return false; }
+    return hub_send_all(fd, resp[..]);
 }
 
 fn hub_close_conn(c: HubConn&) {
@@ -163,19 +141,20 @@ fn hub_handle_ws_upgrade(
     head:       const u8[:],
     state_json: const u8[:],
 ) -> bool {
-    let key, kcnt = rt::find_http1_header_counted(head, "Sec-WebSocket-Key");
-    let upg, ucnt = rt::find_http1_header_counted(head, "Upgrade");
-    guard ucnt >= 1 && core::eq_ascii_fold(upg, "websocket") && kcnt == 1 && rt::is_valid_websocket_key(key) else {
+    let key, ok_ws = rt::validate_ws_upgrade_headers(head);
+    guard ok_ws else {
         let _ = hub_send_http(c.fd, 400, "text/plain", "bad websocket upgrade", true);
         return false;
     }
 
     var accept_key: u8[..64] = [];
     rt::compute_websocket_accept(key, accept_key);
+    var hdrs = http::HeaderMap { .. };
+    http::set_header(hdrs, "Upgrade", "websocket");
+    http::set_header(hdrs, "Connection", "Upgrade");
+    http::set_header(hdrs, "Sec-WebSocket-Accept", accept_key[..]);
     var resp: u8[..512] = [];
-    let _ = resp.try_append("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ");
-    let _ = resp.try_append(accept_key[..]);
-    let _ = resp.try_append("\r\n\r\n");
+    guard wire::encode_h1_response(101, "", "", hdrs, "", false, resp) else { return false; }
     guard hub_send_all(c.fd, resp[..]) else { return false; }
 
     c.kind = HubConnKind.Ws;
@@ -297,9 +276,12 @@ fn hub_parse_http_req(raw: const u8[:]) -> HubHttpReq, i32 {
     out.path = if qm >= 0 { target[..qm] } else { target };
     out.head = head;
 
+    let _, te_cnt = rt::find_http1_header_counted(head, "Transfer-Encoding");
+    guard te_cnt == 0 else { return out, -1; }
     var clen: i64 = 0;
     let cl_val, cl_cnt = rt::find_http1_header_counted(head, "Content-Length");
-    if cl_cnt >= 1 && cl_val.len > 0 {
+    guard cl_cnt <= 1 else { return out, -1; }
+    if cl_cnt == 1 && cl_val.len > 0 {
         let parsed, ok_cl = cl_val.parse_i64_dec();
         guard ok_cl && parsed >= 0 && parsed <= HUB_RX_CAP - (hdr_end + 4) else { return out, -1; }
         clen = parsed;

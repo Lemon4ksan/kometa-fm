@@ -305,8 +305,7 @@ fn test_client_ws_and_http() {
     // Large 52 KiB (53248 B) chunked HTTP response succeeds cleanly without 4K/16K truncation
     var big_st:   i64     = 0;
     var big_body: u8[>..] = [];
-    let big_req = "GET /api/v1/large52k HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    assert(kometa_tui::tui_http_exchange(ready.port, big_req, big_st, big_body));
+    assert(kometa_tui::tui_http_request(ready.port, "GET", "/api/v1/large52k", "", "", big_st, big_body));
     assert(big_st == 200 && big_body.len == 53248);
     assert(big_body[0] == 'A' && big_body[53247] == ('A' + (53247 % 26)));
 
