@@ -16,6 +16,7 @@ const ENGINE_SLOT_RING_FRAMES:   u32 = 32768;
 const ENGINE_PUMP_MIN_FREE_FR:   i64 = 24576;
 const ENGINE_PUMP_STEREO_CHUNK:  i64 = 4096;
 const ENGINE_XFADE_RAMP_FR:      i64 = 128;
+const ENGINE_LUFS_RAMP_FR:       i64 = 1024;
 const ENGINE_PREOPEN_LEAD_MS:    u64 = 350;
 const ENGINE_LIMITER_KNEE_START: f32 = 0.96;
 const ENGINE_LIMITER_HEADROOM:   f32 = 0.0285;
@@ -361,8 +362,29 @@ fn deck_is_below_thresh(stereo: const f32[:], frames: i64, thresh_lin: f32) -> b
     return true;
 }
 
-fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
+enum DeckPumpRole {
+    Standby,
+    Crossfade,
+    ActiveMain,
+}
+
+inline fn deck_lufs_target_gain(rd: kometa_dsp::LufsReading) -> f32 {
+    let cur_lufs = if rd.short_term_lufs > -65.0 { rd.short_term_lufs } else { rd.momentary_lufs };
+    if cur_lufs <= -65.0 { return -1.0; }
+    let db_corr = clamp(kometa_dsp::LUFS_DEFAULT_TARGET - cur_lufs, -12.0, 8.0);
+    return clamp(kometa_dsp::dsp_db_to_lin(db_corr), 0.25, 2.5) as f32;
+}
+
+inline fn deck_sync_active_gain(slot: DeckSlot&, want_gain: f32, ramp_fr: i64) {
+    slot.target_gain = want_gain;
+    if slot.slot_opened {
+        let _ = g_bus.slot_set_gain(slot.slot_handle, want_gain, false, ramp_fr);
+    }
+}
+
+fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, role: DeckPumpRole) {
     guard slot.active && !slot.eof_decoded else { return; }
+    let playing = role != DeckPumpRole.Standby;
     let dec .= feeder_dec(slot.feeder.slot_id);
     let ds .= feeder_ds(slot.feeder.slot_id);
     var pcm_st: f32[ENGINE_PUMP_STEREO_CHUNK * 2] = [0.0; ENGINE_PUMP_STEREO_CHUNK * 2];
@@ -437,14 +459,19 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
 
             let rd = slot.lufs.feed_stereo(pcm_st[..(fr * 2)]);
             if cfg.lufs_norm {
-                let cur_lufs = if rd.short_term_lufs > -65.0 { rd.short_term_lufs } else { rd.momentary_lufs };
-                if cur_lufs > -65.0 {
-                    let db_corr = clamp(kometa_dsp::LUFS_DEFAULT_TARGET - cur_lufs, -12.0, 8.0);
-                    let tgt = clamp(kometa_dsp::dsp_db_to_lin(db_corr), 0.25, 2.5);
-                    slot.lufs_gain = (slot.lufs_gain * 0.90 + tgt * 0.10) as f32;
+                let tgt = deck_lufs_target_gain(rd);
+                if tgt > 0.0 {
+                    slot.lufs_gain = slot.lufs_gain * 0.90 + tgt * 0.10;
                 }
             } else {
                 slot.lufs_gain = 1.0;
+            }
+            if role == DeckPumpRole.ActiveMain && slot.slot_opened {
+                let want_gain = if cfg.lufs_norm { slot.lufs_gain } else { 1.0 };
+                let diff = want_gain - slot.target_gain;
+                if diff > 0.002 || diff < -0.002 || (want_gain == 1.0 && slot.target_gain != 1.0) {
+                    deck_sync_active_gain(slot, want_gain, ENGINE_LUFS_RAMP_FR);
+                }
             }
 
             if cfg.pitch_preserve && cfg.playback_rate != 1.0 {
@@ -689,9 +716,9 @@ fn engine_finish_crossfade(eng: PlayerEngine&) {
     eng.next_preopened = false;
     eng.deck_b_cued = false;
     eng.cfg.current_idx = in_slot.queue_idx;
-    if in_slot.slot_opened {
-        let _ = g_bus.slot_set_gain(in_slot.slot_handle, in_slot.lufs_gain, false, ENGINE_XFADE_RAMP_FR);
-    }
+    let want_g = if eng.cfg.lufs_norm { in_slot.lufs_gain } else { 1.0 };
+    in_slot.lufs_gain = want_g;
+    deck_sync_active_gain(in_slot, want_g, ENGINE_XFADE_RAMP_FR);
     eng.state_ver += 1;
 }
 
@@ -708,11 +735,14 @@ fn engine_finish_gapless(eng: PlayerEngine&) {
     eng.deck_b_cued = false;
     eng.cfg.current_idx = in_slot.queue_idx;
     eng.cfg.current_pos_ms = 0;
+    let want_g = if eng.cfg.lufs_norm { in_slot.lufs_gain } else { 1.0 };
+    in_slot.lufs_gain = want_g;
+    in_slot.target_gain = want_g;
     if !in_slot.slot_opened {
         let _ = deck_slot_ensure_mixer(in_slot, eng.cfg, true);
     }
     if in_slot.slot_opened {
-        let _ = g_bus.slot_set_gain(in_slot.slot_handle, in_slot.lufs_gain, false, 0);
+        let _ = g_bus.slot_set_gain(in_slot.slot_handle, want_g, false, 0);
         let _ = g_bus.slot_play(in_slot.slot_handle);
     }
     eng.state_ver += 1;
@@ -918,6 +948,19 @@ fn engine_mix_write_chunk(eng: PlayerEngine&, max_fr: i64) -> i64 {
     return wrote;
 }
 
+inline fn engine_deck_pump_role(eng: const PlayerEngine&, slot_id: u8) -> DeckPumpRole {
+    if !eng.playing || eng.paused {
+        return DeckPumpRole.Standby;
+    }
+    if eng.crossfading {
+        return DeckPumpRole.Crossfade;
+    }
+    if eng.active_deck == slot_id {
+        return DeckPumpRole.ActiveMain;
+    }
+    return DeckPumpRole.Standby;
+}
+
 // Pumps ingest/decode, Dual-Deck crossfade, DSP chain, Visualizer, and AudioSink for `dt_ms`.
 fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     out_changed = false;
@@ -929,11 +972,8 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     let prev_br = act_before.bitrate_kbps;
     let prev_bd = act_before.bit_depth;
 
-    let cur_run = eng.playing && !eng.paused;
-    let pump_a = cur_run || (eng.deck_b_cued && eng.active_deck != 0 && eng.deck_a.active && !eng.deck_a.slot_opened);
-    let pump_b = cur_run || (eng.deck_b_cued && eng.active_deck == 0 && eng.deck_b.active && !eng.deck_b.slot_opened);
-    deck_slot_pump(eng.deck_a, eng.cfg, pump_a);
-    deck_slot_pump(eng.deck_b, eng.cfg, pump_b);
+    deck_slot_pump(eng.deck_a, eng.cfg, engine_deck_pump_role(eng, 0));
+    deck_slot_pump(eng.deck_b, eng.cfg, engine_deck_pump_role(eng, 1));
     engine_step_playback_flags(eng, dt_ms);
 
     if eng.deck_a.meta_dirty || eng.deck_b.meta_dirty {
@@ -987,8 +1027,8 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
             let max_fr = min(sink_free, 2048);
             guard max_fr >= 256 || (passes == 1 && max_fr > 0) else { break; }
             if passes > 1 && !eng.gen_active {
-                deck_slot_pump(eng.deck_a, eng.cfg, true);
-                deck_slot_pump(eng.deck_b, eng.cfg, eng.crossfading);
+                deck_slot_pump(eng.deck_a, eng.cfg, engine_deck_pump_role(eng, 0));
+                deck_slot_pump(eng.deck_b, eng.cfg, engine_deck_pump_role(eng, 1));
             }
             let wrote = engine_mix_write_chunk(eng, max_fr);
             total_out += wrote;
@@ -1446,7 +1486,25 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     }
     if k == kometa_ipc::DaemonCmdKind.SetCrossfadeCurve { eng.cfg.crossfade_curve = clamp(cmd.arg_u8, 0, 1); eng.state_ver += 1; return true; }
     if k == kometa_ipc::DaemonCmdKind.SetSilenceTrim { eng.cfg.silence_trim = cmd.arg_bool; eng.state_ver += 1; return true; }
-    if k == kometa_ipc::DaemonCmdKind.SetLufsNorm { eng.cfg.lufs_norm = cmd.arg_bool; eng.state_ver += 1; return true; }
+    if k == kometa_ipc::DaemonCmdKind.SetLufsNorm {
+        eng.cfg.lufs_norm = cmd.arg_bool;
+        let cur .= engine_cur_deck(eng);
+        if !eng.cfg.lufs_norm {
+            eng.deck_a.lufs_gain = 1.0;
+            eng.deck_b.lufs_gain = 1.0;
+            if !eng.crossfading && cur.active {
+                deck_sync_active_gain(cur, 1.0, ENGINE_XFADE_RAMP_FR);
+            }
+        } else if !eng.crossfading && cur.active {
+            let tgt = deck_lufs_target_gain(cur.lufs.current());
+            if tgt > 0.0 {
+                cur.lufs_gain = tgt;
+                deck_sync_active_gain(cur, tgt, ENGINE_XFADE_RAMP_FR);
+            }
+        }
+        eng.state_ver += 1;
+        return true;
+    }
     if k == kometa_ipc::DaemonCmdKind.SetLimiter {
         eng.cfg.limiter_enabled = cmd.arg_bool;
         if !cmd.arg_bool { eng.limiter_active = false; }

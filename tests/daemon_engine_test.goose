@@ -1045,6 +1045,134 @@ fn test_queue_revs_playlists_and_telemetry() {
     assert(plist.count == 1 && kometa_ipc::ipc_text(plist.names[0][..], plist.lens[0]) == "Fresh");
 }
 
+fn write_test_sq_wav(path: const u8[:], sample_rate: u32, frames: i64, amp: i16, lead_sil: i64) {
+    var out: u8[>..] = [];
+    let data_bytes = (frames * 4) as! u32;
+    out.append("RIFF");
+    binary::write_u32le(out, 36 + data_bytes);
+    out.append("WAVEfmt ");
+    binary::write_u32le(out, 16);
+    binary::write_u16le(out, 1);
+    binary::write_u16le(out, 2);
+    binary::write_u32le(out, sample_rate);
+    binary::write_u32le(out, sample_rate * 4);
+    binary::write_u16le(out, 4);
+    binary::write_u16le(out, 16);
+    out.append("data");
+    binary::write_u32le(out, data_bytes);
+    for f in frames {
+        var v: i16 = 0;
+        if f >= lead_sil {
+            v = if ((f / 50) & 1) == 0 { amp } else { -amp };
+        }
+        binary::write_i16le(out, v);
+        binary::write_i16le(out, v);
+    }
+    assert(write_file_atomic(path, out[..]));
+}
+
+fn measure_sink_mean_sq(eng: kometa_daemon::PlayerEngine&, steps: i64, dt_ms: i64) -> f64, i64 {
+    var changed = false;
+    var sum_sq:   f64       = 0.0;
+    var total_fr: i64       = 0;
+    var buf:      f32[4096] = [0.0; 4096];
+    for _ in steps {
+        let _ = eng.step_tick(dt_ms, changed);
+        loop {
+            let n = eng.sink.read_f32(buf[..]);
+            if n <= 0 { break; }
+            total_fr += n;
+            for i in (n * 2) {
+                let s = buf[i] as f64;
+                sum_sq += s * s;
+            }
+        }
+    }
+    let mean_sq = if total_fr > 0 { sum_sq / ((total_fr * 2) as f64) } else { 0.0 };
+    return mean_sq, total_fr;
+}
+
+fn test_repeat_gain_and_lufs_consistency() {
+    let dir = str(".lit/cache/daemon_rep_gain_", kometa_ipc::proc_pid());
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+    let wav_p = str(dir[..], "/sq5s.wav");
+    write_test_sq_wav(wav_p[..], 44100, 44100 * 5, 22000, 2205);
+
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: 500, arg_u8: 0, .. }));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetSilenceTrim, arg_bool: true, .. }));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetRepeat, arg_u8: 1, .. }));
+
+    // 1. With lufs_norm = false, repeat-one crossfade must preserve exact unity gain across decks
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetLufsNorm, arg_bool: false, .. }));
+    var open_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(open_c.text, open_c.text_len, wav_p[..]);
+    assert(eng.apply_cmd(open_c));
+
+    let _, _ = measure_sink_mean_sq(eng, 120, 10);
+    let ms_init_off, fr_init_off = measure_sink_mean_sq(eng, 80, 10);
+    assert(fr_init_off > 0 && ms_init_off > 0.3);
+
+    var buf: f32[4096] = [0.0; 4096];
+    var changed = false;
+    var swapped_off = false;
+    for _ in 500 {
+        let _ = eng.step_tick(10, changed);
+        loop {
+            let n = eng.sink.read_f32(buf[..]);
+            if n <= 0 { break; }
+        }
+        if eng.active_deck == 1 && !eng.crossfading {
+            swapped_off = true;
+            break;
+        }
+    }
+    assert(swapped_off);
+    let _, _ = measure_sink_mean_sq(eng, 70, 10);
+    let ms_rep_off, fr_rep_off = measure_sink_mean_sq(eng, 80, 10);
+    assert(fr_rep_off > 0);
+    let diff_off = if ms_init_off > ms_rep_off { ms_init_off - ms_rep_off } else { ms_rep_off - ms_init_off };
+    assert(diff_off < 0.001);
+
+    // 2. With lufs_norm = true, initial play, repeat, and manual restart must converge to the same loudness
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetLufsNorm, arg_bool: true, .. }));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueJumpIndex, arg_i64: 0, .. }));
+
+    let _, _ = measure_sink_mean_sq(eng, 200, 10);
+    let ms_init_on, fr_init_on = measure_sink_mean_sq(eng, 80, 10);
+    assert(fr_init_on > 0 && ms_init_on < ms_init_off * 0.5);
+    assert(eng.deck_a.target_gain < 0.6);
+
+    var swapped_on = false;
+    for _ in 500 {
+        let _ = eng.step_tick(10, changed);
+        loop {
+            let n = eng.sink.read_f32(buf[..]);
+            if n <= 0 { break; }
+        }
+        if eng.active_deck == 1 && !eng.crossfading {
+            swapped_on = true;
+            break;
+        }
+    }
+    assert(swapped_on);
+    let _, _ = measure_sink_mean_sq(eng, 150, 10);
+    let ms_rep_on, fr_rep_on = measure_sink_mean_sq(eng, 80, 10);
+    assert(fr_rep_on > 0);
+    let ratio = ms_rep_on / ms_init_on;
+    assert(ratio > 0.90 && ratio < 1.10);
+
+    // Turning lufs_norm OFF mid-playback immediately restores unity gain on the active repeated deck
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetLufsNorm, arg_bool: false, .. }));
+    let _, _ = measure_sink_mean_sq(eng, 10, 10);
+    let ms_restored, fr_restored = measure_sink_mean_sq(eng, 80, 10);
+    assert(fr_restored > 0 && ms_restored > ms_init_off * 0.95);
+    assert(eng.deck_b.target_gain == 1.0);
+}
+
 fn main() {
     test_icy_head_normalization();
     test_local_mmap_playback_and_seek();
@@ -1059,5 +1187,6 @@ fn main() {
     test_utf8_cyrillic_and_em_dash_local_paths();
     test_stage2_mp4_reject_large_moov_and_downmix();
     test_queue_revs_playlists_and_telemetry();
+    test_repeat_gain_and_lufs_consistency();
     print("daemon engine tests ok\n");
 }
