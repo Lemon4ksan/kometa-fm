@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Non-blocking localhost HTTP/1.1 + RFC 6455 WebSocket + TopicTree hub thread.
+// Non-blocking localhost HTTP/1.1 + RFC 6455 WebSocket hub thread.
 // NOTE: Strictly isolated from `engine.goose` / `ingest.goose` / `kometa_audio` so
 // `thread_fn hub_worker` never pulls in non-flat audio globals.
 namespace kometa_daemon;
@@ -51,7 +51,7 @@ fn hub_send_all(fd: i64, data: const u8[:]) -> bool {
             retries = 0;
         } else if sent == -2 {
             retries += 1;
-            guard retries < 4 else { return false; }
+            guard retries < 64 else { return false; }
             sleep_ms(1);
         } else {
             return false;
@@ -99,11 +99,8 @@ fn hub_send_http(
     return true;
 }
 
-fn hub_close_conn(tree: rt::TopicTree&, c: HubConn&) {
+fn hub_close_conn(c: HubConn&) {
     if c.fd > 0 {
-        if c.kind == HubConnKind.Ws {
-            let _ = tree.unsubscribe_all(c.fd);
-        }
         net::tcp_close(c.fd);
     }
     c.kind = HubConnKind.Free;
@@ -111,6 +108,35 @@ fn hub_close_conn(tree: rt::TopicTree&, c: HubConn&) {
     c.sub_state = false;
     c.sub_vis = false;
     c.rx_len = 0;
+}
+
+enum HubTopic {
+    State,
+    Vis,
+}
+
+fn hub_broadcast_ws(
+    conns:       HubConn[HUB_MAX_CONNS]&,
+    topic:       HubTopic,
+    payload:     const u8[:],
+    sub_changed: bool&,
+) {
+    guard payload.len > 0 && payload.len + 14 <= 65536 else { return; }
+    let opcode = if topic == HubTopic.State { rfc::WS_OPCODE_TEXT } else { rfc::WS_OPCODE_BINARY };
+    var ws_frame: u8[..65536] = [];
+    let no_mask: u8[4] = [0; 4];
+    rt::encode_ws_frame(ws_frame, opcode, payload, false, no_mask, true);
+    for i in HUB_MAX_CONNS {
+        if conns[i].kind != HubConnKind.Ws { continue; }
+        let want = if topic == HubTopic.State { conns[i].sub_state } else { conns[i].sub_vis };
+        if !want { continue; }
+        if !hub_send_all(conns[i].fd, ws_frame[..]) {
+            if conns[i].sub_vis {
+                sub_changed = true;
+            }
+            hub_close_conn(conns[i]);
+        }
+    }
 }
 
 fn hub_count_vis_subs(conns: const HubConn[HUB_MAX_CONNS]&) -> i32 {
@@ -135,7 +161,6 @@ fn hub_compact_rx(c: HubConn&, drop: i64) {
 fn hub_handle_ws_upgrade(
     c:          HubConn&,
     head:       const u8[:],
-    tree:       rt::TopicTree&,
     state_json: const u8[:],
 ) -> bool {
     let key, kcnt = rt::find_http1_header_counted(head, "Sec-WebSocket-Key");
@@ -156,7 +181,6 @@ fn hub_handle_ws_upgrade(
     c.kind = HubConnKind.Ws;
     c.sub_state = true;
     c.sub_vis = false;
-    let _ = tree.subscribe(c.fd, kometa_ipc::TOPIC_STATE);
 
     // Send initial state snapshot immediately on connect if already available.
     if state_json.len > 0 && state_json.len + 14 <= 65536 {
@@ -191,6 +215,42 @@ fn hub_parse_preset_post(body: const u8[:], out_cmd: kometa_ipc::DaemonCmd&) -> 
             let nm = json::read_string(r, scratch);
             kometa_ipc::ipc_set_text16(out_cmd.text, out_cmd.text_len, nm);
             name_seen = nm.len > 0 && nm.len <= 64;
+        } else {
+            json::skip(r);
+        }
+    };
+    guard json::finish(r) && !bad_action && name_seen else { return false; }
+    out_cmd.kind = kind;
+    return true;
+}
+
+fn hub_parse_playlist_post(body: const u8[:], out_cmd: kometa_ipc::DaemonCmd&) -> bool {
+    out_cmd = kometa_ipc::DaemonCmd { .. };
+    var r = json::reader(body);
+    var scratch: u8[>..] = [];
+    var kind = kometa_ipc::DaemonCmdKind.PlaylistLoad;
+    var bad_action = false;
+    var name_seen = false;
+    json::each_member(r) { key =>
+        if key == "action" {
+            let a = json::read_string(r, scratch);
+            if a == "load" {
+                kind = kometa_ipc::DaemonCmdKind.PlaylistLoad;
+            } else if a == "save" {
+                kind = kometa_ipc::DaemonCmdKind.PlaylistSave;
+            } else if a == "new" {
+                kind = kometa_ipc::DaemonCmdKind.PlaylistNew;
+            } else if a == "delete" {
+                kind = kometa_ipc::DaemonCmdKind.PlaylistDelete;
+            } else {
+                bad_action = true;
+            }
+        } else if key == "name" {
+            let nm = json::read_string(r, scratch);
+            kometa_ipc::ipc_set_text16(out_cmd.text, out_cmd.text_len, nm);
+            name_seen = nm.len > 0 && nm.len <= 512;
+        } else if key == "play" {
+            out_cmd.arg_bool = json::read_bool(r);
         } else {
             json::skip(r);
         }
@@ -256,11 +316,12 @@ fn hub_parse_http_req(raw: const u8[:]) -> HubHttpReq, i32 {
 }
 
 fn hub_handle_http_turn(
-    c:            HubConn&,
-    tree:         rt::TopicTree&,
-    state_json:   const u8[:],
-    presets_json: const u8[:],
-    apo_text:     const u8[:],
+    c:              HubConn&,
+    state_json:     const u8[:],
+    presets_json:   const u8[:],
+    apo_text:       const u8[:],
+    queue_json:     const u8[:],
+    playlists_json: const u8[:],
 ) -> bool {
     let req, pst = hub_parse_http_req(c.rx_buf[..c.rx_len]);
     if pst == 0 { return true; }
@@ -277,7 +338,7 @@ fn hub_handle_http_turn(
     let consumed = req.consumed;
 
     if path == kometa_ipc::API_ROUTE_WS && method == "GET" {
-        let ok_ws = hub_handle_ws_upgrade(c, head, tree, state_json);
+        let ok_ws = hub_handle_ws_upgrade(c, head, state_json);
         hub_compact_rx(c, consumed);
         return ok_ws;
     }
@@ -332,11 +393,33 @@ fn hub_handle_http_turn(
         let _ = hub_send_http(c.fd, 400, "application/json", "{\"ok\":false}", true);
         return false;
     }
+    if method == "GET" && path == kometa_ipc::API_ROUTE_QUEUE {
+        let out_b = if queue_json.len > 0 { queue_json } else { "{\"rev\":0,\"cursor\":-1,\"total\":0,\"items\":[]}" };
+        let ok = hub_send_http(c.fd, 200, "application/json", out_b, close_after);
+        hub_compact_rx(c, consumed);
+        return ok && !close_after;
+    }
+    if method == "GET" && path == kometa_ipc::API_ROUTE_PLAYLISTS {
+        let out_b = if playlists_json.len > 0 { playlists_json } else { "{\"rev\":0,\"active\":\"\",\"playlists\":[]}" };
+        let ok = hub_send_http(c.fd, 200, "application/json", out_b, close_after);
+        hub_compact_rx(c, consumed);
+        return ok && !close_after;
+    }
+    if method == "POST" && path == kometa_ipc::API_ROUTE_PLAYLISTS {
+        var plcmd = kometa_ipc::DaemonCmd { .. };
+        if hub_parse_playlist_post(body, plcmd) && qput(plcmd) {
+            let ok = hub_send_http(c.fd, 200, "application/json", "{\"ok\":true}", close_after);
+            hub_compact_rx(c, consumed);
+            return ok && !close_after;
+        }
+        let _ = hub_send_http(c.fd, 400, "application/json", "{\"ok\":false}", true);
+        return false;
+    }
     let _ = hub_send_http(c.fd, 404, "text/plain", "not found", true);
     return false;
 }
 
-fn hub_handle_ws_turn(c: HubConn&, tree: rt::TopicTree&, sub_changed: bool&) -> bool {
+fn hub_handle_ws_turn(c: HubConn&, sub_changed: bool&) -> bool {
     loop {
         if c.rx_len < 2 { return true; }
         let hdr, ok_h = rt::parse_ws_frame_header(c.rx_buf[..c.rx_len]);
@@ -372,24 +455,20 @@ fn hub_handle_ws_turn(c: HubConn&, tree: rt::TopicTree&, sub_changed: bool&) -> 
             if payload == "sub:vis" {
                 if !c.sub_vis {
                     c.sub_vis = true;
-                    let _ = tree.subscribe(c.fd, kometa_ipc::TOPIC_VIS);
                     sub_changed = true;
                 }
             } else if payload == "unsub:vis" {
                 if c.sub_vis {
                     c.sub_vis = false;
-                    let _ = tree.unsubscribe(c.fd, kometa_ipc::TOPIC_VIS);
                     sub_changed = true;
                 }
             } else if payload == "sub:state" {
                 if !c.sub_state {
                     c.sub_state = true;
-                    let _ = tree.subscribe(c.fd, kometa_ipc::TOPIC_STATE);
                 }
             } else if payload == "unsub:state" {
                 if c.sub_state {
                     c.sub_state = false;
-                    let _ = tree.unsubscribe(c.fd, kometa_ipc::TOPIC_STATE);
                 }
             } else {
                 var wcmd = kometa_ipc::DaemonCmd { .. };
@@ -403,42 +482,44 @@ fn hub_handle_ws_turn(c: HubConn&, tree: rt::TopicTree&, sub_changed: bool&) -> 
 }
 
 fn hub_pump_conn(
-    c:            HubConn&,
-    tree:         rt::TopicTree&,
-    state_json:   const u8[:],
-    presets_json: const u8[:],
-    apo_text:     const u8[:],
-    sub_changed:  bool&,
+    c:              HubConn&,
+    state_json:     const u8[:],
+    presets_json:   const u8[:],
+    apo_text:       const u8[:],
+    queue_json:     const u8[:],
+    playlists_json: const u8[:],
+    sub_changed:    bool&,
 ) {
     guard c.kind != HubConnKind.Free && c.fd > 0 else { return; }
     for _ in 4 {
         let room = HUB_RX_CAP - c.rx_len;
         if room <= 0 {
-            hub_close_conn(tree, c);
+            if c.sub_vis { sub_changed = true; }
+            hub_close_conn(c);
             return;
         }
         let n = net::tcp_recv_nonblocking_slice(c.fd, c.rx_buf[c.rx_len..HUB_RX_CAP]);
         if n == -2 { break; }
         if n <= 0 {
             if c.sub_vis { sub_changed = true; }
-            hub_close_conn(tree, c);
+            hub_close_conn(c);
             return;
         }
         c.rx_len += n;
         let alive = if c.kind == HubConnKind.Http {
-            hub_handle_http_turn(c, tree, state_json, presets_json, apo_text)
+            hub_handle_http_turn(c, state_json, presets_json, apo_text, queue_json, playlists_json)
         } else {
-            hub_handle_ws_turn(c, tree, sub_changed)
+            hub_handle_ws_turn(c, sub_changed)
         };
         if !alive {
             if c.sub_vis { sub_changed = true; }
-            hub_close_conn(tree, c);
+            hub_close_conn(c);
             return;
         }
     }
 }
 
-// Thread actor running non-blocking HTTP/1.1 + WebSocket TopicTree hub on `127.0.0.1:<args.port>`.
+// Thread actor running non-blocking HTTP/1.1 + WebSocket hub on `127.0.0.1:<args.port>`.
 thread_fn hub_worker(args: HubArgs) {
     if !net::tcp_init() {
         let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: 0, ready: false });
@@ -455,20 +536,27 @@ thread_fn hub_worker(args: HubArgs) {
     let _ = net::tcp_set_nonblocking(lfd, true);
     qlimit<kometa_ipc::DaemonVisPacket>(4);
     qlimit<kometa_ipc::HubMetaMsg>(8);
+    qlimit<kometa_ipc::DaemonQueueText>(4);
+    qlimit<kometa_ipc::DaemonPlaylistList>(4);
 
-    var conns: HubConn[HUB_MAX_CONNS] = [HubConn { .. }; HUB_MAX_CONNS];
-    var tree = rt::TopicTree { .. };
-    var state_json:    u8[>..] = [];
-    var presets_json:  u8[>..] = [];
-    var apo_text:      u8[>..] = [];
-    var vis_raw:       u8[>..] = [];
-    var last_vis_subs: i32     = -1;
+    var conns:          HubConn[HUB_MAX_CONNS] = [HubConn { .. }; HUB_MAX_CONNS];
+    var state_json:     u8[>..]                = [];
+    var presets_json:   u8[>..]                = [];
+    var apo_text:       u8[>..]                = [];
+    var queue_json:     u8[>..]                = [];
+    var playlists_json: u8[>..]                = [];
+    var vis_raw:        u8[>..]                = [];
+    var last_vis_subs:  i32                    = -1;
+    var qtxt = kometa_ipc::DaemonQueueText { .. };
+    var pllist = kometa_ipc::DaemonPlaylistList { .. };
 
     presets_json.append("{\"presets\":[]}");
+    queue_json.append("{\"rev\":0,\"cursor\":-1,\"total\":0,\"items\":[]}");
+    playlists_json.append("{\"rev\":0,\"active\":\"\",\"playlists\":[]}");
     let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: bound_port, ready: true });
     defer {
         for i in HUB_MAX_CONNS {
-            hub_close_conn(tree, conns[i]);
+            hub_close_conn(conns[i]);
         }
     };
 
@@ -497,6 +585,7 @@ thread_fn hub_worker(args: HubArgs) {
         }
 
         // 2. Drain latest snapshots, presets, and APO text from engine
+        var sub_changed = false;
         var got_snap = false;
         var snap = kometa_ipc::DaemonStateSnapshot { .. };
         loop {
@@ -508,7 +597,7 @@ thread_fn hub_worker(args: HubArgs) {
         if got_snap {
             let _ = kometa_ipc::snapshot_to_json(snap, state_json);
             if state_json.len > 0 {
-                let _ = tree.publish_text(kometa_ipc::TOPIC_STATE, state_json[..]);
+                hub_broadcast_ws(conns, HubTopic.State, state_json[..], sub_changed);
             }
         }
 
@@ -531,10 +620,40 @@ thread_fn hub_worker(args: HubArgs) {
             apo_text.append(kometa_ipc::ipc_text(a.data, a.len));
         }
 
+        var got_qt = false;
+        loop {
+            let qt, ok_qt = qpoll<kometa_ipc::DaemonQueueText>();
+            if !ok_qt { break; }
+            qtxt = qt;
+            got_qt = true;
+        }
+        if got_qt {
+            queue_json.clear();
+            queue_json.append(kometa_ipc::ipc_text(qtxt.data, qtxt.len));
+        }
+
+        var got_pl = false;
+        loop {
+            let pl, ok_pl = qpoll<kometa_ipc::DaemonPlaylistList>();
+            if !ok_pl { break; }
+            pllist = pl;
+            got_pl = true;
+        }
+        if got_pl {
+            kometa_ipc::playlists_to_json(pllist, playlists_json);
+        }
+
         // 3. Drain non-blocking HTTP/WS frames and update subscription counts
-        var sub_changed = false;
         for i in HUB_MAX_CONNS {
-            hub_pump_conn(conns[i], tree, state_json[..], presets_json[..], apo_text[..], sub_changed);
+            hub_pump_conn(
+                conns[i],
+                state_json[..],
+                presets_json[..],
+                apo_text[..],
+                queue_json[..],
+                playlists_json[..],
+                sub_changed,
+            );
         }
 
         // 4. Broadcast latest binary VIS1 frame when vis subscribers > 0
@@ -546,10 +665,13 @@ thread_fn hub_worker(args: HubArgs) {
             vis_pkt = vp;
             got_vis = true;
         }
-        let vis_subs = hub_count_vis_subs(conns);
+        var vis_subs = hub_count_vis_subs(conns);
         if got_vis && vis_subs > 0 {
             if kometa_ipc::vis_encode(vis_pkt, vis_raw) && vis_raw.len > 0 {
-                let _ = tree.publish_binary(kometa_ipc::TOPIC_VIS, vis_raw[..]);
+                hub_broadcast_ws(conns, HubTopic.Vis, vis_raw[..], sub_changed);
+                if sub_changed {
+                    vis_subs = hub_count_vis_subs(conns);
+                }
             }
         }
 

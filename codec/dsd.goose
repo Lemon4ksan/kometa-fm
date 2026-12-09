@@ -525,12 +525,14 @@ fn dsd_parse_dsf_header(src: const u8[:], target_pcm_rate: u32) -> DsdHeader, Co
         return DsdHeader { .. }, CodecError.InvalidHeader;
     }
 
-    let payload_off: i64 = data_off + DSD_DSF_DATA_HDR_SIZE;
-    var data_size: u64 = data_chunk_size - (DSD_DSF_DATA_HDR_SIZE as u64);
+    let payload_off:     i64 = data_off + DSD_DSF_DATA_HDR_SIZE;
+    let raw_data_size:   u64 = data_chunk_size - (DSD_DSF_DATA_HDR_SIZE as u64);
     let payload_off_u64: u64 = payload_off as u64;
-    if id3_ptr > payload_off_u64 && data_size > id3_ptr - payload_off_u64 {
-        data_size = id3_ptr - payload_off_u64;
-    }
+    let data_size: u64 = if id3_ptr > payload_off_u64 {
+        min(raw_data_size, id3_ptr - payload_off_u64)
+    } else {
+        raw_data_size
+    };
 
     let ch_u64:             u64 = ch_num;
     let max_bytes_per_ch:   u64 = data_size / ch_u64;

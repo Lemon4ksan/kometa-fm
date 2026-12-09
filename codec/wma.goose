@@ -365,6 +365,54 @@ fn reset(dec: WmaDecoder&) {
     dec.flush();
 }
 
+// Initializes a caller-owned `WmaDecoder` in place from parsed ASF
+// WAVEFORMATEX / WAVEFORMATEXTENSIBLE fields without copying the ~1.15 MiB
+// decoder struct by value.
+//
+// Example:
+//   let err = wma_init_waveformat_into(dec, 0x0161, 2, 44100, 16000, 2973, 16, codec_data)
+fn wma_init_waveformat_into(
+    dec:               WmaDecoder&,
+    format_tag:        u16,
+    channels:          u16,
+    sample_rate:       u32,
+    avg_bytes_per_sec: u32,
+    block_align:       u16,
+    bits_per_sample:   u16,
+    codec_data:        const u8[:],
+) -> CodecError {
+    dec.kind = WmaCodecKind.Unknown;
+    dec.downmix_stereo = false;
+    dec.flush();
+    guard channels > 0 && channels <= (WMA_MAX_CHANNELS as! u16) else {
+        return CodecError.UnsupportedChannelLayout;
+    }
+    guard sample_rate > 0 && sample_rate <= 192000 else {
+        return CodecError.UnsupportedSampleRate;
+    }
+    guard block_align > 0 && block_align <= (WMA_MAX_SUPERFRAME_BYTES as! u16) else {
+        return CodecError.InvalidHeader;
+    }
+
+    dec.format_tag = format_tag;
+    dec.channels = channels;
+    dec.sample_rate = sample_rate;
+    dec.avg_bytes_per_sec = avg_bytes_per_sec;
+    dec.block_align = block_align;
+    dec.bits_per_sample = bits_per_sample;
+
+    if format_tag == WMA_FORMAT_V1 || format_tag == WMA_FORMAT_V2 {
+        return wma_v1_init(dec, format_tag, codec_data);
+    }
+    if format_tag == WMA_FORMAT_PRO {
+        return wma_pro_init(dec, codec_data);
+    }
+    if format_tag == WMA_FORMAT_LOSSLESS {
+        return wma_ll_init(dec, codec_data);
+    }
+    return CodecError.UnsupportedFormat;
+}
+
 // Initializes a WMA decoder from parsed ASF WAVEFORMATEX / WAVEFORMATEXTENSIBLE fields.
 //
 // Example:
@@ -379,36 +427,17 @@ fn wma_init_waveformat(
     codec_data:        const u8[:],
 ) -> WmaDecoder, CodecError {
     var dec: WmaDecoder = WmaDecoder {};
-    guard channels > 0 && channels <= (WMA_MAX_CHANNELS as! u16) else {
-        return dec, CodecError.UnsupportedChannelLayout;
-    }
-    guard sample_rate > 0 && sample_rate <= 192000 else {
-        return dec, CodecError.UnsupportedSampleRate;
-    }
-    guard block_align > 0 && block_align <= (WMA_MAX_SUPERFRAME_BYTES as! u16) else {
-        return dec, CodecError.InvalidHeader;
-    }
-
-    dec.format_tag = format_tag;
-    dec.channels = channels;
-    dec.sample_rate = sample_rate;
-    dec.avg_bytes_per_sec = avg_bytes_per_sec;
-    dec.block_align = block_align;
-    dec.bits_per_sample = bits_per_sample;
-
-    if format_tag == WMA_FORMAT_V1 || format_tag == WMA_FORMAT_V2 {
-        let err: CodecError = wma_v1_init(dec, format_tag, codec_data);
-        return dec, err;
-    }
-    if format_tag == WMA_FORMAT_PRO {
-        let err: CodecError = wma_pro_init(dec, codec_data);
-        return dec, err;
-    }
-    if format_tag == WMA_FORMAT_LOSSLESS {
-        let err: CodecError = wma_ll_init(dec, codec_data);
-        return dec, err;
-    }
-    return dec, CodecError.UnsupportedFormat;
+    let err = wma_init_waveformat_into(
+        dec,
+        format_tag,
+        channels,
+        sample_rate,
+        avg_bytes_per_sec,
+        block_align,
+        bits_per_sample,
+        codec_data,
+    );
+    return dec, err;
 }
 
 fn wma_v1_init(dec: WmaDecoder&, format_tag: u16, codec_data: const u8[:]) -> CodecError {

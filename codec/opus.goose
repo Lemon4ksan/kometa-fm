@@ -56,7 +56,7 @@ struct OggOpusDecoder {
     skip_remaining: i64              = 0,
     gain_linear:    f32              = 1.0,
     headers_parsed: bool             = false,
-    hybrid_delay:   f32[240]         = [0.0; 240], // 120 samples x 2 ch
+    frame_scratch:  f32[7536]        = [0.0; 7536], // silk(1920) + celt(1920) + red(480) + resamp(3216)
 }
 
 fn opus_reset_streams(dec: OggOpusDecoder&) {
@@ -68,12 +68,9 @@ fn opus_reset_streams(dec: OggOpusDecoder&) {
         dec.extra_celt[i].reset();
         dec.extra_silk[i].reset();
     }
-    for i in 240 {
-        dec.hybrid_delay[i] = 0.0;
-    }
 }
 
-// Resets Ogg packet reader, CELT, SILK, `pre_skip`, and Hybrid delay buffers.
+// Resets Ogg packet reader, CELT, SILK, and `pre_skip` state.
 fn reset(dec: OggOpusDecoder&) {
     dec.ogg.reset();
     opus_reset_streams(dec);
@@ -295,9 +292,11 @@ fn opus_decode_single_frame(
     toc:     const OpusTocInfo&,
     frame:   const u8[:],
     out_pcm: f32[:],
+    scratch: f32[:],
 ) -> CodecError {
+    guard out_ch == 1 || out_ch == 2 else { return CodecError.UnsupportedChannelLayout; }
     let nsamp = toc.frame_size * out_ch;
-    guard out_pcm.len >= nsamp else { return CodecError.OutputBufferTooSmall; }
+    guard out_pcm.len >= nsamp && scratch.len >= 7536 else { return CodecError.OutputBufferTooSmall; }
 
     let prev_mode = silk.prev_mode;
     let prev_red = silk.prev_redundancy;
@@ -329,12 +328,16 @@ fn opus_decode_single_frame(
         silk.reset();
     }
 
-    var silk_pcm: f32[1920] = [0.0; 1920];
+    let silk_pcm = scratch[0..1920];
+    let celt_pcm = scratch[1920..3840];
+    let red_pcm = scratch[3840..4320];
+    let resamp_scratch = scratch[4320..7536];
     let silk_fs: i64 = if toc.mode == 1 { 16 } else { toc.fs_khz };
     let serr = if toc.mode == 1 {
-        silk_decode_frame(silk, ec, frame, silk_fs, toc.frame_ms, out_ch, toc.coded_ch, silk_pcm[..])
+        guard nsamp <= 1920 else { return CodecError.UnsupportedBlockSize; }
+        silk_decode_frame(silk, ec, frame, silk_fs, toc.frame_ms, out_ch, toc.coded_ch, silk_pcm, resamp_scratch)
     } else {
-        silk_decode_frame(silk, ec, frame, silk_fs, toc.frame_ms, out_ch, toc.coded_ch, out_pcm)
+        silk_decode_frame(silk, ec, frame, silk_fs, toc.frame_ms, out_ch, toc.coded_ch, out_pcm, resamp_scratch)
     };
     if !serr.ok() {
         return serr;
@@ -366,13 +369,12 @@ fn opus_decode_single_frame(
         }
     }
 
-    var red_pcm: f32[480] = [0.0; 480];
     var red_ok = false;
     if redundancy != 0 && celt_to_silk != 0 {
         var red_ec = OpusRangeDec {};
         let red_slice = frame[main_len..main_len + redundancy_bytes];
         red_ec.ec_init(red_slice);
-        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm[..]);
+        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm);
         red_ok = rerr.ok();
     }
 
@@ -380,10 +382,9 @@ fn opus_decode_single_frame(
         if prev_mode >= 0 && toc.mode != prev_mode && !prev_red {
             celt.reset();
         }
-        var celt_pcm: f32[1920] = [0.0; 1920];
         let main_slice = frame[..main_len];
         let cerr = celt_decode_frame(
-            celt, ec, main_slice, toc.frame_size, out_ch, toc.coded_ch, 17, toc.celt_end, celt_pcm[..],
+            celt, ec, main_slice, toc.frame_size, out_ch, toc.coded_ch, 17, toc.celt_end, celt_pcm,
         );
         if !cerr.ok() {
             return cerr;
@@ -398,7 +399,7 @@ fn opus_decode_single_frame(
         var red_ec = OpusRangeDec {};
         let red_slice = frame[main_len..main_len + redundancy_bytes];
         red_ec.ec_init(red_slice);
-        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm[..]);
+        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm);
         if rerr.ok() {
             let tail = (toc.frame_size - 120) * out_ch;
             opus_smooth_fade(out_pcm[tail..], red_pcm[120 * out_ch..], out_pcm[tail..], 120, out_ch);
@@ -618,7 +619,9 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
     if dec.head.mapping_family == 0 {
         let toc = opus_parse_toc(pkt[0]);
         if toc.count_code == 0 {
-            let ferr = opus_decode_single_frame(dec.celt, dec.silk, ch, toc, pkt[1..pkt.len], out_pcm);
+            let ferr = opus_decode_single_frame(
+                dec.celt, dec.silk, ch, toc, pkt[1..pkt.len], out_pcm, dec.frame_scratch[..],
+            );
             if !ferr.ok() {
                 return DecodeResult { err: ferr };
             }
@@ -646,7 +649,7 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
             let dst_off = i * ptoc.frame_size * ch;
             let ferr = opus_decode_single_frame(
                 dec.celt, dec.silk, ch, ptoc, pkt[f_off..f_off + f_len],
-                out_pcm[dst_off..dst_off + ptoc.frame_size * ch],
+                out_pcm[dst_off..dst_off + ptoc.frame_size * ch], dec.frame_scratch[..],
             );
             if !ferr.ok() {
                 return DecodeResult { err: ferr };
@@ -712,9 +715,13 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
             let dslice = stream_pcm[dst_off..dst_off + stoc.frame_size * s_ch];
             var derr = CodecError.None;
             if s == 0 {
-                derr = opus_decode_single_frame(dec.celt, dec.silk, s_ch, stoc, fslice, dslice);
+                derr = opus_decode_single_frame(
+                    dec.celt, dec.silk, s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
+                );
             } else {
-                derr = opus_decode_single_frame(dec.extra_celt[s - 1], dec.extra_silk[s - 1], s_ch, stoc, fslice, dslice);
+                derr = opus_decode_single_frame(
+                    dec.extra_celt[s - 1], dec.extra_silk[s - 1], s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
+                );
             }
             if !derr.ok() {
                 return DecodeResult { err: derr };

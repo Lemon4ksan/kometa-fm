@@ -7,7 +7,8 @@
 import std;
 import os;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import etch from "../../goose-etch";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
@@ -145,7 +146,11 @@ fn test_responsive_renders() {
     loon::snapshot(f_wide, out);
     assert(find(out[..], "Queue (2)") >= 0);
     assert(find(out[..], "Track A") >= 0);
+    assert(find(out[..], "Playlists") >= 0);
+    assert(find(out[..], "Now Playing") >= 0);
+    assert(find(out[..], "[D] DSP Tools") >= 0);
     assert(find(out[..], "File Browser") >= 0);
+    assert(find(out[..], "DSP & SignalGenerator") < 0);
 
     // Tiny fallback
     var f_tiny = loon::Frame { .. };
@@ -172,7 +177,7 @@ fn test_headless_interaction_session() {
 
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
         // Switch mode -> Graphic10, tab to Vis ('2') + toggle tap ('v'), tab to Queue ('3') + URL input
-        assert(loon_test::send(sess, "m2v3\t\thttp://live.fm/a.aac\r\x1b[27u q"));
+        assert(loon_test::send(sess, "m2v3\t\t\t\thttp://live.fm/a.aac\r\x1b[27u q"));
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
@@ -357,12 +362,12 @@ fn test_presets_apo_paste_mouse_and_queue_cmds() {
     assert(find(zout[..], "KOMETA MK-II Keymap") >= 0);
     m.show_help = false;
 
-    // QueueReorder ('J'), Crossfade ('}'), QueueClear ('X'), Mouse Tab-2 click (15,3) & WheelUp (10,10)
+    // QueueReorder ('J'), Crossfade ('}'), QueueClear ('X'), Mouse Tab-2 click (15,3) & WheelUp (10,10) + Row-0 Seek (50,1)
     m.rec_count = 0;
     m.snap.duration_ms = 60000;
     m.snap.crossfade_curve = 1;
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        assert(loon_test::send(sess, "3J}X\x1b[<0;15;3M\x1b[<64;10;10M\x1b[<0;5;2Mq"));
+        assert(loon_test::send(sess, "3J}X\x1b[<0;15;3M\x1b[<64;10;10M\x1b[<0;50;1Mq"));
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
@@ -503,8 +508,8 @@ fn test_step4_rec_clip_cue_and_swap() {
     loon::snapshot(f, out);
     assert(find(out[..], "[z] Tape") >= 0);
     assert(find(out[..], "z Tape") < 0);
-    assert(find(out[..], "q Bg | ^Q Stop") >= 0);
-    assert(find(out[..], "m Mode") >= 0);
+    assert(find(out[..], "[ EQ APO ]") >= 0 && find(out[..], "1 EQ APO") < 0);
+    assert(find(out[..], "Drag Plot/Div") >= 0);
     assert(find(out[..], "[m:Param]") >= 0);
     assert(find(out[..], "[Byp:--]") >= 0);
     assert(find(out[..], "[Auto:--]") >= 0);
@@ -551,6 +556,12 @@ fn test_step4_rec_clip_cue_and_swap() {
 
     // First-open Quick Guide renders q vs Ctrl+Q explanation, marks .tui_welcomed once, and Ctrl+Q emits DaemonCmdKind.Quit
     let wdir = str(".lit/cache/tui_welcome_", kometa_ipc::proc_pid());
+    let wflag = str(wdir[..], "/.tui_welcomed");
+    defer {
+        let _ = delete_file(wflag[..]);
+        let _ = delete_dir(wdir[..]);
+    }
+    let _ = delete_file(wflag[..]);
     assert(make_dir(".lit"));
     assert(make_dir(".lit/cache"));
     let _ = make_dir(wdir[..]);
@@ -567,7 +578,7 @@ fn test_step4_rec_clip_cue_and_swap() {
     // Dismiss welcome with Enter, enter URL typing mode, and verify Ctrl+Q (\x11) stops daemon cleanly
     mloc.rec_count = 0;
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        assert(loon_test::send(sess, "\r3\t\t\x11"));
+        assert(loon_test::send(sess, "\r3\t\t\t\t\x11"));
         assert(kometa_tui::tui_run(sess, mloc, 15));
         true
     });
@@ -730,11 +741,607 @@ fn test_fixed_width_formatters_and_dedup() {
     assert(find(out[..], "(  9%)  LUFS-S: -15.2") >= 0);
 }
 
+fn test_chrome_footer_eq_split_and_fader_drag() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    m.snap.duration_ms = 60000;
+    m.snap.position_ms = 30000;
+    m.vis.position_ms = 30000;
+    m.snap.volume = 0.80;
+    m.snap.playback_rate = 1.0;
+
+    var f = loon::Frame { .. };
+    var row0: u8[>..] = [];
+    var row2: u8[>..] = [];
+    var foot: u8[>..] = [];
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, loon::Rect { 0, 0, 120, 1 }, row0);
+    loon::snapshot(f, loon::Rect { 0, 2, 120, 1 }, row2);
+    loon::snapshot(f, loon::Rect { 0, 33, 120, 1 }, foot);
+
+    // Seek bar shares row 0 with track title; tabs on row 2 drop `1 2 3`; Vol/Rate/EQ sit in footer right
+    assert(find(row0[..], "50%") >= 0 && find(row0[..], "Vol:") < 0);
+    assert(find(row2[..], "[ EQ APO ]") >= 0 && find(row2[..], "[ Visualizer ]") >= 0 && find(row2[..], "[ Queue & Sources ]") >= 0);
+    assert(find(row2[..], "1 EQ APO") < 0);
+    assert(find(foot[..], "Vol: 80%") >= 0 && find(foot[..], "1.00x") >= 0 && find(foot[..], "EQ:ON") >= 0);
+    assert(m.seek_rect.y == 0 && m.seek_rect.width >= 10);
+    assert(m.eq_div_rect.height == 1);
+
+    // Clicking y=1 hairline divider above tabs must NOT emit SeekAbsMs
+    m.rec_count = 0;
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    let div_x = m.seek_rect.x + 4 + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", div_x, ";2Mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!has_cmd(m, kometa_ipc::DaemonCmdKind.SeekAbsMs));
+
+    // Clicking & dragging EQ horizontal divider changes eq_split_pct; 1-row drag down moves strictly +1 row; double-click resets to 48
+    let eq_y0 = m.eq_div_rect.y + 1;
+    let eq_y1 = eq_y0 - 4;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;20;", eq_y0, "M\x1b[<32;20;", eq_y1, "M\x1b[<0;20;", eq_y1, "mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.eq_split_pct < 48);
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    let eq_dy = m.eq_div_rect.y + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;20;", eq_dy, "M\x1b[<0;20;", eq_dy, "Mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.eq_split_pct == 48 && m.eq_top_rows == 0);
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    let dn_y0 = m.eq_div_rect.y + 1;
+    let dn_h0 = (m.eq_div_rect.y - m.eq_view_rect.y) + 1;
+    let dn_y1 = dn_y0 + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;20;", dn_y0, "M\x1b[<32;20;", dn_y1, "M\x1b[<0;20;", dn_y1, "mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.eq_top_rows == dn_h0 + 1);
+
+    // Queue double-click triggers QueueJumpIndex immediately
+    m.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "3q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    let q_x = m.q_list_rect.x + 2 + 1;
+    let q_y = m.q_list_rect.y + 1 + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", q_x, ";", q_y, "M\x1b[<0;", q_x, ";", q_y, "Mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.QueueJumpIndex));
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "1q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+
+    // Footer EQ:ON click toggles bypass
+    let eq_fx = m.eq_footer_rect.x + 2 + 1;
+    let eq_fy = m.eq_footer_rect.y + 1;
+    assert(!m.snap.eq_bypass);
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", eq_fx, ";", eq_fy, "Mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_bypass);
+
+    // Graphic-10 fader vertical click & drag moves gain to positive/negative dB
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "m q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    let fd_x = m.eq_body_rect.x + 6 + 2;
+    let fd_top = m.eq_fader_y0 + 1;
+    let fd_bot = m.eq_fader_y0 + m.eq_fader_h;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", fd_x, ";", fd_top, "M\x1b[<32;", fd_x, ";", fd_bot, "M\x1b[<0;", fd_x, ";", fd_bot, "mq")));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.snap.eq_bands[0].gain_db < -3.0);
+}
+
+fn find_cmd_kind(m: const kometa_tui::TuiModel&, k: kometa_ipc::DaemonCmdKind) -> kometa_ipc::DaemonCmd, bool {
+    let n = min(m.rec_count, 16);
+    for i in n {
+        if m.rec_cmds[i].kind == k { return m.rec_cmds[i], true; }
+    }
+    return kometa_ipc::DaemonCmd { .. }, false;
+}
+
+fn test_screen3_full_queue_reorder_and_wheel() {
+    defer { kometa_tui::tui_queue_reset(); kometa_tui::tui_browser_reset(); }
+    kometa_tui::tui_queue_reset();
+    kometa_tui::tui_browser_reset();
+
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    m.show_welcome = false;
+    m.screen = kometa_tui::TuiScreen.QueueSources;
+    m.q_focus = kometa_tui::QueueSubFocus.QueueList;
+
+    var q_refs: kometa_ipc::QueueItemRef[24] = [kometa_ipc::QueueItemRef { .. }; 24];
+    var q_lbls: u8[32][24]                   = [[0; 32]; 24];
+    var q_uris: u8[48][24]                   = [[0; 48]; 24];
+    for i in 24 {
+        let lbl = str(if i + 1 < 10 { "0" } else { "" }, i + 1, " Track");
+        let uri = str("file:///music/t", i + 1, ".mp3");
+        q_lbls[i][..lbl.len].copy_from(lbl[..]);
+        q_uris[i][..uri.len].copy_from(uri[..]);
+        q_refs[i] = kometa_ipc::QueueItemRef {
+            uri:         q_uris[i][..uri.len],
+            label:       q_lbls[i][..lbl.len],
+            duration_ms: 95000 + ((i as u64) * 1000),
+            is_stream:   false,
+        };
+    }
+    var q_pkt = kometa_ipc::DaemonQueueText { .. };
+    assert(kometa_ipc::ipc_encode_queue_text(42, 0, 24, q_refs[..], q_pkt));
+    assert(kometa_tui::tui_queue_sync_text(q_pkt));
+    m.snap.queue_count = 24;
+
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Queue (24)") >= 0);
+    assert(find(out[..], "01 Track") >= 0);
+    assert(find(out[..], "24 Track") < 0);
+
+    // Wheel scroll over Queue list scrolls q_scroll without changing volume, then Shift+Down/Up reorders.
+    let wx = m.q_list_rect.x + 3;
+    let wy = m.q_list_rect.y + 3;
+    let rx = m.q_rep_rect.x + 1;
+    let ry = m.q_rep_rect.y + 1;
+    let sx = m.q_shuf_rect.x + 1;
+    let sy = m.q_shuf_rect.y + 1;
+    let wheel_dn = str("\x1b[<65;", wx, ";", wy, "M");
+    let click_rep = str("\x1b[<0;", rx, ";", ry, "M\x1b[<0;", rx, ";", ry, "m");
+    let click_shuf = str("\x1b[<0;", sx, ";", sy, "M\x1b[<0;", sx, ";", sy, "m");
+
+    m.rec_count = 0;
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[1;2B"));
+        for _ in 6 { assert(loon_test::send(sess, wheel_dn[..])); }
+        assert(loon_test::send(sess, click_rep[..]));
+        assert(loon_test::send(sess, click_shuf[..]));
+        assert(loon_test::send(sess, "q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.q_scroll > 0);
+    assert(m.snap.volume > 0.79 && m.snap.volume < 0.81);
+    let mv_cmd, has_mv = find_cmd_kind(m, kometa_ipc::DaemonCmdKind.QueueMove);
+    assert(has_mv && mv_cmd.arg_i64 == 0 && mv_cmd.arg_i64_b == 1);
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SetRepeat));
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SetShuffle));
+
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "24 Track") >= 0);
+}
+
+fn test_screen3_file_browser_drives_filter_and_path() {
+    let base_dir = str(".lit/cache/tui_s3_br_", kometa_ipc::proc_pid());
+    let alb_dir = str(base_dir[..], "/Albums");
+    let hid_dir = str(base_dir[..], "/.hidden_dir");
+    let flac_p = str(base_dir[..], "/01_song.flac");
+    let mp3_p = str(base_dir[..], "/02_mix.mp3");
+    let hid_p = str(base_dir[..], "/.hidden.mp3");
+    let txt_p = str(base_dir[..], "/notes.txt");
+    defer {
+        let _ = delete_file(flac_p[..]);
+        let _ = delete_file(mp3_p[..]);
+        let _ = delete_file(hid_p[..]);
+        let _ = delete_file(txt_p[..]);
+        let _ = delete_dir(alb_dir[..]);
+        let _ = delete_dir(hid_dir[..]);
+        let _ = delete_dir(base_dir[..]);
+        kometa_tui::tui_browser_reset();
+    }
+    if !is_dir(".lit") { let _ = make_dir(".lit"); }
+    if !is_dir(".lit/cache") { let _ = make_dir(".lit/cache"); }
+    let _ = make_dir(base_dir[..]);
+    let _ = make_dir(alb_dir[..]);
+    let _ = make_dir(hid_dir[..]);
+    assert(write_file(flac_p[..], "fLaC"));
+    assert(write_file(mp3_p[..], "ID3"));
+    assert(write_file(hid_p[..], "ID3"));
+    assert(write_file(txt_p[..], "notes"));
+
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    m.show_welcome = false;
+    m.screen = kometa_tui::TuiScreen.QueueSources;
+    m.q_focus = kometa_tui::QueueSubFocus.FileBrowser;
+    assert(kometa_tui::tui_browser_open_dir(m, base_dir[..], true));
+
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    let p_alb = find(out[..], "[DIR] Albums");
+    let p_flac = find(out[..], "01_song.flac");
+    assert(p_alb >= 0 && p_flac > p_alb);
+    assert(find(out[..], "02_mix.mp3") >= 0);
+    assert(find(out[..], "notes.txt") < 0);
+    assert(find(out[..], ".hidden.mp3") < 0);
+    assert(find(out[..], ".hidden_dir") < 0);
+
+    // Toggle [All] via button click -> non-media & hidden files appear; then inspect Path edit + Drives.
+    let fx = m.q_all_btn_rect.x + 1;
+    let fy = m.q_all_btn_rect.y + 1;
+    let px = m.q_path_rect.x + 8;
+    let py = m.q_path_rect.y + 1;
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", fx, ";", fy, "M\x1b[<0;", fx, ";", fy, "m")[..]));
+        assert(loon_test::send(sess, str("\x1b[<0;", px, ";", py, "M\x1b[<0;", px, ";", py, "m")[..]));
+        assert(loon_test::send(sess, "\x1b[27u q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.browser_filter_all);
+    assert(!m.browser_path_edit);
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "notes.txt") >= 0);
+    assert(find(out[..], ".hidden.mp3") >= 0);
+
+    // Drives view & Windows root Backspace -> Drives (prevents broken `C:/..`).
+    if is_dir("C:/") {
+        assert(kometa_tui::tui_browser_open_dir(m, "C:/", true));
+        m.q_focus = kometa_tui::QueueSubFocus.FileBrowser;
+        assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+            assert(loon_test::send(sess, "\x7fq"));
+            assert(kometa_tui::tui_run(sess, m, 15));
+            true
+        });
+        assert(kometa_tui::g_browser.in_drives);
+        assert(loon::begin(f, 120, 34));
+        kometa_tui::tui_paint(m, f);
+        loon::snapshot(f, out);
+        assert(find(out[..], "[DRV]") >= 0);
+    }
+}
+
+fn test_screen3_playlists_ui_and_crud() {
+    defer { kometa_tui::tui_queue_reset(); kometa_tui::tui_browser_reset(); }
+    kometa_tui::tui_queue_reset();
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    m.show_welcome = false;
+    m.screen = kometa_tui::TuiScreen.QueueSources;
+    m.q_focus = kometa_tui::QueueSubFocus.Playlists;
+
+    var pl = kometa_ipc::DaemonPlaylistList { count: 2, rev: 1, .. };
+    kometa_ipc::ipc_set_text8(pl.names[0], pl.lens[0], "Morning");
+    kometa_ipc::ipc_set_text8(pl.names[1], pl.lens[1], "Night");
+    kometa_ipc::ipc_set_text8(pl.active, pl.active_len, "Morning");
+    kometa_tui::model_sync_playlists(m, pl);
+
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Playlists [Morning]") >= 0);
+    assert(find(out[..], "Night") >= 0);
+    assert(find(out[..], "[+New]") >= 0 && find(out[..], "[Save]") >= 0 && find(out[..], "[Del]") >= 0);
+
+    m.rec_count = 0;
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "\x1b[B\rnChill\rsxq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.pl_creating);
+    assert(m.pl_sel == 1 && m.playlists.count == 2);
+    let ld_c, ok_l = find_cmd_kind(m, kometa_ipc::DaemonCmdKind.PlaylistLoad);
+    assert(ok_l && kometa_ipc::ipc_text(ld_c.text, ld_c.text_len) == "Night");
+    let new_c, ok_n = find_cmd_kind(m, kometa_ipc::DaemonCmdKind.PlaylistNew);
+    assert(ok_n && kometa_ipc::ipc_text(new_c.text, new_c.text_len) == "Chill");
+    let sv_c, ok_s = find_cmd_kind(m, kometa_ipc::DaemonCmdKind.PlaylistSave);
+    assert(ok_s && kometa_ipc::ipc_text(sv_c.text, sv_c.text_len) == "Chill");
+    let del_c, ok_d = find_cmd_kind(m, kometa_ipc::DaemonCmdKind.PlaylistDelete);
+    assert(ok_d && kometa_ipc::ipc_text(del_c.text, del_c.text_len) == "Chill");
+}
+
+fn test_screen3_dsp_modal_and_splitters() {
+    let base_dir = str(".lit/cache/tui_s3_cfg_", kometa_ipc::proc_pid());
+    let cfg_path = str(base_dir[..], "/tui_vis.json");
+    defer {
+        let _ = delete_file(cfg_path[..]);
+        let _ = delete_dir(base_dir[..]);
+    }
+    if !is_dir(".lit") { let _ = make_dir(".lit"); }
+    if !is_dir(".lit/cache") { let _ = make_dir(".lit/cache"); }
+    let _ = make_dir(base_dir[..]);
+
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    kometa_ipc::ipc_set_text16(m.vis_cfg_path, m.vis_cfg_len, cfg_path[..]);
+    m.show_welcome = false;
+    m.screen = kometa_tui::TuiScreen.QueueSources;
+
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    let dx = m.q_div_rect.x + 1;
+    let dy = m.q_div_rect.y + 4;
+    let rx = m.q_rdiv_rect.x + max(1, m.q_rdiv_rect.width - 6);
+    let ry = m.q_rdiv_rect.y + 1;
+
+    // Open DSP modal via 'D', inspect layout, click [w]Pitch + [Esc/X Close].
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Dq"));
+        assert(kometa_tui::tui_run(sess, m, 10));
+        true
+    });
+    assert(m.show_dsp_modal);
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    loon::snapshot(f, out);
+    assert(find(out[..], "DSP & Audio Tools") >= 0);
+    assert(find(out[..], "[Esc/X Close]") >= 0);
+    assert(find(out[..], "[w]Pitch:") >= 0 && find(out[..], "[W]Swap:") >= 0);
+
+    let px = m.q_dsp_ctrl_rects[0].x + 1;
+    let py = m.q_dsp_ctrl_rects[0].y + 1;
+    let cx = m.q_dsp_close_rect.x + 2;
+    let cy = m.q_dsp_close_rect.y + 1;
+    m.rec_count = 0;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", px, ";", py, "M\x1b[<0;", px, ";", py, "m")[..]));
+        assert(loon_test::send(sess, str("\x1b[<0;", cx, ";", cy, "M\x1b[<0;", cx, ";", cy, "m")[..]));
+        assert(loon_test::send(sess, "q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(has_cmd(m, kometa_ipc::DaemonCmdKind.SetPitchPreserve));
+    assert(!m.show_dsp_modal);
+
+    // Clicking meter rail divider while DSP modal is open dismisses modal instead of dragging rail; clicking Tab 1 clears modal
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "D\x1b[<0;95;6M\x1b[<0;95;6mq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_dsp_modal && m.vis_layout.drag_div_idx < 0);
+    let tab0_x = m.tab_rects[0].x + 2;
+    let tab0_y = m.tab_rects[0].y + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("D\x1b[<0;", tab0_x, ";", tab0_y, "M\x1b[<0;", tab0_x, ";", tab0_y, "m3q")[..]));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_dsp_modal);
+
+    // Drag both dividers (including Release-only drag without Move) to change percentages, then double-click to reset (54 / 42) + persist JSON.
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", dx, ";", dy, "M\x1b[<0;", dx + 12, ";", dy, "m")[..]));
+        assert(loon_test::send(sess, str("\x1b[<0;", rx, ";", ry, "M\x1b[<0;", rx, ";", ry + 5, "m")[..]));
+        assert(loon_test::send(sess, "q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.q_split_pct > 54);
+    assert(m.q_right_split_pct > 42);
+
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    let dx2 = m.q_div_rect.x + 1;
+    let rx2 = m.q_rdiv_rect.x + max(1, m.q_rdiv_rect.width - 6);
+    let ry2 = m.q_rdiv_rect.y + 1;
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, str("\x1b[<0;", dx2, ";", dy, "M\x1b[<0;", dx2, ";", dy, "m\x1b[<0;", dx2, ";", dy, "M\x1b[<0;", dx2, ";", dy, "m")[..]));
+        assert(loon_test::send(sess, str("\x1b[<0;", rx2, ";", ry2, "M\x1b[<0;", rx2, ";", ry2, "m\x1b[<0;", rx2, ";", ry2, "M\x1b[<0;", rx2, ";", ry2, "m")[..]));
+        assert(loon_test::send(sess, "q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.q_split_pct == 54 && m.q_right_split_pct == 42);
+    var saved = kometa_tui::VisLayoutState { .. };
+    kometa_tui::vis_layout_init(saved);
+    assert(kometa_tui::vis_layout_load_json(saved, cfg_path[..]));
+    assert(saved.q_split_pct == 54 && saved.q_right_split_pct == 42);
+}
+
+fn test_screen3_marquee_utf8_and_now_playing_cover() {
+    defer {
+        kometa_tui::tui_queue_reset();
+        kometa_tui::tui_browser_reset();
+        kometa_tui::tui_cover_reset_cache();
+    }
+    kometa_tui::tui_queue_reset();
+    kometa_tui::tui_browser_reset();
+    kometa_tui::tui_cover_reset_cache();
+
+    // 1) UTF-8 safe truncation preserves valid codepoints + "..." without mid-byte slicing
+    let utf8_long = "Привет Коммета — Длинный Радио Поток Live";
+    var trunc_buf: u8[..128] = [];
+    kometa_tui::tui_utf8_truncate_dots(utf8_long[..], 16, trunc_buf);
+    assert(kometa_tui::tui_utf8_display_width(trunc_buf[..]) <= 16);
+    assert(find(trunc_buf[..], "...") >= 0);
+
+    // 2) ui_tick advances monotonically even while paused, driving Row-0 + Screen-3 smooth marquee
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    m.show_welcome = false;
+    m.snap.playing = false;
+    m.screen = kometa_tui::TuiScreen.QueueSources;
+    m.q_focus = kometa_tui::QueueSubFocus.QueueList;
+    let long_title = "AlphaBravoCharlieDeltaEchoFoxtrotGolfHotelIndiaJulietKiloLimaMikeNovember";
+    let long_inactive = "OmegaInactiveLongTitleOneTwoThreeFourFiveSixSevenEightNineTenElevenTwelve";
+    kometa_ipc::ipc_set_text8(m.snap.title, m.snap.title_len, long_title);
+
+    var q_refs: kometa_ipc::QueueItemRef[2] = [kometa_ipc::QueueItemRef { .. }; 2];
+    q_refs[0] = kometa_ipc::QueueItemRef { uri: "http://stream.test/now", label: long_title, duration_ms: 0, is_stream: true };
+    q_refs[1] = kometa_ipc::QueueItemRef { uri: "http://stream.test/two", label: long_inactive, duration_ms: 0, is_stream: true };
+    var q_pkt = kometa_ipc::DaemonQueueText { .. };
+    assert(kometa_ipc::ipc_encode_queue_text(7, 0, 2, q_refs[..], q_pkt));
+    assert(kometa_tui::tui_queue_sync_text(q_pkt));
+    kometa_ipc::ipc_set_text16(m.snap.uri, m.snap.uri_len, "http://stream.test/now");
+    m.snap.queue_count = 2;
+
+    var lp = loon_terminal::EventLoop { .. };
+    for _ in 5 {
+        let _ = kometa_tui::tui_update(m, lp, loon_terminal::Event.Tick { 1 }, "");
+    }
+    assert(m.ui_tick == 5);
+
+    // Start hold (tick=0) shows prefix; tick=102 (after 66t hold + 36t = +6 cols) scrolls Row-0 & selected row
+    m.ui_tick = 0;
+    m.title_marquee_gen = 0;
+    m.sel_marquee_gen = 0;
+    var f0 = loon::Frame { .. };
+    var s0: u8[>..] = [];
+    assert(loon::begin(f0, 120, 34));
+    kometa_tui::tui_paint(m, f0);
+    loon::snapshot(f0, s0);
+    assert(find(s0[..], "AlphaBravo") >= 0);
+    assert(find(s0[..], "OmegaIn") >= 0 && find(s0[..], "...") >= 0);
+    assert(find(s0[..], "FLAC · 48kHz") >= 0);
+    assert(find(s0[..], "http://stream.test/now") >= 0);
+
+    m.ui_tick = 102;
+    var f1 = loon::Frame { .. };
+    var s1: u8[>..] = [];
+    assert(loon::begin(f1, 120, 34));
+    kometa_tui::tui_paint(m, f1);
+    loon::snapshot(f1, s1);
+    assert(find(s1[..], "AlphaBravo") < 0);
+    assert(find(s1[..], "Charlie") >= 0);
+    assert(!kometa_tui::g_cover_cache.has_pixels);
+}
+
+fn test_screen3_queue_wheel_short_list_and_unfocused() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_demo_model(m);
+    kometa_tui::tui_widgets_init();
+    kometa_tui::tui_queue_reset();
+    m.show_welcome = false;
+    m.screen = kometa_tui::TuiScreen.QueueSources;
+    m.q_focus = kometa_tui::QueueSubFocus.FileBrowser;
+    m.snap.volume = 0.8;
+
+    var q_refs: kometa_ipc::QueueItemRef[8] = [kometa_ipc::QueueItemRef { .. }; 8];
+    var q_lbls: u8[24][8]                   = [[0; 24]; 8];
+    var q_uris: u8[32][8]                   = [[0; 32]; 8];
+    for i in 8 {
+        let lbl = str("ShortTrack ", i + 1);
+        let uri = str("file:///music/s", i + 1, ".flac");
+        q_lbls[i][..lbl.len].copy_from(lbl[..]);
+        q_uris[i][..uri.len].copy_from(uri[..]);
+        q_refs[i] = kometa_ipc::QueueItemRef {
+            uri:         q_uris[i][..uri.len],
+            label:       q_lbls[i][..lbl.len],
+            duration_ms: 120000,
+            is_stream:   false,
+        };
+    }
+    var q_pkt = kometa_ipc::DaemonQueueText { .. };
+    assert(kometa_ipc::ipc_encode_queue_text(55, 7, 8, q_refs[..], q_pkt));
+    assert(kometa_tui::tui_queue_sync_text(q_pkt));
+    m.snap.queue_count = 8;
+    m.q_table.row = 7;
+
+    var f = loon::Frame { .. };
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_paint(m, f);
+    assert(m.q_list_rect.height > 8);
+
+    let wx = m.q_list_rect.x + 3;
+    let wy = m.q_list_rect.y + 3;
+    let wheel_up = str("\x1b[<64;", wx, ";", wy, "M");
+    let wheel_dn = str("\x1b[<65;", wx, ";", wy, "M");
+    let opts = loon::TerminalOptions {
+        size:  loon::TerminalSize { 120, 34 },
+        input: loon::InputModes { mouse: loon::MouseMode.Drag, paste: true, .. },
+        ..
+    };
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        for _ in 3 { assert(loon_test::send(sess, wheel_up[..])); }
+        for _ in 2 { assert(loon_test::send(sess, wheel_dn[..])); }
+        assert(loon_test::send(sess, "q"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.q_scroll == 0);
+    assert(m.q_table.row == 6);
+    assert(m.q_focus == kometa_tui::QueueSubFocus.FileBrowser);
+    assert(m.snap.volume > 0.79 && m.snap.volume < 0.81);
+}
+
 fn main() {
     test_fixed_width_formatters_and_dedup();
     test_responsive_renders();
     test_headless_interaction_session();
     test_presets_apo_paste_mouse_and_queue_cmds();
     test_step4_rec_clip_cue_and_swap();
+    test_chrome_footer_eq_split_and_fader_drag();
+    test_screen3_full_queue_reorder_and_wheel();
+    test_screen3_file_browser_drives_filter_and_path();
+    test_screen3_playlists_ui_and_crud();
+    test_screen3_dsp_modal_and_splitters();
+    test_screen3_marquee_utf8_and_now_playing_cover();
+    test_screen3_queue_wheel_short_list_and_unfocused();
     print("tui views tests ok\n");
 }

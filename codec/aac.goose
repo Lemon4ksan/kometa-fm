@@ -52,12 +52,14 @@ const AAC_WIN_EIGHT_SHORT: u8 = 2;
 const AAC_WIN_LONG_STOP:   u8 = 3;
 
 // Huffman / special scalefactor band codebooks.
-const AAC_HCB_ZERO:       u8 = 0;
-const AAC_HCB_ESC:        u8 = 11;
-const AAC_HCB_RESERVED:   u8 = 12;
-const AAC_HCB_NOISE:      u8 = 13;
-const AAC_HCB_INTENSITY2: u8 = 14;
-const AAC_HCB_INTENSITY:  u8 = 15;
+const AAC_HCB_ZERO:           u8  = 0;
+const AAC_HCB_ESC:            u8  = 11;
+const AAC_HCB_RESERVED:       u8  = 12;
+const AAC_HCB_NOISE:          u8  = 13;
+const AAC_HCB_INTENSITY2:     u8  = 14;
+const AAC_HCB_INTENSITY:      u8  = 15;
+const AAC_HUFF_INVALID:       u32 = 0xFFFFFFFF;
+const AAC_HUFF_DELTA_INVALID: i32 = -9999;
 
 // SBR constants (ISO/IEC 14496-3 Section 4.6.18).
 const AAC_SBR_MAX_BANDS:     i64 = 48;
@@ -787,16 +789,21 @@ inline fn ps_sqrt_f64(x: f64) -> f64 {
     return r;
 }
 
+struct PsComplex {
+    re: f64 = 0.0,
+    im: f64 = 0.0,
+}
+
 // Returns the smoothed unit phasor for IPD/OPD indices `(older, old, cur)` weighted `0.25, 0.5, 1.0`.
-inline fn ps_pd_smooth(hist: u8, cur: i64) -> f64, f64 {
+inline fn ps_pd_smooth(hist: u8, cur: i64) -> PsComplex {
     let p0 = ((hist as i64) >> 3) & 7;
     let p1 = (hist as i64) & 7;
     let p2 = cur & 7;
     let re: f64 = 0.25 * PS_IPD_OPD_COS[p0] + 0.5 * PS_IPD_OPD_COS[p1] + PS_IPD_OPD_COS[p2];
     let im: f64 = 0.25 * PS_IPD_OPD_SIN[p0] + 0.5 * PS_IPD_OPD_SIN[p1] + PS_IPD_OPD_SIN[p2];
     let mag = ps_sqrt_f64(re * re + im * im);
-    guard mag > 0.0 else { return 1.0, 0.0; }
-    return re / mag, im / mag;
+    guard mag > 0.0 else { return PsComplex { re: 1.0, im: 0.0 }; }
+    return PsComplex { re: re / mag, im: im / mag };
 }
 
 // Computes target 2x2 complex stereo mixing matrix (`H11..H22`) for PS envelope `env_idx`.
@@ -863,14 +870,14 @@ fn ps_calc_env_matrices(
         if ps.enable_ipdopd && ps.nr_ipdopd > 0 && b < n_ipd {
             let opd_cur = (ps.opd[e_ipd + b] as i64) & 7;
             let ipd_cur = (ps.ipd[e_ipd + b] as i64) & 7;
-            let o_re, o_im = ps_pd_smooth(ps.opd_hist[b], opd_cur);
-            let i_re, i_im = ps_pd_smooth(ps.ipd_hist[b], ipd_cur);
+            let o = ps_pd_smooth(ps.opd_hist[b], opd_cur);
+            let i = ps_pd_smooth(ps.ipd_hist[b], ipd_cur);
             ps.opd_hist[b] = ((((ps.opd_hist[b] as i64) << 3) | opd_cur) & 0x3F) as! u8;
             ps.ipd_hist[b] = ((((ps.ipd_hist[b] as i64) << 3) | ipd_cur) & 0x3F) as! u8;
-            let r_re = o_re * i_re - o_im * i_im;
-            let r_im = o_re * i_im + o_im * i_re;
-            h11_re[b] = (h11r * o_re) as f32; h11_im[b] = (h11r * o_im) as f32;
-            h12_re[b] = (h12r * o_re) as f32; h12_im[b] = (h12r * o_im) as f32;
+            let r_re = o.re * i.re - o.im * i.im;
+            let r_im = o.re * i.im + o.im * i.re;
+            h11_re[b] = (h11r * o.re) as f32; h11_im[b] = (h11r * o.im) as f32;
+            h12_re[b] = (h12r * o.re) as f32; h12_im[b] = (h12r * o.im) as f32;
             h21_re[b] = (h21r * r_re) as f32; h21_im[b] = (h21r * r_im) as f32;
             h22_re[b] = (h22r * r_re) as f32; h22_im[b] = (h22r * r_im) as f32;
         } else {
@@ -1205,12 +1212,6 @@ fn aac_parse_pce_mapped(br: BitReader&, src: const u8[:], pce_map: u8[:]) -> i64
     return sr_idx, ch_u8, CodecError.None;
 }
 
-// Parses a `program_config_element()` from `br`, returning `(sr_idx, total_channels, err)`.
-fn aac_parse_pce(br: BitReader&, src: const u8[:]) -> i64, u8, CodecError {
-    var dummy: u8[1] = [0];
-    return aac_parse_pce_mapped(br, src, dummy[..0]);
-}
-
 // Reads an AudioSpecificConfig sampling frequency index (4 bits) or explicit 24-bit frequency.
 fn aac_asc_read_sr(br: BitReader&, asc: const u8[:]) -> i64, u32, CodecError {
     let sf_idx, ok = br.read_u32(asc, 4);
@@ -1406,12 +1407,13 @@ fn init_raw_asc(dec: AacDecoder&, asc: const u8[:]) -> CodecError {
 }
 
 // Decodes one Huffman symbol from `lut` starting at `root_off` (7 bits initial, up to 4 stages).
+// Returns `AAC_HUFF_INVALID` on truncated or invalid codewords.
 inline fn aac_huff_decode_lut(
     br:       BitReader&,
     src:      const u8[:],
     lut:      const u32[:],
     root_off: i64,
-) -> u32, bool {
+) -> u32 {
     var off = root_off;
     var w: i32 = 7;
     for _ in 4 {
@@ -1420,60 +1422,60 @@ inline fn aac_huff_decode_lut(
         }
         let peek = br.peek_u32(w) as i64;
         let idx = off + peek;
-        guard idx >= 0 && idx < lut.len else { return 0, false; }
+        guard idx >= 0 && idx < lut.len else { return AAC_HUFF_INVALID; }
         let entry = lut[idx];
         if (entry & 0x80000000) == 0 {
             let clen = ((entry >> 24) & 0x0F) as! i32;
-            guard br.bit_count >= clen else { return 0, false; }
+            guard br.bit_count >= clen else { return AAC_HUFF_INVALID; }
             br.consume(clen);
-            return entry & 0x00FFFFFF, true;
+            return entry & 0x00FFFFFF;
         }
-        guard br.bit_count >= w else { return 0, false; }
+        guard br.bit_count >= w else { return AAC_HUFF_INVALID; }
         br.consume(w);
         w = ((entry >> 24) & 0x0F) as! i32;
         off = entry & 0x00FFFFFF;
     }
-    return 0, false;
+    return AAC_HUFF_INVALID;
 }
 
-// Decodes one Huffman symbol using `AAC_HUFF_LUT` starting at `root_off`.
-inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u32, bool {
+// Decodes one Huffman symbol using `AAC_HUFF_LUT` starting at `root_off`, or `AAC_HUFF_INVALID`.
+inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u32 {
     return aac_huff_decode_lut(br, src, AAC_HUFF_LUT[..], root_off);
 }
 
-// Decodes one signed SBR delta symbol from codebook `cb_idx` (0..9).
-inline fn sbr_huff_decode(br: BitReader&, src: const u8[:], cb_idx: i64) -> i32, bool {
-    guard cb_idx >= 0 && cb_idx < 10 else { return 0, false; }
-    let raw, ok = aac_huff_decode_lut(br, src, SBR_HUFF_LUT[..], SBR_HUFF_ROOT[cb_idx]);
-    guard ok else { return 0, false; }
-    return (raw as i32) - 64, true;
+// Decodes one signed SBR delta symbol from codebook `cb_idx` (0..9), or `AAC_HUFF_DELTA_INVALID`.
+inline fn sbr_huff_decode(br: BitReader&, src: const u8[:], cb_idx: i64) -> i32 {
+    guard cb_idx >= 0 && cb_idx < 10 else { return AAC_HUFF_DELTA_INVALID; }
+    let raw = aac_huff_decode_lut(br, src, SBR_HUFF_LUT[..], SBR_HUFF_ROOT[cb_idx]);
+    guard raw != AAC_HUFF_INVALID else { return AAC_HUFF_DELTA_INVALID; }
+    return (raw as! i32) - 64;
 }
 
-// Reads an AAC codebook-11 escape magnitude (`1..1` prefix + `0` + `(n + 4)` bits -> `16..8191`).
-inline fn aac_read_escape(br: BitReader&, src: const u8[:]) -> i32, bool {
+// Reads an AAC codebook-11 escape magnitude (`1..1` prefix + `0` + `(n + 4)` bits -> `16..8191`, or `-1`).
+inline fn aac_read_escape(br: BitReader&, src: const u8[:]) -> i32 {
     var n: i32 = 0;
     loop {
         if br.bit_count == 0 {
             br.refill(src);
-            guard br.bit_count > 0 else { return 0, false; }
+            guard br.bit_count > 0 else { return -1; }
         }
         let inv = ~br.bit_buf;
         if inv != 0 {
             let ones = clz(inv) as! i32;
             if ones < br.bit_count {
                 let total = n + ones;
-                guard total <= 8 else { return 0, false; }
+                guard total <= 8 else { return -1; }
                 br.consume(ones + 1);
                 let bits = total + 4;
                 let word, ok = br.read_u32(src, bits);
-                guard ok else { return 0, false; }
+                guard ok else { return -1; }
                 let val: i32 = (1 << bits) + (word as! i32);
-                guard val <= 8191 else { return 0, false; }
-                return val, true;
+                guard val <= 8191 else { return -1; }
+                return val;
             }
         }
         n += br.bit_count;
-        guard n <= 8 else { return 0, false; }
+        guard n <= 8 else { return -1; }
         br.bit_buf = 0;
         br.bit_count = 0;
     }
@@ -1585,8 +1587,8 @@ fn aac_parse_scalefactors(br: BitReader&, src: const u8[:], ics: AacIcsState&) -
             if cb == AAC_HCB_ZERO {
                 ics.sf[g_off + sfb] = 0;
             } else if cb == AAC_HCB_INTENSITY || cb == AAC_HCB_INTENSITY2 {
-                let sym, ok = aac_huff_decode(br, src, sf_root);
-                guard ok else { return CodecError.InvalidHuffmanCode; }
+                let sym = aac_huff_decode(br, src, sf_root);
+                guard sym != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                 is_pos += (sym as! i32) - 60;
                 ics.sf[g_off + sfb] = clamp(is_pos, -155, 100) as! i16;
             } else if cb == AAC_HCB_NOISE {
@@ -1596,14 +1598,14 @@ fn aac_parse_scalefactors(br: BitReader&, src: const u8[:], ics: AacIcsState&) -
                     guard ok else { return CodecError.CorruptedBitstream; }
                     noise_nrg += (raw as! i32) - 256;
                 } else {
-                    let sym, ok = aac_huff_decode(br, src, sf_root);
-                    guard ok else { return CodecError.InvalidHuffmanCode; }
+                    let sym = aac_huff_decode(br, src, sf_root);
+                    guard sym != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                     noise_nrg += (sym as! i32) - 60;
                 }
                 ics.sf[g_off + sfb] = clamp(noise_nrg, -100, 155) as! i16;
             } else {
-                let sym, ok = aac_huff_decode(br, src, sf_root);
-                guard ok else { return CodecError.InvalidHuffmanCode; }
+                let sym = aac_huff_decode(br, src, sf_root);
+                guard sym != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                 sf_val += (sym as! i32) - 60;
                 guard sf_val >= 0 && sf_val <= 255 else { return CodecError.CorruptedBitstream; }
                 ics.sf[g_off + sfb] = sf_val as! i16;
@@ -1770,8 +1772,8 @@ fn aac_decode_spectral_data(
                     // 4-tuple signed {-1, 0, 1}
                     var k = s0;
                     while k + 3 < s1 {
-                        let p, ok = aac_huff_decode(br, src, root_off);
-                        guard ok else { return CodecError.InvalidHuffmanCode; }
+                        let p = aac_huff_decode(br, src, root_off);
+                        guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         quant[win_off + k] = ((p & 3) as! i32) - 1;
                         quant[win_off + k + 1] = (((p >> 2) & 3) as! i32) - 1;
                         quant[win_off + k + 2] = (((p >> 4) & 3) as! i32) - 1;
@@ -1782,8 +1784,8 @@ fn aac_decode_spectral_data(
                     // 4-tuple unsigned {0, 1, 2} + sign bits
                     var k = s0;
                     while k + 3 < s1 {
-                        let p, ok = aac_huff_decode(br, src, root_off);
-                        guard ok else { return CodecError.InvalidHuffmanCode; }
+                        let p = aac_huff_decode(br, src, root_off);
+                        guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 3) as! i32;
                         var v1 = ((p >> 2) & 3) as! i32;
                         var v2 = ((p >> 4) & 3) as! i32;
@@ -1818,8 +1820,8 @@ fn aac_decode_spectral_data(
                     // 2-tuple signed {-4..4}
                     var k = s0;
                     while k + 1 < s1 {
-                        let p, ok = aac_huff_decode(br, src, root_off);
-                        guard ok else { return CodecError.InvalidHuffmanCode; }
+                        let p = aac_huff_decode(br, src, root_off);
+                        guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         quant[win_off + k] = ((p & 15) as! i32) - 4;
                         quant[win_off + k + 1] = (((p >> 4) & 15) as! i32) - 4;
                         k += 2;
@@ -1828,8 +1830,8 @@ fn aac_decode_spectral_data(
                     // 2-tuple unsigned {0..12} + sign bits
                     var k = s0;
                     while k + 1 < s1 {
-                        let p, ok = aac_huff_decode(br, src, root_off);
-                        guard ok else { return CodecError.InvalidHuffmanCode; }
+                        let p = aac_huff_decode(br, src, root_off);
+                        guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 31) as! i32;
                         var v1 = ((p >> 5) & 31) as! i32;
                         if v0 != 0 {
@@ -1850,8 +1852,8 @@ fn aac_decode_spectral_data(
                     // Codebook 11: 2-tuple unsigned {0..16} + sign bits + escape sequences
                     var k = s0;
                     while k + 1 < s1 {
-                        let p, ok = aac_huff_decode(br, src, root_off);
-                        guard ok else { return CodecError.InvalidHuffmanCode; }
+                        let p = aac_huff_decode(br, src, root_off);
+                        guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 31) as! i32;
                         var v1 = ((p >> 5) & 31) as! i32;
                         var s0_neg = false;
@@ -1867,13 +1869,13 @@ fn aac_decode_spectral_data(
                             s1_neg = s != 0;
                         }
                         if v0 == 16 {
-                            let esc, oke = aac_read_escape(br, src);
-                            guard oke else { return CodecError.InvalidHuffmanCode; }
+                            let esc = aac_read_escape(br, src);
+                            guard esc >= 0 else { return CodecError.InvalidHuffmanCode; }
                             v0 = esc;
                         }
                         if v1 == 16 {
-                            let esc, oke = aac_read_escape(br, src);
-                            guard oke else { return CodecError.InvalidHuffmanCode; }
+                            let esc = aac_read_escape(br, src);
+                            guard esc >= 0 else { return CodecError.InvalidHuffmanCode; }
                             v1 = esc;
                         }
                         quant[win_off + k] = if s0_neg { -v0 } else { v0 };
@@ -1964,29 +1966,26 @@ fn aac_apply_pulse(sr_idx: i64, is_960: bool, ics: const AacIcsState&, quant: i3
 }
 
 // Resolves the spectral bin range `[s0, s1)` for scale-factor band `sfb` in one window (`checkfree`).
-checkfree inline fn aac_swb_band_range(is_short: bool, is_960: bool, swb_base: i64, sfb: i64) -> i64, i64, bool {
+// Packs `s0 | (s1 << 16)` on success, or `-1` on out-of-range indices.
+checkfree inline fn aac_swb_band_range(is_short: bool, is_960: bool, swb_base: i64, sfb: i64) -> i64 {
     let off_idx = swb_base + sfb;
     let idx1 = off_idx + 1;
     if is_short {
         let swb_s = if is_960 { AAC_SWB_OFFSET_SHORT_120[..] } else { AAC_SWB_OFFSET_SHORT[..] };
         let cap: i64 = if is_960 { AAC_SHORT_960_SAMPLES } else { AAC_SHORT_SAMPLES };
-        guard off_idx >= 0 && off_idx < swb_s.len && idx1 >= 0 && idx1 < swb_s.len else {
-            return 0, 0, false;
-        }
+        guard off_idx >= 0 && off_idx < swb_s.len && idx1 >= 0 && idx1 < swb_s.len else { return -1; }
         let s0: i64 = swb_s[off_idx];
         let s1: i64 = swb_s[idx1];
-        guard s0 >= 0 && s0 <= s1 && s1 <= cap else { return 0, 0, false; }
-        return s0, s1, true;
+        guard s0 >= 0 && s0 <= s1 && s1 <= cap else { return -1; }
+        return s0 | (s1 << 16);
     }
     let swb_l = if is_960 { AAC_SWB_OFFSET_LONG_960[..] } else { AAC_SWB_OFFSET_LONG[..] };
     let cap: i64 = if is_960 { AAC_960_SAMPLES } else { AAC_FRAME_SAMPLES };
-    guard off_idx >= 0 && off_idx < swb_l.len && idx1 >= 0 && idx1 < swb_l.len else {
-        return 0, 0, false;
-    }
+    guard off_idx >= 0 && off_idx < swb_l.len && idx1 >= 0 && idx1 < swb_l.len else { return -1; }
     let s0: i64 = swb_l[off_idx];
     let s1: i64 = swb_l[idx1];
-    guard s0 >= 0 && s0 <= s1 && s1 <= cap else { return 0, 0, false; }
-    return s0, s1, true;
+    guard s0 >= 0 && s0 <= s1 && s1 <= cap else { return -1; }
+    return s0 | (s1 << 16);
 }
 
 // Requantizes normal spectral bands (`1..11`) and synthesizes uncorrelated PNS bands (`13`).
@@ -2025,10 +2024,12 @@ checkfree fn aac_requantize_channel(
             if cb == AAC_HCB_ZERO || cb == AAC_HCB_INTENSITY || cb == AAC_HCB_INTENSITY2 {
                 continue;
             }
-            let s0, s1, band_ok = aac_swb_band_range(is_short, is_960, swb_base, sfb);
-            if !band_ok {
+            let band = aac_swb_band_range(is_short, is_960, swb_base, sfb);
+            if band < 0 {
                 break;
             }
+            let s0 = band & 0xFFFF;
+            let s1 = band >> 16;
             let bw = s1 - s0;
             let sf_val: i32 = ics.sf[g_sfb];
             if cb == AAC_HCB_NOISE {
@@ -2109,10 +2110,12 @@ checkfree fn aac_apply_ms_and_pns_corr(
             }
             let cb0 = ics0.sfb_cb[g_sfb];
             let cb1 = ics1.sfb_cb[g_sfb];
-            let s0, s1, band_ok = aac_swb_band_range(is_short, is_960, swb_base, sfb);
-            if !band_ok {
+            let band = aac_swb_band_range(is_short, is_960, swb_base, sfb);
+            if band < 0 {
                 break;
             }
+            let s0 = band & 0xFFFF;
+            let s1 = band >> 16;
             let bw = s1 - s0;
 
             if cb0 < AAC_HCB_NOISE && cb1 < AAC_HCB_NOISE {
@@ -2190,10 +2193,12 @@ checkfree fn aac_apply_intensity_stereo(
             if cb != AAC_HCB_INTENSITY && cb != AAC_HCB_INTENSITY2 {
                 continue;
             }
-            let s0, s1, band_ok = aac_swb_band_range(is_short, is_960, swb_base, sfb);
-            if !band_ok {
+            let band = aac_swb_band_range(is_short, is_960, swb_base, sfb);
+            if band < 0 {
                 break;
             }
+            let s0 = band & 0xFFFF;
+            let s1 = band >> 16;
             let bw = s1 - s0;
 
             var sign: f32 = if cb == AAC_HCB_INTENSITY { 1.0 } else { -1.0 };
@@ -2721,27 +2726,32 @@ checkfree fn aac_window_overlap_channel(
     }
 }
 
+struct MixGains {
+    l: f32 = 0.0,
+    r: f32 = 0.0,
+}
+
 // Returns ITU-R BS.775 stereo downmix `(gain_l, gain_r)` for PCM channel `pcm_ch` in an `nch` layout.
-inline fn aac_downmix_gains(nch: i64, pcm_ch: i64) -> f32, f32 {
-    if pcm_ch == 0 { return 1.0, 0.0; }
-    if pcm_ch == 1 { return 0.0, 1.0; }
-    if pcm_ch == 2 { return AAC_DOWNMIX_INV_SQRT2, AAC_DOWNMIX_INV_SQRT2; }
+inline fn aac_downmix_gains(nch: i64, pcm_ch: i64) -> MixGains {
+    if pcm_ch == 0 { return MixGains { l: 1.0, r: 0.0 }; }
+    if pcm_ch == 1 { return MixGains { l: 0.0, r: 1.0 }; }
+    if pcm_ch == 2 { return MixGains { l: AAC_DOWNMIX_INV_SQRT2, r: AAC_DOWNMIX_INV_SQRT2 }; }
     if nch == 4 && pcm_ch == 3 {
-        return AAC_DOWNMIX_HALF, AAC_DOWNMIX_HALF;
+        return MixGains { l: AAC_DOWNMIX_HALF, r: AAC_DOWNMIX_HALF };
     }
     if nch == 5 {
-        if pcm_ch == 3 { return AAC_DOWNMIX_INV_SQRT2, 0.0; }
-        if pcm_ch == 4 { return 0.0, AAC_DOWNMIX_INV_SQRT2; }
+        if pcm_ch == 3 { return MixGains { l: AAC_DOWNMIX_INV_SQRT2, r: 0.0 }; }
+        if pcm_ch == 4 { return MixGains { l: 0.0, r: AAC_DOWNMIX_INV_SQRT2 }; }
     }
     if nch == 6 {
-        if pcm_ch == 4 { return AAC_DOWNMIX_INV_SQRT2, 0.0; }
-        if pcm_ch == 5 { return 0.0, AAC_DOWNMIX_INV_SQRT2; }
+        if pcm_ch == 4 { return MixGains { l: AAC_DOWNMIX_INV_SQRT2, r: 0.0 }; }
+        if pcm_ch == 5 { return MixGains { l: 0.0, r: AAC_DOWNMIX_INV_SQRT2 }; }
     }
     if nch == 7 || nch == 8 {
-        if pcm_ch == 4 || pcm_ch == 6 { return AAC_DOWNMIX_INV_SQRT2, 0.0; }
-        if pcm_ch == 5 || pcm_ch == 7 { return 0.0, AAC_DOWNMIX_INV_SQRT2; }
+        if pcm_ch == 4 || pcm_ch == 6 { return MixGains { l: AAC_DOWNMIX_INV_SQRT2, r: 0.0 }; }
+        if pcm_ch == 5 || pcm_ch == 7 { return MixGains { l: 0.0, r: AAC_DOWNMIX_INV_SQRT2 }; }
     }
-    return 0.0, 0.0;
+    return MixGains { .. };
 }
 
 // Accumulates a single-channel PCM block `ch_pcm[0..nsamp]` into stereo `out_pcm` (`checkfree`).
@@ -3545,8 +3555,8 @@ fn sbr_decode_env_chan(
             e_raw[row_off] = (acc << shift) as! i16;
             prev_vec[0] = e_raw[row_off];
             for k in 1..nbands {
-                let d, ok_d = sbr_huff_decode(br, src, cb_base + 1);
-                guard ok_d else { return false; }
+                let d = sbr_huff_decode(br, src, cb_base + 1);
+                guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 acc += d;
                 guard acc >= 0 && acc <= max_val else { return false; }
                 let val_15 = (acc << shift) as! i16;
@@ -3559,8 +3569,8 @@ fn sbr_decode_env_chan(
             }
             var cur_vec: i16[48] = [0; 48];
             for k in nbands {
-                let d, ok_d = sbr_huff_decode(br, src, cb_base);
-                guard ok_d else { return false; }
+                let d = sbr_huff_decode(br, src, cb_base);
+                guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 let src_idx = sbr_map_prev_e_idx(tbls, prev_fres, fres, k);
                 let prev_scaled = (prev_vec[src_idx] as i32) >> shift;
                 let cur_raw = prev_scaled + d;
@@ -3618,8 +3628,8 @@ fn sbr_decode_noise_chan(
             q_raw[row_off] = (acc << shift) as! i16;
             prev_vec[0] = q_raw[row_off];
             for k in 1..nq {
-                let d, ok_d = sbr_huff_decode(br, src, cb);
-                guard ok_d else { return false; }
+                let d = sbr_huff_decode(br, src, cb);
+                guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 acc += d;
                 guard acc >= 0 && acc <= max_val else { return false; }
                 q_raw[row_off + k] = (acc << shift) as! i16;
@@ -3630,8 +3640,8 @@ fn sbr_decode_noise_chan(
                 return false;
             }
             for k in nq {
-                let d, ok_d = sbr_huff_decode(br, src, cb);
-                guard ok_d else { return false; }
+                let d = sbr_huff_decode(br, src, cb);
+                guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 let prev_scaled = (prev_vec[k] as i32) >> shift;
                 let cur_val = prev_scaled + d;
                 guard cur_val >= 0 && cur_val <= max_val else { return false; }
@@ -3764,12 +3774,12 @@ inline fn ps_atan2_f64(y: f64, x: f64) -> f64 {
     return a;
 }
 
-// Decodes one Parametric Stereo Huffman delta symbol from `PS_HUFF_LUT` (bias `32`).
-inline fn ps_huff_decode(br: BitReader&, src: const u8[:], cb_idx: i64) -> i32, bool {
-    guard cb_idx >= 0 && cb_idx < 10 else { return 0, false; }
-    let raw, ok = aac_huff_decode_lut(br, src, PS_HUFF_LUT[..], PS_HUFF_ROOT[cb_idx]);
-    guard ok else { return 0, false; }
-    return (raw as! i32) - 32, true;
+// Decodes one Parametric Stereo Huffman delta symbol from `PS_HUFF_LUT` (bias `32`), or `AAC_HUFF_DELTA_INVALID`.
+inline fn ps_huff_decode(br: BitReader&, src: const u8[:], cb_idx: i64) -> i32 {
+    guard cb_idx >= 0 && cb_idx < 10 else { return AAC_HUFF_DELTA_INVALID; }
+    let raw = aac_huff_decode_lut(br, src, PS_HUFF_LUT[..], PS_HUFF_ROOT[cb_idx]);
+    guard raw != AAC_HUFF_INVALID else { return AAC_HUFF_DELTA_INVALID; }
+    return (raw as! i32) - 32;
 }
 
 // Truncating (C-style) integer average of two PS parameter indices.
@@ -3914,8 +3924,8 @@ fn ps_parse_data(
             let cb = cb_base + dt;
             var prev: i32 = 0;
             for b in nr_iid {
-                let d, ok_d = ps_huff_decode(br, src, cb);
-                guard ok_d else { return false; }
+                let d = ps_huff_decode(br, src, cb);
+                guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 let base_v: i32 = if dt != 0 { work.last_iid[b] } else { prev };
                 let v = clamp(base_v + d, -iid_max, iid_max);
                 prev = v;
@@ -3943,8 +3953,8 @@ fn ps_parse_data(
             let cb = 4 + (dt as i64);
             var prev: i32 = 0;
             for b in nr_icc {
-                let d, ok_d = ps_huff_decode(br, src, cb);
-                guard ok_d else { return false; }
+                let d = ps_huff_decode(br, src, cb);
+                guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 let base_v: i32 = if dt != 0 { work.last_icc[b] } else { prev };
                 let v = clamp(base_v + d, 0, 7);
                 prev = v;
@@ -3993,8 +4003,8 @@ fn ps_parse_data(
                         guard ok_di else { return false; }
                         var prev_i: i32 = 0;
                         for b in nr_ipd {
-                            let d, ok_d = ps_huff_decode(br, src, 6 + (dt_i as i64));
-                            guard ok_d else { return false; }
+                            let d = ps_huff_decode(br, src, 6 + (dt_i as i64));
+                            guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                             let base_v: i32 = if dt_i != 0 { work.last_ipd[b] } else { prev_i };
                             let v = (base_v + d) & 7;
                             prev_i = v;
@@ -4013,8 +4023,8 @@ fn ps_parse_data(
                         guard ok_do else { return false; }
                         var prev_o: i32 = 0;
                         for b in nr_ipd {
-                            let d, ok_d = ps_huff_decode(br, src, 8 + (dt_o as i64));
-                            guard ok_d else { return false; }
+                            let d = ps_huff_decode(br, src, 8 + (dt_o as i64));
+                            guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                             let base_v: i32 = if dt_o != 0 { work.last_opd[b] } else { prev_o };
                             let v = (base_v + d) & 7;
                             prev_o = v;
@@ -5687,7 +5697,7 @@ fn aac_decode_rdb(
                 dec.core_pcm[..], 0, 1,
             );
             dec.prev_win_shape[c] = dec.chan_wshp[c];
-            let gl, gr = aac_downmix_gains(nch, pcm_ch);
+            let g = aac_downmix_gains(nch, pcm_ch);
             if has_sbr_this_blk {
                 let w_idx: i64 = dec.sbr.scratch.ch_work[c];
                 let sub_i: i64 = dec.sbr.scratch.ch_sub[c];
@@ -5697,9 +5707,9 @@ fn aac_decode_rdb(
                     dec.sbr.ch[c], dec.sbr.ps, dec.sbr.scratch, dec.sbr.work[use_w],
                     sub_i, has_w, false, num_slots, dec.core_pcm[..], dec.time_buf[..], 0, 1,
                 );
-                aac_accum_downmix(dec.time_buf[..], out_pcm, sbr_samples, gl, gr);
+                aac_accum_downmix(dec.time_buf[..], out_pcm, sbr_samples, g.l, g.r);
             } else {
-                aac_accum_downmix(dec.core_pcm[..], out_pcm, core_samples, gl, gr);
+                aac_accum_downmix(dec.core_pcm[..], out_pcm, core_samples, g.l, g.r);
             }
         }
     } else if has_sbr_this_blk {

@@ -5,7 +5,8 @@
 import std;
 import os;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import etch from "../../goose-etch";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
@@ -107,6 +108,7 @@ fn main() {
             model.vis_cfg_len = cfg.len as! u16;
             if kometa_tui::vis_layout_load_json(model.vis_layout, cfg[..]) {
                 kometa_tui::tui_sync_theme_from_layout(model);
+                kometa_tui::model_sync_prefs_from_layout(model);
             }
         }
     }

@@ -12,6 +12,7 @@
 //   ./benches/codec_bench benches/data 10
 import std;
 import os;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 var g_dec:      kometa_codec::AudioDecoder   = kometa_codec::AudioDecoder { .. };

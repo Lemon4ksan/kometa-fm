@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: icy tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 struct MetaItem {

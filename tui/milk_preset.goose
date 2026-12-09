@@ -6,7 +6,7 @@ namespace kometa_tui;
 
 import std;
 import os;
-import kometa_dsp from "..";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 
 const MILK_MAX_PRESETS: i64 = 256;

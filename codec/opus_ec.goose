@@ -69,12 +69,13 @@ fn ec_dec_normalize_slow(dec: OpusRangeDec&, buf: const u8[:]) {
     var rem = dec.rem;
     var pos = dec.byte_pos;
     var nbits = dec.nbits_total;
-    let blen = min(dec.buf_len, buf.len);
+    let blen = dec.buf_len;
+    let slen = buf.len;
     while rng <= EC_CODE_BOT {
         nbits += EC_SYM_BITS;
         rng <<= 8;
         var sym: i32 = rem;
-        if pos < blen && pos >= 0 {
+        if pos >= 0 && pos < blen && pos < slen {
             rem = buf[pos];
             pos += 1;
         } else {
@@ -168,18 +169,18 @@ inline fn ec_dec_icdf(dec: OpusRangeDec&, buf: const u8[:], icdf: const u8[:], f
     let d: u32 = dec.val;
     let r: u32 = s >> ftb;
     var t:   u32 = s;
-    var ret: i64 = -1;
-    loop {
+    var ret: i64 = icdf.len;
+    for &prob, idx in icdf {
         t = s;
-        ret += 1;
-        if ret >= icdf.len {
-            s = 0;
-            break;
-        }
-        s = r * icdf[ret];
+        s = r * prob;
         if d >= s {
+            ret = idx;
             break;
         }
+    }
+    if ret == icdf.len {
+        t = s;
+        s = 0;
     }
     dec.val = d - s;
     dec.rng = t - s;
@@ -193,14 +194,14 @@ inline fn ec_dec_bits(dec: OpusRangeDec&, buf: const u8[:], bits: u32) -> u32 {
     if bits == 0 {
         return 0;
     }
-    var window:    u64 = dec.end_window;
+    var window = dec.end_window;
     var available: i32 = dec.nend_bits;
     if (available as! u32) < bits {
         var epos = dec.end_byte_pos;
         let blen = dec.buf_len;
         let slen = buf.len;
         while available <= EC_WINDOW_SIZE - EC_SYM_BITS {
-            var b: u64 = 0;
+            var b: u8 = 0;
             if epos < blen {
                 epos += 1;
                 let idx = blen - epos;
@@ -208,7 +209,7 @@ inline fn ec_dec_bits(dec: OpusRangeDec&, buf: const u8[:], bits: u32) -> u32 {
                     b = buf[idx];
                 }
             }
-            window |= b << (available as! u64);
+            window |= (b as u64) << (available as! u32);
             available += EC_SYM_BITS;
         }
         dec.end_byte_pos = epos;
@@ -271,9 +272,4 @@ inline fn ec_tell_frac(dec: const OpusRangeDec&) -> u32 {
     }
     let l_frac: u32 = ((l as! u32) << EC_BITRES) + b;
     return nbits - l_frac;
-}
-
-// Returns the number of bytes read from the forward range-coded stream so far.
-inline fn ec_range_bytes(dec: const OpusRangeDec&) -> i64 {
-    return dec.byte_pos;
 }

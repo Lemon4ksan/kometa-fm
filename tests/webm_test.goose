@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: webm tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn push_be_u16<B>(out: B&, v: u16) {

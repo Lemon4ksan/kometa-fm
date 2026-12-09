@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: player playlist tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn bytes_eq(a: const u8[:], b: const u8[:]) -> bool {

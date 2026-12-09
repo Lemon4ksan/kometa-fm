@@ -9,6 +9,7 @@ import os;
 import binary;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import etch from "../../goose-etch";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
@@ -219,6 +220,12 @@ fn test_json_cmd_and_snapshot_roundtrip() {
     kometa_ipc::ipc_set_text8(snap.title, snap.title_len, "Test \"Live\"");
     kometa_ipc::ipc_set_text8(snap.queue_items[0].title, snap.queue_items[0].title_len, "Song A");
 
+    snap.queue_rev = 12;
+    snap.playlist_rev = 4;
+    kometa_ipc::ipc_set_text8(snap.active_playlist, snap.active_playlist_len, "Evening Mix");
+    snap.bitrate_kbps = 320;
+    snap.bit_depth = 24;
+
     var snap_json: u8[>..] = [];
     assert(kometa_ipc::snapshot_to_json(snap, snap_json));
     var snap_out = kometa_ipc::DaemonStateSnapshot { .. };
@@ -227,6 +234,108 @@ fn test_json_cmd_and_snapshot_roundtrip() {
     assert(snap_out.crossfade_ms == 2500 && snap_out.eq_band_count == 1 && snap_out.queue_count == 1);
     assert(kometa_ipc::ipc_text(snap_out.title, snap_out.title_len) == "Test \"Live\"");
     assert(kometa_ipc::ipc_text(snap_out.queue_items[0].title, snap_out.queue_items[0].title_len) == "Song A");
+    assert(snap_out.queue_rev == 12 && snap_out.playlist_rev == 4);
+    assert(kometa_ipc::ipc_text(snap_out.active_playlist, snap_out.active_playlist_len) == "Evening Mix");
+    assert(snap_out.bitrate_kbps == 320 && snap_out.bit_depth == 24);
+
+    // Backwards-compatible decode when new optional fields are omitted
+    let legacy_json = "{\"ver\":3,\"playing\":true,\"vol\":0.5}";
+    assert(kometa_ipc::snapshot_from_json(legacy_json, snap_out));
+    assert(snap_out.state_ver == 3 && snap_out.playing && snap_out.queue_rev == 0 && snap_out.playlist_rev == 0);
+    assert(snap_out.active_playlist_len == 0 && snap_out.bitrate_kbps == 0 && snap_out.bit_depth == 0);
+}
+
+fn test_queue_and_playlists_wire_roundtrip() {
+    // Playlist commands roundtrip
+    let pl_kinds: kometa_ipc::DaemonCmdKind[4] = [
+        kometa_ipc::DaemonCmdKind.PlaylistLoad,
+        kometa_ipc::DaemonCmdKind.PlaylistSave,
+        kometa_ipc::DaemonCmdKind.PlaylistNew,
+        kometa_ipc::DaemonCmdKind.PlaylistDelete,
+    ];
+    for &pk in pl_kinds {
+        var c = kometa_ipc::DaemonCmd { kind: pk, arg_bool: true, .. };
+        kometa_ipc::ipc_set_text16(c.text, c.text_len, "Night \"Jazz\" \\ Mix");
+        var js: u8[>..] = [];
+        assert(kometa_ipc::cmd_to_json(c, js));
+        var cout = kometa_ipc::DaemonCmd { .. };
+        assert(kometa_ipc::cmd_from_json(js[..], cout));
+        assert(cout.kind == pk && cout.arg_bool);
+        assert(kometa_ipc::ipc_text(cout.text, cout.text_len) == "Night \"Jazz\" \\ Mix");
+    }
+
+    // Full queue JSON roundtrip with >20 items and exact escaping
+    var refs:     kometa_ipc::QueueItemRef[30] = [kometa_ipc::QueueItemRef { .. }; 30];
+    var uri_bufs: u8[64][30]                   = [[0; 64]; 30];
+    var lbl_bufs: u8[64][30]                   = [[0; 64]; 30];
+    var uri_lens: u8[30]                       = [0; 30];
+    var lbl_lens: u8[30]                       = [0; 30];
+    for i in 30 {
+        let u = str("C:\\music\\track_", i, ".flac");
+        let l = if i == 0 { str("Track \"0\" \\ Привет") } else { str("Track #", i) };
+        kometa_ipc::ipc_set_text8(uri_bufs[i][..], uri_lens[i], u[..]);
+        kometa_ipc::ipc_set_text8(lbl_bufs[i][..], lbl_lens[i], l[..]);
+        refs[i] = kometa_ipc::QueueItemRef {
+            uri:         uri_bufs[i][..uri_lens[i]],
+            label:       lbl_bufs[i][..lbl_lens[i]],
+            duration_ms: (1000 + i * 500) as! u64,
+            is_stream:   (i == 29),
+        };
+    }
+
+    var qt = kometa_ipc::DaemonQueueText { .. };
+    assert(kometa_ipc::ipc_encode_queue_text(42, 7, 30, refs[..], qt));
+    assert(qt.rev == 42 && qt.len > 0);
+
+    var dec_items: kometa_ipc::QueueJsonItem[32] = [kometa_ipc::QueueJsonItem { .. }; 32];
+    var dec_rev:   u64                           = 0;
+    var dec_cur:   i64                           = -1;
+    var dec_tot:   i64                           = 0;
+    var dec_cnt:   i64                           = 0;
+    assert(kometa_ipc::queue_json_decode(
+        kometa_ipc::ipc_text(qt.data, qt.len),
+        dec_rev, dec_cur, dec_tot, dec_items[..], dec_cnt,
+    ));
+    assert(dec_rev == 42 && dec_cur == 7 && dec_tot == 30 && dec_cnt == 30);
+    assert(kometa_ipc::ipc_text(dec_items[0].uri, dec_items[0].uri_len) == "C:\\music\\track_0.flac");
+    assert(kometa_ipc::ipc_text(dec_items[0].label, dec_items[0].label_len) == "Track \"0\" \\ Привет");
+    assert(dec_items[29].is_stream && dec_items[29].duration_ms == 15500);
+
+    // Overflow protection: >49152 bytes truncates trailing items safely while preserving valid JSON
+    var big_refs: kometa_ipc::QueueItemRef[128] = [kometa_ipc::QueueItemRef { .. }; 128];
+    var big_uri:  u8[256]                       = ['a'; 256];
+    var big_lbl:  u8[128]                       = ['b'; 128];
+    for i in 128 {
+        big_refs[i] = kometa_ipc::QueueItemRef {
+            uri:         big_uri[..],
+            label:       big_lbl[..],
+            duration_ms: 12345,
+            is_stream:   false,
+        };
+    }
+    var big_qt = kometa_ipc::DaemonQueueText { .. };
+    assert(kometa_ipc::ipc_encode_queue_text(99, 0, 128, big_refs[..], big_qt));
+    assert(big_qt.len > 0 && big_qt.len <= kometa_ipc::QUEUE_TEXT_CAP);
+    var big_out: kometa_ipc::QueueJsonItem[128] = [kometa_ipc::QueueJsonItem { .. }; 128];
+    assert(kometa_ipc::queue_json_decode(
+        kometa_ipc::ipc_text(big_qt.data, big_qt.len),
+        dec_rev, dec_cur, dec_tot, big_out[..], dec_cnt,
+    ));
+    assert(dec_rev == 99 && dec_tot == 128 && dec_cnt > 0 && dec_cnt < 128);
+
+    // DaemonPlaylistList JSON roundtrip + escaping
+    var pl = kometa_ipc::DaemonPlaylistList { rev: 5, count: 2, .. };
+    kometa_ipc::ipc_set_text8(pl.active, pl.active_len, "Mix \"A\"");
+    kometa_ipc::ipc_set_text8(pl.names[0][..], pl.lens[0], "Mix \"A\"");
+    kometa_ipc::ipc_set_text8(pl.names[1][..], pl.lens[1], "Chill");
+    var pl_js: u8[>..] = [];
+    kometa_ipc::playlists_to_json(pl, pl_js);
+    var pl2 = kometa_ipc::DaemonPlaylistList { .. };
+    assert(kometa_ipc::playlists_from_json(pl_js[..], pl2));
+    assert(pl2.rev == 5 && pl2.count == 2);
+    assert(kometa_ipc::ipc_text(pl2.active, pl2.active_len) == "Mix \"A\"");
+    assert(kometa_ipc::ipc_text(pl2.names[0][..], pl2.lens[0]) == "Mix \"A\"");
+    assert(kometa_ipc::ipc_text(pl2.names[1][..], pl2.lens[1]) == "Chill");
 }
 
 fn test_lockfile_and_proc_pid() {
@@ -264,6 +373,7 @@ fn main() {
     test_thread_wing_and_audio_smoke();
     test_vis2_roundtrip_vis1_compat_and_guards();
     test_json_cmd_and_snapshot_roundtrip();
+    test_queue_and_playlists_wire_roundtrip();
     test_lockfile_and_proc_pid();
     print("daemon ipc smoke ok\n");
 }

@@ -11,7 +11,7 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 namespace net = wing_net;
 
-fn daemon_publish_sidecars(eng: const PlayerEngine&) {
+fn daemon_publish_eq_sidecars(eng: const PlayerEngine&) {
     let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
     if ddir.len > 0 {
         var plist = kometa_ipc::DaemonPresetList { .. };
@@ -26,6 +26,24 @@ fn daemon_publish_sidecars(eng: const PlayerEngine&) {
         kometa_ipc::ipc_set_text16(msg.data, msg.len, apo_buf[..n]);
         let _ = qput(msg);
     }
+}
+
+fn daemon_publish_queue_sidecar(eng: const PlayerEngine&) {
+    var qtxt = kometa_ipc::DaemonQueueText { .. };
+    eng.export_queue_text(qtxt);
+    let _ = qput(qtxt);
+}
+
+fn daemon_publish_playlists_sidecar(eng: const PlayerEngine&) {
+    var pllist = kometa_ipc::DaemonPlaylistList { .. };
+    eng.export_playlists(pllist);
+    let _ = qput(pllist);
+}
+
+fn daemon_publish_sidecars(eng: const PlayerEngine&) {
+    daemon_publish_eq_sidecars(eng);
+    daemon_publish_queue_sidecar(eng);
+    daemon_publish_playlists_sidecar(eng);
 }
 
 // Executes one main-thread coordinator tick: drains commands/APO uploads, steps audio DSP,
@@ -86,7 +104,15 @@ fn daemon_step_once(
         let _ = qput(snap_tmp);
     }
     if sidecar_dirty {
-        daemon_publish_sidecars(eng);
+        daemon_publish_eq_sidecars(eng);
+    }
+    if eng.queue_rev != eng.pub_queue_rev {
+        daemon_publish_queue_sidecar(eng);
+        eng.pub_queue_rev = eng.queue_rev;
+    }
+    if eng.playlist_rev != eng.pub_playlist_rev {
+        daemon_publish_playlists_sidecar(eng);
+        eng.pub_playlist_rev = eng.playlist_rev;
     }
     if meta.vis_subscribers > 0 {
         eng.export_vis(vis_tmp);
@@ -113,6 +139,8 @@ fn daemon_run(
     eng.export_snapshot(snap);
     let _ = qput(snap);
     daemon_publish_sidecars(eng);
+    eng.pub_queue_rev = eng.queue_rev;
+    eng.pub_playlist_rev = eng.playlist_rev;
 
     let tid = thread_spawn(hub_worker, HubArgs { port: port });
     var meta = qget<kometa_ipc::HubMetaMsg>();

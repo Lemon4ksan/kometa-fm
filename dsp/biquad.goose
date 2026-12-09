@@ -468,6 +468,11 @@ inline fn biquad_poly_mag2(c0: f64, c1: f64, c2: f64, phi: f64, psi: f64) -> f64
         + 16.0 * psi * psi * c0 * c2;
 }
 
+struct BiquadComplex {
+    re: f64 = 0.0,
+    im: f64 = 0.0,
+}
+
 inline fn biquad_poly_complex(
     c0:    f64,
     c1:    f64,
@@ -476,14 +481,16 @@ inline fn biquad_poly_complex(
     psi:   f64,
     cos_w: f64,
     sin_w: f64,
-) -> f64, f64 {
+) -> BiquadComplex {
     let re = if phi <= 0.5 {
         (c0 + c1 + c2) - 2.0 * phi * (c1 + 4.0 * c2) + 8.0 * phi * phi * c2
     } else {
         (c0 - c1 + c2) + 2.0 * psi * (c1 - 4.0 * c2) + 8.0 * psi * psi * c2
     };
-    let im = -sin_w * (c1 + 2.0 * c2 * cos_w);
-    return re, im;
+    return BiquadComplex {
+        re: re,
+        im: -sin_w * (c1 + 2.0 * c2 * cos_w),
+    };
 }
 
 // Evaluates the complex frequency response `H(e^(j*w))` at `freq_hz`, returning
@@ -520,10 +527,10 @@ fn frequency_response(c: const BiquadCoeffs&, sample_rate: f64, freq_hz: f64) ->
     guard mag > 0.0 else {
         return 0.0, 0.0;
     }
-    let n_re, n_im = biquad_poly_complex(c.b0, c.b1, c.b2, phi, psi, cos_w, sin_w);
-    let d_re, d_im = biquad_poly_complex(1.0, c.a1, c.a2, phi, psi, cos_w, sin_w);
-    let h_re = n_re * d_re + n_im * d_im;
-    let h_im = n_im * d_re - n_re * d_im;
+    let n = biquad_poly_complex(c.b0, c.b1, c.b2, phi, psi, cos_w, sin_w);
+    let d = biquad_poly_complex(1.0, c.a1, c.a2, phi, psi, cos_w, sin_w);
+    let h_re = n.re * d.re + n.im * d.im;
+    let h_im = n.im * d.re - n.re * d.im;
     return mag, biquad_atan2(h_im, h_re);
 }
 

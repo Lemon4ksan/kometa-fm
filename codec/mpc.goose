@@ -286,28 +286,23 @@ checkfree fn refill(r: Sv7BitReader&, src: const u8[:], end_off: i64) {
     let start = r.byte_pos;
     guard start >= 0 && start < win.len else { return; }
     let rest = win[start..];
+    let rlen = rest.len;
     var i: i64 = 0;
-    while r.bit_count <= 32 && i + 4 <= rest.len {
-        let b0:    u64 = rest[i];
-        let b1:    u64 = rest[i + 1];
-        let b2:    u64 = rest[i + 2];
-        let b3:    u64 = rest[i + 3];
-        let w:     u64 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-        let shift: u64 = (32 - r.bit_count) as! u64;
-        r.bit_buf |= w << shift;
+    while r.bit_count <= 32 && i + 4 <= rlen {
+        let w: u32 = rest[i] | ((rest[i + 1] as u32) << 8) | ((rest[i + 2] as u32) << 16) | ((rest[i + 3] as u32) << 24);
+        r.bit_buf |= (w as u64) << ((32 - r.bit_count) as! u32);
         r.bit_count += 32;
         i += 4;
     }
-    if r.bit_count <= 32 && i < rest.len {
+    if r.bit_count <= 32 && i < rlen {
         let tail = rest[i..];
-        var w: u64 = 0;
+        var w: u32 = 0;
         for b, k in tail {
-            w |= (b as u64) << ((k * 8) as! u64);
+            w |= (b as u32) << ((k * 8) as! u32);
         }
-        let shift: u64 = (32 - r.bit_count) as! u64;
-        r.bit_buf |= w << shift;
+        r.bit_buf |= (w as u64) << ((32 - r.bit_count) as! u32);
         r.bit_count += 32;
-        i = rest.len;
+        i = rlen;
     }
     r.byte_pos = start + i;
 }
@@ -405,9 +400,10 @@ fn sv7_huff_decode(
 // ---- common container & tag helpers ----------------------------------------
 
 fn mpc_skip_id3v2(src: const u8[:]) -> i64, CodecError {
+    let slen = src.len;
     var pos: i64 = 0;
-    while pos + 3 <= src.len && src[pos] == 'I' && src[pos + 1] == 'D' && src[pos + 2] == '3' {
-        guard pos + 10 <= src.len else { return 0, CodecError.NeedMoreInput; }
+    while pos + 3 <= slen && src[pos] == 'I' && src[pos + 1] == 'D' && src[pos + 2] == '3' {
+        guard pos + 10 <= slen else { return 0, CodecError.NeedMoreInput; }
         let b6 = src[pos + 6];
         let b7 = src[pos + 7];
         let b8 = src[pos + 8];
@@ -415,18 +411,14 @@ fn mpc_skip_id3v2(src: const u8[:]) -> i64, CodecError {
         guard src[pos + 3] != 0xFF && src[pos + 4] != 0xFF && ((b6 | b7 | b8 | b9) & 0x80) == 0 else {
             return 0, CodecError.InvalidHeader;
         }
-        let s0: i64 = b6;
-        let s1: i64 = b7;
-        let s2: i64 = b8;
-        let s3: i64 = b9;
-        let body_len = (s0 << 21) | (s1 << 14) | (s2 << 7) | s3;
-        let footer: i64 = if (src[pos + 5] & 0x10) != 0 { 10 } else { 0 };
+        let body_len: i64 = ((b6 as i64) << 21) | ((b7 as i64) << 14) | ((b8 as i64) << 7) | b9;
+        let footer:   i64 = if (src[pos + 5] & 0x10) != 0 { 10 } else { 0 };
         let next_pos = pos + 10 + body_len + footer;
-        guard next_pos <= src.len else { return 0, CodecError.NeedMoreInput; }
+        guard next_pos <= slen else { return 0, CodecError.NeedMoreInput; }
         pos = next_pos;
     }
-    if pos < src.len && src.len - pos < 3 {
-        if (src[pos] == 'I') && (src.len - pos == 1 || src[pos + 1] == 'D') {
+    if pos < slen && slen - pos < 3 {
+        if src[pos] == 'I' && (slen - pos == 1 || src[pos + 1] == 'D') {
             return 0, CodecError.NeedMoreInput;
         }
     }
@@ -496,14 +488,13 @@ fn mpc_parse_sv7_header(src: const u8[:]) -> MpcHeader, CodecError {
     }
 
     let frame_count: u64 = w1;
-    var total_frames: u64 = 0;
-    if frame_count > 0 {
-        if true_gapless {
-            total_frames = (frame_count - 1) * (MPC_FRAME_SAMPLES as u64) + lfs;
-        } else {
-            total_frames = frame_count * (MPC_FRAME_SAMPLES as u64);
-        }
-    }
+    let total_frames: u64 = if frame_count == 0 {
+        0
+    } else if true_gapless {
+        (frame_count - 1) * (MPC_FRAME_SAMPLES as u64) + lfs
+    } else {
+        frame_count * (MPC_FRAME_SAMPLES as u64)
+    };
 
     hdr.version = MpcVersion.Sv7;
     hdr.sample_rate = MPC_SAMPLE_RATES[sr_idx];
@@ -790,17 +781,20 @@ checkfree fn mpc_crc32(data: const u8[:]) -> u32 {
 
 // Reads a big-endian Musepack SV8 7-bit varint starting at `pos`. Returns `(value, next_pos, err)`.
 fn mpc_read_varint_u64(src: const u8[:], pos: i64) -> u64, i64, CodecError {
-    guard pos >= 0 && pos < src.len else { return 0, pos, CodecError.NeedMoreInput; }
-    var val: u64 = 0;
+    let slen = src.len;
+    guard pos >= 0 && pos < slen else { return 0, pos, CodecError.NeedMoreInput; }
+    var hi: u32 = 0;
+    var lo: u32 = 0;
     var p = pos;
     for step in 10 {
-        guard p < src.len else { return 0, pos, CodecError.NeedMoreInput; }
+        guard p < slen else { return 0, pos, CodecError.NeedMoreInput; }
         let b = src[p];
         p += 1;
-        guard val <= (0xFFFF_FFFF_FFFF_FFFF >> 7) else { return 0, pos, CodecError.InvalidHeader; }
-        val = (val << 7) | (b & 0x7F);
+        guard (hi >> 25) == 0 else { return 0, pos, CodecError.InvalidHeader; }
+        hi = (hi << 7) | (lo >> 25);
+        lo = (lo << 7) | (b & 0x7F);
         if (b & 0x80) == 0 {
-            return val, p, CodecError.None;
+            return ((hi as u64) << 32) | lo, p, CodecError.None;
         }
         if step == 9 {
             return 0, pos, CodecError.InvalidHeader;
@@ -968,16 +962,16 @@ fn mpc_parse_sv8_st_payload(cp: const u8[:], sh_offset: i64, dec: MpcDecoder&) {
     }
     dec.seek_pwr = cp[sp1] & 0x0F;
     var sp = sp1 + 1;
-    var cur_off: u64 = sh_offset as! u64;
-    let max_pts = min(cnt_u64 as! i64, MPC_MAX_SEEKPOINTS);
+    var cur_off: i64 = max(0, sh_offset);
+    let cnt_clamped = if cnt_u64 > (MPC_MAX_SEEKPOINTS as u64) { MPC_MAX_SEEKPOINTS } else { cnt_u64 as! i64 };
     var got: i64 = 0;
-    for _ in max_pts {
+    for _ in cnt_clamped {
         let delta, next_sp, de = mpc_read_varint_u64(cp, sp);
-        if !de.ok() {
+        if !de.ok() || delta > ((0x7FFF_FFFF_FFFF_FFFF - cur_off) as u64) {
             break;
         }
-        cur_off += delta;
-        dec.seek_table_off[got] = cur_off;
+        cur_off += delta as! i64;
+        dec.seek_table_off[got] = cur_off as u64;
         got += 1;
         sp = next_sp;
     }
@@ -1057,11 +1051,11 @@ struct Sv8BitReader {
 }
 
 checkfree fn refill(r: Sv8BitReader&, src: const u8[:], end_off: i64) {
-    let limit = min(end_off, src.len);
+    let slen = src.len;
+    let limit = min(end_off, slen);
     var pos = r.byte_pos;
     while r.bit_count <= 56 && pos >= 0 && pos < limit {
-        let shift: u64 = 56 - (r.bit_count as u64);
-        r.bit_buf |= (src[pos] as u64) << shift;
+        r.bit_buf |= (src[pos] as u64) << ((56 - r.bit_count) as! u32);
         pos += 1;
         r.bit_count += 8;
     }
@@ -1692,16 +1686,18 @@ fn seek_to_frame(dec: MpcDecoder&, src: const u8[:], target_frame: u64) -> i64, 
         let pkt_samples: u64 = (fpp * MPC_FRAME_SAMPLES) as! u64;
         let raw_target = target + dec.header.beg_silence;
         let target_ap = raw_target / pkt_samples;
+        guard target_ap <= 0x7FFF_FFFF_FFFF_FFFF else { return 0, 0, CodecError.NeedMoreInput; }
+        let target_ap_i = target_ap as! i64;
         var scan_off = dec.header.data_offset;
-        var cur_ap: u64 = 0;
+        var cur_ap: i64 = 0;
 
         if dec.seek_table_len > 0 {
-            let shift: u64 = dec.seek_pwr;
+            let shift: u32 = dec.seek_pwr;
             let st_idx = min((target_ap >> shift) as! i64, dec.seek_table_len - 1);
             let cand: i64 = dec.seek_table_off[st_idx] as! i64;
             if cand >= dec.header.data_offset && cand + 2 <= end_off && src[cand] == 'A' && src[cand + 1] == 'P' {
                 scan_off = cand;
-                cur_ap = (st_idx as u64) << shift;
+                cur_ap = st_idx << shift;
             }
         }
 
@@ -1715,8 +1711,8 @@ fn seek_to_frame(dec: MpcDecoder&, src: const u8[:], target_frame: u64) -> i64, 
                 break;
             }
             if ck.tag0 == 'A' && ck.tag1 == 'P' {
-                if cur_ap == target_ap {
-                    let landed_raw = cur_ap * pkt_samples;
+                if cur_ap == target_ap_i {
+                    let landed_raw = target_ap * pkt_samples;
                     let landed = if landed_raw > dec.header.beg_silence { landed_raw - dec.header.beg_silence } else { 0 };
                     dec.flush();
                     dec.skip_samples = if dec.header.beg_silence > landed_raw { dec.header.beg_silence - landed_raw } else { 0 };
@@ -1755,9 +1751,12 @@ fn seek_to_frame(dec: MpcDecoder&, src: const u8[:], target_frame: u64) -> i64, 
             return 0, 0, CodecError.InvalidHeader;
         }
         let total_bits = (end_off - dec.header.data_offset) * 8;
+        guard total_bits >= 8 && target_fidx <= ((total_bits / 20) as u64) else {
+            return 0, 0, CodecError.NeedMoreInput;
+        }
+        let target_fidx_i = target_fidx as! i64;
         var cur_bit: i64 = 8;
-        var fidx:    u64 = 0;
-        while fidx < target_fidx {
+        for _ in target_fidx_i {
             let br_tmp, ok_s = sv7_seek_abs_bit(dec.header.data_offset, cur_bit, src, end_off);
             var br = br_tmp;
             guard ok_s else { return 0, 0, CodecError.NeedMoreInput; }
@@ -1766,7 +1765,6 @@ fn seek_to_frame(dec: MpcDecoder&, src: const u8[:], target_frame: u64) -> i64, 
             let next_bit = cur_bit + 20 + fl_u;
             guard next_bit <= total_bits else { return 0, 0, CodecError.NeedMoreInput; }
             cur_bit = next_bit;
-            fidx += 1;
         }
         let landed = target_fidx * (MPC_FRAME_SAMPLES as u64);
         dec.flush();

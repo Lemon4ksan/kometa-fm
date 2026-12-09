@@ -975,7 +975,7 @@ fn verify_ape_vec(
         let res = dec.decode_chunk(bytes[pos..], out);
         assert(res.err.ok());
         assert(res.frames_written > 0);
-        let n_floats: i64 = res.frames_written * (exp_ch as i64);
+        let n_floats: i64 = res.frames_written * exp_ch;
         for i in n_floats {
             assert(abs_f32(out[i] - ref_pcm[sample_idx + i]) <= 1e-7);
         }

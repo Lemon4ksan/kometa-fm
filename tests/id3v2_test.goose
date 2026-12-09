@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: id3v2 tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn assert_text_frame(

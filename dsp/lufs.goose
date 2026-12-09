@@ -405,8 +405,9 @@ fn feed_stereo(m: LufsMeter&, interleaved_pcm: const f32[:]) -> LufsReading {
         return m.current();
     }
 
-    var i: i64 = 0;
-    while i + 1 < interleaved_pcm.len {
+    let frames = interleaved_pcm.len >> 1;
+    for f in frames {
+        let i = f * 2;
         if m.cur_samples == 0 && m.blocks_filled > 0 {
             m.window_peak *= LUFS_PEAK_BLOCK_DECAY;
             if m.window_peak < DSP_MIN_LIN_EPS {
@@ -421,7 +422,6 @@ fn feed_stereo(m: LufsMeter&, interleaved_pcm: const f32[:]) -> LufsReading {
         if m.cur_samples >= m.block_samples {
             lufs_commit_block(m);
         }
-        i += 2;
     }
 
     return m.current();

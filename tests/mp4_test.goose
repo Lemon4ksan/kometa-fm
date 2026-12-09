@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: mp4 tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn push_be_u16<B>(out: B&, v: u16) {
@@ -2341,6 +2342,189 @@ fn test_moov_compactor_large_udta_covr() {
     assert(ost.ok() && oinfo.audio.found && oinfo.audio.track_id == 5 && oinfo.audio.is_aac());
 }
 
+fn test_trun_stride_zero_and_seek_bounds() {
+    // 1. Malformed fMP4 `trun` with stride == 0, default_size == 0, and huge sample_count
+    //    (root cause of MP4 fuzzer timeout): must fail immediately without hanging.
+    var bad_trun: u8[..1024] = [];
+    append_ftyp(bad_trun, "ftyp", "iso5", 0x200, "iso5dash");
+    let moov_b = begin_box(bad_trun, "moov");
+    append_mvhd_v0(bad_trun, 48000, 0);
+    let mvex_b = begin_box(bad_trun, "mvex");
+    let trex_b = begin_box(bad_trun, "trex");
+    append_fullbox_hdr(bad_trun, 0, 0);
+    push_be_u32(bad_trun, 1);
+    push_be_u32(bad_trun, 1);
+    push_be_u32(bad_trun, 960);
+    push_be_u32(bad_trun, 0);
+    push_be_u32(bad_trun, 0);
+    end_box(bad_trun, trex_b);
+    end_box(bad_trun, mvex_b);
+    end_box(bad_trun, moov_b);
+
+    let moof_b = begin_box(bad_trun, "moof");
+    let mfhd_b = begin_box(bad_trun, "mfhd");
+    append_fullbox_hdr(bad_trun, 0, 0);
+    push_be_u32(bad_trun, 1);
+    end_box(bad_trun, mfhd_b);
+    let traf_b = begin_box(bad_trun, "traf");
+    let tfhd_b = begin_box(bad_trun, "tfhd");
+    append_fullbox_hdr(bad_trun, 0, kometa::MP4_TFHD_DEFAULT_BASE_IS_MOOF);
+    push_be_u32(bad_trun, 1);
+    end_box(bad_trun, tfhd_b);
+    let tfdt_b = begin_box(bad_trun, "tfdt");
+    append_fullbox_hdr(bad_trun, 1, 0);
+    push_be_u64(bad_trun, 0);
+    end_box(bad_trun, tfdt_b);
+    let trun_b = begin_box(bad_trun, "trun");
+    append_fullbox_hdr(bad_trun, 0, 0x0000FF); // non-sample flags only -> stride == 0
+    push_be_u32(bad_trun, 0xFFFF_0001);
+    push_be_u32(bad_trun, 64);
+    push_be_u32(bad_trun, 4);
+    end_box(bad_trun, trun_b);
+    end_box(bad_trun, traf_b);
+    end_box(bad_trun, moof_b);
+    let mdat_b = begin_box(bad_trun, "mdat");
+    bad_trun.append("\xFC\xFF\xFE\x00");
+    end_box(bad_trun, mdat_b);
+
+    let binfo, bst = kometa::mp4_parse(bad_trun);
+    assert(bst.ok() && binfo.has_moof);
+    var bcur, bok = kometa::mp4_open_samples(bad_trun, binfo);
+    assert(bok);
+    assert(!kometa::mp4_seek_time_us(bcur, bad_trun, binfo, 25_000));
+    assert(!kometa::mp4_seek_time_us(bcur, bad_trun, binfo, 0));
+    let _, bnext_st = bcur.next(bad_trun);
+    assert(bnext_st == kometa::Mp4Status.Invalid);
+
+    // 2. Fragmented `trun` with stride == 0, non-zero default_size, and OOB sample_count -> fast O(1) fail;
+    //    and valid multi-sample stride == 0 seek across samples (with dur > 0 and dur == 0).
+    var cfrag: u8[..1024] = [];
+    append_ftyp(cfrag, "ftyp", "iso5", 0, "iso5dash");
+    let cmoov = begin_box(cfrag, "moov");
+    append_mvhd_v0(cfrag, 48000, 0);
+    end_box(cfrag, cmoov);
+    let cmoof_s = cfrag.len;
+    let cmoof = begin_box(cfrag, "moof");
+    let ctraf = begin_box(cfrag, "traf");
+    let ctfhd = begin_box(cfrag, "tfhd");
+    append_fullbox_hdr(
+        cfrag,
+        0,
+        kometa::MP4_TFHD_DEFAULT_BASE_IS_MOOF | kometa::MP4_TFHD_DEFAULT_DURATION | kometa::MP4_TFHD_DEFAULT_SIZE,
+    );
+    push_be_u32(cfrag, 1);
+    push_be_u32(cfrag, 1000);
+    push_be_u32(cfrag, 2);
+    end_box(cfrag, ctfhd);
+    let ctrun = begin_box(cfrag, "trun");
+    append_fullbox_hdr(cfrag, 0, kometa::MP4_TRUN_DATA_OFFSET);
+    push_be_u32(cfrag, 5);
+    let c_doff = cfrag.len;
+    push_be_u32(cfrag, 0);
+    end_box(cfrag, ctrun);
+    end_box(cfrag, ctraf);
+    end_box(cfrag, cmoof);
+    let cmdat = begin_box(cfrag, "mdat");
+    patch_be_u32(cfrag, c_doff, (cfrag.len - cmoof_s) as! u32);
+    cfrag.append("S0S1S2S3S4");
+    end_box(cfrag, cmdat);
+
+    let cinfo, cst = kometa::mp4_parse(cfrag);
+    assert(cst.ok());
+    var ccur, cok = kometa::mp4_open_samples(cfrag, cinfo);
+    assert(cok);
+    // Target 3500 ticks (~72_917 us at 48 kHz) -> sample 3 ("S3", dts=3000)
+    assert(kometa::mp4_seek_time_us(ccur, cfrag, cinfo, 72_917));
+    let cs3, css3 = ccur.next(cfrag);
+    assert(css3.ok() && cs3.sample_idx == 3 && cs3.dts == 3000 && cs3.slice(cfrag) == "S3");
+
+    // 2b. Fragmented `trun` with stride == 0, non-zero default_size, and OOB sample_count -> fast O(1) fail
+    var oob_frag: u8[..1024] = [];
+    append_ftyp(oob_frag, "ftyp", "iso5", 0, "iso5dash");
+    let omoov = begin_box(oob_frag, "moov");
+    append_mvhd_v0(oob_frag, 48000, 0);
+    end_box(oob_frag, omoov);
+    let omoof_s = oob_frag.len;
+    let omoof = begin_box(oob_frag, "moof");
+    let otraf = begin_box(oob_frag, "traf");
+    let otfhd = begin_box(oob_frag, "tfhd");
+    append_fullbox_hdr(
+        oob_frag,
+        0,
+        kometa::MP4_TFHD_DEFAULT_BASE_IS_MOOF | kometa::MP4_TFHD_DEFAULT_DURATION | kometa::MP4_TFHD_DEFAULT_SIZE,
+    );
+    push_be_u32(oob_frag, 1);
+    push_be_u32(oob_frag, 1000);
+    push_be_u32(oob_frag, 2);
+    end_box(oob_frag, otfhd);
+    let otrun = begin_box(oob_frag, "trun");
+    append_fullbox_hdr(oob_frag, 0, kometa::MP4_TRUN_DATA_OFFSET);
+    push_be_u32(oob_frag, 0xFFFF_0001);
+    let o_doff = oob_frag.len;
+    push_be_u32(oob_frag, 0);
+    end_box(oob_frag, otrun);
+    end_box(oob_frag, otraf);
+    end_box(oob_frag, omoof);
+    let omdat = begin_box(oob_frag, "mdat");
+    patch_be_u32(oob_frag, o_doff, (oob_frag.len - omoof_s) as! u32);
+    oob_frag.append("S0S1");
+    end_box(oob_frag, omdat);
+    let oinfo, ost = kometa::mp4_parse(oob_frag);
+    assert(ost.ok());
+    var ocur, ook = kometa::mp4_open_samples(oob_frag, oinfo);
+    assert(ook);
+    assert(!kometa::mp4_seek_time_us(ocur, oob_frag, oinfo, 50_000_000));
+
+    // 3. Regular MP4 with constant stsz and huge sample_count -> O(1) bounds reject on seek
+    var big_stsz: u8[..1024] = [];
+    append_ftyp(big_stsz, "ftyp", "isom", 0, "isom");
+    let smoov = begin_box(big_stsz, "moov");
+    append_mvhd_v0(big_stsz, 48000, 1000);
+    let strk = begin_box(big_stsz, "trak");
+    append_tkhd_v0(big_stsz, 1, 1000);
+    let smdia = begin_box(big_stsz, "mdia");
+    append_mdhd_v0(big_stsz, 2_000_000_000, 1000);
+    append_hdlr(big_stsz, "soun", "Audio");
+    let sminf = begin_box(big_stsz, "minf");
+    let sstbl = begin_box(big_stsz, "stbl");
+    let asc48: u8[2] = [0x11, 0x90];
+    append_stsd_mp4a(big_stsz, 2, 48000, asc48);
+    let sstts = begin_box(big_stsz, "stts");
+    append_fullbox_hdr(big_stsz, 0, 0);
+    push_be_u32(big_stsz, 1);
+    push_be_u32(big_stsz, 0x7FFF_FFFF);
+    push_be_u32(big_stsz, 1);
+    end_box(big_stsz, sstts);
+    let sstsc = begin_box(big_stsz, "stsc");
+    append_fullbox_hdr(big_stsz, 0, 0);
+    push_be_u32(big_stsz, 1);
+    push_be_u32(big_stsz, 1);
+    push_be_u32(big_stsz, 0x7FFF_FFFF);
+    push_be_u32(big_stsz, 1);
+    end_box(big_stsz, sstsc);
+    let sstsz = begin_box(big_stsz, "stsz");
+    append_fullbox_hdr(big_stsz, 0, 0);
+    push_be_u32(big_stsz, 1); // constant size = 1 byte
+    push_be_u32(big_stsz, 0x7FFF_FFFF);
+    end_box(big_stsz, sstsz);
+    let sstco = begin_box(big_stsz, "stco");
+    append_fullbox_hdr(big_stsz, 0, 0);
+    push_be_u32(big_stsz, 1);
+    push_be_u32(big_stsz, 0);
+    end_box(big_stsz, sstco);
+    end_box(big_stsz, sstbl);
+    end_box(big_stsz, sminf);
+    end_box(big_stsz, smdia);
+    end_box(big_stsz, strk);
+    end_box(big_stsz, smoov);
+
+    let sinfo, sst = kometa::mp4_parse(big_stsz);
+    assert(sst.ok());
+    var scur, sok = kometa::mp4_open_samples(big_stsz, sinfo);
+    assert(sok);
+    assert(!kometa::mp4_seek_time_us(scur, big_stsz, sinfo, 25_000));
+}
+
 fn main() {
     test_box_headers_and_ftyp();
     test_asc_and_esds_variants();
@@ -2356,5 +2540,6 @@ fn main() {
     test_pcm_variants();
     test_reject_reasons();
     test_moov_compactor_large_udta_covr();
+    test_trun_stride_zero_and_seek_bounds();
     print("mp4 tests ok\n");
 }

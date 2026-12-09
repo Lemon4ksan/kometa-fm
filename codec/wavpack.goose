@@ -136,9 +136,7 @@ checkfree fn refill(r: WvLeBitReader&, src: const u8[:]) {
     let end = pos + take;
     guard end > pos && end <= src.len else { return; }
     for i in pos..end {
-        let b:     u64 = src[i];
-        let shift: u64 = r.bit_count as! u64;
-        r.bit_buf |= b << shift;
+        r.bit_buf |= (src[i] as u64) << (r.bit_count as! u32);
         r.bit_count += 8;
     }
     r.byte_pos = end;
@@ -161,9 +159,16 @@ fn read_u32(r: WvLeBitReader&, src: const u8[:], n: i32) -> u32, bool {
     return val, true;
 }
 
-// Reads a single bit LSB-first.
-inline fn read_bit(r: WvLeBitReader&, src: const u8[:]) -> u32, bool {
-    return r.read_u32(src, 1);
+// Reads a single bit LSB-first (`0` or `1`), returning `-1` on underflow.
+inline fn read_bit(r: WvLeBitReader&, src: const u8[:]) -> i32 {
+    if r.bit_count == 0 {
+        r.refill(src);
+        guard r.bit_count > 0 else { return -1; }
+    }
+    let val = (r.bit_buf & 1) as! i32;
+    r.bit_buf >>= 1;
+    r.bit_count -= 1;
+    return val;
 }
 
 // Counts consecutive `1` bits terminated by a `0` bit using hardware `ctz(~r.bit_buf)`.
@@ -493,9 +498,9 @@ fn wv_read_range_code(br: WvLeBitReader&, src: const u8[:], max_code: u32) -> u3
         code = c;
     }
     if code >= extra {
-        let b, ok2 = br.read_bit(src);
-        guard ok2 else { return 0, false; }
-        code = (code << 1) + b - extra;
+        let b = br.read_bit(src);
+        guard b >= 0 else { return 0, false; }
+        code = (code << 1) + (b as! u32) - extra;
     }
     return code, true;
 }
@@ -584,38 +589,12 @@ fn wv_parse_decorr_samples(blk: WvBlockState&, payload: const u8[:]) {
 }
 
 fn wv_parse_subblocks(blk: WvBlockState&, src: const u8[:], block_off: i64, hdr: const WvBlockHeader&) -> CodecError {
-    blk.hdr = hdr;
-    blk.block_off = block_off;
-    blk.num_passes = 0;
-    blk.zeros_run = 0;
-    blk.holding_zero = false;
-    blk.holding_one = false;
-    blk.skip_zero_run = false;
-    blk.has_wv_bs = false;
-    blk.has_wvx_bs = false;
-    blk.sent_bits = 0;
-    blk.i32_zeros = 0;
-    blk.i32_ones = 0;
-    blk.i32_dups = 0;
-    blk.flt_flags = 0;
-    blk.flt_shift = 0;
-    blk.flt_max_exp = 0;
-    blk.flt_max_mag = 0;
-    blk.crc_acc = 0xFFFF_FFFF;
-    blk.sample_idx = 0;
-    blk.total_ch_hint = 0;
-    blk.ch_mask_hint = 0;
-    blk.sr_hint = hdr.sample_rate;
-    for k in 3 {
-        blk.med0[k] = 0;
-        blk.med1[k] = 0;
-    }
-    for c in 2 {
-        blk.slow_level[c] = 0;
-        blk.bitrate_acc[c] = 0;
-        blk.bitrate_delta[c] = 0;
-        blk.error_limit[c] = 0;
-    }
+    blk = WvBlockState {
+        hdr:       hdr,
+        block_off: block_off,
+        sr_hint:   hdr.sample_rate,
+        ..
+    };
 
     var weights_slice = src[0..0];
     var samples_slice = src[0..0];
@@ -927,8 +906,8 @@ fn wv_decode_word(blk: WvBlockState&, src: const u8[:], ch: i64) -> i32, bool {
         mag = low + code;
     }
 
-    let sgn, ok_s = blk.br.read_bit(src);
-    guard ok_s else { return 0, false; }
+    let sgn = blk.br.read_bit(src);
+    guard sgn >= 0 else { return 0, false; }
     let res_u: u32 = if sgn != 0 { (0 - mag) - 1 } else { mag };
     return res_u as! i32, true;
 }
@@ -1083,16 +1062,16 @@ fn wv_reconstruct_float(blk: WvBlockState&, src: const u8[:], raw_val: i32) -> f
     let fs: u32 = blk.flt_shift;
     if raw_val == 0 {
         if (ff & WV_FLT_ZEROS_SENT) != 0 && blk.has_wvx_bs {
-            let b, ok = blk.brx.read_bit(src);
-            guard ok else { return 0.0, false; }
+            let b = blk.brx.read_bit(src);
+            guard b >= 0 else { return 0.0, false; }
             if b != 0 {
                 let mant, ok_m = blk.brx.read_u32(src, 23);
                 guard ok_m else { return 0.0, false; }
                 let exp, ok_e = blk.brx.read_u32(src, 8);
                 guard ok_e else { return 0.0, false; }
-                let neg, ok_s = blk.brx.read_bit(src);
-                guard ok_s else { return 0.0, false; }
-                let bits = (neg << 31) | (exp << 23) | mant;
+                let neg = blk.brx.read_bit(src);
+                guard neg >= 0 else { return 0.0, false; }
+                let bits = ((neg as! u32) << 31) | (exp << 23) | mant;
                 if (bits & 0x7F80_0000) == 0x7F80_0000 {
                     return 0.0, true;
                 }
@@ -1101,9 +1080,9 @@ fn wv_reconstruct_float(blk: WvBlockState&, src: const u8[:], raw_val: i32) -> f
         }
         var neg: u32 = 0;
         if (ff & WV_FLT_NEG_ZEROS) != 0 && blk.has_wvx_bs {
-            let s, ok_s = blk.brx.read_bit(src);
-            guard ok_s else { return 0.0, false; }
-            neg = s;
+            let s = blk.brx.read_bit(src);
+            guard s >= 0 else { return 0.0, false; }
+            neg = s as! u32;
         }
         return binary::f32_of_bits(neg << 31), true;
     }
@@ -1129,8 +1108,7 @@ fn wv_reconstruct_float(blk: WvBlockState&, src: const u8[:], raw_val: i32) -> f
 
     if mag >= 0x0100_0000 {
         if (ff & WV_FLT_EXCEPTIONS) != 0 && blk.has_wvx_bs {
-            let _, ok = blk.brx.read_bit(src);
-            guard ok else { return 0.0, false; }
+            guard blk.brx.read_bit(src) >= 0 else { return 0.0, false; }
         }
         return 0.0, true;
     }
@@ -1190,7 +1168,6 @@ fn wv_prepare_frame(dec: WavPackDecoder&, src: const u8[:]) -> CodecError {
     var blk_idx:   i64  = 0;
     var total_ch:  i64  = 0;
     var exp_bsamp: u32  = 0;
-    var exp_bidx:  u64  = 0;
     var sr_found:  u32  = 0;
     var bps_found: u8   = 0;
     var flt_found: bool = false;
@@ -1207,12 +1184,11 @@ fn wv_prepare_frame(dec: WavPackDecoder&, src: const u8[:]) -> CodecError {
         if blk_idx == 0 {
             guard hdr.is_initial else { return CodecError.InvalidHeader; }
             exp_bsamp = hdr.block_samples;
-            exp_bidx = hdr.block_index;
             bps_found = hdr.bytes_per_samp;
             flt_found = hdr.is_float;
         } else {
             guard !hdr.is_initial else { return CodecError.InvalidHeader; }
-            guard hdr.block_samples == exp_bsamp && hdr.block_index == exp_bidx else {
+            guard hdr.block_samples == exp_bsamp && hdr.block_index == dec.blocks[0].hdr.block_index else {
                 return CodecError.InvalidHeader;
             }
         }
@@ -1623,10 +1599,9 @@ fn seek_to_frame(dec: WavPackDecoder&, src: const u8[:], target_frame: u64) -> i
         return 0, 0, CodecError.None;
     }
 
-    var lo:          i64 = 0;
-    var hi:          i64 = src.len;
-    var best_off:    i64 = 0;
-    var best_sample: u64 = 0;
+    var lo:       i64 = 0;
+    var hi:       i64 = src.len;
+    var best_off: i64 = 0;
 
     while hi - lo > 16384 {
         let mid = lo + ((hi - lo) >> 1);
@@ -1658,7 +1633,6 @@ fn seek_to_frame(dec: WavPackDecoder&, src: const u8[:], target_frame: u64) -> i
         }
         if init_hdr.block_index <= target_frame {
             best_off = init_off;
-            best_sample = init_hdr.block_index;
             lo = init_off + init_hdr.block_bytes;
         } else {
             hi = init_off;

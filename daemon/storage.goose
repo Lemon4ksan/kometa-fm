@@ -10,31 +10,34 @@ import json;
 import kometa from "..";
 import kometa_ipc from "../ipc";
 
-const STATE_FILE_NAME:  const u8[:] = "state.cfg";
-const EQ_FILE_NAME:     const u8[:] = "eq.txt";
-const QUEUE_FILE_NAME:  const u8[:] = "queue.m3u8";
-const PRESETS_DIR_NAME: const u8[:] = "presets";
+const STATE_FILE_NAME:    const u8[:] = "state.cfg";
+const EQ_FILE_NAME:       const u8[:] = "eq.txt";
+const QUEUE_FILE_NAME:    const u8[:] = "queue.m3u8";
+const PRESETS_DIR_NAME:   const u8[:] = "presets";
+const PLAYLISTS_DIR_NAME: const u8[:] = "playlists";
 
 // Persisted player configuration and resume cursor.
 struct DaemonConfig {
-    volume:            f64    = 1.0,
-    playback_rate:     f64    = 1.0,
-    pitch_preserve:    bool   = true,
-    crossfade_ms:      u32    = 2500,
-    crossfade_curve:   u8     = 0,
-    silence_trim:      bool   = false,
-    silence_trim_db:   f32    = -55.0,
-    lufs_norm:         bool   = false,
-    limiter_enabled:   bool   = true,
-    vis_tap_pre_eq:    bool   = false,
-    repeat_mode:       u8     = 0,
-    shuffle:           bool   = false,
-    eq_mode:           u8     = 0,
-    auto_preamp:       bool   = false,
-    active_preset:     u8[64] = [0; 64],
-    active_preset_len: u8     = 0,
-    current_idx:       i64    = -1,
-    current_pos_ms:    u64    = 0,
+    volume:              f64    = 1.0,
+    playback_rate:       f64    = 1.0,
+    pitch_preserve:      bool   = true,
+    crossfade_ms:        u32    = 2500,
+    crossfade_curve:     u8     = 0,
+    silence_trim:        bool   = false,
+    silence_trim_db:     f32    = -55.0,
+    lufs_norm:           bool   = false,
+    limiter_enabled:     bool   = true,
+    vis_tap_pre_eq:      bool   = false,
+    repeat_mode:         u8     = 0,
+    shuffle:             bool   = false,
+    eq_mode:             u8     = 0,
+    auto_preamp:         bool   = false,
+    active_preset:       u8[64] = [0; 64],
+    active_preset_len:   u8     = 0,
+    active_playlist:     u8[48] = [0; 48],
+    active_playlist_len: u8     = 0,
+    current_idx:         i64    = -1,
+    current_pos_ms:      u64    = 0,
 }
 
 fn storage_join(base: const u8[:], leaf: const u8[:], out: u8[>..]&) {
@@ -46,13 +49,16 @@ fn storage_join(base: const u8[:], leaf: const u8[:], out: u8[>..]&) {
     out.append(leaf);
 }
 
-// Ensures `<data_dir>` and `<data_dir>/presets` exist.
+// Ensures `<data_dir>`, `<data_dir>/presets`, and `<data_dir>/playlists` exist.
 fn storage_ensure_dirs(data_dir: const u8[:]) -> bool {
     guard data_dir.len > 0 else { return false; }
     guard make_dir(data_dir) else { return false; }
     var pdir: u8[>..] = [];
     storage_join(data_dir, PRESETS_DIR_NAME, pdir);
-    return make_dir(pdir[..]);
+    guard make_dir(pdir[..]) else { return false; }
+    var pldir: u8[>..] = [];
+    storage_join(data_dir, PLAYLISTS_DIR_NAME, pldir);
+    return make_dir(pldir[..]);
 }
 
 // Validates a preset name strictly (no slashes, NUL, leading dots, or `..` traversal).
@@ -74,7 +80,7 @@ fn storage_is_valid_preset_name(name: const u8[:]) -> bool {
 }
 
 fn storage_preset_path(data_dir: const u8[:], name: const u8[:], out: u8[>..]&) -> bool {
-    guard storage_is_valid_preset_name(name) else { return false; }
+    guard data_dir.len > 0 && storage_is_valid_preset_name(name) else { return false; }
     var pdir: u8[>..] = [];
     storage_join(data_dir, PRESETS_DIR_NAME, pdir);
     var fname: u8[>..] = [];
@@ -82,6 +88,24 @@ fn storage_preset_path(data_dir: const u8[:], name: const u8[:], out: u8[>..]&) 
     fname.append(".txt");
     storage_join(pdir[..], fname[..], out);
     return true;
+}
+
+fn storage_playlist_path(data_dir: const u8[:], name: const u8[:], out: u8[>..]&) -> bool {
+    guard data_dir.len > 0 && storage_is_valid_preset_name(name) else { return false; }
+    var pldir: u8[>..] = [];
+    storage_join(data_dir, PLAYLISTS_DIR_NAME, pldir);
+    var fname: u8[>..] = [];
+    fname.append(name);
+    fname.append(".m3u8");
+    storage_join(pldir[..], fname[..], out);
+    return true;
+}
+
+fn storage_ensure_subdir(data_dir: const u8[:], subdir: const u8[:]) -> bool {
+    guard data_dir.len > 0 && make_dir(data_dir) else { return false; }
+    var dir_path: u8[>..] = [];
+    storage_join(data_dir, subdir, dir_path);
+    return make_dir(dir_path[..]);
 }
 
 inline fn storage_kv_bool(out: u8[>..]&, comma: bool, key: const u8[:], val: bool) {
@@ -126,6 +150,11 @@ fn storage_save_state(data_dir: const u8[:], cfg: const DaemonConfig&) -> bool {
     out.push(',');
     json::format_key(out, "preset");
     json::format_string(out, kometa_ipc::ipc_text(cfg.active_preset, cfg.active_preset_len));
+    if cfg.active_playlist_len > 0 {
+        out.push(',');
+        json::format_key(out, "playlist");
+        json::format_string(out, kometa_ipc::ipc_text(cfg.active_playlist, cfg.active_playlist_len));
+    }
     storage_kv_int(out, true, "idx", cfg.current_idx);
     storage_kv_int(out, true, "pos_ms", cfg.current_pos_ms as! i64);
     out.append("}\n");
@@ -163,6 +192,11 @@ fn storage_load_state(data_dir: const u8[:], cfg: DaemonConfig&) -> bool {
         else if key == "auto_pre" { loaded.auto_preamp = json::read_bool(r); }
         else if key == "preset" {
             kometa_ipc::ipc_set_text8(loaded.active_preset, loaded.active_preset_len, json::read_string(r, scratch));
+        } else if key == "playlist" {
+            let pl_s = json::read_string(r, scratch);
+            if storage_is_valid_preset_name(pl_s) {
+                kometa_ipc::ipc_set_text8(loaded.active_playlist, loaded.active_playlist_len, pl_s);
+            }
         } else if key == "idx" { loaded.current_idx = json::read_int(r); }
         else if key == "pos_ms" { loaded.current_pos_ms = max(0, json::read_int(r)) as! u64; }
         else { json::skip(r); }
@@ -229,6 +263,21 @@ fn storage_delete_preset(data_dir: const u8[:], name: const u8[:]) -> bool {
     return delete_file(path[..]);
 }
 
+fn storage_extract_stem(line_in: const u8[:], ext: const u8[:]) -> const u8[:], bool {
+    var line = line_in;
+    if line.len > 0 && line[line.len - 1] == '\r' {
+        line = line[..line.len - 1];
+    }
+    guard line.len > ext.len && line[(line.len - ext.len)..] == ext else {
+        return "", false;
+    }
+    let stem = line[..(line.len - ext.len)];
+    guard storage_is_valid_preset_name(stem) else {
+        return "", false;
+    }
+    return stem, true;
+}
+
 // Lists valid `.txt` preset stems from `<data_dir>/presets/` into `out`.
 fn storage_list_presets(data_dir: const u8[:], out: kometa_ipc::DaemonPresetList&) -> bool {
     out = kometa_ipc::DaemonPresetList { .. };
@@ -244,20 +293,128 @@ fn storage_list_presets(data_dir: const u8[:], out: kometa_ipc::DaemonPresetList
         while end < listing.len && listing[end] != '\n' {
             end += 1;
         }
-        var line = listing[pos..end];
-        if line.len > 0 && line[line.len - 1] == '\r' {
-            line = line[..line.len - 1];
-        }
-        if line.len > 4 && line[(line.len - 4)..] == ".txt" {
-            let stem = line[..(line.len - 4)];
-            if storage_is_valid_preset_name(stem) {
-                var ln: u8 = 0;
-                kometa_ipc::ipc_set_text8(out.names[out.count][..], ln, stem);
-                out.lens[out.count] = ln;
-                out.count += 1;
-            }
+        let stem, ok_stem = storage_extract_stem(listing[pos..end], ".txt");
+        if ok_stem {
+            var ln: u8 = 0;
+            kometa_ipc::ipc_set_text8(out.names[out.count][..], ln, stem);
+            out.lens[out.count] = ln;
+            out.count += 1;
         }
         pos = end + 1;
+    }
+    return true;
+}
+
+// Atomically saves `queue` as `#EXTM3U` into `<data_dir>/playlists/<name>.m3u8`.
+fn storage_save_playlist(
+    data_dir: const u8[:],
+    name:     const u8[:],
+    queue:    const kometa::PlaylistQueue&,
+) -> bool {
+    var path: u8[>..] = [];
+    guard storage_playlist_path(data_dir, name, path) else { return false; }
+    guard storage_ensure_subdir(data_dir, PLAYLISTS_DIR_NAME) else { return false; }
+    var m3u_buf: u8[..65536] = [];
+    guard kometa::playlist_format_m3u(queue, m3u_buf) else { return false; }
+    return write_file_atomic(path[..], m3u_buf[..]);
+}
+
+// Creates an empty `#EXTM3U` playlist at `<data_dir>/playlists/<name>.m3u8` if it does not exist.
+fn storage_create_playlist(data_dir: const u8[:], name: const u8[:]) -> bool {
+    var path: u8[>..] = [];
+    guard storage_playlist_path(data_dir, name, path) else { return false; }
+    guard storage_ensure_subdir(data_dir, PLAYLISTS_DIR_NAME) else { return false; }
+    guard !file_exists(path[..]) else { return false; }
+    return write_file_atomic(path[..], "#EXTM3U\n");
+}
+
+// Loads `<data_dir>/playlists/<name>.m3u8` transactionally into `queue`.
+fn storage_load_playlist(
+    data_dir: const u8[:],
+    name:     const u8[:],
+    queue:    kometa::PlaylistQueue&,
+) -> bool {
+    var path: u8[>..] = [];
+    guard storage_playlist_path(data_dir, name, path) else { return false; }
+    guard file_exists(path[..]) else { return false; }
+    var raw: u8[>..] = [];
+    guard read_file(path[..], raw) else { return false; }
+
+    var tmp = kometa::PlaylistQueue { .. };
+    if raw.len > 0 {
+        let _, ok_p = kometa::playlist_parse_m3u(raw[..], "", tmp);
+        guard ok_p else { return false; }
+    }
+    queue.clear();
+    for p in tmp.len {
+        let idx = tmp.order[p];
+        guard idx >= 0 && idx < tmp.len else { continue; }
+        let it .= tmp.items[idx];
+        let _ = queue.add(it.uri[..], it.title[..], it.duration_ms);
+    }
+    return true;
+}
+
+// Deletes `<data_dir>/playlists/<name>.m3u8` if it exists and passes name sanitization.
+fn storage_delete_playlist(data_dir: const u8[:], name: const u8[:]) -> bool {
+    var path: u8[>..] = [];
+    guard storage_playlist_path(data_dir, name, path) else { return false; }
+    guard file_exists(path[..]) else { return false; }
+    return delete_file(path[..]);
+}
+
+fn storage_ascii_cmp(a: const u8[:], b: const u8[:]) -> i64 {
+    let n = min(a.len, b.len);
+    for i in n {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+// Lists valid `.m3u8` playlist stems from `<data_dir>/playlists/` into `out` sorted lexicographically.
+fn storage_list_playlists(data_dir: const u8[:], out: kometa_ipc::DaemonPlaylistList&) -> bool {
+    out = kometa_ipc::DaemonPlaylistList { .. };
+    var pldir: u8[>..] = [];
+    storage_join(data_dir, PLAYLISTS_DIR_NAME, pldir);
+    guard is_dir(pldir[..]) else { return true; }
+    var listing: u8[>..] = [];
+    guard list_dir(pldir[..], listing) else { return false; }
+
+    var pos: i64 = 0;
+    while pos < listing.len && out.count < kometa_ipc::PLAYLIST_LIST_CAP {
+        var end = pos;
+        while end < listing.len && listing[end] != '\n' {
+            end += 1;
+        }
+        let stem, ok_stem = storage_extract_stem(listing[pos..end], ".m3u8");
+        if ok_stem {
+            var ln: u8 = 0;
+            kometa_ipc::ipc_set_text8(out.names[out.count][..], ln, stem);
+            out.lens[out.count] = ln;
+            out.count += 1;
+        }
+        pos = end + 1;
+    }
+
+    var i: i64 = 1;
+    while i < out.count {
+        var j = i;
+        while j > 0 {
+            let prev = out.names[j - 1][..out.lens[j - 1]];
+            let cur = out.names[j][..out.lens[j]];
+            if storage_ascii_cmp(prev, cur) <= 0 { break; }
+            let tmp_name = out.names[j - 1];
+            let tmp_len = out.lens[j - 1];
+            out.names[j - 1] = out.names[j];
+            out.lens[j - 1] = out.lens[j];
+            out.names[j] = tmp_name;
+            out.lens[j] = tmp_len;
+            j -= 1;
+        }
+        i += 1;
     }
     return true;
 }

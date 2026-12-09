@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: frame_sync tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn append_mp3_frame(out: u8[>..]&, b1: u8, b2: u8, b3: u8, frame_len: i64) {

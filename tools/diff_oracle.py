@@ -139,7 +139,8 @@ def build_runner(debug: bool) -> Path:
         if cmd_wrapper.exists():
             env["GOOSE_CC"] = str(cmd_wrapper)
     flags = ["-O0", "--debug"] if debug else ["-O2"]
-    cmd = ["goose", "build", *flags, "-o", str(out_bin), "tools/diff_oracle_runner.goose"]
+    rel_out = out_bin.relative_to(ROOT).as_posix()
+    cmd = ["goose", "build", *flags, "-o", rel_out, "tools/diff_oracle_runner.goose"]
     print(f"[build] {' '.join(cmd)}", flush=True)
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
     return out_bin
@@ -184,7 +185,52 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         ("webm_opus", "webm_opus.webm", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "libopus", "-b:a", "128k", "-f", "webm"], "pipeline", "lossy", 257, 0, 0, None),
         ("webm_vorbis", "webm_vorbis.webm", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libvorbis", "-q:a", "5", "-f", "webm"], "pipeline", "lossy", 257, 0, 0, None),
         ("webm_flac", "webm_flac.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "flac", "-sample_fmt", "s16", "-f", "matroska"], "pipeline", "lossless", 257, 0, 0, None),
+        # AIFF / AIFC PCM
+        ("aiff_s16be", "aiff_s16be.aiff", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
+        ("aiff_s24be", "aiff_s24be.aiff", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s24be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
+        ("aiff_51", "aiff_51.aiff", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "pcm_s16be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
+        ("aifc_f32be", "aifc_f32be.aifc", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_f32be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
+        ("aifc_sowt", "aifc_sowt.aifc", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
     ]
+
+    encs = ffmpeg_encoders()
+    if re.search(r"\balac\b", encs):
+        raw_defs.extend([
+            ("mp4_alac_16", "mp4_alac_16.m4a", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "alac", "-sample_fmt", "s16p", "-movflags", "+faststart"], "pipeline", "lossless", 257, 0, 0, None),
+            ("mp4_alac_24", "mp4_alac_24.m4a", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "alac", "-sample_fmt", "s32p", "-movflags", "+faststart"], "pipeline", "lossless", 257, 0, 0, None),
+            ("mp4_alac_51", "mp4_alac_51.m4a", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "alac", "-sample_fmt", "s16p", "-movflags", "+faststart"], "pipeline", "lossless", 257, 0, 0, None),
+        ])
+    if re.search(r"\bac3\b", encs):
+        raw_defs.extend([
+            ("ac3_st48", "ac3_st48.ac3", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "ac3", "-b:a", "192k", "-f", "ac3"], "decoder", "lossy", 257, 0, 0, None),
+            ("ac3_51", "ac3_51.ac3", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "ac3", "-b:a", "448k", "-f", "ac3"], "decoder", "lossy", 257, 0, 0, None),
+            ("mp4_ac3", "mp4_ac3.mp4", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "ac3", "-b:a", "192k", "-movflags", "+faststart"], "pipeline", "lossy", 257, 0, 0, None),
+        ])
+    if re.search(r"\beac3\b", encs):
+        raw_defs.extend([
+            ("eac3_st48", "eac3_st48.eac3", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "eac3", "-b:a", "192k", "-f", "eac3"], "decoder", "lossy", 257, 0, 0, None),
+            ("eac3_51", "eac3_51.eac3", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "eac3", "-b:a", "448k", "-f", "eac3"], "decoder", "lossy", 257, 0, 0, None),
+            ("mp4_eac3", "mp4_eac3.mp4", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "eac3", "-b:a", "192k", "-movflags", "+faststart"], "pipeline", "lossy", 257, 0, 0, None),
+        ])
+    if re.search(r"\bwavpack\b", encs):
+        raw_defs.extend([
+            ("wavpack_s16", "wavpack_s16.wv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "wavpack", "-sample_fmt", "s16p", "-f", "wv"], "decoder", "lossless", 257, 0, 0, None),
+            ("wavpack_f32", "wavpack_f32.wv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "wavpack", "-sample_fmt", "fltp", "-f", "wv"], "decoder", "lossless", 257, 0, 0, None),
+            ("wavpack_51", "wavpack_51.wv", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "wavpack", "-sample_fmt", "s16p", "-f", "wv"], "decoder", "lossless", 257, 0, 0, None),
+        ])
+    if re.search(r"\bwmav1\b", encs):
+        raw_defs.append(
+            ("asf_wmav1", "asf_wmav1.wma", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "wmav1", "-b:a", "128k", "-f", "asf"], "pipeline", "wma", 257, 0, 0, None),
+        )
+    if re.search(r"\bwmav2\b", encs):
+        raw_defs.append(
+            ("asf_wmav2", "asf_wmav2.wma", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "wmav2", "-b:a", "128k", "-f", "asf"], "pipeline", "wma", 257, 0, 0, None),
+        )
+    raw_defs.extend([
+        ("asf_mp3", "asf_mp3.asf", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libmp3lame", "-b:a", "128k", "-f", "asf"], "pipeline", "lossy", 257, 0, 0, None),
+        ("asf_pcm_s16le", "asf_pcm.asf", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "asf"], "pipeline", "lossless", 257, 0, 0, None),
+        ("mov_pcm_s16le", "mov_pcm.mov", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "mov"], "pipeline", "lossless", 257, 0, 0, None),
+    ])
 
     cases: list[CaseSpec] = []
     paths_by_name: dict[str, Path] = {}
@@ -196,7 +242,6 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         cases.append(CaseSpec(name, p, mode, kind, cbytes, sms, ac, fperm))
 
     # HE-AAC v1 SBR ADTS (use libfdk_aac if compiled in, plus golden SBR test vectors vs ffmpeg).
-    encs = ffmpeg_encoders()
     if "libfdk_aac" in encs:
         sbr_p = ORACLE_DIR / "he_aac_sbr_fdk.aac"
         if not sbr_p.exists():
@@ -224,6 +269,7 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
     # Mid-stream seek conformance cases (1000 ms target)
     seek_targets = [
         ("seek_wav_i16", "wav_i16", "decoder"),
+        ("seek_aiff_s16be", "aiff_s16be", "decoder"),
         ("seek_flac_st", "flac_stereo", "decoder"),
         ("seek_mp3_cbr", "mp3_cbr_128k", "decoder"),
         ("seek_ogg_vorbis", "ogg_vorbis_stereo", "decoder"),
@@ -231,12 +277,30 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         ("seek_mp4_aac", "mp4_aac_lc", "pipeline"),
         ("seek_webm_opus", "webm_opus", "pipeline"),
     ]
+    if "mp4_alac_16" in paths_by_name:
+        seek_targets.append(("seek_mp4_alac", "mp4_alac_16", "pipeline"))
+    if "ac3_st48" in paths_by_name:
+        seek_targets.append(("seek_ac3_st48", "ac3_st48", "decoder"))
+    if "eac3_st48" in paths_by_name:
+        seek_targets.append(("seek_eac3_st48", "eac3_st48", "decoder"))
+    if "wavpack_s16" in paths_by_name:
+        seek_targets.append(("seek_wavpack_s16", "wavpack_s16", "decoder"))
+    if "asf_wmav2" in paths_by_name:
+        seek_targets.append(("seek_asf_wmav2", "asf_wmav2", "pipeline"))
     for cname, src_key, mode in seek_targets:
         cases.append(CaseSpec(cname, paths_by_name[src_key], mode, "seek", chunk_bytes=257, seek_ms=1000))
 
     # Multi-channel -> stereo ITU downmix cases
     cases.append(CaseSpec("downmix_flac_51", paths_by_name["flac_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
     cases.append(CaseSpec("downmix_aac_51", paths_by_name["aac_lc_adts_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
+    if "mp4_alac_51" in paths_by_name:
+        cases.append(CaseSpec("downmix_mp4_alac_51", paths_by_name["mp4_alac_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
+    if "ac3_51" in paths_by_name:
+        cases.append(CaseSpec("downmix_ac3_51", paths_by_name["ac3_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
+    if "eac3_51" in paths_by_name:
+        cases.append(CaseSpec("downmix_eac3_51", paths_by_name["eac3_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
+    if "wavpack_51" in paths_by_name:
+        cases.append(CaseSpec("downmix_wavpack_51", paths_by_name["wavpack_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
 
     return cases
 
@@ -359,7 +423,11 @@ def eval_case(runner_bin: Path, spec: CaseSpec, tmp_dir: Path) -> tuple[bool, di
         target_frame = int((spec.seek_ms / 1000.0) * ff_sr)
         win_lo = max(0, target_frame - 4096)
         win_hi = min(len(ff_pcm), target_frame + len(k_pcm) + 8192)
-        skip_head = 0 if spec.name in ("seek_wav_i16", "seek_flac_st") else min(2048, len(k_pcm) // 4)
+        skip_head = (
+            0
+            if spec.name in ("seek_wav_i16", "seek_aiff_s16be", "seek_flac_st", "seek_wavpack_s16", "seek_mp4_alac")
+            else min(2048, len(k_pcm) // 4)
+        )
         lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm[win_lo:win_hi], k_pcm, max_lag=12000, skip_head=skip_head)
         passed = k_sr == ff_sr and k_ch == ff_ch and k_nan == 0 and seek_ok == 1 and corr >= 0.99 and 0.98 <= rms_ratio <= 1.02
     elif spec.kind == "sbr":
@@ -369,6 +437,9 @@ def eval_case(runner_bin: Path, spec: CaseSpec, tmp_dir: Path) -> tuple[bool, di
         # SILK low-bitrate VoIP on synthetic tonal chords with Catmull-Rom 32->48k vs libopus 12-tap FIR.
         lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm, k_pcm, max_lag=2500)
         passed = k_sr == ff_sr and k_ch == ff_ch and k_nan == 0 and corr >= 0.98 and 0.90 <= rms_ratio <= 1.10
+    elif spec.kind == "wma":
+        lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm, k_pcm, max_lag=6000)
+        passed = k_sr == ff_sr and k_ch == ff_ch and k_nan == 0 and corr >= 0.99 and 0.95 <= rms_ratio <= 1.05
     elif spec.kind == "lossless":
         lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm, k_pcm, max_lag=256)
         passed = k_sr == ff_sr and k_ch == ff_ch and k_nan == 0 and corr >= 0.999999 and max_abs <= 1e-4

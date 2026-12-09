@@ -37,7 +37,8 @@ checkfree fn refill(r: BitReader&, src: const u8[:]) {
         r.byte_pos = pos + 8;
         return;
     }
-    while r.bit_count <= 56 && pos < src.len {
+    let slen = src.len;
+    while r.bit_count <= 56 && pos < slen {
         let b:     u64 = src[pos];
         let shift: u64 = (56 - r.bit_count) as! u64;
         r.bit_buf |= b << shift;
@@ -151,7 +152,7 @@ inline fn bits_remaining(r: const BitReader&, src: const u8[:]) -> i64 {
 }
 
 // Reads a single aligned byte directly (refills if needed). Caller should call `align_byte` first.
-inline fn read_aligned_u8(r: BitReader&, src: const u8[:]) -> u8, bool {
+fn read_aligned_u8(r: BitReader&, src: const u8[:]) -> u8, bool {
     let v, ok = r.read_u32(src, 8);
     return v as! u8, ok;
 }

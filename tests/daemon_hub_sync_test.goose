@@ -8,6 +8,7 @@ import std;
 import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import etch from "../../goose-etch";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
@@ -240,6 +241,106 @@ fn test_hub_multi_client_sync_and_vis() {
     daemon_pump_steps(eng, meta, 5, last_sent);
     var plist = kometa_ipc::DaemonPresetList { .. };
     assert(kometa_daemon::storage_list_presets(dir, plist) && plist.count == 0);
+
+    // 5. Full queue HTTP endpoint (/api/v1/queue) with >20 tracks and playlist CRUD (/api/v1/playlists)
+    for i in 22 {
+        var add_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+        let u = if i == 0 { str("C:\\music\\Track \"0\".mp3") } else { str("track_", i, ".mp3") };
+        kometa_ipc::ipc_set_text16(add_c.text, add_c.text_len, u[..]);
+        var cmd_j: u8[>..] = [];
+        assert(kometa_ipc::cmd_to_json(add_c, cmd_j));
+        let post_q = str(
+            "POST /api/v1/cmd HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
+            cmd_j.len,
+            "\r\nConnection: close\r\n\r\n",
+            cmd_j[..],
+        );
+        assert(http_exchange_localhost(port, post_q[..], http_resp));
+        assert(find(http_resp[..], "HTTP/1.1 200") >= 0);
+    }
+    daemon_pump_steps(eng, meta, 8, last_sent);
+
+    assert(http_exchange_localhost(port, "GET /api/v1/queue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
+    let qhdr_end = core::fast_find_crlfcrlf(http_resp[..]);
+    assert(qhdr_end > 0);
+    var q_items: kometa_ipc::QueueJsonItem[32] = [kometa_ipc::QueueJsonItem { .. }; 32];
+    var q_rev:   u64                           = 0;
+    var q_cur:   i64                           = -1;
+    var q_tot:   i64                           = 0;
+    var q_cnt:   i64                           = 0;
+    assert(kometa_ipc::queue_json_decode(http_resp[(qhdr_end + 4)..], q_rev, q_cur, q_tot, q_items[..], q_cnt));
+    assert(q_rev > 0 && q_tot == 22 && q_cnt == 22);
+    assert(kometa_ipc::ipc_text(q_items[0].uri, q_items[0].uri_len) == "C:\\music\\Track \"0\".mp3");
+    assert(kometa_ipc::ipc_text(q_items[21].uri, q_items[21].uri_len) == "track_21.mp3");
+
+    // Save playlist via POST /api/v1/playlists, create new, reload, verify GET /api/v1/playlists
+    let save_pl_body = "{\"action\":\"save\",\"name\":\"HubMix\"}";
+    let save_pl_req = str(
+        "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
+        save_pl_body.len,
+        "\r\nConnection: close\r\n\r\n",
+        save_pl_body,
+    );
+    assert(http_exchange_localhost(port, save_pl_req[..], http_resp));
+    assert(find(http_resp[..], "HTTP/1.1 200") >= 0);
+    daemon_pump_steps(eng, meta, 6, last_sent);
+
+    assert(http_exchange_localhost(port, "GET /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
+    let plhdr_end = core::fast_find_crlfcrlf(http_resp[..]);
+    assert(plhdr_end > 0);
+    var pl_list = kometa_ipc::DaemonPlaylistList { .. };
+    assert(kometa_ipc::playlists_from_json(http_resp[(plhdr_end + 4)..], pl_list));
+    assert(pl_list.count == 1 && kometa_ipc::ipc_text(pl_list.active, pl_list.active_len) == "HubMix");
+    assert(kometa_ipc::ipc_text(pl_list.names[0][..], pl_list.lens[0]) == "HubMix");
+
+    // Create new empty playlist -> queue clears on GET /api/v1/queue, then reload HubMix -> 22 tracks back
+    let new_pl_body = "{\"action\":\"new\",\"name\":\"EmptyMix\"}";
+    let new_pl_req = str(
+        "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
+        new_pl_body.len,
+        "\r\nConnection: close\r\n\r\n",
+        new_pl_body,
+    );
+    assert(http_exchange_localhost(port, new_pl_req[..], http_resp));
+    daemon_pump_steps(eng, meta, 6, last_sent);
+
+    assert(http_exchange_localhost(port, "GET /api/v1/queue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
+    let qhdr2 = core::fast_find_crlfcrlf(http_resp[..]);
+    assert(qhdr2 > 0 && kometa_ipc::queue_json_decode(http_resp[(qhdr2 + 4)..], q_rev, q_cur, q_tot, q_items[..], q_cnt));
+    assert(q_tot == 0 && q_cnt == 0);
+
+    let load_pl_body = "{\"action\":\"load\",\"name\":\"HubMix\"}";
+    let load_pl_req = str(
+        "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
+        load_pl_body.len,
+        "\r\nConnection: close\r\n\r\n",
+        load_pl_body,
+    );
+    assert(http_exchange_localhost(port, load_pl_req[..], http_resp));
+    daemon_pump_steps(eng, meta, 6, last_sent);
+
+    assert(http_exchange_localhost(port, "GET /api/v1/queue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
+    let qhdr3 = core::fast_find_crlfcrlf(http_resp[..]);
+    assert(qhdr3 > 0 && kometa_ipc::queue_json_decode(http_resp[(qhdr3 + 4)..], q_rev, q_cur, q_tot, q_items[..], q_cnt));
+    assert(q_tot == 22 && q_cnt == 22);
+
+    let del_pl_body = "{\"action\":\"delete\",\"name\":\"EmptyMix\"}";
+    let del_pl_req = str(
+        "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
+        del_pl_body.len,
+        "\r\nConnection: close\r\n\r\n",
+        del_pl_body,
+    );
+    assert(http_exchange_localhost(port, del_pl_req[..], http_resp));
+    daemon_pump_steps(eng, meta, 6, last_sent);
+    assert(http_exchange_localhost(port, "GET /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
+    let plhdr2 = core::fast_find_crlfcrlf(http_resp[..]);
+    assert(plhdr2 > 0 && kometa_ipc::playlists_from_json(http_resp[(plhdr2 + 4)..], pl_list));
+    assert(pl_list.count == 1 && kometa_ipc::ipc_text(pl_list.names[0][..], pl_list.lens[0]) == "HubMix");
+
+    let bad_pl_req = "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"action\":\"oops\",\"name\":\"Test\"}";
+    assert(http_exchange_localhost(port, bad_pl_req, http_resp));
+    assert(find(http_resp[..], "HTTP/1.1 400") >= 0);
 
     assert(qput(kometa_ipc::HubStopMsg { stop: true }));
     assert(thread_wait(tid));

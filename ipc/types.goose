@@ -6,11 +6,13 @@ namespace kometa_ipc;
 
 import std;
 
-const API_ROUTE_STATE:   const u8[:] = "/api/v1/state";
-const API_ROUTE_CMD:     const u8[:] = "/api/v1/cmd";
-const API_ROUTE_PRESETS: const u8[:] = "/api/v1/presets";
-const API_ROUTE_EQ_APO:  const u8[:] = "/api/v1/eq/apo";
-const API_ROUTE_WS:      const u8[:] = "/ws";
+const API_ROUTE_STATE:     const u8[:] = "/api/v1/state";
+const API_ROUTE_CMD:       const u8[:] = "/api/v1/cmd";
+const API_ROUTE_PRESETS:   const u8[:] = "/api/v1/presets";
+const API_ROUTE_EQ_APO:    const u8[:] = "/api/v1/eq/apo";
+const API_ROUTE_QUEUE:     const u8[:] = "/api/v1/queue";
+const API_ROUTE_PLAYLISTS: const u8[:] = "/api/v1/playlists";
+const API_ROUTE_WS:        const u8[:] = "/ws";
 
 const TOPIC_STATE: const u8[:] = "state";
 const TOPIC_VIS:   const u8[:] = "vis";
@@ -24,6 +26,9 @@ const VIS_SCOPE_CAP:      i64         = 64;
 const VIS_GONIO_CAP:      i64         = 32;
 const VIS_PCM_CAP:        i64         = 512;
 const SNAPSHOT_QUEUE_CAP: i64         = 16;
+const QUEUE_TEXT_CAP:     i64         = 49152;
+const PLAYLIST_LIST_CAP:  i64         = 32;
+const PLAYLIST_NAME_CAP:  i64         = 48;
 
 // Command opcodes accepted by `kometa-d` via HTTP `/api/v1/cmd` or WebSocket.
 enum DaemonCmdKind {
@@ -70,6 +75,10 @@ enum DaemonCmdKind {
     DeckCueUri,
     DeckSwap,
     Quit,
+    PlaylistLoad,
+    PlaylistSave,
+    PlaylistNew,
+    PlaylistDelete,
 }
 
 // Flat value command envelope safe for Goose typed queues (`qput`/`qpoll`).
@@ -135,66 +144,72 @@ struct EqBandDto {
 
 // Canonical player, queue window, and Equalizer APO snapshot (`state` topic + HTTP GET).
 struct DaemonStateSnapshot {
-    state_ver:          u64                = 0,
-    playing:            bool               = false,
-    paused:             bool               = false,
-    crossfading:        bool               = false,
-    crossfade_alpha:    f32                = 0.0,
-    active_deck:        u8                 = 0,
-    position_ms:        u64                = 0,
-    duration_ms:        u64                = 0,
-    seekable:           bool               = false,
-    is_live:            bool               = false,
-    volume:             f64                = 1.0,
-    playback_rate:      f64                = 1.0,
-    pitch_preserve:     bool               = true,
-    repeat_mode:        u8                 = 0,
-    shuffle:            bool               = false,
-    crossfade_ms:       u32                = 2500,
-    crossfade_curve:    u8                 = 0,
-    silence_trim:       bool               = false,
-    silence_trim_db:    f32                = -55.0,
-    lufs_norm:          bool               = false,
-    limiter_enabled:    bool               = true,
-    vis_tap_pre_eq:     bool               = false,
-    gen_active:         bool               = false,
-    gen_kind:           u8                 = 0,
-    gen_freq_hz:        f64                = 1000.0,
-    gen_gain_db:        f64                = -12.0,
-    sample_rate:        u32                = 48000,
-    channels:           u8                 = 2,
-    format_name:        u8[24]             = [0; 24],
-    format_len:         u8                 = 0,
-    title:              u8[128]            = [0; 128],
-    title_len:          u8                 = 0,
-    uri:                u8[256]            = [0; 256],
-    uri_len:            u16                = 0,
-    icy_title:          u8[128]            = [0; 128],
-    icy_title_len:      u8                 = 0,
-    eq_mode:            u8                 = 0,
-    eq_bypass:          bool               = false,
-    eq_preamp_db:       f64                = 0.0,
-    eq_auto_preamp:     bool               = false,
-    eq_peak_gain_db:    f64                = 0.0,
-    eq_band_count:      i64                = 0,
-    eq_bands:           EqBandDto[32]      = [EqBandDto { .. }; 32],
-    eq_preset:          u8[64]             = [0; 64],
-    eq_preset_len:      u8                 = 0,
-    queue_count:        i64                = 0,
-    queue_idx:          i64                = -1,
-    queue_window_start: i64                = 0,
-    queue_window_len:   i64                = 0,
-    queue_items:        QueueEntryView[16] = [QueueEntryView { .. }; 16],
-    reconnecting:       bool               = false,
-    last_error:         u8[96]             = [0; 96],
-    last_error_len:     u8                 = 0,
-    recording:          bool               = false,
-    rec_ms:             u64                = 0,
-    dvr_secs:           u16                = 0,
-    clip_count:         u16                = 0,
-    cued_active:        bool               = false,
-    cued_title:         u8[64]             = [0; 64],
-    cued_title_len:     u8                 = 0,
+    state_ver:           u64                = 0,
+    playing:             bool               = false,
+    paused:              bool               = false,
+    crossfading:         bool               = false,
+    crossfade_alpha:     f32                = 0.0,
+    active_deck:         u8                 = 0,
+    position_ms:         u64                = 0,
+    duration_ms:         u64                = 0,
+    seekable:            bool               = false,
+    is_live:             bool               = false,
+    volume:              f64                = 1.0,
+    playback_rate:       f64                = 1.0,
+    pitch_preserve:      bool               = true,
+    repeat_mode:         u8                 = 0,
+    shuffle:             bool               = false,
+    crossfade_ms:        u32                = 2500,
+    crossfade_curve:     u8                 = 0,
+    silence_trim:        bool               = false,
+    silence_trim_db:     f32                = -55.0,
+    lufs_norm:           bool               = false,
+    limiter_enabled:     bool               = true,
+    vis_tap_pre_eq:      bool               = false,
+    gen_active:          bool               = false,
+    gen_kind:            u8                 = 0,
+    gen_freq_hz:         f64                = 1000.0,
+    gen_gain_db:         f64                = -12.0,
+    sample_rate:         u32                = 48000,
+    channels:            u8                 = 2,
+    format_name:         u8[24]             = [0; 24],
+    format_len:          u8                 = 0,
+    title:               u8[128]            = [0; 128],
+    title_len:           u8                 = 0,
+    uri:                 u8[256]            = [0; 256],
+    uri_len:             u16                = 0,
+    icy_title:           u8[128]            = [0; 128],
+    icy_title_len:       u8                 = 0,
+    eq_mode:             u8                 = 0,
+    eq_bypass:           bool               = false,
+    eq_preamp_db:        f64                = 0.0,
+    eq_auto_preamp:      bool               = false,
+    eq_peak_gain_db:     f64                = 0.0,
+    eq_band_count:       i64                = 0,
+    eq_bands:            EqBandDto[32]      = [EqBandDto { .. }; 32],
+    eq_preset:           u8[64]             = [0; 64],
+    eq_preset_len:       u8                 = 0,
+    queue_count:         i64                = 0,
+    queue_idx:           i64                = -1,
+    queue_window_start:  i64                = 0,
+    queue_window_len:    i64                = 0,
+    queue_items:         QueueEntryView[16] = [QueueEntryView { .. }; 16],
+    reconnecting:        bool               = false,
+    last_error:          u8[96]             = [0; 96],
+    last_error_len:      u8                 = 0,
+    recording:           bool               = false,
+    rec_ms:              u64                = 0,
+    dvr_secs:            u16                = 0,
+    clip_count:          u16                = 0,
+    cued_active:         bool               = false,
+    cued_title:          u8[64]             = [0; 64],
+    cued_title_len:      u8                 = 0,
+    queue_rev:           u64                = 0,
+    playlist_rev:        u64                = 0,
+    active_playlist:     u8[48]             = [0; 48],
+    active_playlist_len: u8                 = 0,
+    bitrate_kbps:        u32                = 0,
+    bit_depth:           u8                 = 0,
 }
 
 // Compact quantized visualizer telemetry packet streamed over WS `/ws` on `vis` topic.
@@ -245,6 +260,41 @@ struct DaemonPresetList {
     count: i64        = 0,
     names: u8[64][64] = [[0; 64]; 64],
     lens:  u8[64]     = [0; 64],
+}
+
+// Full serialized JSON queue payload covering up to 128 tracks (`GET /api/v1/queue`).
+struct DaemonQueueText {
+    data: u8[49152] = [0; 49152],
+    len:  u16       = 0,
+    rev:  u64       = 0,
+}
+
+// Saved playlist list snapshot (`GET /api/v1/playlists`).
+struct DaemonPlaylistList {
+    names:      u8[48][32] = [[0; 48]; 32],
+    lens:       u8[32]     = [0; 32],
+    count:      i64        = 0,
+    active:     u8[48]     = [0; 48],
+    active_len: u8         = 0,
+    rev:        u64        = 0,
+}
+
+// Zero-copy reference descriptor used to encode one track entry into `DaemonQueueText`.
+struct QueueItemRef {
+    uri:         const u8[:] = "",
+    label:       const u8[:] = "",
+    duration_ms: u64         = 0,
+    is_stream:   bool        = false,
+}
+
+// Decoded track entry parsed from `/api/v1/queue` JSON payload.
+struct QueueJsonItem {
+    uri:         u8[256] = [0; 256],
+    uri_len:     u16     = 0,
+    label:       u8[128] = [0; 128],
+    label_len:   u8      = 0,
+    duration_ms: u64     = 0,
+    is_stream:   bool    = false,
 }
 
 // Copies UTF-8 `src` into a fixed buffer `dst[:]` and stores the clamped length in `out_len` (`u8`).

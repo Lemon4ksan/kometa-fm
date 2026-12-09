@@ -5,6 +5,7 @@
 namespace kometa;
 
 import std;
+import etch from "../goose-etch";
 
 import media.cp1251;
 import media.icy;
@@ -14,6 +15,7 @@ import media.id3v2;
 import media.ogg;
 import media.mp4;
 import media.webm;
+import media.tags;
 import media.asf;
 
 import codec.types;

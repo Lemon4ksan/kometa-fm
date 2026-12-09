@@ -19,10 +19,42 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
     m.eq_preamp_rect = loon::Rect { .. };
     m.eq_body_rect = loon::Rect { .. };
     m.eq_preset_bar_rect = loon::Rect { .. };
+    m.eq_view_rect = loon::Rect { .. };
+    m.eq_div_rect = loon::Rect { .. };
+    m.eq_fader_y0 = 0;
+    m.eq_fader_h = 0;
+    m.seek_rect = loon::Rect { .. };
+    for ti in 3 { m.tab_rects[ti] = loon::Rect { .. }; }
+    m.tape_btn_rect = loon::Rect { .. };
+    m.help_btn_rect = loon::Rect { .. };
+    m.vol_rect = loon::Rect { .. };
+    m.rate_rect = loon::Rect { .. };
+    m.eq_footer_rect = loon::Rect { .. };
     m.num_rect = loon::Rect { .. };
     m.meter_mode_rect = loon::Rect { .. };
     m.zen_btns_rect = loon::Rect { .. };
+    m.q_view_rect = loon::Rect { .. };
+    m.q_div_rect = loon::Rect { .. };
+    m.q_right_rect = loon::Rect { .. };
+    m.q_rdiv_rect = loon::Rect { .. };
     m.q_list_rect = loon::Rect { .. };
+    m.q_pl_rect = loon::Rect { .. };
+    m.q_pl_list_rect = loon::Rect { .. };
+    m.q_pl_new_rect = loon::Rect { .. };
+    m.q_pl_save_rect = loon::Rect { .. };
+    m.q_pl_del_rect = loon::Rect { .. };
+    m.q_rep_rect = loon::Rect { .. };
+    m.q_shuf_rect = loon::Rect { .. };
+    m.q_dsp_btn_rect = loon::Rect { .. };
+    m.q_browser_rect = loon::Rect { .. };
+    m.q_path_rect = loon::Rect { .. };
+    m.q_drives_btn_rect = loon::Rect { .. };
+    m.q_music_btn_rect = loon::Rect { .. };
+    m.q_home_btn_rect = loon::Rect { .. };
+    m.q_all_btn_rect = loon::Rect { .. };
+    m.q_dsp_modal_rect = loon::Rect { .. };
+    m.q_dsp_close_rect = loon::Rect { .. };
+    for ci in 12 { m.q_dsp_ctrl_rects[ci] = loon::Rect { .. }; }
     m.picker_rect = loon::Rect { .. };
     m.url_rect = loon::Rect { .. };
     m.dsp_rect = loon::Rect { .. };
@@ -109,6 +141,19 @@ fn tui_drain_ws_queues(m: TuiModel&) -> bool {
         }
         dirty = true;
     }
+    loop {
+        let qm, ok_qm = qpoll<TuiWsQueueMsg>();
+        if !ok_qm { break; }
+        if tui_queue_sync_text(qm.queue) {
+            dirty = true;
+        }
+    }
+    loop {
+        let pm, ok_pm = qpoll<TuiWsPlaylistsMsg>();
+        if !ok_pm { break; }
+        model_sync_playlists(m, pm.playlists);
+        dirty = true;
+    }
     if has_snap && !m.snap.playing {
         m.vis = kometa_ipc::DaemonVisPacket { .. };
         model_clear_gonio(m);
@@ -129,10 +174,22 @@ fn tui_update(
     match event {
         Tick _tk => {
             m.tick_count += 1;
+            m.ui_tick += 1;
             var decayed = false;
             if m.snap.playing && !m.snap.paused {
                 m.reel_phase += 0.35 * clamp(m.snap.playback_rate, 0.25, 4.0);
                 if m.reel_phase >= 8000.0 { m.reel_phase -= 8000.0; }
+                m.vis_tick += 1;
+                decayed = true;
+            } else if !m.snap.playing && m.vis.playing && !m.vis.paused {
+                m.vis_tick += 1;
+                decayed = true;
+            }
+            if m.screen == TuiScreen.QueueSources
+                || m.snap.title_len > 12
+                || m.snap.icy_title_len > 12
+                || m.snap.uri_len > 12
+            {
                 decayed = true;
             }
             if m.clip_hold_l > 0 { m.clip_hold_l -= 1; if m.clip_hold_l == 0 { decayed = true; } }
@@ -150,6 +207,7 @@ fn tui_update(
                 if m.vis_layout.save_dirty_tick == 0 {
                     m.vis_layout.save_dirty_tick = m.tick_count;
                 } else if m.tick_count >= m.vis_layout.save_dirty_tick && (m.tick_count - m.vis_layout.save_dirty_tick) >= 15 {
+                    model_save_prefs_to_layout(m);
                     let _ = vis_layout_save_json(m.vis_layout, m.vis_cfg_path[..m.vis_cfg_len]);
                     m.vis_layout.dirty_save = false;
                     m.vis_layout.save_dirty_tick = 0;
@@ -183,6 +241,7 @@ fn tui_run<Session>(session: Session&, model: TuiModel&, tick_ms: i32 = 33) -> b
             let _ = thread_wait(ws_tid);
         }
         if model.vis_layout.dirty_save && model.vis_cfg_len > 0 {
+            model_save_prefs_to_layout(model);
             let _ = vis_layout_save_json(model.vis_layout, model.vis_cfg_path[..model.vis_cfg_len]);
             model.vis_layout.dirty_save = false;
         }

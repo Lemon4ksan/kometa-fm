@@ -8,6 +8,7 @@
 // CHECK: stream pipeline tests ok
 // CHECK: stream pipeline tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 const VEC_PIPE_MP3_TINY: u8[1044] = [

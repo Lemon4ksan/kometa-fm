@@ -33,6 +33,13 @@ KIND_NAMES = {
     4: "pipeline",
     5: "icy_m3u8",
     6: "mime",
+    7: "asf_wma",
+    8: "alac",
+    9: "ac3",
+    10: "wavpack",
+    11: "ape",
+    12: "mpc",
+    13: "aiff_dsd",
 }
 
 
@@ -53,8 +60,9 @@ def build_env() -> dict[str, str]:
 def build_target(mode: str) -> pathlib.Path:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     target = target_path_for_mode(mode)
+    rel_target = target.relative_to(REPO_ROOT).as_posix()
     flags = ["-O0", "--debug"] if mode == "debug" else ["-O2"]
-    cmd = ["goose", "build", *flags, "-o", str(target), "tools/fuzz_kometa_target.goose"]
+    cmd = ["goose", "build", *flags, "-o", rel_target, "tools/fuzz_kometa_target.goose"]
     print(f"[fuzz-build] {' '.join(cmd)}", flush=True)
     subprocess.run(cmd, cwd=REPO_ROOT, env=build_env(), check=True)
     return target
@@ -77,6 +85,18 @@ def make_mp4_seed(codec_tag: bytes = b"mp4a") -> bytes:
             bytes([0x03, 0x19, 0x00, 0x01, 0x00, 0x04, 0x11, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xF4, 0x00, 0x05, 0x02, 0x12, 0x10, 0x06, 0x01, 0x02]),
         )
         sample_entry = box(b"mp4a", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 44100 << 16) + esds)
+    elif codec_tag == b"alac":
+        cookie = struct.pack(">IBBBBBBHIII", 4096, 0, 16, 40, 10, 14, 2, 255, 8192, 705600, 44100)
+        alac_box = full_box(b"alac", 0, cookie)
+        sample_entry = box(b"alac", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 44100 << 16) + alac_box)
+    elif codec_tag == b"ac-3":
+        dac3 = box(b"dac3", b"\x10\x3D\xC0")
+        sample_entry = box(b"ac-3", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 48000 << 16) + dac3)
+    elif codec_tag == b"ec-3":
+        dec3 = box(b"dec3", struct.pack(">H", 768 << 3) + b"\x20\x0F\x02\x80")
+        sample_entry = box(b"ec-3", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 48000 << 16) + dec3)
+    elif codec_tag == b"sowt":
+        sample_entry = box(b"sowt", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 44100 << 16))
     else:
         dops = box(b"dOps", struct.pack(">BBHIHHB", 0, 2, 312, 48000, 0, 0, 0))
         sample_entry = box(b"Opus", b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8 + struct.pack(">HHHI", 2, 16, 0, 48000 << 16) + dops)
@@ -194,11 +214,11 @@ def make_ogg_opus_seed() -> bytes:
     return p0 + p1 + p2
 
 
-def extract_goose_const_if_present(const_name: str) -> bytes | None:
-    aac_test = REPO_ROOT / "tests" / "codec_aac_test.goose"
-    if not aac_test.exists():
+def extract_goose_const_if_present(const_name: str, test_rel: str = "tests/codec_aac_test.goose") -> bytes | None:
+    test_path = REPO_ROOT / test_rel
+    if not test_path.exists():
         return None
-    text = aac_test.read_text(encoding="utf-8")
+    text = test_path.read_text(encoding="utf-8")
     m = re.search(rf"const\s+{re.escape(const_name)}\s*:[^=]+=\s*\[(.*?)\];", text, re.DOTALL)
     if not m:
         return None
@@ -213,6 +233,10 @@ def make_adts_aac_seed() -> bytes:
 def initial_corpus() -> list[tuple[int, bytes]]:
     mp4_aac = make_mp4_seed(b"mp4a")
     mp4_opus = make_mp4_seed(b"Opus")
+    mp4_alac = make_mp4_seed(b"alac")
+    mp4_ac3 = make_mp4_seed(b"ac-3")
+    mp4_eac3 = make_mp4_seed(b"ec-3")
+    mp4_pcm = make_mp4_seed(b"sowt")
     fmp4 = make_fmp4_seed()
     webm = make_webm_seed()
     wav = make_wav_seed()
@@ -232,6 +256,10 @@ def initial_corpus() -> list[tuple[int, bytes]]:
     corpus: list[tuple[int, bytes]] = [
         (0, mp4_aac),
         (0, mp4_opus),
+        (0, mp4_alac),
+        (0, mp4_ac3),
+        (0, mp4_eac3),
+        (0, mp4_pcm),
         (0, fmp4),
         (1, webm),
         (2, adts),
@@ -242,6 +270,9 @@ def initial_corpus() -> list[tuple[int, bytes]]:
         (3, mp3),
         (3, ogg),
         (4, mp4_aac),
+        (4, mp4_alac),
+        (4, mp4_ac3),
+        (4, mp4_pcm),
         (4, fmp4),
         (4, webm),
         (4, ogg),
@@ -251,18 +282,73 @@ def initial_corpus() -> list[tuple[int, bytes]]:
         (5, m3u8),
         (5, m3u8_master),
         (6, b'audio/mp4; codecs="mp4a.40.5"'),
+        (6, b'audio/mp4; codecs="alac, ac-3, ec-3"'),
         (6, b'audio/webm; codecs="opus, vorbis"'),
         (6, b'audio/ogg; codecs="flac"'),
         (6, b"audio/aacp"),
-        (6, b'audio/mp4; codecs="ec-3, unknown"'),
+        (6, b"audio/x-ms-wma"),
+        (6, b"audio/x-wavpack"),
+        (6, b"audio/x-ape"),
+        (6, b"audio/x-musepack"),
+        (6, b"audio/aiff"),
+        (6, b"audio/dsf"),
     ]
 
     for cname in ("SBR_MONO_0D_ADTS", "SBR_ST_CRC_ADTS", "SBR_51_ADTS"):
-        vec = extract_goose_const_if_present(cname)
+        vec = extract_goose_const_if_present(cname, "tests/codec_aac_test.goose")
         if vec:
             corpus.append((2, vec[:MAX_INPUT_BYTES]))
             corpus.append((3, vec[:MAX_INPUT_BYTES]))
             corpus.append((4, vec[:MAX_INPUT_BYTES]))
+
+    for cname in ("WMA_V1_ASF", "WMA_V2_ASF", "WMA_PRO_ASF", "WMA_LL_ASF", "WMA_V2_VARBLK_ASF", "WMA_V1_LSP_ASF"):
+        vec = extract_goose_const_if_present(cname, "tests/codec_asf_wma_test.goose")
+        if vec:
+            corpus.append((7, vec[:MAX_INPUT_BYTES]))
+            corpus.append((4, vec[:MAX_INPUT_BYTES]))
+
+    for ck_name, pkt_name in (
+        ("V16_MONO_COOKIE", "V16_MONO_PKT_0"),
+        ("V16_STEREO_COOKIE", "V16_STEREO_PKT_0"),
+        ("V24_51_COOKIE", "V24_51_PKT_0"),
+        ("V16_UNCOMP_COOKIE", "V16_UNCOMP_PKT_0"),
+    ):
+        ck = extract_goose_const_if_present(ck_name, "tests/codec_alac_test.goose")
+        pk = extract_goose_const_if_present(pkt_name, "tests/codec_alac_test.goose")
+        if ck and pk:
+            corpus.append((8, (ck + pk)[:MAX_INPUT_BYTES]))
+
+    for cname in ("AC3_ST48", "EAC3_ST48", "AC3_C51", "EAC3_C51", "AC3_M44"):
+        vec = extract_goose_const_if_present(cname, "tests/codec_ac3_wavpack_test.goose")
+        if vec:
+            corpus.append((9, vec[:MAX_INPUT_BYTES]))
+            corpus.append((3, vec[:MAX_INPUT_BYTES]))
+            corpus.append((4, vec[:MAX_INPUT_BYTES]))
+
+    for cname in ("WV_ST16", "WV_ST24", "WV_ST32F", "WV_C51", "WV_LVL3"):
+        vec = extract_goose_const_if_present(cname, "tests/codec_ac3_wavpack_test.goose")
+        if vec:
+            corpus.append((10, vec[:MAX_INPUT_BYTES]))
+            corpus.append((3, vec[:MAX_INPUT_BYTES]))
+            corpus.append((4, vec[:MAX_INPUT_BYTES]))
+
+    for cname in ("VEC_3950_1000_M16_BYTES", "VEC_3970_2000_S16_EX_BYTES", "VEC_3990_3000_S16_BYTES", "VEC_3990_PSEUDO_S24_BYTES", "VEC_LARGE_BYTES"):
+        vec = extract_goose_const_if_present(cname, "tests/codec_ape_test.goose")
+        if vec:
+            corpus.append((11, vec[:MAX_INPUT_BYTES]))
+            corpus.append((3, vec[:MAX_INPUT_BYTES]))
+
+    for cname in ("MPC_SV7_MAIN", "MPC_SV7_0X17", "MPC_SV8_MONO", "MPC_SV8_STEREO_MS"):
+        vec = extract_goose_const_if_present(cname, "tests/codec_mpc_test.goose")
+        if vec:
+            corpus.append((12, vec[:MAX_INPUT_BYTES]))
+            corpus.append((3, vec[:MAX_INPUT_BYTES]))
+
+    for cname in ("AIFF_S16BE_BYTES", "AIFF_S24BE_BYTES", "AIFF_6CH_BYTES", "AIFC_SOWT_BYTES", "AIFC_FL32_BYTES", "DSF_MONO_BYTES"):
+        vec = extract_goose_const_if_present(cname, "tests/codec_aiff_dsd_test.goose")
+        if vec:
+            corpus.append((13, vec[:MAX_INPUT_BYTES]))
+            corpus.append((3, vec[:MAX_INPUT_BYTES]))
 
     data_dir = REPO_ROOT / "benches" / "data"
     if data_dir.exists():
@@ -278,6 +364,17 @@ def initial_corpus() -> list[tuple[int, bytes]]:
             ".oga": [3, 4],
             ".ogg": [3, 4],
             ".opus": [3, 4],
+            ".asf": [4, 7],
+            ".wma": [4, 7],
+            ".ac3": [3, 4, 9],
+            ".eac3": [3, 4, 9],
+            ".wv": [3, 4, 10],
+            ".ape": [3, 11],
+            ".mpc": [3, 12],
+            ".aiff": [3, 4, 13],
+            ".aif": [3, 4, 13],
+            ".dsf": [3, 4, 13],
+            ".dff": [3, 4, 13],
         }
         for p in sorted(data_dir.rglob("*")):
             if p.is_file() and p.suffix.lower() in ext_map:
@@ -312,13 +409,20 @@ def mutate_payload(rng: random.Random, kind: int, base: bytes, corpus: list[tupl
             buf[pos:pos] = ins
         elif choice == 5 and len(buf) < MAX_INPUT_BYTES - 32:
             tokens = {
-                0: [b"moov", b"moof", b"mdat", b"trun", b"tfdt", b"dOps", b"dfLa", b"esds", b"stsz"],
+                0: [b"moov", b"moof", b"mdat", b"trun", b"tfdt", b"dOps", b"dfLa", b"esds", b"stsz", b"alac", b"dac3", b"dec3", b"pcmC"],
                 1: [b"\x1A\x45\xDF\xA3", b"\x1F\x43\xB6\x75", b"\xA3", b"\xA0", b"A_OPUS", b"A_VORBIS"],
                 2: [b"\xFF\xF1", b"\xFF\xF9", b"\xD0", b"\xE0"],
-                3: [b"OggS", b"fLaC", b"OpusHead", b"\xFF\xFB", b"ID3"],
-                4: [b"StreamTitle='", b"OggS", b"moof", b"\xFF\xF1"],
+                3: [b"OggS", b"fLaC", b"OpusHead", b"\xFF\xFB", b"ID3", b"wvpk", b"MAC ", b"MPCK", b"MP+", b"FORM", b"DSD ", b"\x0B\x77"],
+                4: [b"StreamTitle='", b"OggS", b"moof", b"\xFF\xF1", b"\x30\x26\xB2\x75"],
                 5: [b"StreamTitle=", b"#EXTM3U\n", b"#EXT-X-MAP:", b"BYTERANGE=", b"\r\n"],
-                6: [b"; codecs=\"", b"mp4a.40.5", b"opus", b"flac", b"\""],
+                6: [b'; codecs="', b"mp4a.40.5", b"alac", b"ac-3", b"ec-3", b"opus", b"flac", b"wma", b'"'],
+                7: [b"\x30\x26\xB2\x75\x8E\x66\xCF\x11", b"\x36\x26\xB2\x75\x8E\x66\xCF\x11", b"\x82", b"\x00\x00"],
+                8: [b"alac", b"wave", b"frma", b"\x00\x00\x10\x00"],
+                9: [b"\x0B\x77", b"\x77\x0B", b"\x00\x00"],
+                10: [b"wvpk", b"\xFF\xFF", b"\x00\x00\x00\x00"],
+                11: [b"MAC ", b"APETAGEX", b"\x00\x00"],
+                12: [b"MPCK", b"MP+", b"SH", b"AP", b"SE"],
+                13: [b"FORM", b"AIFF", b"AIFC", b"COMM", b"SSND", b"DSD ", b"FRM8", b"DSD ", b"FVER"],
             }
             tok = rng.choice(tokens.get(kind, [b"\x00"]))
             pos = rng.randrange(len(buf) + 1)

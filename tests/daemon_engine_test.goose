@@ -9,6 +9,7 @@ import os;
 import binary;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import etch from "../../goose-etch";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
@@ -169,10 +170,11 @@ fn test_dual_deck_equal_power_crossfade() {
     }));
     let _ = eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
     let _ = pump_engine(eng, 4, 10);
-    let _ = eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. }));
+    assert(!eng.crossfading);
     let _ = pump_engine(eng, 10, 10);
     eng.export_snapshot(snap);
-    assert(snap.queue_idx == 1);
+    assert(snap.queue_idx == 1 && !snap.crossfading && snap.playing && !snap.paused);
 }
 
 fn test_icy_head_normalization() {
@@ -505,6 +507,7 @@ fn test_flac_4608_24bit_playback() {
     eng.export_snapshot(snap);
     assert(snap.playing && !snap.paused);
     assert(snap.sample_rate == 44100 && snap.channels == 2);
+    assert(snap.bit_depth == 24 && snap.bitrate_kbps > 0);
     assert(snap.duration_ms > 1000 && snap.position_ms > 0);
 }
 
@@ -642,6 +645,7 @@ fn test_utf8_cyrillic_and_em_dash_local_paths() {
     assert(played_mp3 > 0);
     eng.export_snapshot(snap);
     assert(snap.playing && snap.sample_rate == 44100 && snap.last_error_len == 0);
+    assert(snap.bit_depth == 0 && snap.bitrate_kbps == 128);
     assert(kometa_ipc::ipc_text(snap.uri, snap.uri_len) == mp3_path[..]);
 }
 
@@ -900,6 +904,7 @@ fn test_stage2_mp4_reject_large_moov_and_downmix() {
     eng.export_snapshot(snap);
     assert(snap.playing && snap.last_error_len == 0);
     assert(snap.sample_rate == 48000 && snap.channels == 2 && snap.duration_ms == 500);
+    assert(snap.bit_depth == 16 && snap.bitrate_kbps == 4608);
     assert(kometa_ipc::ipc_text(snap.format_name, snap.format_len) == "AIFF");
     var vis = kometa_ipc::DaemonVisPacket { .. };
     eng.export_vis(vis);
@@ -911,6 +916,133 @@ fn test_stage2_mp4_reject_large_moov_and_downmix() {
     assert(eng.apply_cmd(open_drm));
     eng.export_snapshot(snap);
     assert(kometa_ipc::ipc_text(snap.last_error, snap.last_error_len) == "MP4 DRM encrypted (enca/drms)");
+}
+
+fn test_queue_revs_playlists_and_telemetry() {
+    let dir = str(".lit/cache/daemon_pl_eng_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    assert(kometa_daemon::storage_ensure_dirs(dir[..]));
+
+    let wav_path = str(dir[..], "/tel.wav");
+    write_test_wav_i16(wav_path[..], 48000, 48000, 9000);
+
+    var eng = kometa_daemon::PlayerEngine { .. };
+    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    defer eng.shutdown();
+
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    eng.export_snapshot(snap);
+    let r0 = snap.queue_rev;
+    let p0 = snap.playlist_rev;
+    assert(r0 >= 1 && p0 >= 1 && snap.active_playlist_len == 0);
+
+    // 16-bit 48kHz stereo WAV reports exact bit_depth=16, bitrate_kbps=1536
+    var open_wav = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
+    kometa_ipc::ipc_set_text16(open_wav.text, open_wav.text_len, wav_path[..]);
+    assert(eng.apply_cmd(open_wav));
+    eng.export_snapshot(snap);
+    assert(snap.bit_depth == 16 && snap.bitrate_kbps == 1536);
+    assert(snap.queue_rev > r0);
+
+    // Clear and add 24 tracks -> full queue export has all 24, snapshot window has 16
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueClear, .. }));
+    eng.export_snapshot(snap);
+    var last_qr = snap.queue_rev;
+    for i in 24 {
+        var add_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+        kometa_ipc::ipc_set_text16(add_c.text, add_c.text_len, str("track_", i, ".mp3")[..]);
+        assert(eng.apply_cmd(add_c));
+        eng.export_snapshot(snap);
+        assert(snap.queue_rev > last_qr);
+        last_qr = snap.queue_rev;
+    }
+    assert(snap.queue_count == 24 && snap.queue_window_len == 16);
+
+    var qt = kometa_ipc::DaemonQueueText { .. };
+    eng.export_queue_text(qt);
+    var dec_items: kometa_ipc::QueueJsonItem[32] = [kometa_ipc::QueueJsonItem { .. }; 32];
+    var q_rev:     u64                           = 0;
+    var q_cur:     i64                           = -1;
+    var q_tot:     i64                           = 0;
+    var q_cnt:     i64                           = 0;
+    assert(kometa_ipc::queue_json_decode(
+        kometa_ipc::ipc_text(qt.data, qt.len),
+        q_rev, q_cur, q_tot, dec_items[..], q_cnt,
+    ));
+    assert(q_rev == last_qr && q_cur == 0 && q_tot == 24 && q_cnt == 24);
+    assert(kometa_ipc::ipc_text(dec_items[23].uri, dec_items[23].uri_len) == "track_23.mp3");
+
+    // QueueMove bounds & queue_rev increment
+    assert(!eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueMove, arg_i64: -1, arg_i64_b: 0, .. }));
+    assert(!eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueMove, arg_i64: 0, arg_i64_b: 99, .. }));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueMove, arg_i64: 23, arg_i64_b: 0, .. }));
+    eng.export_snapshot(snap);
+    assert(snap.queue_rev > last_qr);
+    last_qr = snap.queue_rev;
+    eng.export_queue_text(qt);
+    assert(kometa_ipc::queue_json_decode(
+        kometa_ipc::ipc_text(qt.data, qt.len),
+        q_rev, q_cur, q_tot, dec_items[..], q_cnt,
+    ));
+    assert(kometa_ipc::ipc_text(dec_items[0].uri, dec_items[0].uri_len) == "track_23.mp3");
+
+    // PlaylistSave -> PlaylistNew -> PlaylistLoad -> PlaylistDelete + path traversal rejection
+    var pl_save = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistSave, .. };
+    kometa_ipc::ipc_set_text16(pl_save.text, pl_save.text_len, "Favorites");
+    assert(eng.apply_cmd(pl_save));
+    eng.export_snapshot(snap);
+    assert(snap.playlist_rev > p0);
+    assert(kometa_ipc::ipc_text(snap.active_playlist, snap.active_playlist_len) == "Favorites");
+    let p_after_save = snap.playlist_rev;
+
+    var pl_new = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistNew, .. };
+    kometa_ipc::ipc_set_text16(pl_new.text, pl_new.text_len, "Fresh");
+    assert(eng.apply_cmd(pl_new));
+    eng.export_snapshot(snap);
+    assert(snap.queue_count == 0 && snap.queue_idx == -1 && !snap.playing);
+    assert(snap.queue_rev > last_qr && snap.playlist_rev > p_after_save);
+    assert(kometa_ipc::ipc_text(snap.active_playlist, snap.active_playlist_len) == "Fresh");
+    last_qr = snap.queue_rev;
+
+    // Path traversal rejected on all playlist commands
+    var pl_bad = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistLoad, .. };
+    kometa_ipc::ipc_set_text16(pl_bad.text, pl_bad.text_len, "../evil");
+    assert(!eng.apply_cmd(pl_bad));
+    kometa_ipc::ipc_set_text16(pl_bad.text, pl_bad.text_len, "../evil.m3u8");
+    assert(!eng.apply_cmd(pl_bad));
+    pl_bad.kind = kometa_ipc::DaemonCmdKind.PlaylistSave;
+    assert(!eng.apply_cmd(pl_bad));
+    pl_bad.kind = kometa_ipc::DaemonCmdKind.PlaylistDelete;
+    assert(!eng.apply_cmd(pl_bad));
+
+    // Reload Favorites restores all 24 tracks & active_playlist
+    var pl_load = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistLoad, .. };
+    kometa_ipc::ipc_set_text16(pl_load.text, pl_load.text_len, "Favorites");
+    assert(eng.apply_cmd(pl_load));
+    eng.export_snapshot(snap);
+    assert(snap.queue_count == 24 && snap.queue_idx == 0 && snap.queue_rev > last_qr);
+    assert(kometa_ipc::ipc_text(snap.active_playlist, snap.active_playlist_len) == "Favorites");
+
+    // Local .m3u8 file via QueueAddUri appends entries
+    let ext_m3u = str(dir[..], "/extra.m3u8");
+    assert(write_file_atomic(ext_m3u[..], "#EXTM3U\n#EXTINF:45,Bonus Track\nbonus.mp3\n"));
+    var add_m3u = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
+    kometa_ipc::ipc_set_text16(add_m3u.text, add_m3u.text_len, ext_m3u[..]);
+    assert(eng.apply_cmd(add_m3u));
+    eng.export_snapshot(snap);
+    assert(snap.queue_count == 25);
+
+    // Delete active playlist clears active_playlist
+    var pl_del = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistDelete, .. };
+    kometa_ipc::ipc_set_text16(pl_del.text, pl_del.text_len, "Favorites");
+    assert(eng.apply_cmd(pl_del));
+    eng.export_snapshot(snap);
+    assert(snap.active_playlist_len == 0);
+
+    var plist = kometa_ipc::DaemonPlaylistList { .. };
+    eng.export_playlists(plist);
+    assert(plist.count == 1 && kometa_ipc::ipc_text(plist.names[0][..], plist.lens[0]) == "Fresh");
 }
 
 fn main() {
@@ -926,5 +1058,6 @@ fn main() {
     test_eq_mode_preserve_and_flatten();
     test_utf8_cyrillic_and_em_dash_local_paths();
     test_stage2_mp4_reject_large_moov_and_downmix();
+    test_queue_revs_playlists_and_telemetry();
     print("daemon engine tests ok\n");
 }

@@ -7,7 +7,8 @@
 import std;
 import os;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import etch from "../../goose-etch";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
@@ -529,6 +530,91 @@ fn test_color_modes_stereo_trail_mono() {
     }
 }
 
+fn test_reactive_art_pause_picker_filter_and_axis_spacing() {
+    var m = kometa_tui::TuiModel { .. };
+    seed_widget_model(m);
+    m.screen = kometa_tui::TuiScreen.Visualizer;
+    m.snap.playing = true;
+    m.snap.paused = false;
+    kometa_tui::tui_widgets_init();
+    kometa_tui::g_wasm_reg.count = 0;
+    kometa_tui::g_milk_reg.count = 0;
+
+    var f = loon::Frame { .. };
+    var out: u8[>..] = [];
+    let ra_node = kometa_tui::VisSplitNode {
+        kind:   kometa_tui::VisNodeKind.Leaf,
+        widget: kometa_tui::VisWidgetKind.ReactiveArt,
+        ..
+    };
+
+    // Active playback renders pixels without "Paused" / "Silence"
+    assert(loon::begin(f, 60, 18));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 18 }, ra_node, m, true);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Paused") < 0 && find(out[..], "Silence") < 0);
+
+    // Paused track stops Reactive Art animation and draws "Paused"
+    m.snap.paused = true;
+    assert(loon::begin(f, 60, 18));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 18 }, ra_node, m, true);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Paused") >= 0);
+
+    // Zero audio energy renders "Silence" instead of a 0.45-brightness floor
+    m.snap.paused = false;
+    m.vis = kometa_ipc::DaemonVisPacket { playing: true, .. };
+    assert(loon::begin(f, 60, 18));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 60, 18 }, ra_node, m, true);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Silence") >= 0);
+
+    // Narrow spectrum panel (w=48) never overlaps 10kHz and 20kHz
+    let sp_node = kometa_tui::VisSplitNode {
+        kind:   kometa_tui::VisNodeKind.Leaf,
+        widget: kometa_tui::VisWidgetKind.SpecBars,
+        ..
+    };
+    assert(loon::begin(f, 48, 14));
+    kometa_tui::tui_draw_vis_widget(f, loon::Rect { 0, 0, 48, 14 }, sp_node, m, false);
+    loon::snapshot(f, out);
+    assert(find(out[..], "10kHz20kHz") < 0 && find(out[..], "1020kHz") < 0);
+
+    // Picker omits TapeDeck and redundant MetersTile while rail is visible, then exposes MetersTile when rail is hidden
+    m.last_area_w = 120;
+    m.vis_layout.show_meter_rail = true;
+    let cnt_with_rail = kometa_tui::tui_vis_picker_count_for(m, 0);
+    kometa_tui::tui_open_vis_picker(m, 0);
+    m.vis_picker_sel = 0;
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_draw_vis_picker_modal(f, loon::Rect { 0, 0, 120, 34 }, m);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Tape Deck") < 0);
+    assert(find(out[..], "Meters Tile") < 0);
+    assert(find(out[..], "WASM Plugin [empty: plugins/]") >= 0);
+
+    m.vis_layout.show_meter_rail = false;
+    let cnt_no_rail = kometa_tui::tui_vis_picker_count_for(m, 0);
+    assert(cnt_no_rail == cnt_with_rail + 1);
+    assert(loon::begin(f, 120, 34));
+    kometa_tui::tui_draw_vis_picker_modal(f, loon::Rect { 0, 0, 120, 34 }, m);
+    loon::snapshot(f, out);
+    assert(find(out[..], "Meters Tile") >= 0);
+
+    // Cycling 'm' never lands on TapeDeck, visible MetersTile, or empty plugin/milk slots
+    m.show_vis_picker = false;
+    m.vis_layout.show_meter_rail = true;
+    let al = m.vis_layout.active_leaf;
+    for _ in kometa_tui::VIS_WIDGET_COUNT {
+        assert(kometa_tui::tui_cycle_active_vis_widget(m, 1));
+        let cur = m.vis_layout.nodes[al].widget;
+        assert(cur != kometa_tui::VisWidgetKind.TapeDeck);
+        assert(cur != kometa_tui::VisWidgetKind.MetersTile);
+        assert(cur != kometa_tui::VisWidgetKind.WasmPlugin);
+        assert(cur != kometa_tui::VisWidgetKind.MilkDropSlot);
+    }
+}
+
 fn main() {
     test_themes_builtin_load_and_sampling();
     test_client_history_ring_safety();
@@ -536,5 +622,6 @@ fn main() {
     test_picker_hotkeys_drag_reset_and_persistence();
     test_fix_round1_regressions();
     test_color_modes_stereo_trail_mono();
+    test_reactive_art_pause_picker_filter_and_axis_spacing();
     print("tui vis widgets and themes tests ok\n");
 }

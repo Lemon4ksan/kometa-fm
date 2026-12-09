@@ -2964,6 +2964,9 @@ fn mp4_enter_trun(cur: Mp4SampleCursor&, src: const u8[:], trun_box: Mp4Box) -> 
     guard stride == 0 || count_i64 <= avail / stride else {
         return false;
     }
+    if (flags & MP4_TRUN_SAMPLE_SIZE) == 0 && cur.tfhd_def_size == 0 && sample_count > 0 {
+        return false;
+    }
 
     cur.trun_entries = Mp4Span { start: p, end: p + count_i64 * stride };
     cur.trun_flags = flags;
@@ -3326,13 +3329,21 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
 
         let chunk_start_sample = target_sample_idx - sample_in_chunk;
         let sic_i64: i64 = sample_in_chunk;
-        for j in 0..sic_i64 {
-            work.sample_idx = chunk_start_sample + (j as! u32);
-            let sz, ok_sz = mp4_table_read_size(work, src);
-            guard ok_sz && sz >= 0 && sz <= payload_extent - work.cur_byte_offset else {
+        if work.stsz_const_size != 0 {
+            let csz: i64 = work.stsz_const_size;
+            guard sic_i64 <= (payload_extent - work.cur_byte_offset) / csz else {
                 return false;
             }
-            work.cur_byte_offset += sz;
+            work.cur_byte_offset += sic_i64 * csz;
+        } else {
+            for j in 0..sic_i64 {
+                work.sample_idx = chunk_start_sample + (j as! u32);
+                let sz, ok_sz = mp4_table_read_size(work, src);
+                guard ok_sz && sz >= 0 && sz <= payload_extent - work.cur_byte_offset else {
+                    return false;
+                }
+                work.cur_byte_offset += sz;
+            }
         }
         work.sample_idx = target_sample_idx;
         let target_sz, ok_target_sz = mp4_table_read_size(work, src);
@@ -3346,6 +3357,68 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
     return located_chunk;
 }
 
+fn mp4_seek_frag_skip_const_trun(
+    work:         Mp4SampleCursor&,
+    src:          const u8[:],
+    target_ticks: u64,
+    best_cur:     Mp4SampleCursor&,
+    best_dts:     u64&,
+    best_end_dts: u64&,
+    has_best:     bool&,
+) -> bool, bool {
+    guard work.in_trun && work.trun_stride == 0 else {
+        return false, true;
+    }
+    if work.trun_idx >= work.trun_count || work.dts > target_ticks {
+        return false, true;
+    }
+    let sz: i64 = work.tfhd_def_size;
+    let rem = work.trun_count - work.trun_idx;
+    let rem_i64: i64 = rem;
+    let rem_u64: u64 = rem;
+    guard rem > 0 else { return false, true; }
+    guard work.data_cursor_off >= 0 && work.data_cursor_off <= src.len else {
+        return true, false;
+    }
+    let avail_bytes = src.len - work.data_cursor_off;
+    let dur: u64 = work.tfhd_def_dur;
+
+    if dur == 0 {
+        guard sz == 0 || rem_i64 <= avail_bytes / sz else {
+            return true, false;
+        }
+        if !has_best || work.dts > best_dts {
+            best_cur = work;
+            best_dts = work.dts;
+            best_end_dts = work.dts;
+            has_best = true;
+        }
+        work.data_cursor_off += rem_i64 * sz;
+        work.sample_idx += rem;
+        work.trun_idx = work.trun_count;
+        work.in_trun = false;
+        return true, true;
+    }
+
+    let diff = target_ticks - work.dts;
+    let steps_in = diff / dur;
+    if steps_in == 0 || rem <= 1 {
+        return false, true;
+    }
+    let skip_n:   u32 = if steps_in < rem_u64 { steps_in as! u32 } else { rem - 1 };
+    let skip_i64: i64 = skip_n;
+    let skip_u64: u64 = skip_n;
+    guard skip_n > 0 else { return false, true; }
+    guard sz == 0 || skip_i64 <= avail_bytes / sz else {
+        return true, false;
+    }
+    work.data_cursor_off += skip_i64 * sz;
+    work.dts += skip_u64 * dur;
+    work.sample_idx += skip_n;
+    work.trun_idx += skip_n;
+    return true, true;
+}
+
 fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64) -> bool {
     var best_cur = work;
     var best_dts:     u64 = 0;
@@ -3353,6 +3426,15 @@ fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_tick
     var has_best = false;
 
     loop {
+        let skipped, ok_skip = mp4_seek_frag_skip_const_trun(
+            work, src, target_ticks, best_cur, best_dts, best_end_dts, has_best,
+        );
+        guard ok_skip else {
+            return false;
+        }
+        if skipped {
+            continue;
+        }
         let prev = work;
         let sample, st = mp4_step_fragment(work, src);
         if st == Mp4Status.End {

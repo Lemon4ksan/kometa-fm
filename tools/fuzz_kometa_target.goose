@@ -7,6 +7,7 @@
 import std;
 import os;
 import binary;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 const KIND_MP4:          u8 = 0;
@@ -16,6 +17,13 @@ const KIND_CODEC_STREAM: u8 = 3;
 const KIND_PIPELINE:     u8 = 4;
 const KIND_ICY_M3U8:     u8 = 5;
 const KIND_MIME:         u8 = 6;
+const KIND_ASF_WMA:      u8 = 7;
+const KIND_ALAC:         u8 = 8;
+const KIND_AC3:          u8 = 9;
+const KIND_WAVPACK:      u8 = 10;
+const KIND_APE:          u8 = 11;
+const KIND_MPC:          u8 = 12;
+const KIND_AIFF_DSD:     u8 = 13;
 
 const MAX_DEMUX_STEPS:  i64 = 16;
 const MAX_DECODE_STEPS: i64 = 16;
@@ -29,6 +37,14 @@ var g_pipe = kometa::AudioStreamPipeline { .. };
 var g_dec = kometa_codec::AudioDecoder { .. };
 var g_aac = kometa_codec::AacDecoder { .. };
 var g_wav = kometa_codec::WavDecoder { .. };
+var g_aiff = kometa_codec::AiffDecoder { .. };
+var g_dsd = kometa_codec::DsdDecoder { .. };
+var g_alac = kometa_codec::AlacDecoder { .. };
+var g_ac3 = kometa_codec::Ac3Decoder { .. };
+var g_wv = kometa_codec::WavPackDecoder { .. };
+var g_ape = kometa_codec::ApeDecoder { .. };
+var g_mpc = kometa_codec::MpcDecoder { .. };
+var g_wma = kometa_codec::WmaDecoder { .. };
 var g_ogg = kometa_codec::OggPacketReader { .. };
 var g_icy = kometa::IcyDemuxer { .. };
 var g_hls = kometa::HlsPlaylistCursor { .. };
@@ -36,8 +52,12 @@ var g_m3u8 = kometa::M3u8Cursor { .. };
 var g_mp4_info = kometa::Mp4ContainerInfo { .. };
 var g_mp4_cur = kometa::Mp4SampleCursor { .. };
 var g_mp4_frag_cur = kometa::Mp4SampleCursor { .. };
+var g_mp4_comp = kometa::Mp4MoovCompactor { .. };
+var g_mp4_compact_out: u8[..4096] = [];
 var g_webm_info = kometa::WebmContainerInfo { .. };
 var g_webm_cur = kometa::WebmClusterCursor { .. };
+var g_asf_info = kometa::AsfContainerInfo { .. };
+var g_asf_cur = kometa::AsfPacketCursor { .. };
 var g_pcm:      f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
 var g_text_out: u8[..4096]                                    = [];
 var g_batch:    u8[>..]                                       = [];
@@ -49,6 +69,71 @@ fn fuzz_read_u32(buf: const u8[:], pos: i64&) -> u32, bool {
     let v = kometa_codec::codec_read_le_u32(buf, pos);
     pos += 4;
     return v, true;
+}
+
+fn mp4_pcm_to_codec_enc(pcm: const kometa::Mp4PcmConfig&) -> kometa_codec::PcmSampleEncoding {
+    let bps = pcm.bits_per_sample;
+    match pcm.encoding {
+        Lpcm, Ipcm => {
+            if pcm.is_float {
+                if bps == 32 {
+                    return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float32Be } else { kometa_codec::PcmSampleEncoding.Float32Le };
+                }
+                if bps == 64 {
+                    return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float64Be } else { kometa_codec::PcmSampleEncoding.Float64Le };
+                }
+                return kometa_codec::PcmSampleEncoding.Unknown;
+            }
+            if bps == 8 {
+                return if pcm.is_signed { kometa_codec::PcmSampleEncoding.PcmI8 } else { kometa_codec::PcmSampleEncoding.PcmU8 };
+            }
+            if bps == 16 {
+                return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI16Be } else { kometa_codec::PcmSampleEncoding.PcmI16Le };
+            }
+            if bps == 24 {
+                return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI24Be } else { kometa_codec::PcmSampleEncoding.PcmI24Le };
+            }
+            if bps == 32 {
+                return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI32Be } else { kometa_codec::PcmSampleEncoding.PcmI32Le };
+            }
+            return kometa_codec::PcmSampleEncoding.Unknown;
+        },
+        Sowt => {
+            if bps == 24 { return kometa_codec::PcmSampleEncoding.PcmI24Le; }
+            if bps == 32 { return kometa_codec::PcmSampleEncoding.PcmI32Le; }
+            return kometa_codec::PcmSampleEncoding.PcmI16Le;
+        },
+        Twos => {
+            if bps == 8 { return kometa_codec::PcmSampleEncoding.PcmI8; }
+            if bps == 24 { return kometa_codec::PcmSampleEncoding.PcmI24Be; }
+            if bps == 32 { return kometa_codec::PcmSampleEncoding.PcmI32Be; }
+            return kometa_codec::PcmSampleEncoding.PcmI16Be;
+        },
+        Fl32 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float32Be } else { kometa_codec::PcmSampleEncoding.Float32Le };
+        },
+        Fl64 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.Float64Be } else { kometa_codec::PcmSampleEncoding.Float64Le };
+        },
+        RawU8 => {
+            return kometa_codec::PcmSampleEncoding.PcmU8;
+        },
+        In24 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI24Be } else { kometa_codec::PcmSampleEncoding.PcmI24Le };
+        },
+        In32 => {
+            return if pcm.is_big_endian { kometa_codec::PcmSampleEncoding.PcmI32Be } else { kometa_codec::PcmSampleEncoding.PcmI32Le };
+        },
+        Ulaw => {
+            return kometa_codec::PcmSampleEncoding.G711Ulaw;
+        },
+        Alaw => {
+            return kometa_codec::PcmSampleEncoding.G711Alaw;
+        },
+        Unknown => {
+            return kometa_codec::PcmSampleEncoding.Unknown;
+        },
+    }
 }
 
 fn init_dec_from_mp4_track(track: const kometa::Mp4AudioTrack&, src: const u8[:], downmix: bool) -> bool {
@@ -79,7 +164,11 @@ fn init_dec_from_mp4_track(track: const kometa::Mp4AudioTrack&, src: const u8[:]
         Eac3 => {
             err = g_dec.init_raw_ac3(true, track.sample_rate, track.channels);
         },
-        Pcm, Unknown => {
+        Pcm => {
+            let enc = mp4_pcm_to_codec_enc(track.pcm);
+            err = g_dec.init_raw_pcm(enc, track.sample_rate, track.channels, track.pcm.bits_per_sample);
+        },
+        Unknown => {
             return false;
         },
     }
@@ -131,6 +220,19 @@ fn fuzz_mp4_pipeline(payload: const u8[:]) {
                 break;
             }
             let _ = sample.slice(payload);
+        }
+        let _ = kometa::mp4_seek_time_us(g_mp4_frag_cur, payload, g_mp4_info, 25_000);
+    }
+
+    let _ = kometa::mp4_compact_moov(payload, g_mp4_compact_out);
+    g_mp4_comp.reset(4096);
+    g_mp4_compact_out.clear();
+    let mid = payload.len / 2;
+    let _, cst0 = g_mp4_comp.feed(payload[..mid], g_mp4_compact_out);
+    if cst0 == kometa::Mp4Status.NeedMore {
+        let _, cst1 = g_mp4_comp.feed(payload[mid..], g_mp4_compact_out);
+        if cst1 == kometa::Mp4Status.NeedMore {
+            let _ = g_mp4_comp.finish(g_mp4_compact_out);
         }
     }
 }
@@ -348,7 +450,331 @@ fn fuzz_codec_stream_pipeline(payload: const u8[:]) {
         }
     }
 
+    if payload.len <= 4096 {
+        g_dec.reset();
+        g_dec.set_downmix_stereo(!downmix);
+        let _, _, _ = g_dec.count_decoded_frames(payload);
+        g_dec.reset();
+        let _ = g_dec.decode_audio_f32(payload, g_pcm[..]);
+    }
+
     fuzz_raw_decoder_modes(payload);
+}
+
+fn fuzz_asf_wma_pipeline(payload: const u8[:]) {
+    let _ = kometa::asf_probe(payload);
+    let info, st = kometa::asf_parse(payload);
+    g_asf_info = info;
+    let downmix = (payload.len & 1) != 0;
+
+    if st.ok() {
+        if kometa::asf_open_packets_into(g_asf_cur, payload, g_asf_info) {
+            g_dec.reset();
+            g_dec.set_downmix_stereo(downmix);
+            var dec_ok = false;
+            var is_wma = false;
+            if g_asf_info.audio.found && !g_asf_info.audio.encrypted {
+                match g_asf_info.audio.codec {
+                    WmaV1, WmaV2, WmaPro, WmaLossless => {
+                        dec_ok = g_dec.init_raw_wma(
+                            g_asf_info.audio.format_tag,
+                            g_asf_info.audio.channels,
+                            g_asf_info.audio.sample_rate,
+                            g_asf_info.audio.avg_bytes_per_sec,
+                            g_asf_info.audio.block_align,
+                            g_asf_info.audio.bits_per_sample,
+                            g_asf_info.audio.codec_data_bytes(),
+                        ).ok();
+                        is_wma = dec_ok;
+                    },
+                    Mp3 => {
+                        dec_ok = g_dec.init_raw_mp3(g_asf_info.audio.sample_rate, g_asf_info.audio.channels as! u8).ok();
+                    },
+                    Pcm => {
+                        dec_ok = g_dec.init_raw_pcm(
+                            kometa_codec::PcmSampleEncoding.PcmI16Le,
+                            g_asf_info.audio.sample_rate,
+                            g_asf_info.audio.channels as! u8,
+                            g_asf_info.audio.bits_per_sample as! u8,
+                        ).ok();
+                    },
+                    Unknown, Other => {},
+                }
+            }
+
+            for i in MAX_DEMUX_STEPS {
+                let pkt, pst = g_asf_cur.next(payload);
+                if !pst.ok() {
+                    break;
+                }
+                let raw = pkt.slice(g_asf_cur, payload);
+                if dec_ok && i < 8 {
+                    let _ = g_dec.decode_raw_packet(raw, g_pcm[..]);
+                }
+            }
+            if is_wma {
+                let _ = g_dec.decode_raw_packet(payload[0..0], g_pcm[..]);
+            }
+
+            if kometa::asf_seek_time_ms(g_asf_cur, payload, g_asf_info, 25) {
+                let _ = g_dec.flush_raw_state();
+                for _ in MAX_SEEK_STEPS {
+                    let pkt, pst = g_asf_cur.next_incremental(payload);
+                    if !pst.ok() {
+                        break;
+                    }
+                    let _ = pkt.slice(g_asf_cur, payload);
+                }
+            }
+        }
+    }
+
+    let cdata_len = min(18, payload.len);
+    let pkt_slice = payload[cdata_len..];
+    let tags: u16[4] = [0x0160, 0x0161, 0x0162, 0x0163];
+    for tag in tags {
+        let wdec, werr = kometa_codec::wma_init_waveformat(tag, 2, 44100, 16000, 1024, 16, payload[..cdata_len]);
+        if werr.ok() {
+            g_wma = wdec;
+            g_wma.set_downmix_stereo(downmix);
+            let _ = g_wma.decode_packet_f32(pkt_slice, g_pcm[..]);
+            let _ = g_wma.decode_packet_f32(payload[0..0], g_pcm[..]);
+            g_wma.flush();
+        }
+        g_dec.reset();
+        g_dec.set_downmix_stereo(downmix);
+        if g_dec.init_raw_wma(tag, 2, 44100, 16000, 1024, 16, payload[..cdata_len]).ok() {
+            let _ = g_dec.decode_raw_packet(pkt_slice, g_pcm[..]);
+        }
+    }
+
+    kometa::pipeline_init(
+        g_pipe,
+        kometa::StreamPipelineConfig {
+            input_mode:     kometa::StreamInputMode.Asf,
+            icy_metaint:    0,
+            downmix_stereo: downmix,
+        },
+    );
+    g_dec.reset();
+    let _ = g_pipe.feed_bytes(payload);
+    g_pipe.mark_eos();
+    step_pipeline_loop(MAX_DECODE_STEPS);
+}
+
+fn fuzz_alac_pipeline(payload: const u8[:]) {
+    let downmix = (payload.len & 1) != 0;
+    let _, _ = kometa_codec::alac_unwrap_magic_cookie(payload);
+
+    g_alac.reset();
+    g_alac.set_downmix_stereo(downmix);
+    if kometa_codec::alac_init_magic_cookie(g_alac, payload).ok() {
+        let _ = g_alac.decode_packet_f32(payload, g_pcm[..]);
+        g_alac.flush();
+    }
+
+    if payload.len >= 24 {
+        let cookie_len = if payload.len >= 36 && (payload[0] & 1) == 1 { 36 } else { 24 };
+        let cookie = payload[..cookie_len];
+        let pkt = payload[cookie_len..];
+
+        g_alac.reset();
+        g_alac.set_downmix_stereo(downmix);
+        if kometa_codec::alac_init_magic_cookie(g_alac, cookie).ok() {
+            let _ = g_alac.decode_packet_f32(pkt, g_pcm[..]);
+            g_alac.set_downmix_stereo(!downmix);
+            let _ = g_alac.decode_packet_f32(pkt, g_pcm[..]);
+            g_alac.flush();
+        }
+
+        g_dec.reset();
+        g_dec.set_downmix_stereo(downmix);
+        if g_dec.init_raw_alac(cookie).ok() {
+            let _ = g_dec.decode_raw_packet(pkt, g_pcm[..]);
+            let _ = g_dec.flush_raw_state();
+            let _ = g_dec.decode_raw_packet(pkt, g_pcm[..]);
+        }
+    }
+}
+
+fn fuzz_ac3_pipeline(payload: const u8[:]) {
+    let downmix = (payload.len & 1) != 0;
+    let _, _ = kometa_codec::ac3_parse_header(payload);
+    let sync_off, _, found_sync = kometa_codec::ac3_find_sync(payload, 0);
+
+    g_ac3.reset();
+    g_ac3.set_downmix_stereo(downmix);
+    var pos: i64 = if found_sync { sync_off } else { 0 };
+    for _ in MAX_DECODE_STEPS {
+        guard pos >= 0 && pos < payload.len else { break; }
+        let res = g_ac3.decode_frame_f32(payload[pos..], g_pcm[..]);
+        if !res.err.ok() || res.bytes_consumed <= 0 {
+            break;
+        }
+        pos += res.bytes_consumed;
+    }
+    let off, _, serr = g_ac3.seek_to_frame(payload, 1536);
+    if serr.ok() && off >= 0 && off <= payload.len {
+        let _ = g_ac3.decode_packet_f32(payload[off..], g_pcm[..]);
+    }
+    g_ac3.flush();
+
+    g_dec.reset();
+    g_dec.set_downmix_stereo(downmix);
+    if g_dec.init(payload).ok() {
+        step_audio_decoder_chunks(payload, MAX_DECODE_STEPS);
+        if g_dec.seek_to_frame(payload, 1536).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+        if g_dec.seek_to_ms(payload, 25).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+    }
+
+    g_dec.reset();
+    g_dec.set_downmix_stereo(downmix);
+    if g_dec.init_raw_ac3((payload.len & 2) != 0, 48000, 6).ok() {
+        let _ = g_dec.decode_raw_packet(payload, g_pcm[..]);
+    }
+}
+
+fn fuzz_wavpack_pipeline(payload: const u8[:]) {
+    let downmix = (payload.len & 1) != 0;
+    g_wv.reset();
+    if g_wv.init(payload).ok() {
+        var pos: i64 = 0;
+        for _ in MAX_DECODE_STEPS {
+            guard pos >= 0 && pos < payload.len else { break; }
+            let res = g_wv.decode_chunk(payload[pos..], g_pcm[..]);
+            if !res.err.ok() || (res.frames_written == 0 && res.bytes_consumed == 0) {
+                break;
+            }
+            pos += res.bytes_consumed;
+        }
+        let off, _, serr = g_wv.seek_to_frame(payload, 1024);
+        if serr.ok() && off >= 0 && off <= payload.len {
+            let _ = g_wv.decode_chunk(payload[off..], g_pcm[..]);
+        }
+        g_wv.flush();
+    }
+
+    g_dec.reset();
+    g_dec.set_downmix_stereo(downmix);
+    if g_dec.init(payload).ok() {
+        step_audio_decoder_chunks(payload, MAX_DECODE_STEPS);
+        if g_dec.seek_to_frame(payload, 1024).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+        if g_dec.seek_to_ms(payload, 25).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+    }
+}
+
+fn fuzz_ape_pipeline(payload: const u8[:]) {
+    let downmix = (payload.len & 1) != 0;
+    g_ape.reset();
+    if g_ape.init(payload).ok() {
+        var pos: i64 = 0;
+        for _ in MAX_DECODE_STEPS {
+            guard pos >= 0 && pos < payload.len else { break; }
+            let res = g_ape.decode_chunk(payload[pos..], g_pcm[..]);
+            if !res.err.ok() || (res.frames_written == 0 && res.bytes_consumed == 0) {
+                break;
+            }
+            pos += res.bytes_consumed;
+        }
+        let off, _, serr = g_ape.seek_to_frame(payload, 1024);
+        if serr.ok() && off >= 0 && off <= payload.len {
+            let _ = g_ape.decode_chunk(payload[off..], g_pcm[..]);
+        }
+        g_ape.flush();
+    }
+
+    g_dec.reset();
+    g_dec.set_downmix_stereo(downmix);
+    if g_dec.init(payload).ok() {
+        step_audio_decoder_chunks(payload, MAX_DECODE_STEPS);
+        if g_dec.seek_to_frame(payload, 1024).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+        if g_dec.seek_to_ms(payload, 25).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+    }
+}
+
+fn fuzz_mpc_pipeline(payload: const u8[:]) {
+    let downmix = (payload.len & 1) != 0;
+    g_mpc.reset();
+    if g_mpc.init(payload).ok() {
+        for _ in MAX_DECODE_STEPS {
+            let res = g_mpc.decode_chunk(payload, g_pcm[..]);
+            if !res.err.ok() || (res.frames_written == 0 && res.bytes_consumed == 0) {
+                break;
+            }
+        }
+        let _, _, _ = g_mpc.seek_to_frame(payload, 1024);
+        let _ = g_mpc.decode_chunk(payload, g_pcm[..]);
+        let drop = g_mpc.safe_discard_pos();
+        if drop > 0 && drop <= payload.len && g_mpc.rebase(drop) {
+            let _ = g_mpc.decode_chunk(payload[drop..], g_pcm[..]);
+        }
+        g_mpc.flush();
+    }
+
+    g_dec.reset();
+    g_dec.set_downmix_stereo(downmix);
+    if g_dec.init(payload).ok() {
+        step_audio_decoder_chunks(payload, MAX_DECODE_STEPS);
+        if g_dec.seek_to_frame(payload, 1024).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+        if g_dec.seek_to_ms(payload, 25).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+        let drop = g_dec.cursor_offset();
+        if drop > 0 && drop <= payload.len && g_dec.rebase_input(drop) {
+            let _ = g_dec.decode_chunk(payload[drop..], g_pcm[..]);
+        }
+    }
+}
+
+fn fuzz_aiff_dsd_pipeline(payload: const u8[:]) {
+    let downmix = (payload.len & 1) != 0;
+
+    let adec, aerr = kometa_codec::aiff_init(payload);
+    if aerr.ok() {
+        g_aiff = adec;
+        let doff = g_aiff.header.data_offset;
+        if doff >= 0 && doff <= payload.len {
+            let _ = g_aiff.decode_pcm(payload[doff..], g_pcm[..]);
+        }
+        let _, _, _ = g_aiff.seek_to_frame(64);
+    }
+
+    let ddec, derr = kometa_codec::dsd_init(payload);
+    if derr.ok() {
+        g_dsd = ddec;
+        let doff = g_dsd.header.data_offset;
+        if doff >= 0 && doff <= payload.len {
+            let _ = g_dsd.decode_chunk(payload[doff..], g_pcm[..]);
+        }
+        let _, _, _ = g_dsd.seek_to_frame(64);
+        g_dsd.flush();
+    }
+
+    g_dec.reset();
+    g_dec.set_downmix_stereo(downmix);
+    if g_dec.init(payload).ok() {
+        step_audio_decoder_chunks(payload, MAX_DECODE_STEPS);
+        if g_dec.seek_to_frame(payload, 64).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+        if g_dec.seek_to_ms(payload, 5).ok() {
+            step_audio_decoder_chunks(payload, MAX_SEEK_STEPS);
+        }
+    }
 }
 
 fn step_pipeline_loop(limit: i64) {
@@ -539,6 +965,20 @@ fn dispatch_record(kind: u8, payload: const u8[:]) {
         fuzz_icy_m3u8_cp1251(payload);
     } else if kind == KIND_MIME {
         fuzz_mime_probers(payload);
+    } else if kind == KIND_ASF_WMA {
+        fuzz_asf_wma_pipeline(payload);
+    } else if kind == KIND_ALAC {
+        fuzz_alac_pipeline(payload);
+    } else if kind == KIND_AC3 {
+        fuzz_ac3_pipeline(payload);
+    } else if kind == KIND_WAVPACK {
+        fuzz_wavpack_pipeline(payload);
+    } else if kind == KIND_APE {
+        fuzz_ape_pipeline(payload);
+    } else if kind == KIND_MPC {
+        fuzz_mpc_pipeline(payload);
+    } else if kind == KIND_AIFF_DSD {
+        fuzz_aiff_dsd_pipeline(payload);
     }
 }
 

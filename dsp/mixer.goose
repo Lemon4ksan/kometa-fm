@@ -316,19 +316,27 @@ checkfree fn dsp_interleaved_to_planar_f32(
     return frames;
 }
 
-checkfree inline fn resampler_read_frame(in_pcm: const f32[:], channels: i64, frame_idx: i64) -> f32, f32 {
+struct MixerStereoSample {
+    l: f32 = 0.0,
+    r: f32 = 0.0,
+}
+
+checkfree inline fn resampler_read_frame(in_pcm: const f32[:], channels: i64, frame_idx: i64) -> MixerStereoSample {
     if channels == 1 {
         guard frame_idx >= 0 && frame_idx < in_pcm.len else {
-            return 0.0, 0.0;
+            return MixerStereoSample {};
         }
         let s = mixer_finite_or_zero(in_pcm[frame_idx]);
-        return s, s;
+        return MixerStereoSample { l: s, r: s };
     }
     let off = frame_idx * channels;
     guard off >= 0 && off < in_pcm.len && off + 1 < in_pcm.len else {
-        return 0.0, 0.0;
+        return MixerStereoSample {};
     }
-    return mixer_finite_or_zero(in_pcm[off]), mixer_finite_or_zero(in_pcm[off + 1]);
+    return MixerStereoSample {
+        l: mixer_finite_or_zero(in_pcm[off]),
+        r: mixer_finite_or_zero(in_pcm[off + 1]),
+    };
 }
 
 checkfree inline fn resampler_write_frame(
@@ -373,9 +381,9 @@ inline fn resampler_copy_unity(
     frames:    i64,
 ) -> ResampleResult {
     for f in frames {
-        let l, r = resampler_read_frame(in_pcm, channels, f);
-        resampler_write_frame(layout, out_pcm, out_left, out_right, f, l, r);
-        resampler_push_history(rs, l, r);
+        let s = resampler_read_frame(in_pcm, channels, f);
+        resampler_write_frame(layout, out_pcm, out_left, out_right, f, s.l, s.r);
+        resampler_push_history(rs, s.l, s.r);
     }
     if frames > 0 {
         rs.primed = true;
@@ -441,8 +449,8 @@ inline fn resampler_process_core(
                 out_frames_written: 0,
             };
         }
-        let l, r = resampler_read_frame(in_pcm, channels, in_idx);
-        resampler_prime_frame(rs, l, r);
+        let s = resampler_read_frame(in_pcm, channels, in_idx);
+        resampler_prime_frame(rs, s.l, s.r);
         in_idx += 1;
     }
 
@@ -455,8 +463,8 @@ inline fn resampler_process_core(
                     out_frames_written: out_idx,
                 };
             }
-            let l, r = resampler_read_frame(in_pcm, channels, in_idx);
-            resampler_push_history(rs, l, r);
+            let s = resampler_read_frame(in_pcm, channels, in_idx);
+            resampler_push_history(rs, s.l, s.r);
             in_idx += 1;
             rs.frac_pos -= 1.0;
         }

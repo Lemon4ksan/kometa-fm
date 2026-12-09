@@ -10,20 +10,26 @@ import os;
 import json;
 import loon from "../vendor/loon";
 
-const VIS_MAX_LEAVES:         i64 = 9;
-const VIS_MAX_NODES:          i64 = 17;
-const VIS_MAX_DIVIDERS:       i64 = 16;
-const VIS_MIN_CELL_W:         i32 = 12;
-const VIS_MIN_CELL_H:         i32 = 4;
-const VIS_DEFAULT_RATIO_Q10:  u16 = 512;
-const VIS_MIN_RATIO_Q10:      u16 = 100;
-const VIS_MAX_RATIO_Q10:      u16 = 900;
-const VIS_METER_RAIL_DEFAULT: u16 = 22;
-const VIS_METER_RAIL_MIN:     u16 = 16;
-const VIS_METER_RAIL_MAX:     u16 = 36;
-const VIS_DBLCLICK_TICKS:     u64 = 25;
-const VIS_WIDGET_COUNT:       i64 = 17;
-const VIS_PRESET_COUNT:       i64 = 8;
+const VIS_MAX_LEAVES:            i64 = 9;
+const VIS_MAX_NODES:             i64 = 17;
+const VIS_MAX_DIVIDERS:          i64 = 16;
+const VIS_MIN_CELL_W:            i32 = 12;
+const VIS_MIN_CELL_H:            i32 = 4;
+const VIS_DEFAULT_RATIO_Q10:     u16 = 512;
+const VIS_MIN_RATIO_Q10:         u16 = 100;
+const VIS_MAX_RATIO_Q10:         u16 = 900;
+const VIS_METER_RAIL_DEFAULT:    u16 = 22;
+const VIS_METER_RAIL_MIN:        u16 = 16;
+const VIS_METER_RAIL_MAX:        u16 = 36;
+const VIS_DBLCLICK_TICKS:        u64 = 25;
+const VIS_WIDGET_COUNT:          i64 = 17;
+const VIS_PRESET_COUNT:          i64 = 8;
+const VIS_Q_SPLIT_DEFAULT:       i32 = 54;
+const VIS_Q_SPLIT_MIN:           i32 = 25;
+const VIS_Q_SPLIT_MAX:           i32 = 75;
+const VIS_Q_RIGHT_SPLIT_DEFAULT: i32 = 42;
+const VIS_Q_RIGHT_SPLIT_MIN:     i32 = 20;
+const VIS_Q_RIGHT_SPLIT_MAX:     i32 = 70;
 
 enum VisLayoutPreset {
     Solo1x1,
@@ -84,27 +90,31 @@ struct SplitDivider {
 }
 
 struct VisLayoutState {
-    preset:           VisLayoutPreset  = VisLayoutPreset.HeroTop,
-    root_idx:         i8               = 0,
-    active_leaf:      i8               = 0,
-    solo_zoom:        bool             = false,
-    show_meter_rail:  bool             = true,
-    meter_rail_width: u16              = 22,
-    nodes:            VisSplitNode[17] = [VisSplitNode { .. }; 17],
-    leaf_rects:       loon::Rect[17]   = [loon::Rect { .. }; 17],
-    node_rects:       loon::Rect[17]   = [loon::Rect { .. }; 17],
-    dividers:         SplitDivider[16] = [SplitDivider { .. }; 16],
-    divider_count:    i64              = 0,
-    drag_div_idx:     i64              = -1,
-    drag_start_pos:   i32              = 0,
-    drag_start_ratio: u16              = 512,
-    last_click_div:   i64              = -1,
-    last_click_tick:  u64              = 0,
-    last_area:        loon::Rect       = loon::Rect { .. },
-    dirty_save:       bool             = false,
-    save_dirty_tick:  u64              = 0,
-    theme_name:       u8[32]           = [0; 32],
-    theme_name_len:   u8               = 0,
+    preset:               VisLayoutPreset  = VisLayoutPreset.HeroTop,
+    root_idx:             i8               = 0,
+    active_leaf:          i8               = 0,
+    solo_zoom:            bool             = false,
+    show_meter_rail:      bool             = true,
+    meter_rail_width:     u16              = 22,
+    nodes:                VisSplitNode[17] = [VisSplitNode { .. }; 17],
+    leaf_rects:           loon::Rect[17]   = [loon::Rect { .. }; 17],
+    node_rects:           loon::Rect[17]   = [loon::Rect { .. }; 17],
+    dividers:             SplitDivider[16] = [SplitDivider { .. }; 16],
+    divider_count:        i64              = 0,
+    drag_div_idx:         i64              = -1,
+    drag_start_pos:       i32              = 0,
+    drag_start_ratio:     u16              = 512,
+    last_click_div:       i64              = -1,
+    last_click_tick:      u64              = 0,
+    last_area:            loon::Rect       = loon::Rect { .. },
+    dirty_save:           bool             = false,
+    save_dirty_tick:      u64              = 0,
+    theme_name:           u8[32]           = [0; 32],
+    theme_name_len:       u8               = 0,
+    q_split_pct:          i32              = 54,
+    q_right_split_pct:    i32              = 42,
+    last_browser_dir:     u8[256]          = [0; 256],
+    last_browser_dir_len: u16              = 0,
 }
 
 fn vis_widget_to_i64(w: VisWidgetKind) -> i64 {
@@ -382,7 +392,7 @@ fn vis_split_measure(st: const VisLayoutState&, n: VisSplitNode, axis: loon::Axi
     let min_r = vis_subtree_min_len(st, n.right, axis, min_c, 0);
     let slots_l = vis_subtree_min_len(st, n.left, axis, 1, 0);
     let slots_r = vis_subtree_min_len(st, n.right, axis, 1, 0);
-    let raw = (total_len * (n.ratio_q10 as i64) + 512) / 1024;
+    let raw = (total_len * n.ratio_q10 + 512) / 1024;
     if total_len >= min_l + min_r {
         return clamp(raw, min_l, total_len - min_r);
     }
@@ -890,6 +900,14 @@ fn vis_layout_save_json(st: const VisLayoutState&, path: const u8[:]) -> bool {
         let tlen = min(st.theme_name_len as i64, 32);
         json::format_string(out, st.theme_name[..tlen]);
     }
+    vis_json_kv_int(out, true, "q_split_pct", clamp(st.q_split_pct, VIS_Q_SPLIT_MIN, VIS_Q_SPLIT_MAX));
+    vis_json_kv_int(out, true, "q_right_split_pct", clamp(st.q_right_split_pct, VIS_Q_RIGHT_SPLIT_MIN, VIS_Q_RIGHT_SPLIT_MAX));
+    if st.last_browser_dir_len > 0 {
+        out.push(',');
+        json::format_key(out, "last_browser_dir");
+        let dlen = min(st.last_browser_dir_len as i64, 256);
+        json::format_string(out, st.last_browser_dir[..dlen]);
+    }
     out.push(',');
     json::format_key(out, "nodes");
     out.push('[');
@@ -1010,6 +1028,18 @@ fn vis_layout_load_json(st: VisLayoutState&, path: const u8[:]) -> bool {
         else if key == "show_meter_rail" { tmp.show_meter_rail = json::read_bool(r); }
         else if key == "meter_rail_width" {
             tmp.meter_rail_width = clamp(json::read_int(r), VIS_METER_RAIL_MIN, VIS_METER_RAIL_MAX) as! u16;
+        }
+        else if key == "q_split_pct" {
+            tmp.q_split_pct = clamp(json::read_int(r), VIS_Q_SPLIT_MIN, VIS_Q_SPLIT_MAX) as! i32;
+        }
+        else if key == "q_right_split_pct" {
+            tmp.q_right_split_pct = clamp(json::read_int(r), VIS_Q_RIGHT_SPLIT_MIN, VIS_Q_RIGHT_SPLIT_MAX) as! i32;
+        }
+        else if key == "last_browser_dir" {
+            let bd = json::read_string(r, str_scratch);
+            let bl = min(bd.len, 256);
+            for bi in bl { tmp.last_browser_dir[bi] = bd[bi]; }
+            tmp.last_browser_dir_len = bl as! u16;
         }
         else if key == "nodes" {
             has_nodes = true;

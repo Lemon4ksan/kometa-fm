@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: ogg tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn push_u32_le<B>(out: B&, val: u32) {

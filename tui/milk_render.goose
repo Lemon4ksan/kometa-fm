@@ -7,7 +7,7 @@ namespace kometa_tui;
 import std;
 import os;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 
 const MILK_MAX_ACTIVE:  i64 = 4;
@@ -941,15 +941,8 @@ fn milk_render_slot(
     if g_milk_reg.count <= 0 {
         let box = tui_vis_panel(frame, area, " MilkDrop Shader ", is_active, false);
         guard box.width >= 6 && box.height >= 1 else { return; }
-        let msg = if box.width >= 28 {
-            "No .milk presets in milk/"
-        } else if box.width >= 16 {
-            "No .milk presets"
-        } else {
-            "No .milk"
-        };
-        let tx = box.x + max(0, (box.width - (msg.len as i32)) / 2);
-        loon::text(frame, box, tx, box.y + box.height / 2, msg, tui_dim_style());
+        let dir = kometa_ipc::ipc_text(g_milk_reg.last_dir[..], g_milk_reg.last_dir_len);
+        tui_draw_empty_slot_hint(frame, box, "No .milk presets in milk/", "No .milk presets", "No .milk", dir, "Drop .milk files here (+ opt projectM-4)");
         return;
     }
     let cnt = g_milk_reg.count;
@@ -971,16 +964,19 @@ fn milk_render_slot(
         loon::text(frame, box, tx, box.y + box.height / 2, busy, tui_warn_style());
         return;
     }
+    let audio_active = (m.snap.playing && !m.snap.paused) || (!m.snap.playing && m.vis.playing && !m.vis.paused);
     let slot .= g_milk_pool.slots[slot_idx];
     var dt_ms: f32 = 0.0;
-    if slot.last_tick == 0 {
-        dt_ms = 33.333;
-        slot.last_tick = max(1, m.tick_count);
-    } else if m.tick_count > slot.last_tick {
-        dt_ms = clamp((m.tick_count - slot.last_tick) as f32 * 33.333, 1.0, 250.0);
-        slot.last_tick = m.tick_count;
-    } else {
-        dt_ms = 16.667;
+    if audio_active {
+        if slot.last_tick == 0 {
+            dt_ms = 33.333;
+            slot.last_tick = max(1, m.vis_tick);
+        } else if m.vis_tick > slot.last_tick {
+            dt_ms = clamp((m.vis_tick - slot.last_tick) as f32 * 33.333, 1.0, 250.0);
+            slot.last_tick = m.vis_tick;
+        } else if m.vis_tick == 0 {
+            dt_ms = 16.667;
+        }
     }
     let smode = tui_vis_surface_mode(node.surface_mode);
     let sw, sh = loon::surface_size_for(inner_box, smode);

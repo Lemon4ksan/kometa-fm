@@ -7,7 +7,8 @@
 import std;
 import os;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import etch from "../../goose-etch";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
@@ -79,11 +80,11 @@ fn assert_rects_cover_exact(st: const kometa_tui::VisLayoutState&, area: loon::R
             }
             rects[count] = r;
             count += 1;
-            area_sum += (r.width as i64) * (r.height as i64);
+            area_sum += (r.width as i64) * r.height;
         }
     }
     assert(count == expected_leaves);
-    assert(area_sum == (area.width as i64) * (area.height as i64));
+    assert(area_sum == (area.width as i64) * area.height);
 }
 
 fn test_presets_and_tree_limits() {
@@ -291,6 +292,56 @@ fn test_solo_focus_swap_and_json_roundtrip() {
     assert(!loaded.show_meter_rail);
 }
 
+fn test_screen3_prefs_json_compat_and_clamp() {
+    let tmp_dir = str(".lit/cache/vis_s3_prefs_", kometa_ipc::proc_pid());
+    assert(make_dir(".lit"));
+    assert(make_dir(".lit/cache"));
+    let _ = make_dir(tmp_dir[..]);
+
+    var st = kometa_tui::VisLayoutState { .. };
+    kometa_tui::vis_layout_init(st);
+    assert(st.q_split_pct == 54 && st.q_right_split_pct == 42 && st.last_browser_dir_len == 0);
+
+    st.q_split_pct = 63;
+    st.q_right_split_pct = 31;
+    let dir_s = "C:\\Users\\Demo\\Музыка\\Set \"A\"";
+    kometa_ipc::ipc_set_text16(st.last_browser_dir, st.last_browser_dir_len, dir_s);
+    let cfg_path = str(tmp_dir[..], "/tui_vis_s3.json");
+    assert(kometa_tui::vis_layout_save_json(st, cfg_path[..]));
+
+    var m = kometa_tui::TuiModel { .. };
+    kometa_tui::model_init(m);
+    assert(kometa_tui::vis_layout_load_json(m.vis_layout, cfg_path[..]));
+    assert(m.vis_layout.q_split_pct == 63);
+    assert(m.vis_layout.q_right_split_pct == 31);
+    assert(kometa_ipc::ipc_text(m.vis_layout.last_browser_dir, m.vis_layout.last_browser_dir_len) == dir_s);
+    kometa_tui::model_sync_prefs_from_layout(m);
+    assert(m.q_split_pct == 63 && m.q_right_split_pct == 31);
+    assert(kometa_ipc::ipc_text(m.browser_dir, m.browser_dir_len) == dir_s);
+
+    // Out-of-range split values clamp cleanly on load (25..75 and 20..70)
+    let clamp_path = str(tmp_dir[..], "/clamp_vis.json");
+    assert(write_file_atomic(
+        clamp_path[..],
+        "{\"version\":1,\"preset\":0,\"root_idx\":0,\"active_leaf\":0,\"q_split_pct\":5,\"q_right_split_pct\":99,\"nodes\":[{\"kind\":2,\"axis\":0,\"ratio_q10\":512,\"left\":-1,\"right\":-1,\"parent\":-1,\"widget\":0}]}",
+    ));
+    var clamped = kometa_tui::VisLayoutState { .. };
+    kometa_tui::vis_layout_init(clamped);
+    assert(kometa_tui::vis_layout_load_json(clamped, clamp_path[..]));
+    assert(clamped.q_split_pct == 25 && clamped.q_right_split_pct == 70);
+
+    // Legacy JSON without Screen-3 fields loads cleanly with defaults
+    let legacy_path = str(tmp_dir[..], "/legacy_vis.json");
+    assert(write_file_atomic(
+        legacy_path[..],
+        "{\"version\":1,\"preset\":0,\"root_idx\":0,\"active_leaf\":0,\"nodes\":[{\"kind\":2,\"axis\":0,\"ratio_q10\":512,\"left\":-1,\"right\":-1,\"parent\":-1,\"widget\":0}]}",
+    ));
+    var legacy = kometa_tui::VisLayoutState { .. };
+    kometa_tui::vis_layout_init(legacy);
+    assert(kometa_tui::vis_layout_load_json(legacy, legacy_path[..]));
+    assert(legacy.q_split_pct == 54 && legacy.q_right_split_pct == 42 && legacy.last_browser_dir_len == 0);
+}
+
 fn test_tui_integration_rail_telemetry_and_hotkeys() {
     var m = kometa_tui::TuiModel { .. };
     seed_vis_model(m);
@@ -427,5 +478,6 @@ fn main() {
     test_solo_focus_swap_and_json_roundtrip();
     test_tui_integration_rail_telemetry_and_hotkeys();
     test_mouse_scroll_zoom_and_kbd_resize_clamp();
+    test_screen3_prefs_json_compat_and_clamp();
     print("tui vis layout tests ok\n");
 }

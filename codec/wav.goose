@@ -37,23 +37,6 @@ const WAV_INV_I16:     f32 = 1.0 / 32768.0;
 const WAV_INV_I24:     f32 = 1.0 / 8388608.0;
 const WAV_INV_I32_F64: f64 = 1.0 / 2147483648.0;
 
-// Exact power-of-two factors for pure-Goose IEEE-754 binary32/binary64 decoding.
-const WAV_POW2_P1:  f64 = 2.0;
-const WAV_POW2_P2:  f64 = 4.0;
-const WAV_POW2_P4:  f64 = 16.0;
-const WAV_POW2_P8:  f64 = 256.0;
-const WAV_POW2_P16: f64 = 65536.0;
-const WAV_POW2_P32: f64 = 4294967296.0;
-const WAV_POW2_P64: f64 = 4294967296.0 * 4294967296.0;
-
-const WAV_POW2_N1:  f64 = 0.5;
-const WAV_POW2_N2:  f64 = 0.25;
-const WAV_POW2_N4:  f64 = 0.0625;
-const WAV_POW2_N8:  f64 = 1.0 / 256.0;
-const WAV_POW2_N16: f64 = 1.0 / 65536.0;
-const WAV_POW2_N32: f64 = 1.0 / 4294967296.0;
-const WAV_POW2_N64: f64 = 1.0 / (4294967296.0 * 4294967296.0);
-
 // Supported WAV PCM and IEEE floating-point sample encodings.
 enum WavSampleEncoding {
     Unknown,
@@ -125,37 +108,6 @@ fn wav_resolve_encoding(format_tag: u16, bits_per_sample: u16) -> WavSampleEncod
         return WavSampleEncoding.Unknown, CodecError.UnsupportedBitDepth;
     }
     return WavSampleEncoding.Unknown, CodecError.UnsupportedFormat;
-}
-
-// Multiplies `x` by `2^exp` exactly in `f64` without libm or rounding error.
-inline fn wav_scale_pow2_f64(x: f64, exp: i32) -> f64 {
-    var val = x;
-    if exp > 0 {
-        var e = exp;
-        while e >= 64 {
-            val *= WAV_POW2_P64;
-            e -= 64;
-        }
-        if (e & 32) != 0 { val *= WAV_POW2_P32; }
-        if (e & 16) != 0 { val *= WAV_POW2_P16; }
-        if (e & 8) != 0 { val *= WAV_POW2_P8; }
-        if (e & 4) != 0 { val *= WAV_POW2_P4; }
-        if (e & 2) != 0 { val *= WAV_POW2_P2; }
-        if (e & 1) != 0 { val *= WAV_POW2_P1; }
-    } else if exp < 0 {
-        var e = -exp;
-        while e >= 64 {
-            val *= WAV_POW2_N64;
-            e -= 64;
-        }
-        if (e & 32) != 0 { val *= WAV_POW2_N32; }
-        if (e & 16) != 0 { val *= WAV_POW2_N16; }
-        if (e & 8) != 0 { val *= WAV_POW2_N8; }
-        if (e & 4) != 0 { val *= WAV_POW2_N4; }
-        if (e & 2) != 0 { val *= WAV_POW2_N2; }
-        if (e & 1) != 0 { val *= WAV_POW2_N1; }
-    }
-    return val;
 }
 
 // Decodes an IEEE-754 binary32 bit pattern into a finite `f32` via `binary::f32_of_bits`.
@@ -294,7 +246,8 @@ checkfree fn wav_decode_float64(src: const u8[:], out: f32[:], sample_count: i64
 //       let pcm = wav_bytes[hdr.data_offset..];
 //   }
 fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
-    guard src.len >= WAV_RIFF_HEADER_SIZE else {
+    let slen = src.len;
+    guard slen >= WAV_RIFF_HEADER_SIZE else {
         return WavHeader { .. }, CodecError.NeedMoreInput;
     }
     guard wav_match_fourcc(src, 0, 'R', 'I', 'F', 'F') &&
@@ -306,8 +259,8 @@ fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
     var have_fmt = false;
     var pos: i64 = WAV_RIFF_HEADER_SIZE;
 
-    while pos < src.len {
-        guard src.len - pos >= WAV_CHUNK_HEADER_SIZE else {
+    while pos < slen {
+        guard slen - pos >= WAV_CHUNK_HEADER_SIZE else {
             return WavHeader { .. }, CodecError.NeedMoreInput;
         }
         let chunk_size_u32 = codec_read_le_u32(src, pos + 4);
@@ -318,7 +271,7 @@ fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
             guard !have_fmt else {
                 return WavHeader { .. }, CodecError.InvalidHeader;
             }
-            guard chunk_size <= src.len - payload_off else {
+            guard chunk_size <= slen - payload_off else {
                 return WavHeader { .. }, CodecError.NeedMoreInput;
             }
             guard chunk_size_u32 >= WAV_FMT_MIN_SIZE else {
@@ -389,7 +342,7 @@ fn wav_parse_header(src: const u8[:]) -> WavHeader, CodecError {
 
         let pad_byte: i64 = chunk_size & 1;
         let skip:     i64 = chunk_size + pad_byte;
-        guard skip <= src.len - payload_off else {
+        guard skip <= slen - payload_off else {
             return WavHeader { .. }, CodecError.NeedMoreInput;
         }
         pos = payload_off + skip;

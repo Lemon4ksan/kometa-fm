@@ -5,7 +5,7 @@
 namespace kometa_tui;
 
 import std;
-import kometa_dsp from "..";
+import kometa from "..";
 
 const EEL_MAX_OPS:         i64 = 512;
 const EEL_MAX_CONSTS:      i64 = 128;

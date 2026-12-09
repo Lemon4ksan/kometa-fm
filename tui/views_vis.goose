@@ -7,7 +7,7 @@ namespace kometa_tui;
 
 import std;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 
 fn tui_draw_zen_spool(cx: f64, cy: f64, r_tape: f64, angle: f64, is_playing: bool) {

@@ -524,14 +524,16 @@ fn eq_trim(s: const u8[:]) -> const u8[:] {
 }
 
 fn eq_next_token(s: const u8[:], pos: i64&) -> const u8[:] {
-    while pos < s.len && eq_is_space(s[pos]) { pos += 1; }
+    let n = s.len;
+    while pos < n && eq_is_space(s[pos]) { pos += 1; }
     let start = pos;
-    while pos < s.len && !eq_is_space(s[pos]) { pos += 1; }
+    while pos < n && !eq_is_space(s[pos]) { pos += 1; }
     return s[start..pos];
 }
 
 fn eq_parse_f64(s: const u8[:]) -> f64, bool {
-    guard s.len > 0 else { return 0.0, false; }
+    let n = s.len;
+    guard n > 0 else { return 0.0, false; }
     var i:    i64 = 0;
     var sign: f64 = 1.0;
     if s[i] == '-' {
@@ -540,7 +542,7 @@ fn eq_parse_f64(s: const u8[:]) -> f64, bool {
     } else if s[i] == '+' {
         i += 1;
     }
-    guard i < s.len else { return 0.0, false; }
+    guard i < n else { return 0.0, false; }
 
     var int_part:  f64  = 0.0;
     var frac_part: f64  = 0.0;
@@ -548,8 +550,8 @@ fn eq_parse_f64(s: const u8[:]) -> f64, bool {
     var saw_digit: bool = false;
     var saw_dot:   bool = false;
 
-    while i < s.len {
-        let ch = s[i];
+    for idx in i..n {
+        let ch = s[idx];
         if ch >= '0' && ch <= '9' {
             saw_digit = true;
             let d: f64 = ch - '0';
@@ -559,10 +561,8 @@ fn eq_parse_f64(s: const u8[:]) -> f64, bool {
                 frac_div *= 10.0;
                 frac_part += d / frac_div;
             }
-            i += 1;
         } else if ch == '.' && !saw_dot {
             saw_dot = true;
-            i += 1;
         } else {
             return 0.0, false;
         }
@@ -620,8 +620,9 @@ fn eq_parse_filter_line(line: const u8[:], cur_ch: EqChannel) -> EqBand, bool {
         gain_db: 0.0,
     };
     var saw_fc = false;
+    let line_len = line.len;
 
-    while pos < line.len {
+    while pos < line_len {
         let key = eq_next_token(line, pos);
         if key.len == 0 {
             break;
@@ -674,12 +675,13 @@ fn parse_apo_config(r: EqualizerRack&, text: const u8[:]) -> bool {
     };
     var cur_ch = EqChannel.All;
     var pos: i64 = 0;
+    let text_len = text.len;
 
-    while pos < text.len {
+    while pos < text_len {
         var end = pos;
-        while end < text.len && text[end] != '\n' { end += 1; }
+        while end < text_len && text[end] != '\n' { end += 1; }
         let line = eq_trim(text[pos..end]);
-        pos = if end < text.len { end + 1 } else { end };
+        pos = if end < text_len { end + 1 } else { end };
 
         if line.len == 0 || line[0] == '#' {
             continue;

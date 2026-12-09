@@ -12,7 +12,7 @@ import kometa_ipc from "../ipc";
 
 const ENGINE_SAMPLE_RATE:        u32 = 48000;
 const ENGINE_SINK_BUF_FRAMES:    u32 = 16384;
-const ENGINE_SLOT_RING_FRAMES:   u32 = 65536;
+const ENGINE_SLOT_RING_FRAMES:   u32 = 32768;
 const ENGINE_PUMP_MIN_FREE_FR:   i64 = 24576;
 const ENGINE_PUMP_STEREO_CHUNK:  i64 = 4096;
 const ENGINE_XFADE_RAMP_FR:      i64 = 128;
@@ -21,9 +21,9 @@ const ENGINE_LIMITER_KNEE_START: f32 = 0.96;
 const ENGINE_LIMITER_HEADROOM:   f32 = 0.0285;
 
 // Top-level MixerBus, PlaylistQueue, and decode scratch owners (Goose forbids nested `root struct` fields).
-var g_bus:          kometa_audio::MixerBus                        = kometa_audio::MixerBus { .. };
-var g_queue:        kometa::PlaylistQueue                         = kometa::PlaylistQueue { .. };
-var g_pump_pcm_raw: f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
+var g_bus:          kometa_audio::MixerBus = kometa_audio::MixerBus { .. };
+var g_queue:        kometa::PlaylistQueue  = kometa::PlaylistQueue { .. };
+var g_pump_pcm_raw: f32[>..]               = [];
 
 // One physical playback deck owning decode handles, WSOLA time-stretch, and LUFS metering.
 struct DeckSlot {
@@ -41,6 +41,9 @@ struct DeckSlot {
     is_live:       bool                          = false,
     format_name:   u8[24]                        = [0; 24],
     format_len:    u8                            = 0,
+    bitrate_kbps:  u32                           = 0,
+    bit_depth:     u8                            = 0,
+    meta_dirty:    bool                          = false,
     title:         u8[128]                       = [0; 128],
     title_len:     u8                            = 0,
     uri:           u8[256]                       = [0; 256],
@@ -107,6 +110,126 @@ fn deck_slot_close(slot: DeckSlot&) {
     slot.ts_rate = 1.0;
     slot.lufs_gain = 1.0;
     slot.target_gain = 1.0;
+    slot.bitrate_kbps = 0;
+    slot.bit_depth = 0;
+    slot.meta_dirty = false;
+}
+
+fn deck_calc_kbps(bytes: u64, dur_ms: u64) -> u32 {
+    guard bytes > 0 && dur_ms > 0 else { return 0; }
+    guard bytes <= 0xFFFF_FFFF_FFFF_FFFF / 8 else { return 0; }
+    let kbps = (bytes * 8 + (dur_ms / 2)) / dur_ms;
+    return min(kbps, 0xFFFF_FFFF) as! u32;
+}
+
+fn deck_adts_kbps(hdr: const kometa_codec::AacAdtsHeader&) -> u32 {
+    guard hdr.frame_bytes > 0 && hdr.sample_rate > 0 else { return 0; }
+    let spf: u64 = (hdr.samples_per_frame as u64) * (max(1, hdr.num_raw_blocks) as u64);
+    guard spf > 0 else { return 0; }
+    let denom = spf * 1000;
+    let num = (hdr.frame_bytes as u64) * 8 * hdr.sample_rate;
+    return min((num + denom / 2) / denom, 0xFFFF_FFFF) as! u32;
+}
+
+fn deck_slot_refresh_telemetry(slot: DeckSlot&) {
+    let id = slot.feeder.slot_id;
+    let dec .= feeder_dec(id);
+    let ds .= feeder_ds(id);
+    let pipe .= feeder_pipe(id);
+
+    let is_mmap = slot.feeder.kind == FeederKind.Mmap;
+    let fmt = if is_mmap { ds.info().format } else { dec.stream_info.format };
+    let sr = slot.sample_rate;
+    let ch = slot.channels;
+
+    var bd: u8 = 0;
+    if fmt == kometa_codec::AudioFormat.Wav
+        || fmt == kometa_codec::AudioFormat.Pcm
+        || fmt == kometa_codec::AudioFormat.Aiff
+        || fmt == kometa_codec::AudioFormat.Alac
+        || fmt == kometa_codec::AudioFormat.WavPack
+        || fmt == kometa_codec::AudioFormat.Ape
+    {
+        bd = if is_mmap { ds.info().bits_per_sample } else { dec.stream_info.bits_per_sample };
+    } else if fmt == kometa_codec::AudioFormat.Flac {
+        bd = if dec.has_flac() && dec.flac_ref().stream_info.bits_per_sample > 0 {
+            dec.flac_ref().stream_info.bits_per_sample
+        } else if is_mmap {
+            ds.info().bits_per_sample
+        } else {
+            dec.stream_info.bits_per_sample
+        };
+    } else if fmt == kometa_codec::AudioFormat.OggFlac {
+        bd = if dec.has_ogg_flac() && dec.ogg_flac_ref().flac.stream_info.bits_per_sample > 0 {
+            dec.ogg_flac_ref().flac.stream_info.bits_per_sample
+        } else {
+            dec.stream_info.bits_per_sample
+        };
+    } else if is_mmap && ds.backend == kometa::DeckBackendKind.Webm && ds.webm_info.audio.bit_depth > 0 {
+        bd = ds.webm_info.audio.bit_depth;
+    } else if !is_mmap && pipe.container == kometa::StreamContainerKind.Webm && pipe.webm_info.audio.bit_depth > 0 {
+        bd = pipe.webm_info.audio.bit_depth;
+    }
+
+    var br: u32 = 0;
+    let raw_ch = if dec.raw_channels > 0 { dec.raw_channels } else { ch };
+    if (fmt == kometa_codec::AudioFormat.Wav
+        || fmt == kometa_codec::AudioFormat.Pcm
+        || fmt == kometa_codec::AudioFormat.Aiff) && sr > 0 && raw_ch > 0 && bd > 0
+    {
+        br = (((sr as u64) * raw_ch * bd) / 1000) as! u32;
+    } else if fmt == kometa_codec::AudioFormat.Mp3 {
+        if dec.has_mp3() && dec.mp3_ref().last_header.bitrate_kbps > 0 {
+            br = dec.mp3_ref().last_header.bitrate_kbps;
+        } else if is_mmap && ds.mp3_hdr.bitrate_kbps > 0 {
+            br = ds.mp3_hdr.bitrate_kbps;
+        }
+    } else if fmt == kometa_codec::AudioFormat.AacAdts {
+        if dec.has_aac() && dec.aac_ref().is_adts && dec.aac_ref().last_header.frame_bytes > 0 {
+            br = deck_adts_kbps(dec.aac_ref().last_header);
+        } else if is_mmap && ds.backend == kometa::DeckBackendKind.AacAdts {
+            br = deck_adts_kbps(ds.aac_hdr);
+        }
+    }
+
+    if br == 0 {
+        if is_mmap && ds.backend == kometa::DeckBackendKind.Mp4 {
+            let b_bps = if ds.mp4_info.audio.avg_bitrate > 0 { ds.mp4_info.audio.avg_bitrate } else { ds.mp4_info.audio.max_bitrate };
+            br = b_bps / 1000;
+        } else if !is_mmap && pipe.container == kometa::StreamContainerKind.Mp4 {
+            let b_bps = if pipe.mp4_info.audio.avg_bitrate > 0 { pipe.mp4_info.audio.avg_bitrate } else { pipe.mp4_info.audio.max_bitrate };
+            br = b_bps / 1000;
+        }
+    }
+
+    if br == 0 {
+        if is_mmap {
+            let ab: u64 = if ds.audio_data_end > ds.audio_data_start {
+                (ds.audio_data_end - ds.audio_data_start) as! u64
+            } else if ds.file_size > 0 {
+                ds.file_size as! u64
+            } else {
+                0
+            };
+            br = deck_calc_kbps(ab, slot.duration_ms);
+        } else {
+            let pos_ms = dec.position_ms();
+            if pos_ms >= 250 {
+                let raw_consumed = dec.rebased_bytes + dec.src_pos - dec.data_start_pos;
+                let stream_bytes: u64 = if raw_consumed > 0 {
+                    raw_consumed as! u64
+                } else {
+                    pipe.fed_bytes
+                };
+                br = deck_calc_kbps(stream_bytes, pos_ms);
+            }
+        }
+    }
+
+    slot.bit_depth = bd;
+    if br > 0 {
+        slot.bitrate_kbps = br;
+    }
 }
 
 fn deck_slot_ensure_mixer(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) -> bool {
@@ -155,8 +278,10 @@ fn deck_slot_ensure_mixer(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bo
         let item_idx = g_queue.order[slot.queue_idx];
         if item_idx >= 0 && item_idx < g_queue.len && g_queue.items[item_idx].duration_ms == 0 {
             g_queue.items[item_idx].duration_ms = dur;
+            slot.meta_dirty = true;
         }
     }
+    deck_slot_refresh_telemetry(slot);
 
     let ts_rate = if cfg.pitch_preserve { cfg.playback_rate } else { 1.0 };
     slot.ts_rate = ts_rate;
@@ -273,6 +398,8 @@ fn deck_slot_pump(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bool) {
             if !deck_slot_ensure_mixer(slot, cfg, playing) {
                 if st != kometa::DeckSourceStatus.PcmFrame { break; }
             }
+        } else {
+            deck_slot_refresh_telemetry(slot);
         }
         if st != kometa::DeckSourceStatus.PcmFrame || res.frames_written <= 0 {
             if st == kometa::DeckSourceStatus.NeedRead { break; }
@@ -352,38 +479,44 @@ fn deck_slot_position_ms(slot: const DeckSlot&) -> u64 {
 
 // Complete headless audio daemon state orchestrating dual decks, DSP rack, visualizer, and sink.
 struct PlayerEngine {
-    deck_a:             DeckSlot                       = DeckSlot { .. },
-    deck_b:             DeckSlot                       = DeckSlot { .. },
-    sink:               kometa_audio::AudioSink        = kometa_audio::AudioSink { .. },
-    eq:                 kometa_dsp::EqualizerRack      = kometa_dsp::EqualizerRack { .. },
-    limiter:            kometa_dsp::CompressorStereo   = kometa_dsp::CompressorStereo { .. },
-    vis:                kometa_dsp::VisualizerEngine   = kometa_dsp::VisualizerEngine { .. },
-    gen:                kometa_dsp::SignalGenerator    = kometa_dsp::SignalGenerator { .. },
-    cfg:                DaemonConfig                   = DaemonConfig { .. },
-    data_dir:           u8[512]                        = [0; 512],
-    data_dir_len:       u16                            = 0,
-    active_deck:        u8                             = 0,
-    crossfading:        bool                           = false,
-    xfade_elapsed_ms:   f64                            = 0.0,
-    xfade_dur_ms:       f64                            = 0.0,
-    next_preopened:     bool                           = false,
-    playing:            bool                           = false,
-    paused:             bool                           = false,
-    gen_active:         bool                           = false,
-    gen_kind:           u8                             = 0,
-    gen_freq_hz:        f64                            = 1000.0,
-    gen_gain_db:        f64                            = -12.0,
-    state_ver:          u64                            = 1,
-    vis_seq:            u64                            = 0,
-    last_vis:           kometa_dsp::VisualizerSnapshot = kometa_dsp::VisualizerSnapshot { .. },
-    last_error:         u8[96]                         = [0; 96],
-    last_error_len:     u8                             = 0,
-    last_reconnecting:  bool                           = false,
-    pos_persist_acc_ms: i64                            = 0,
-    dvr:                DvrRecorder                    = DvrRecorder { .. },
-    deck_b_cued:        bool                           = false,
-    limiter_active:     bool                           = false,
-    initialized:        bool                           = false,
+    deck_a:              DeckSlot                       = DeckSlot { .. },
+    deck_b:              DeckSlot                       = DeckSlot { .. },
+    sink:                kometa_audio::AudioSink        = kometa_audio::AudioSink { .. },
+    eq:                  kometa_dsp::EqualizerRack      = kometa_dsp::EqualizerRack { .. },
+    limiter:             kometa_dsp::CompressorStereo   = kometa_dsp::CompressorStereo { .. },
+    vis:                 kometa_dsp::VisualizerEngine   = kometa_dsp::VisualizerEngine { .. },
+    gen:                 kometa_dsp::SignalGenerator    = kometa_dsp::SignalGenerator { .. },
+    cfg:                 DaemonConfig                   = DaemonConfig { .. },
+    data_dir:            u8[512]                        = [0; 512],
+    data_dir_len:        u16                            = 0,
+    active_deck:         u8                             = 0,
+    crossfading:         bool                           = false,
+    xfade_elapsed_ms:    f64                            = 0.0,
+    xfade_dur_ms:        f64                            = 0.0,
+    next_preopened:      bool                           = false,
+    playing:             bool                           = false,
+    paused:              bool                           = false,
+    gen_active:          bool                           = false,
+    gen_kind:            u8                             = 0,
+    gen_freq_hz:         f64                            = 1000.0,
+    gen_gain_db:         f64                            = -12.0,
+    state_ver:           u64                            = 1,
+    queue_rev:           u64                            = 0,
+    playlist_rev:        u64                            = 0,
+    pub_queue_rev:       u64                            = 0,
+    pub_playlist_rev:    u64                            = 0,
+    active_playlist:     u8[48]                         = [0; 48],
+    active_playlist_len: u8                             = 0,
+    vis_seq:             u64                            = 0,
+    last_vis:            kometa_dsp::VisualizerSnapshot = kometa_dsp::VisualizerSnapshot { .. },
+    last_error:          u8[96]                         = [0; 96],
+    last_error_len:      u8                             = 0,
+    last_reconnecting:   bool                           = false,
+    pos_persist_acc_ms:  i64                            = 0,
+    dvr:                 DvrRecorder                    = DvrRecorder { .. },
+    deck_b_cued:         bool                           = false,
+    limiter_active:      bool                           = false,
+    initialized:         bool                           = false,
 }
 
 fn engine_probe_queue_item(item_idx: i64) {
@@ -411,6 +544,9 @@ fn init(
     backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
 ) -> bool {
     dvr_reset(eng.dvr);
+    if g_pump_pcm_raw.len < kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32 {
+        g_pump_pcm_raw.resize(kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32, 0.0);
+    }
     eng.deck_b_cued = false;
     eng.deck_a.feeder.slot_id = 0;
     eng.deck_b.feeder.slot_id = 1;
@@ -469,6 +605,15 @@ fn init(
     for i in min(g_queue.len, 16) {
         engine_probe_queue_item(i);
     }
+    kometa_ipc::ipc_set_text8(
+        eng.active_playlist,
+        eng.active_playlist_len,
+        eng.cfg.active_playlist[..eng.cfg.active_playlist_len],
+    );
+    eng.queue_rev = 1;
+    eng.playlist_rev = 1;
+    eng.pub_queue_rev = 0;
+    eng.pub_playlist_rev = 0;
     eng.initialized = true;
     if g_queue.len > 0 && eng.cfg.current_idx >= 0 && eng.cfg.current_idx < g_queue.len {
         let b_idx = g_queue.order[eng.cfg.current_idx];
@@ -574,6 +719,7 @@ fn engine_finish_gapless(eng: PlayerEngine&) {
 }
 
 fn engine_open_at_index(eng: PlayerEngine&, q_idx: i64, start_playing: bool) -> bool {
+    let prev_cursor = g_queue.cursor;
     guard g_queue.select(q_idx) else { return false; }
     let item, ok_it = g_queue.current();
     guard ok_it else { return false; }
@@ -591,6 +737,10 @@ fn engine_open_at_index(eng: PlayerEngine&, q_idx: i64, start_playing: bool) -> 
         eng.cfg.current_idx = q_idx;
         eng.cfg.current_pos_ms = 0;
         eng.gen_active = false;
+        if g_queue.cursor != prev_cursor || eng.deck_a.meta_dirty {
+            eng.deck_a.meta_dirty = false;
+            eng.queue_rev += 1;
+        }
         if eng.deck_a.feeder.stream_err && eng.deck_a.feeder.last_err_len > 0 {
             kometa_ipc::ipc_set_text8(
                 eng.last_error,
@@ -773,6 +923,11 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     out_changed = false;
     guard eng.initialized else { return 0; }
     let prev_ver = eng.state_ver;
+    let prev_cursor = g_queue.cursor;
+    let act_before .= engine_cur_deck(eng);
+    let prev_opened = act_before.slot_opened;
+    let prev_br = act_before.bitrate_kbps;
+    let prev_bd = act_before.bit_depth;
 
     let cur_run = eng.playing && !eng.paused;
     let pump_a = cur_run || (eng.deck_b_cued && eng.active_deck != 0 && eng.deck_a.active && !eng.deck_a.slot_opened);
@@ -781,7 +936,22 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     deck_slot_pump(eng.deck_b, eng.cfg, pump_b);
     engine_step_playback_flags(eng, dt_ms);
 
+    if eng.deck_a.meta_dirty || eng.deck_b.meta_dirty {
+        eng.deck_a.meta_dirty = false;
+        eng.deck_b.meta_dirty = false;
+        eng.queue_rev += 1;
+        eng.state_ver += 1;
+    } else if g_queue.cursor != prev_cursor {
+        eng.queue_rev += 1;
+    }
+
     let act .= engine_cur_deck(eng);
+    if (!prev_opened && act.slot_opened)
+        || (prev_br == 0 && act.bitrate_kbps > 0)
+        || (prev_bd == 0 && act.bit_depth > 0)
+    {
+        eng.state_ver += 1;
+    }
     if act.feeder.reconnecting != eng.last_reconnecting {
         eng.last_reconnecting = act.feeder.reconnecting;
         if act.feeder.reconnecting && act.feeder.last_err_len > 0 {
@@ -1017,37 +1187,6 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
     return true;
 }
 
-fn engine_start_crossfade_manual(eng: PlayerEngine&, nxt_idx: i64) -> bool {
-    guard g_queue.select(nxt_idx) else { return false; }
-    let nxt_it, ok_it = g_queue.current();
-    guard ok_it else { return false; }
-    let cur .= engine_cur_deck(eng);
-    if eng.cfg.crossfade_ms == 0 || !cur.active || !eng.playing || eng.paused {
-        if eng.sink.is_open { eng.sink.flush(); }
-        return engine_open_at_index(eng, nxt_idx, true);
-    }
-    if eng.crossfading {
-        engine_finish_crossfade(eng);
-    }
-    let alt_id: u8 = if eng.active_deck == 0 { 1 } else { 0 };
-    let alt .= engine_alt_deck(eng);
-    guard deck_slot_open(alt, alt_id, nxt_it, nxt_idx, eng.cfg, true, 0.0) else {
-        if eng.sink.is_open { eng.sink.flush(); }
-        return engine_open_at_index(eng, nxt_idx, true);
-    }
-    eng.crossfading = true;
-    eng.xfade_elapsed_ms = 0.0;
-    eng.xfade_dur_ms = clamp(eng.cfg.crossfade_ms, 50, 12000);
-    eng.next_preopened = true;
-    eng.deck_b_cued = false;
-    eng.playing = true;
-    eng.paused = false;
-    if eng.sink.is_open { let _ = eng.sink.resume(); }
-    eng.gen_active = false;
-    eng.state_ver += 1;
-    return true;
-}
-
 fn engine_cue_deck_b(eng: PlayerEngine&, uri: const u8[:]) -> bool {
     if eng.crossfading {
         engine_finish_crossfade(eng);
@@ -1094,7 +1233,10 @@ fn engine_swap_decks(eng: PlayerEngine&) -> bool {
     eng.deck_b_cued = false;
     eng.next_preopened = false;
     if alt.queue_idx >= 0 && alt.queue_idx < g_queue.len {
-        let _ = g_queue.select(alt.queue_idx);
+        let prev_c = g_queue.cursor;
+        if g_queue.select(alt.queue_idx) && g_queue.cursor != prev_c {
+            eng.queue_rev += 1;
+        }
     }
     if eng.cfg.crossfade_ms == 0 || !cur.active {
         engine_finish_gapless(eng);
@@ -1123,6 +1265,108 @@ fn engine_swap_decks(eng: PlayerEngine&) -> bool {
     return true;
 }
 
+fn engine_has_dotdot_segment(path: const u8[:]) -> bool {
+    var i: i64 = 0;
+    while i < path.len {
+        var j = i;
+        while j < path.len && path[j] != '/' && path[j] != '\\' {
+            j += 1;
+        }
+        if path[i..j] == ".." {
+            return true;
+        }
+        i = j + 1;
+    }
+    return false;
+}
+
+fn engine_is_local_m3u_path(uri: const u8[:]) -> bool {
+    guard uri.len > 0 else { return false; }
+    var host: u8[..128] = [];
+    var port: u16       = 0;
+    var path: u8[..256] = [];
+    guard ingest_split_url(uri, host, port, path) == IngestScheme.LocalFile else { return false; }
+    return (uri.len >= 5 && ingest_eq_ci(uri[(uri.len - 5)..], ".m3u8"))
+        || (uri.len >= 4 && ingest_eq_ci(uri[(uri.len - 4)..], ".m3u"));
+}
+
+fn engine_parent_dir(path: const u8[:]) -> const u8[:] {
+    var last_sep: i64 = -1;
+    for b, i in path {
+        if b == '/' || b == '\\' { last_sep = i; }
+    }
+    if last_sep > 0 { return path[..last_sep]; }
+    if last_sep == 0 { return path[..1]; }
+    return "";
+}
+
+fn engine_load_external_m3u_into(
+    path:  const u8[:],
+    queue: kometa::PlaylistQueue&,
+) -> i64, bool {
+    guard engine_is_local_m3u_path(path) && !engine_has_dotdot_segment(path) else {
+        return 0, false;
+    }
+    guard file_exists(path) else { return 0, false; }
+    var raw: u8[>..] = [];
+    guard read_file(path, raw) else { return 0, false; }
+    let base_dir = engine_parent_dir(path);
+    return kometa::playlist_parse_m3u(raw[..], base_dir, queue);
+}
+
+fn engine_reset_playback_for_queue(eng: PlayerEngine&) {
+    deck_slot_close(eng.deck_a);
+    deck_slot_close(eng.deck_b);
+    eng.active_deck = 0;
+    eng.playing = false;
+    eng.paused = false;
+    eng.crossfading = false;
+    eng.xfade_elapsed_ms = 0.0;
+    eng.xfade_dur_ms = 0.0;
+    eng.next_preopened = false;
+    eng.deck_b_cued = false;
+    eng.gen_active = false;
+    eng.last_error_len = 0;
+    eng.last_reconnecting = false;
+    if eng.sink.is_open { eng.sink.flush(); }
+    eng.cfg.current_idx = if g_queue.len > 0 { g_queue.cursor } else { -1 };
+    eng.cfg.current_pos_ms = 0;
+}
+
+fn engine_finalize_loaded_playlist(
+    eng:       PlayerEngine&,
+    ddir:      const u8[:],
+    name:      const u8[:],
+    auto_play: bool,
+) -> bool {
+    let q_rep = if eng.cfg.repeat_mode == 1 {
+        kometa::RepeatMode.One
+    } else if eng.cfg.repeat_mode == 2 {
+        kometa::RepeatMode.All
+    } else {
+        kometa::RepeatMode.Off
+    };
+    g_queue.set_repeat(q_rep);
+    g_queue.set_shuffle(eng.cfg.shuffle, 0x9E37_79B9_7F4A_7C15);
+    for i in g_queue.len {
+        engine_probe_queue_item(i);
+    }
+    engine_reset_playback_for_queue(eng);
+    kometa_ipc::ipc_set_text8(eng.active_playlist, eng.active_playlist_len, name);
+    kometa_ipc::ipc_set_text8(eng.cfg.active_playlist, eng.cfg.active_playlist_len, name);
+    if ddir.len > 0 {
+        let _ = storage_save_queue(ddir, g_queue);
+        let _ = storage_save_state(ddir, eng.cfg);
+    }
+    eng.queue_rev += 1;
+    eng.playlist_rev += 1;
+    eng.state_ver += 1;
+    if auto_play && g_queue.len > 0 {
+        let _ = engine_open_at_index(eng, 0, true);
+    }
+    return true;
+}
+
 // Applies a typed command from HTTP/WS clients onto `eng`.
 fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     guard eng.initialized else { return false; }
@@ -1146,17 +1390,22 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.Next {
+        let prev_c = g_queue.cursor;
         let _, ok = g_queue.advance_next(false);
         guard ok else { return false; }
-        return engine_start_crossfade_manual(eng, g_queue.cursor);
+        if g_queue.cursor != prev_c { eng.queue_rev += 1; }
+        if eng.sink.is_open { eng.sink.flush(); }
+        return engine_open_at_index(eng, g_queue.cursor, true);
     }
     if k == kometa_ipc::DaemonCmdKind.Prev {
         let cur .= engine_cur_deck(eng);
         if cur.active && deck_slot_position_ms(cur) > 3000 && cur.seekable {
             return engine_seek_active_ms(eng, 0);
         }
+        let prev_c = g_queue.cursor;
         let _, ok = g_queue.advance_prev();
         guard ok else { return false; }
+        if g_queue.cursor != prev_c { eng.queue_rev += 1; }
         if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, g_queue.cursor, true);
     }
@@ -1215,22 +1464,49 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     if k == kometa_ipc::DaemonCmdKind.SetShuffle {
         eng.cfg.shuffle = cmd.arg_bool;
         g_queue.set_shuffle(cmd.arg_bool, 0x9E37_79B9_7F4A_7C15);
+        eng.queue_rev += 1;
         eng.state_ver += 1;
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.QueueOpenUri {
         let uri = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        if engine_is_local_m3u_path(uri) {
+            let first_idx = g_queue.len;
+            let added, ok_m = engine_load_external_m3u_into(uri, g_queue);
+            guard ok_m && added > 0 else { return false; }
+            for i in first_idx..g_queue.len {
+                engine_probe_queue_item(i);
+            }
+            eng.queue_rev += 1;
+            if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
+            if eng.sink.is_open { eng.sink.flush(); }
+            return engine_open_at_index(eng, first_idx, true);
+        }
         guard g_queue.add(uri, "", 0) else { return false; }
         let idx = g_queue.len - 1;
         engine_probe_queue_item(idx);
+        eng.queue_rev += 1;
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
         if eng.sink.is_open { eng.sink.flush(); }
         return engine_open_at_index(eng, idx, true);
     }
     if k == kometa_ipc::DaemonCmdKind.QueueAddUri {
         let uri = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        if engine_is_local_m3u_path(uri) {
+            let first_idx = g_queue.len;
+            let added, ok_m = engine_load_external_m3u_into(uri, g_queue);
+            guard ok_m && added > 0 else { return false; }
+            for i in first_idx..g_queue.len {
+                engine_probe_queue_item(i);
+            }
+            eng.queue_rev += 1;
+            if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
+            eng.state_ver += 1;
+            return true;
+        }
         guard g_queue.add(uri, "", 0) else { return false; }
         engine_probe_queue_item(g_queue.len - 1);
+        eng.queue_rev += 1;
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
         eng.state_ver += 1;
         return true;
@@ -1263,6 +1539,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
             }
         }
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
+        eng.queue_rev += 1;
         eng.state_ver += 1;
         return true;
     }
@@ -1275,8 +1552,11 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
             deck_slot_close(engine_alt_deck(eng));
             eng.next_preopened = false;
         }
-        if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
-        eng.state_ver += 1;
+        if cmd.arg_i64 != cmd.arg_i64_b {
+            if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
+            eng.queue_rev += 1;
+            eng.state_ver += 1;
+        }
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.QueueClear {
@@ -1291,6 +1571,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         eng.deck_b_cued = false;
         if eng.sink.is_open { eng.sink.flush(); }
         if ddir.len > 0 { let _ = storage_save_queue(ddir, g_queue); }
+        eng.queue_rev += 1;
         eng.state_ver += 1;
         return true;
     }
@@ -1350,6 +1631,53 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     if k == kometa_ipc::DaemonCmdKind.DeckSwap {
         return engine_swap_decks(eng);
     }
+    if k == kometa_ipc::DaemonCmdKind.PlaylistLoad {
+        let arg = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        guard arg.len > 0 else { return false; }
+        if storage_is_valid_preset_name(arg) {
+            guard ddir.len > 0 && storage_load_playlist(ddir, arg, g_queue) else { return false; }
+            return engine_finalize_loaded_playlist(eng, ddir, arg, cmd.arg_bool);
+        }
+        var tmp = kometa::PlaylistQueue { .. };
+        let _, ok_ext = engine_load_external_m3u_into(arg, tmp);
+        guard ok_ext else { return false; }
+        g_queue.clear();
+        for p in tmp.len {
+            let idx = tmp.order[p];
+            guard idx >= 0 && idx < tmp.len else { continue; }
+            let it .= tmp.items[idx];
+            let _ = g_queue.add(it.uri[..], it.title[..], it.duration_ms);
+        }
+        return engine_finalize_loaded_playlist(eng, ddir, "", cmd.arg_bool);
+    }
+    if k == kometa_ipc::DaemonCmdKind.PlaylistSave {
+        let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        guard ddir.len > 0 && storage_save_playlist(ddir, nm, g_queue) else { return false; }
+        kometa_ipc::ipc_set_text8(eng.active_playlist, eng.active_playlist_len, nm);
+        kometa_ipc::ipc_set_text8(eng.cfg.active_playlist, eng.cfg.active_playlist_len, nm);
+        let _ = storage_save_state(ddir, eng.cfg);
+        eng.playlist_rev += 1;
+        eng.state_ver += 1;
+        return true;
+    }
+    if k == kometa_ipc::DaemonCmdKind.PlaylistNew {
+        let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        guard ddir.len > 0 && storage_create_playlist(ddir, nm) else { return false; }
+        g_queue.clear();
+        return engine_finalize_loaded_playlist(eng, ddir, nm, false);
+    }
+    if k == kometa_ipc::DaemonCmdKind.PlaylistDelete {
+        let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        guard ddir.len > 0 && storage_delete_playlist(ddir, nm) else { return false; }
+        if kometa_ipc::ipc_text(eng.active_playlist, eng.active_playlist_len) == nm {
+            eng.active_playlist_len = 0;
+            eng.cfg.active_playlist_len = 0;
+            let _ = storage_save_state(ddir, eng.cfg);
+        }
+        eng.playlist_rev += 1;
+        eng.state_ver += 1;
+        return true;
+    }
     return engine_apply_eq_cmd(eng, cmd);
 }
 
@@ -1361,6 +1689,8 @@ fn export_snapshot_deck(cur: const DeckSlot&, out: kometa_ipc::DaemonStateSnapsh
     out.is_live = cur.is_live;
     out.sample_rate = cur.sample_rate;
     out.channels = cur.channels;
+    out.bitrate_kbps = cur.bitrate_kbps;
+    out.bit_depth = cur.bit_depth;
     kometa_ipc::ipc_set_text8(out.format_name, out.format_len, cur.format_name[..cur.format_len]);
     kometa_ipc::ipc_set_text8(out.title, out.title_len, cur.title[..cur.title_len]);
     kometa_ipc::ipc_set_text16(out.uri, out.uri_len, cur.uri[..cur.uri_len]);
@@ -1452,6 +1782,50 @@ fn export_snapshot(eng: const PlayerEngine&, out: kometa_ipc::DaemonStateSnapsho
             kometa_ipc::ipc_set_text8(out.cued_title, out.cued_title_len, eng.deck_a.title[..eng.deck_a.title_len]);
         }
     }
+    out.queue_rev = eng.queue_rev;
+    out.playlist_rev = eng.playlist_rev;
+    kometa_ipc::ipc_set_text8(
+        out.active_playlist,
+        out.active_playlist_len,
+        eng.active_playlist[..eng.active_playlist_len],
+    );
+}
+
+// Exports all queue items (up to 128, bounded safely at 49152 JSON bytes) into `out`.
+fn export_queue_text(eng: const PlayerEngine&, out: kometa_ipc::DaemonQueueText&) {
+    var refs: kometa_ipc::QueueItemRef[kometa::PLAYLIST_MAX_ITEMS] = [kometa_ipc::QueueItemRef { .. }; kometa::PLAYLIST_MAX_ITEMS];
+    let n = clamp(g_queue.len, 0, kometa::PLAYLIST_MAX_ITEMS);
+    var ref_cnt: i64 = 0;
+    for i in n {
+        let item_idx = g_queue.order[i];
+        guard item_idx >= 0 && item_idx < g_queue.len else { continue; }
+        let it .= g_queue.items[item_idx];
+        let lbl = if it.title.len > 0 { it.title[..] } else { it.uri[..] };
+        refs[ref_cnt] = kometa_ipc::QueueItemRef {
+            uri:         it.uri[..],
+            label:       lbl,
+            duration_ms: it.duration_ms,
+            is_stream:   it.is_stream,
+        };
+        ref_cnt += 1;
+    }
+    let _ = kometa_ipc::ipc_encode_queue_text(eng.queue_rev, g_queue.cursor, g_queue.len, refs[..ref_cnt], out);
+}
+
+// Exports saved `.m3u8` playlist names, active playlist, and `playlist_rev` into `out`.
+fn export_playlists(eng: const PlayerEngine&, out: kometa_ipc::DaemonPlaylistList&) {
+    let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
+    if ddir.len > 0 {
+        let _ = storage_list_playlists(ddir, out);
+    } else {
+        out = kometa_ipc::DaemonPlaylistList { .. };
+    }
+    out.rev = eng.playlist_rev;
+    kometa_ipc::ipc_set_text8(
+        out.active,
+        out.active_len,
+        eng.active_playlist[..eng.active_playlist_len],
+    );
 }
 
 fn export_vis_deck(cur: const DeckSlot&, out: kometa_ipc::DaemonVisPacket&) {

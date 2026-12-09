@@ -7,7 +7,7 @@ namespace kometa_tui;
 
 import std;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 
 fn tui_eq_mode_label(mode: u8) -> const u8[:] {
@@ -167,15 +167,7 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         loon::text(frame, plot_area, tx, plot_area.y, tag[..], tui_magenta_style());
     }
     let label_y = box.y + plot_h;
-    loon::text(frame, box, box.x, label_y, "20Hz", tui_dim_style());
-    if box.width >= 40 {
-        loon::text(frame, box, box.x + (box.width * 23) / 100, label_y, "100Hz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 56) / 100, label_y, "1kHz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 88) / 100, label_y, "10kHz", tui_dim_style());
-    }
-    if box.width >= 16 {
-        loon::text(frame, box, box.x + box.width - 5, label_y, "20kHz", tui_dim_style());
-    }
+    tui_vis_freq_axis(frame, box, label_y);
 }
 
 fn tui_draw_eq_presets(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
@@ -213,7 +205,7 @@ fn tui_append_pad_left(out: u8[>..]&, s: const u8[:], width: i64) {
 
 fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " Parametric Bands (k/j Gain | ←/→ Freq | [/] Q | Enter Edit | f Type | C Ch | e On | i/x | m Mode) ", tui_dim_style());
+    let box = loon::panel(frame, area, " Parametric Bands (f Type | C Ch | i/x Band | e On | Enter/DblClick Edit) ", tui_dim_style());
     guard box.height >= 2 && box.width >= 20 else { return; }
     m.eq_body_rect = loon::Rect { box.x, box.y + 1, box.width, max(0, box.height - 1) };
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
@@ -272,7 +264,7 @@ fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (←/→ Band | ↑/↓,k/j Gain | Enter Edit | m Mode | a AutoPre | p Pres) "), tui_dim_style());
+    let box = loon::panel(frame, area, str(" ", tui_eq_mode_label(m.snap.eq_mode), " Faders (Drag/Wheel dB | DblClick Edit) "), tui_dim_style());
     guard box.height >= 4 && box.width >= 10 else { return; }
     m.eq_body_rect = box;
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
@@ -290,6 +282,9 @@ fn tui_draw_eq_faders(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let x_pad = if bc <= 16 { max(0, (box.width - (shown as! i32) * col_w) / 2) } else { 0 };
     m.fader_scroll = clamp(m.selected_band - vis_cols / 2, 0, max(0, bc - vis_cols));
     let bar_h = max(1, box.height - 2);
+    m.eq_fader_y0 = box.y + 1;
+    m.eq_fader_h = bar_h;
+    m.eq_fader_span = fader_span;
     let mid_row = bar_h / 2;
     let up_px_max = max(1, mid_row * 2 + 1);
     let dn_px_max = max(1, (bar_h - mid_row) * 2 - 1);
@@ -420,10 +415,18 @@ fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 // Draws View 1 (`Equalizer APO + Analysis`).
 fn tui_draw_eq_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
+    m.eq_view_rect = area;
     var rows: loon::Rect[>..] = [];
-    let top_h = clamp((area.height * 48) / 100, 6, 18);
+    let split_pct = clamp(m.eq_split_pct, 20, 75);
+    let max_top = max(6, area.height - 6);
+    let raw_top = if m.eq_top_rows > 0 { m.eq_top_rows } else { (area.height * split_pct) / 100 };
+    let top_h = clamp(raw_top, 6, max_top);
     loon::split(area, loon::Axis.Vertical, [loon::fixed(top_h as! u16), loon::flex()], rows);
     tui_draw_eq_curve(frame, rows[0], m);
+    if rows[0].height >= 3 {
+        let div_y = rows[0].y + rows[0].height - 1;
+        m.eq_div_rect = loon::Rect { area.x, div_y, area.width, 1 };
+    }
     if m.show_presets {
         tui_draw_eq_presets(frame, rows[1], m);
     } else if m.show_apo_drawer {

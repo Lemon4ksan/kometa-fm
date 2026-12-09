@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// 30-second rolling DVR PCM ring buffer, instant WAV clip saver, and live WAV stream recorder.
+// 15-second rolling DVR PCM ring buffer, instant WAV clip saver, and live WAV stream recorder.
 namespace kometa_daemon;
 
 import std;
@@ -11,9 +11,9 @@ import binary;
 const DVR_SAMPLE_RATE:   u32         = 48000;
 const DVR_CHANNELS:      u16         = 2;
 const DVR_DEFAULT_SECS:  i64         = 15;
-const DVR_RING_SECS:     i64         = 30;
-const DVR_CAP_FRAMES:    i64         = 48000 * 30;
-const DVR_CAP_SAMPLES:   i64         = 48000 * 30 * 2;
+const DVR_RING_SECS:     i64         = 15;
+const DVR_CAP_FRAMES:    i64         = 48000 * 15;
+const DVR_CAP_SAMPLES:   i64         = 48000 * 15 * 2;
 const DVR_STAGE_FLUSH:   i64         = 32768;
 const DVR_CLIP_CHUNK_FR: i64         = 16384;
 const DVR_CLIPS_DIR:     const u8[:] = "clips";
@@ -22,7 +22,7 @@ const DVR_CLIPS_DIR:     const u8[:] = "clips";
 var g_dvr_pcm:   i16[>..] = [];
 var g_rec_stage: u8[>..]  = [];
 
-// Stateful tracker for the 30-second DVR ring and live WAV session recording.
+// Stateful tracker for the 15-second DVR ring and live WAV session recording.
 struct DvrRecorder {
     total_frames:  u64     = 0,
     recording:     bool    = false,
@@ -146,7 +146,7 @@ fn dvr_flush_rec_stage(dvr: DvrRecorder&) -> bool {
     return ok;
 }
 
-// Appends interleaved stereo `f32` PCM frames into the 30s DVR ring and active recorder.
+// Appends interleaved stereo `f32` PCM frames into the 15s DVR ring and active recorder.
 // Returns `true` when whole-second DVR or recording counters advanced cleanly.
 fn dvr_push_stereo(dvr: DvrRecorder&, pcm: const f32[:]) -> bool {
     let frames = pcm.len / 2;
@@ -282,7 +282,7 @@ fn dvr_stop_rec(dvr: DvrRecorder&) -> bool {
     return true;
 }
 
-// Writes the last `req_secs` (1..30, default 15) from the DVR ring to `<data_dir>/clips/clip_*.wav`.
+// Writes the last `req_secs` (1..15, default 15) from the DVR ring to `<data_dir>/clips/clip_*.wav`.
 fn dvr_save_clip(dvr: DvrRecorder&, ddir: const u8[:], req_secs: i64) -> bool {
     let cap_fr = DVR_CAP_FRAMES as u64;
     let avail = min(dvr.total_frames, cap_fr);

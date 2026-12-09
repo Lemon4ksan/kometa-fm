@@ -508,7 +508,7 @@ fn check_stream(
         r_acc += r * r;
         dot += g * r;
     }
-    let mse = sum_sq / (ref_sub.len as f64);
+    let mse = sum_sq / ref_sub.len;
     let r2 = if dot > 0.0 && g_acc > 1e-6 && r_acc > 1e-6 { (dot * dot) / (g_acc * r_acc) } else { 0.0 };
     return r2 >= min_r2 && mse <= max_mse;
 }

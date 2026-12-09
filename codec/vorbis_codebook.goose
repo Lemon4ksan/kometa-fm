@@ -63,7 +63,7 @@ checkfree fn refill(r: VorbisBitReader&, src: const u8[:]) {
 }
 
 // Reads `n` bits (`0 <= n <= 32`) LSB-first from `src`.
-inline fn read_bits(r: VorbisBitReader&, src: const u8[:], n: i32) -> u32, bool {
+fn read_bits(r: VorbisBitReader&, src: const u8[:], n: i32) -> u32, bool {
     guard n >= 0 && n <= 32 else { return 0, false; }
     if n == 0 {
         return 0, true;
@@ -84,13 +84,8 @@ inline fn vorbis_ilog(v: i32) -> i32 {
     if v <= 0 {
         return 0;
     }
-    var x = v;
-    var n: i32 = 0;
-    while x > 0 {
-        n += 1;
-        x >>= 1;
-    }
-    return n;
+    let v64: u64 = v as! u64;
+    return 64 - (clz(v64) as! i32);
 }
 
 // Unpacks a 32-bit Vorbis custom float (Section 9.2.2) without `libm`.
@@ -452,18 +447,18 @@ fn vorbis_parse_codebook(
     return CodecError.None;
 }
 
-// Decodes one Huffman scalar symbol from codebook `cb` using the 10-bit fast LUT + tree fallback.
+// Decodes one Huffman scalar symbol (`>= 0`) from codebook `cb` using the 10-bit fast LUT + tree fallback, or `-1` on EOF/invalid code.
 inline fn vorbis_decode_scalar_cb(
     r:    VorbisBitReader&,
     src:  const u8[:],
     pool: const VorbisBookPool&,
     cb:   const VorbisCodebook&,
-) -> i32, bool {
+) -> i32 {
     if cb.used_count == 1 && cb.single_sym >= 0 {
         if cb.single_len == 1 {
             let _, _ = r.read_bits(src, 1);
         }
-        return cb.single_sym, true;
+        return cb.single_sym;
     }
 
     if r.bit_count < VORBIS_FAST_LUT_BITS {
@@ -474,45 +469,47 @@ inline fn vorbis_decode_scalar_cb(
     let entry = pool.fast_lut[lut_idx];
     if entry >= 0 {
         let clen: i32 = entry >> 24;
-        guard r.bit_count >= clen else { return 0, false; }
+        guard r.bit_count >= clen else { return -1; }
         r.bit_buf >>= (clen as! u64);
         r.bit_count -= clen;
-        return entry & 0x00FFFFFF, true;
+        return entry & 0x00FFFFFF;
     }
 
-    guard r.bit_count >= VORBIS_FAST_LUT_BITS else { return 0, false; }
+    guard r.bit_count >= VORBIS_FAST_LUT_BITS else { return -1; }
     var node: i32 = -(entry + 1);
-    guard node >= 0 else { return 0, false; }
+    guard node >= 0 else { return -1; }
     r.bit_buf >>= (VORBIS_FAST_LUT_BITS as! u64);
     r.bit_count -= VORBIS_FAST_LUT_BITS;
 
     for _ in 25 {
         if r.bit_count == 0 {
             r.refill(src);
-            guard r.bit_count > 0 else { return 0, false; }
+            guard r.bit_count > 0 else { return -1; }
         }
         let bit = r.bit_buf & 1;
         r.bit_buf >>= 1;
         r.bit_count -= 1;
         let next = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
         if next <= -2 {
-            return -(next + 2), true;
+            return -(next + 2);
         }
-        guard next >= 0 else { return 0, false; }
+        guard next >= 0 else { return -1; }
         node = next;
     }
-    return 0, false;
+    return -1;
 }
 
-// Decodes one Huffman scalar symbol from codebook `cb_idx` using the 8-bit fast LUT + tree fallback.
-inline fn vorbis_decode_scalar(
+// Decodes one Huffman scalar symbol from codebook `cb_idx` using the 10-bit fast LUT + tree fallback.
+fn vorbis_decode_scalar(
     r:      VorbisBitReader&,
     src:    const u8[:],
     pool:   const VorbisBookPool&,
     cb_idx: i64,
 ) -> i32, bool {
     guard cb_idx >= 0 && cb_idx < pool.count else { return 0, false; }
-    return vorbis_decode_scalar_cb(r, src, pool, pool.books[cb_idx]);
+    let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[cb_idx]);
+    guard sym >= 0 else { return 0, false; }
+    return sym, true;
 }
 
 // Decodes one VQ vector (`cb.dim` floats) into `out[0..cb.dim]` without integer division.
@@ -524,8 +521,8 @@ fn vorbis_decode_vq(
     out:    f32[:],
 ) -> bool {
     guard cb_idx >= 0 && cb_idx < pool.count else { return false; }
-    let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[cb_idx]);
-    guard ok else { return false; }
+    let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[cb_idx]);
+    guard sym >= 0 else { return false; }
     let dim = pool.books[cb_idx].dim;
     let ltype = pool.books[cb_idx].lookup_type;
     let mult_off = pool.books[cb_idx].mult_off;
@@ -737,8 +734,8 @@ inline fn vorbis_decode_r2_stereo_part(
             return vorbis_decode_r2_stereo_fast(r, src, pool, pool.books[bk], off, psize, n, spec0, spec1);
         }
         while v < psize {
-            let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
-            if !ok {
+            let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+            if sym < 0 {
                 return false;
             }
             var rem:  i64 = sym;
@@ -773,8 +770,8 @@ inline fn vorbis_decode_r2_stereo_part(
 
     // Lookup type 2.
     while v < psize {
-        let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
-        if !ok {
+        let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+        if sym < 0 {
             return false;
         }
         let base = mult_off + sym * dim;
@@ -824,8 +821,8 @@ fn vorbis_decode_r1_part(
     if ltype == 1 {
         guard lv > 0 else { return false; }
         while v < psize {
-            let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
-            if !ok {
+            let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+            if sym < 0 {
                 return false;
             }
             var rem:  i64 = sym;
@@ -854,8 +851,8 @@ fn vorbis_decode_r1_part(
     }
 
     while v < psize {
-        let sym, ok = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
-        if !ok {
+        let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+        if sym < 0 {
             return false;
         }
         let base = mult_off + sym * dim;

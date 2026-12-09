@@ -98,7 +98,7 @@ root struct AudioStreamPipeline {
     container:          StreamContainerKind  = StreamContainerKind.Unprobed,
     eos:                bool                 = false,
     decoder_ready:      bool                 = false,
-    raw_buf:            u8[..524288]         = [],
+    raw_buf:            u8[>..]              = [],
     icy:                IcyDemuxer           = IcyDemuxer { .. },
     icy_active:         bool                 = false,
     meta_pending:       StreamMetaUpdate     = StreamMetaUpdate { .. },
@@ -122,7 +122,8 @@ root struct AudioStreamPipeline {
 }
 
 fn pipeline_reset_asf_cursor(cur: AsfPacketCursor&) {
-    cur.done = false;
+    let empty_ckpt = AsfCursorCheckpoint {};
+    asf_restore_cursor(cur, empty_ckpt);
     cur.target_stream = 0;
     cur.data_packets_offset = 0;
     cur.data_end = -1;
@@ -133,11 +134,7 @@ fn pipeline_reset_asf_cursor(cur: AsfPacketCursor&) {
     cur.spread_span = 1;
     cur.spread_vpkt = 0;
     cur.spread_vchunk = 0;
-    cur.pkt_pos = 0;
-    cur.pkt_idx = 0;
-    cur.in_packet = false;
-    cur.in_compressed = false;
-    cur.reasm_active = false;
+    cur.reasm_buf.clear();
 }
 
 // Resets `p` cleanly for a fresh stream with configuration `cfg`.
@@ -209,7 +206,7 @@ inline fn is_eos(p: const AudioStreamPipeline&) -> bool {
 
 // Returns free audio/container capacity remaining in the bounded sliding buffer.
 inline fn available_input(p: const AudioStreamPipeline&) -> i64 {
-    return p.raw_buf.cap - p.raw_buf.len;
+    return STREAM_PIPELINE_BUF_CAP - p.raw_buf.len;
 }
 
 // Returns bytes currently retained inside the sliding buffer.
@@ -238,7 +235,7 @@ fn pipeline_normalize_meta_field(raw: const u8[:], dst: u8[..512]&) {
 fn feed_bytes(p: AudioStreamPipeline&, chunk: const u8[:]) -> i64 {
     guard chunk.len > 0 else { return 0; }
     if !p.icy_active {
-        let space = p.raw_buf.cap - p.raw_buf.len;
+        let space = STREAM_PIPELINE_BUF_CAP - p.raw_buf.len;
         let take = if chunk.len < space { chunk.len } else { space };
         if take > 0 {
             p.raw_buf.append(chunk[..take]);
@@ -252,7 +249,7 @@ fn feed_bytes(p: AudioStreamPipeline&, chunk: const u8[:]) -> i64 {
         if p.icy.state == IcyState.Error {
             break;
         }
-        let space = p.raw_buf.cap - p.raw_buf.len;
+        let space = STREAM_PIPELINE_BUF_CAP - p.raw_buf.len;
         var feed_end = chunk.len;
         if p.icy.state == IcyState.Audio {
             if space == 0 {
@@ -321,7 +318,7 @@ fn pipeline_shift_prefix(p: AudioStreamPipeline&, drop: i64) {
     for i in keep {
         p.raw_buf[i] = p.raw_buf[actual + i];
     }
-    p.raw_buf.resize(keep);
+    p.raw_buf.resize(keep, 0);
     p.discarded_bytes += actual as! u64;
 }
 
@@ -441,11 +438,11 @@ inline fn pipeline_has_mp4_magic(src: const u8[:]) -> bool {
     return is_ftyp || is_styp || is_moov || is_moof || is_sidx || is_free || is_skip || is_wide || is_mdat;
 }
 
-fn pipeline_init_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> kometa_codec::CodecError {
+fn pipeline_init_mp4<D>(p: AudioStreamPipeline&, dec: D&) -> kometa_codec::CodecError {
     let src = p.raw_buf[..];
     let info, st = mp4_parse(src);
     if st == Mp4Status.NeedMore {
-        if !p.eos && p.raw_buf.len < p.raw_buf.cap {
+        if !p.eos && p.raw_buf.len < STREAM_PIPELINE_BUF_CAP {
             return kometa_codec::CodecError.NeedMoreInput;
         }
         return kometa_codec::CodecError.InvalidHeader;
@@ -522,11 +519,11 @@ fn pipeline_init_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) 
     return kometa_codec::CodecError.None;
 }
 
-fn pipeline_init_webm(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> kometa_codec::CodecError {
+fn pipeline_init_webm<D>(p: AudioStreamPipeline&, dec: D&) -> kometa_codec::CodecError {
     let src = p.raw_buf[..];
     let info, st = webm_parse(src);
     if st == WebmStatus.NeedMore {
-        if !p.eos && p.raw_buf.len < p.raw_buf.cap {
+        if !p.eos && p.raw_buf.len < STREAM_PIPELINE_BUF_CAP {
             return kometa_codec::CodecError.NeedMoreInput;
         }
         return kometa_codec::CodecError.InvalidHeader;
@@ -576,25 +573,14 @@ fn pipeline_init_webm(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&)
 }
 
 fn pipeline_open_asf_cursor_inplace(p: AudioStreamPipeline&, info: const AsfContainerInfo&) {
-    pipeline_reset_asf_cursor(p.asf_cur);
-    p.asf_cur.target_stream = info.audio.stream_number;
-    p.asf_cur.data_packets_offset = info.data_packets_offset;
-    p.asf_cur.data_end = info.data_end;
-    p.asf_cur.min_packet_size = info.file_props.min_packet_size;
-    p.asf_cur.max_packet_size = info.file_props.max_packet_size;
-    p.asf_cur.total_packets = info.total_data_packets;
-    p.asf_cur.preroll_ms = info.file_props.preroll_ms;
-    p.asf_cur.spread_span = if info.audio.has_audio_spread { info.audio.spread_span } else { 1 };
-    p.asf_cur.spread_vpkt = info.audio.spread_virtual_pkt_len;
-    p.asf_cur.spread_vchunk = info.audio.spread_virtual_chunk_len;
-    p.asf_cur.pkt_pos = info.data_packets_offset;
+    let _ = asf_open_packets_into(p.asf_cur, p.raw_buf[..], info);
 }
 
-fn pipeline_init_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> kometa_codec::CodecError {
+fn pipeline_init_asf<D>(p: AudioStreamPipeline&, dec: D&) -> kometa_codec::CodecError {
     let src = p.raw_buf[..];
     let info, st = asf_parse(src);
     if st == AsfStatus.NeedMore {
-        if !p.eos && p.raw_buf.len < p.raw_buf.cap {
+        if !p.eos && p.raw_buf.len < STREAM_PIPELINE_BUF_CAP {
             return kometa_codec::CodecError.NeedMoreInput;
         }
         return kometa_codec::CodecError.InvalidHeader;
@@ -693,7 +679,7 @@ fn pipeline_mp4_advance_completed_frag(p: AudioStreamPipeline&) {
 
 fn pipeline_compact_mp4_fragment(p: AudioStreamPipeline&, force: bool) {
     guard p.mp4_cur.kind == Mp4CursorKind.Fragment else { return; }
-    if !p.mp4_cur.in_trun && (force || p.raw_buf.len >= (p.raw_buf.cap >> 1)) {
+    if !p.mp4_cur.in_trun && (force || p.raw_buf.len >= (STREAM_PIPELINE_BUF_CAP >> 1)) {
         pipeline_mp4_advance_completed_frag(p);
     }
 
@@ -703,7 +689,7 @@ fn pipeline_compact_mp4_fragment(p: AudioStreamPipeline&, force: bool) {
             drop = p.raw_buf.len;
         }
         guard drop > 0 else { return; }
-        if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (p.raw_buf.cap >> 1) {
+        if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (STREAM_PIPELINE_BUF_CAP >> 1) {
             return;
         }
         pipeline_shift_prefix(p, drop);
@@ -722,7 +708,7 @@ fn pipeline_compact_mp4_fragment(p: AudioStreamPipeline&, force: bool) {
         drop = p.mp4_cur.trun_entries.start;
     }
     guard drop > 0 else { return; }
-    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (p.raw_buf.cap >> 1) {
+    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (STREAM_PIPELINE_BUF_CAP >> 1) {
         return;
     }
 
@@ -744,7 +730,7 @@ fn pipeline_compact_mp4_fragment(p: AudioStreamPipeline&, force: bool) {
 fn pipeline_compact_webm(p: AudioStreamPipeline&, force: bool) {
     guard !p.webm_cur.in_block && p.webm_cur.scan_pos > 0 else { return; }
     let drop = p.webm_cur.scan_pos;
-    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (p.raw_buf.cap >> 1) {
+    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (STREAM_PIPELINE_BUF_CAP >> 1) {
         return;
     }
     pipeline_shift_prefix(p, drop);
@@ -765,7 +751,7 @@ fn pipeline_compact_asf(p: AudioStreamPipeline&, force: bool) {
         drop = p.raw_buf.len;
     }
     guard drop > 0 else { return; }
-    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (p.raw_buf.cap >> 1) {
+    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (STREAM_PIPELINE_BUF_CAP >> 1) {
         return;
     }
     pipeline_shift_prefix(p, drop);
@@ -776,10 +762,10 @@ fn pipeline_compact_asf(p: AudioStreamPipeline&, force: bool) {
     }
 }
 
-fn pipeline_compact_elementary(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, force: bool) -> i64 {
+fn pipeline_compact_elementary<D>(p: AudioStreamPipeline&, dec: D&, force: bool) -> i64 {
     let drop = dec.cursor_offset();
     guard drop > 0 else { return 0; }
-    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (p.raw_buf.cap >> 1) {
+    if !force && drop < STREAM_PIPELINE_COMPACT_MIN && p.raw_buf.len < (STREAM_PIPELINE_BUF_CAP >> 1) {
         return 0;
     }
     if dec.rebase_input(drop) {
@@ -790,7 +776,7 @@ fn pipeline_compact_elementary(p: AudioStreamPipeline&, dec: kometa_codec::Audio
 }
 
 // Forces immediate compaction of all safely consumed bytes inside `p.raw_buf` and rebases cursors.
-fn compact(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&) -> i64 {
+fn compact<D>(p: AudioStreamPipeline&, dec: D&) -> i64 {
     match p.container {
         Elementary => { return pipeline_compact_elementary(p, dec, true); },
         Mp4 => {
@@ -863,7 +849,7 @@ fn pipeline_mp4_frag_needs_more(src: const u8[:], start_pos: i64) -> bool {
     return true;
 }
 
-fn pipeline_step_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
+fn pipeline_step_mp4<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
     let out_ch = max(1, dec.stream_info.channels as i64);
     let is_pcm = dec.format == kometa_codec::AudioFormat.Pcm;
     let pcm_cap = min(out_pcm.len / out_ch, 1024);
@@ -967,7 +953,20 @@ fn pipeline_step_mp4(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, 
     }
 }
 
-fn pipeline_step_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
+fn pipeline_step_asf_pkt<D>(
+    p:       const AudioStreamPipeline&,
+    dec:     D&,
+    out_pcm: f32[:],
+) -> i64, kometa_codec::DecodeResult {
+    let full_pkt = p.asf_pkt.slice(p.asf_cur, p.raw_buf[..]);
+    if p.asf_pkt_off >= full_pkt.len {
+        return full_pkt.len, kometa_codec::DecodeResult { .. };
+    }
+    let pkt_slice = if p.asf_pkt_off > 0 { full_pkt[p.asf_pkt_off..] } else { full_pkt };
+    return full_pkt.len, dec.decode_raw_packet(pkt_slice, out_pcm);
+}
+
+fn pipeline_step_asf<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
     loop {
         if !p.asf_has_pkt {
             let pkt_n, st = p.asf_cur.next_incremental(p.raw_buf[..]);
@@ -1016,15 +1015,14 @@ fn pipeline_step_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, 
             p.asf_pkt_off = 0;
         }
 
-        let full_pkt = p.asf_pkt.slice(p.asf_cur, p.raw_buf[..]);
-        if p.asf_pkt_off >= full_pkt.len {
+        let full_len, res = pipeline_step_asf_pkt(p, dec, out_pcm);
+        if p.asf_pkt_off >= full_len {
             p.asf_has_pkt = false;
             p.asf_pkt_off = 0;
             pipeline_compact_asf(p, false);
             continue;
         }
-        let pkt_slice = if p.asf_pkt_off > 0 { full_pkt[p.asf_pkt_off..] } else { full_pkt };
-        let res = dec.decode_raw_packet(pkt_slice, out_pcm);
+        let slice_len = full_len - p.asf_pkt_off;
         if !res.err.ok() {
             return res;
         }
@@ -1034,7 +1032,7 @@ fn pipeline_step_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, 
         if dec.format == kometa_codec::AudioFormat.Wma && res.bytes_consumed == 0 && res.frames_written > 0 {
             return res;
         }
-        if res.bytes_consumed > 0 && res.bytes_consumed < pkt_slice.len {
+        if res.bytes_consumed > 0 && res.bytes_consumed < slice_len {
             p.asf_pkt_off += res.bytes_consumed;
             return res;
         }
@@ -1047,7 +1045,7 @@ fn pipeline_step_asf(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, 
     }
 }
 
-fn pipeline_step_webm(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
+fn pipeline_step_webm<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
     loop {
         let saved_cur = p.webm_cur;
         let sample, st = p.webm_cur.next(p.raw_buf[..]);
@@ -1106,7 +1104,7 @@ fn pipeline_step_webm(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&,
 //
 // Example:
 //   let res = pipe.decode_step(dec, pcm_out[..]);
-fn decode_step(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
+fn decode_step<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
     if p.container == StreamContainerKind.Unprobed {
         if p.raw_buf.len == 0 {
             if p.eos {
@@ -1196,7 +1194,7 @@ fn decode_step(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, out_pc
 
 // Seeks non-discarded buffered audio/container streams in `p` to `target_ms` milliseconds.
 // Returns `NeedMoreInput` if prefix bytes required for seeking were already compacted away.
-fn seek_to_ms(p: AudioStreamPipeline&, dec: kometa_codec::AudioDecoder&, target_ms: u64) -> kometa_codec::CodecError {
+fn seek_to_ms<D>(p: AudioStreamPipeline&, dec: D&, target_ms: u64) -> kometa_codec::CodecError {
     guard p.decoder_ready else { return kometa_codec::CodecError.InvalidHeader; }
     match p.container {
         Elementary => {

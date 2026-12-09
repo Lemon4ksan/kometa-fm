@@ -10,7 +10,7 @@ import std;
 import os;
 import binary;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 import gosling from "github.com/anser-web/gosling@v0.1.0";
 

@@ -251,17 +251,28 @@ inline fn process_sample_mono(c: CompressorStereo&, x: f32) -> f32 {
     return nodes_finite_f32(out);
 }
 
-// Processes one linked stereo `(left, right)` sample pair through the compressor.
-inline fn process_sample_stereo(c: CompressorStereo&, l: f32, r: f32) -> f32, f32 {
+struct NodesStereoF32 {
+    l: f32 = 0.0,
+    r: f32 = 0.0,
+}
+
+inline fn compressor_step_stereo_pair(c: CompressorStereo&, l: f32, r: f32) -> NodesStereoF32 {
     let cl = nodes_finite_f32(l);
     let cr = nodes_finite_f32(r);
-    guard c.initialized else { return cl, cr; }
+    guard c.initialized else { return NodesStereoF32 { l: cl, r: cr }; }
     let al: f64 = if cl < 0.0 { -cl } else { cl };
     let ar: f64 = if cr < 0.0 { -cr } else { cr };
     let gain = compressor_step_detector(c, max(al, ar));
-    let out_l = nodes_finite_f32((cl * gain) as f32);
-    let out_r = nodes_finite_f32((cr * gain) as f32);
-    return out_l, out_r;
+    return NodesStereoF32 {
+        l: nodes_finite_f32((cl * gain) as f32),
+        r: nodes_finite_f32((cr * gain) as f32),
+    };
+}
+
+// Processes one linked stereo `(left, right)` sample pair through the compressor.
+fn process_sample_stereo(c: CompressorStereo&, l: f32, r: f32) -> f32, f32 {
+    let out = compressor_step_stereo_pair(c, l, r);
+    return out.l, out.r;
 }
 
 // Compresses a mono `f32` audio buffer in place without bounds checks.
@@ -280,9 +291,9 @@ checkfree fn process_stereo(c: CompressorStereo&, interleaved: f32[:]) {
     }
     for f in 0..frames {
         let idx = f * 2;
-        let out_l, out_r = c.process_sample_stereo(interleaved[idx], interleaved[idx + 1]);
-        interleaved[idx] = out_l;
-        interleaved[idx + 1] = out_r;
+        let out = compressor_step_stereo_pair(c, interleaved[idx], interleaved[idx + 1]);
+        interleaved[idx] = out.l;
+        interleaved[idx + 1] = out.r;
     }
 }
 
@@ -291,9 +302,9 @@ checkfree fn process_planar(c: CompressorStereo&, left: f32[:], right: f32[:]) {
     let frames = min(left.len, right.len);
     guard frames > 0 && frames <= left.len && frames <= right.len else { return; }
     for f in 0..frames {
-        let out_l, out_r = c.process_sample_stereo(left[f], right[f]);
-        left[f] = out_l;
-        right[f] = out_r;
+        let out = compressor_step_stereo_pair(c, left[f], right[f]);
+        left[f] = out.l;
+        right[f] = out.r;
     }
 }
 
@@ -655,20 +666,30 @@ fn stereopanner_init(pan: f64 = 0.0) -> StereoPanner {
     return p;
 }
 
-// Pans one mono sample into `(left, right)` using equal-power `cos/sin` weights.
-inline fn pan_mono_sample(p: const StereoPanner&, x: f32) -> f32, f32 {
+inline fn pan_mono_pair(p: const StereoPanner&, x: f32) -> NodesStereoF32 {
     let clean = nodes_finite_f32(x);
-    return clean * p.mono_gain_l, clean * p.mono_gain_r;
+    return NodesStereoF32 { l: clean * p.mono_gain_l, r: clean * p.mono_gain_r };
 }
 
-// Pans one stereo `(left, right)` pair using the Web Audio stereo pan law.
-inline fn pan_stereo_sample(p: const StereoPanner&, l: f32, r: f32) -> f32, f32 {
+inline fn pan_stereo_pair(p: const StereoPanner&, l: f32, r: f32) -> NodesStereoF32 {
     let cl = nodes_finite_f32(l);
     let cr = nodes_finite_f32(r);
     if p.pan <= 0.0 {
-        return cl + cr * p.stereo_gain_l, cr * p.stereo_gain_r;
+        return NodesStereoF32 { l: cl + cr * p.stereo_gain_l, r: cr * p.stereo_gain_r };
     }
-    return cl * p.stereo_gain_l, cr + cl * p.stereo_gain_r;
+    return NodesStereoF32 { l: cl * p.stereo_gain_l, r: cr + cl * p.stereo_gain_r };
+}
+
+// Pans one mono sample into `(left, right)` using equal-power `cos/sin` weights.
+fn pan_mono_sample(p: const StereoPanner&, x: f32) -> f32, f32 {
+    let out = pan_mono_pair(p, x);
+    return out.l, out.r;
+}
+
+// Pans one stereo `(left, right)` pair using the Web Audio stereo pan law.
+fn pan_stereo_sample(p: const StereoPanner&, l: f32, r: f32) -> f32, f32 {
+    let out = pan_stereo_pair(p, l, r);
+    return out.l, out.r;
 }
 
 // Pans mono `mono_in` into planar `out_left` and `out_right`, returning frames written.
@@ -681,9 +702,9 @@ checkfree fn process_mono_to_stereo(
     let n = min(mono_in.len, min(out_left.len, out_right.len));
     guard n > 0 && n <= mono_in.len && n <= out_left.len && n <= out_right.len else { return 0; }
     for i in 0..n {
-        let l, r = p.pan_mono_sample(mono_in[i]);
-        out_left[i] = l;
-        out_right[i] = r;
+        let out = pan_mono_pair(p, mono_in[i]);
+        out_left[i] = out.l;
+        out_right[i] = out.r;
     }
     return n;
 }
@@ -694,9 +715,9 @@ checkfree fn process_stereo(p: const StereoPanner&, interleaved: f32[:]) {
     guard frames > 0 && frames * 2 <= interleaved.len else { return; }
     for f in 0..frames {
         let idx = f * 2;
-        let l, r = p.pan_stereo_sample(interleaved[idx], interleaved[idx + 1]);
-        interleaved[idx] = l;
-        interleaved[idx + 1] = r;
+        let out = pan_stereo_pair(p, interleaved[idx], interleaved[idx + 1]);
+        interleaved[idx] = out.l;
+        interleaved[idx + 1] = out.r;
     }
 }
 
@@ -705,9 +726,9 @@ checkfree fn process_planar(p: const StereoPanner&, left: f32[:], right: f32[:])
     let frames = min(left.len, right.len);
     guard frames > 0 && frames <= left.len && frames <= right.len else { return; }
     for f in 0..frames {
-        let l, r = p.pan_stereo_sample(left[f], right[f]);
-        left[f] = l;
-        right[f] = r;
+        let out = pan_stereo_pair(p, left[f], right[f]);
+        left[f] = out.l;
+        right[f] = out.r;
     }
 }
 
@@ -725,9 +746,9 @@ fn process_planar_modulated(
         if target != p.pan {
             p.set_pan(target);
         }
-        let l, r = p.pan_stereo_sample(left[f], right[f]);
-        left[f] = l;
-        right[f] = r;
+        let out = pan_stereo_pair(p, left[f], right[f]);
+        left[f] = out.l;
+        right[f] = out.r;
     }
 }
 
@@ -746,9 +767,9 @@ fn process_mono_to_stereo_modulated(
         if target != p.pan {
             p.set_pan(target);
         }
-        let l, r = p.pan_mono_sample(mono_in[f]);
-        out_left[f] = l;
-        out_right[f] = r;
+        let out = pan_mono_pair(p, mono_in[f]);
+        out_left[f] = out.l;
+        out_right[f] = out.r;
     }
     return frames;
 }
@@ -785,30 +806,54 @@ struct WaveShaper {
     filter:     WaveShaperFilter     = WaveShaperFilter { .. },
 }
 
-// Evaluates linear-interpolated Web Audio waveshaper mapping of `x` across `curve` (`len >= 2`).
-// Returns sanitized `x` unmodified when `curve.len < 2`.
-checkfree inline fn waveshaper_eval_curve(curve: const f32[:], x: f32) -> f32 {
-    let clean = nodes_finite_f32(x);
+struct WsCurveInfo {
+    nm1:      f64 = 0.0,
+    half_nm1: f64 = 0.0,
+    y_lo:     f64 = 0.0,
+    y_hi:     f64 = 0.0,
+}
+
+checkfree inline fn ws_curve_info(curve: const f32[:]) -> WsCurveInfo {
     let n = curve.len;
-    guard n >= 2 else { return clean; }
+    guard n >= 2 else { return WsCurveInfo { .. }; }
     let nm1: f64 = n - 1;
-    let v:   f64 = nm1 * 0.5 * ((clean as f64) + 1.0);
-    if v <= 0.0 {
-        return nodes_finite_f32(curve[0]);
-    }
-    if v >= nm1 {
-        return nodes_finite_f32(curve[n - 1]);
-    }
+    return WsCurveInfo {
+        nm1:      nm1,
+        half_nm1: nm1 * 0.5,
+        y_lo:     nodes_finite_f32(curve[0]),
+        y_hi:     nodes_finite_f32(curve[n - 1]),
+    };
+}
+
+checkfree inline fn waveshaper_eval_fast(curve: const f32[:], meta: const WsCurveInfo&, x: f64) -> f64 {
+    let n = curve.len;
+    let v = meta.half_nm1 * (x + 1.0);
+    if v <= 0.0 { return meta.y_lo; }
+    if v >= meta.nm1 { return meta.y_hi; }
     var idx: i64 = v as! i64;
     if idx < 0 { idx = 0; }
     if idx > n - 2 { idx = n - 2; }
-    guard idx >= 0 && idx + 1 < n else {
-        return nodes_finite_f32(curve[n - 1]);
+    guard idx >= 0 && idx + 1 < n else { return meta.y_hi; }
+    let frac = v - idx;
+    let y0: f64 = nodes_finite_f32(curve[idx]);
+    let y1: f64 = nodes_finite_f32(curve[idx + 1]);
+    return (1.0 - frac) * y0 + frac * y1;
+}
+
+inline fn waveshaper_biquad_f64(c: const BiquadCoeffs&, st: BiquadState&, xf: f64) -> f64 {
+    let y = c.b0 * xf + st.z1;
+    var z1 = c.b1 * xf - c.a1 * y + st.z2;
+    var z2 = c.b2 * xf - c.a2 * y;
+    if !dsp_is_finite(y) || !dsp_is_finite(z1) || !dsp_is_finite(z2) {
+        st.z1 = 0.0;
+        st.z2 = 0.0;
+        return 0.0;
     }
-    let frac: f64 = v - idx;
-    let y0:   f64 = nodes_finite_f32(curve[idx]);
-    let y1:   f64 = nodes_finite_f32(curve[idx + 1]);
-    return ((1.0 - frac) * y0 + frac * y1) as f32;
+    if z1 > -BIQUAD_DENORMAL_EPS && z1 < BIQUAD_DENORMAL_EPS { z1 = 0.0; }
+    if z2 > -BIQUAD_DENORMAL_EPS && z2 < BIQUAD_DENORMAL_EPS { z2 = 0.0; }
+    st.z1 = z1;
+    st.z2 = z2;
+    return y;
 }
 
 // Initializes anti-aliasing Butterworth filter coefficients for `oversample`.
@@ -891,6 +936,15 @@ fn reset(ws: WaveShaper&) {
     ws.filter.reset();
 }
 
+// Evaluates linear-interpolated Web Audio waveshaper mapping of `x` across `curve` (`len >= 2`).
+// Returns sanitized `x` unmodified when `curve.len < 2`.
+checkfree inline fn waveshaper_eval_curve(curve: const f32[:], x: f32) -> f32 {
+    let clean = nodes_finite_f32(x);
+    guard curve.len >= 2 else { return clean; }
+    let meta = ws_curve_info(curve);
+    return waveshaper_eval_fast(curve, meta, clean) as f32;
+}
+
 checkfree inline fn waveshaper_step_oversampled(
     c1:     const BiquadCoeffs&,
     c2:     const BiquadCoeffs&,
@@ -899,21 +953,21 @@ checkfree inline fn waveshaper_step_oversampled(
     dn1:    BiquadState&,
     dn2:    BiquadState&,
     curve:  const f32[:],
+    meta:   const WsCurveInfo&,
     x:      f32,
     factor: i64,
 ) -> f32 {
-    let clean = nodes_finite_f32(x);
-    let factor_f32 = factor as f32;
-    var out: f32 = 0.0;
+    let clean:      f64 = nodes_finite_f32(x);
+    let factor_f64: f64 = factor;
+    var out: f64 = 0.0;
     for k in 0..factor {
-        let raw_up = if k == 0 { clean * factor_f32 } else { 0.0 };
-        let u1 = c1.process_sample(up1, raw_up);
-        let u2 = c2.process_sample(up2, u1);
-        let shaped = waveshaper_eval_curve(curve, u2);
-        let d1 = c1.process_sample(dn1, shaped);
-        out = c2.process_sample(dn2, d1);
+        let u1 = waveshaper_biquad_f64(c1, up1, if k == 0 { clean * factor_f64 } else { 0.0 });
+        let u2 = waveshaper_biquad_f64(c2, up2, u1);
+        let sh = waveshaper_eval_fast(curve, meta, u2);
+        let d1 = waveshaper_biquad_f64(c1, dn1, sh);
+        out = waveshaper_biquad_f64(c2, dn2, d1);
     }
-    return nodes_finite_f32(out);
+    return nodes_finite_f32(out as f32);
 }
 
 // Processes a mono buffer through an arbitrary external `curve` slice using `oversample`.
@@ -924,20 +978,17 @@ checkfree fn waveshaper_process_curve_mono(
     buf:        f32[:],
 ) {
     guard curve.len >= 2 else {
-        for &s in buf {
-            s = nodes_finite_f32(s);
-        }
+        for &s in buf { s = nodes_finite_f32(s); }
         return;
     }
+    let meta = ws_curve_info(curve);
     if oversample == WaveShaperOversample.None {
-        for &s in buf {
-            s = waveshaper_eval_curve(curve, s);
-        }
+        for &s in buf { s = waveshaper_eval_fast(curve, meta, nodes_finite_f32(s)) as f32; }
         return;
     }
     let factor: i64 = if oversample == WaveShaperOversample.X4 { 4 } else { 2 };
     for &s in buf {
-        s = waveshaper_step_oversampled(flt.c1, flt.c2, flt.up_l1, flt.up_l2, flt.dn_l1, flt.dn_l2, curve, s, factor);
+        s = waveshaper_step_oversampled(flt.c1, flt.c2, flt.up_l1, flt.up_l2, flt.dn_l1, flt.dn_l2, curve, meta, s, factor);
     }
 }
 
@@ -958,20 +1009,21 @@ checkfree fn waveshaper_process_curve_planar(
         }
         return;
     }
+    let meta = ws_curve_info(curve);
     if oversample == WaveShaperOversample.None {
         for i in 0..frames {
-            left[i] = waveshaper_eval_curve(curve, left[i]);
-            right[i] = waveshaper_eval_curve(curve, right[i]);
+            left[i] = waveshaper_eval_fast(curve, meta, nodes_finite_f32(left[i])) as f32;
+            right[i] = waveshaper_eval_fast(curve, meta, nodes_finite_f32(right[i])) as f32;
         }
         return;
     }
     let factor: i64 = if oversample == WaveShaperOversample.X4 { 4 } else { 2 };
     for i in 0..frames {
         left[i] = waveshaper_step_oversampled(
-            flt.c1, flt.c2, flt.up_l1, flt.up_l2, flt.dn_l1, flt.dn_l2, curve, left[i], factor,
+            flt.c1, flt.c2, flt.up_l1, flt.up_l2, flt.dn_l1, flt.dn_l2, curve, meta, left[i], factor,
         );
         right[i] = waveshaper_step_oversampled(
-            flt.c1, flt.c2, flt.up_r1, flt.up_r2, flt.dn_r1, flt.dn_r2, curve, right[i], factor,
+            flt.c1, flt.c2, flt.up_r1, flt.up_r2, flt.dn_r1, flt.dn_r2, curve, meta, right[i], factor,
         );
     }
 }
@@ -986,16 +1038,15 @@ checkfree fn waveshaper_process_curve_stereo(
     let frames = interleaved.len / 2;
     guard frames > 0 && frames * 2 <= interleaved.len else { return; }
     guard curve.len >= 2 else {
-        for i in 0..(frames * 2) {
-            interleaved[i] = nodes_finite_f32(interleaved[i]);
-        }
+        for i in 0..(frames * 2) { interleaved[i] = nodes_finite_f32(interleaved[i]); }
         return;
     }
+    let meta = ws_curve_info(curve);
     if oversample == WaveShaperOversample.None {
         for f in 0..frames {
             let idx = f * 2;
-            interleaved[idx] = waveshaper_eval_curve(curve, interleaved[idx]);
-            interleaved[idx + 1] = waveshaper_eval_curve(curve, interleaved[idx + 1]);
+            interleaved[idx] = waveshaper_eval_fast(curve, meta, nodes_finite_f32(interleaved[idx])) as f32;
+            interleaved[idx + 1] = waveshaper_eval_fast(curve, meta, nodes_finite_f32(interleaved[idx + 1])) as f32;
         }
         return;
     }
@@ -1003,10 +1054,10 @@ checkfree fn waveshaper_process_curve_stereo(
     for f in 0..frames {
         let idx = f * 2;
         interleaved[idx] = waveshaper_step_oversampled(
-            flt.c1, flt.c2, flt.up_l1, flt.up_l2, flt.dn_l1, flt.dn_l2, curve, interleaved[idx], factor,
+            flt.c1, flt.c2, flt.up_l1, flt.up_l2, flt.dn_l1, flt.dn_l2, curve, meta, interleaved[idx], factor,
         );
         interleaved[idx + 1] = waveshaper_step_oversampled(
-            flt.c1, flt.c2, flt.up_r1, flt.up_r2, flt.dn_r1, flt.dn_r2, curve, interleaved[idx + 1], factor,
+            flt.c1, flt.c2, flt.up_r1, flt.up_r2, flt.dn_r1, flt.dn_r2, curve, meta, interleaved[idx + 1], factor,
         );
     }
 }
@@ -1230,8 +1281,13 @@ checkfree fn process_stereo(f: IirFilter&, interleaved: f32[:]) {
     }
 }
 
-checkfree inline fn iir_eval_poly_zinv(poly: const f64[:], taps: i64, cos_w: f64, sin_neg_w: f64) -> f64, f64 {
-    guard taps >= 1 && taps <= poly.len else { return 0.0, 0.0; }
+struct NodesComplex {
+    re: f64 = 0.0,
+    im: f64 = 0.0,
+}
+
+checkfree inline fn iir_eval_poly_zinv(poly: const f64[:], taps: i64, cos_w: f64, sin_neg_w: f64) -> NodesComplex {
+    guard taps >= 1 && taps <= poly.len else { return NodesComplex { .. }; }
     var k = taps - 1;
     var re = poly[k];
     var im = 0.0;
@@ -1242,7 +1298,7 @@ checkfree inline fn iir_eval_poly_zinv(poly: const f64[:], taps: i64, cos_w: f64
         re = next_re;
         im = next_im;
     }
-    return re, im;
+    return NodesComplex { re: re, im: im };
 }
 
 // Evaluates the complex frequency response `H(e^(j*w))` at `freq_hz`, returning
@@ -1259,24 +1315,24 @@ fn frequency_response(c: const IirCoeffs&, sample_rate: f64, freq_hz: f64) -> f6
     let w = DSP_TAU * freq_hz / sample_rate;
     let cos_w = dsp_cos(w);
     let sin_neg_w = -dsp_sin(w);
-    let n_re, n_im = iir_eval_poly_zinv(c.b[..], c.tap_count, cos_w, sin_neg_w);
-    let d_re, d_im = iir_eval_poly_zinv(c.a[..], c.tap_count, cos_w, sin_neg_w);
+    let num = iir_eval_poly_zinv(c.b[..], c.tap_count, cos_w, sin_neg_w);
+    let den = iir_eval_poly_zinv(c.a[..], c.tap_count, cos_w, sin_neg_w);
 
-    let num2 = n_re * n_re + n_im * n_im;
-    let den2 = d_re * d_re + d_im * d_im;
+    let num2 = num.re * num.re + num.im * num.im;
+    let den2 = den.re * den.re + den.im * den.im;
     guard dsp_is_finite(num2) && dsp_is_finite(den2) else { return 0.0, 0.0; }
     guard den2 > IIR_MIN_DEN2_EPS else { return dsp_db_to_lin(IIR_MAX_GAIN_DB), 0.0; }
 
     let mag = if num2 > 0.0 { dsp_sqrt(num2 / den2) } else { 0.0 };
     guard mag > 0.0 else { return 0.0, 0.0; }
 
-    let h_re = n_re * d_re + n_im * d_im;
-    let h_im = n_im * d_re - n_re * d_im;
+    let h_re = num.re * den.re + num.im * den.im;
+    let h_im = num.im * den.re - num.re * den.im;
     return mag, biquad_atan2(h_im, h_re);
 }
 
 // Evaluates `IirFilter` complex frequency response `(linear_magnitude, phase_radians)` at `freq_hz`.
-inline fn frequency_response(f: const IirFilter&, sample_rate: f64, freq_hz: f64) -> f64, f64 {
+fn frequency_response(f: const IirFilter&, sample_rate: f64, freq_hz: f64) -> f64, f64 {
     return f.coeffs.frequency_response(sample_rate, freq_hz);
 }
 
@@ -1401,7 +1457,7 @@ fn init(
 // Example:
 //   var ap, ok = kometa_dsp::audioparam_init(1.0, 0.0, 2.0, 48000.0);
 //   assert(ok);
-inline fn audioparam_init(
+fn audioparam_init(
     default_value: f64,
     min_value:     f64 = -3.4e38,
     max_value:     f64 = 3.4e38,

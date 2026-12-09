@@ -5,6 +5,7 @@
 // RUN: %t.exe
 // CHECK: player deck_source tests ok
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 var g_file: u8[262144] = [0; 262144];
@@ -4068,7 +4069,7 @@ fn test_wavpack_ape_and_downmix() {
     pump_reads_until_ready(ds, dec, WV_LVL3_SHORT[..], WV_LVL3_SHORT.len, 256, kometa::DeckSourceStatus.NeedRead);
     assert(ds.info().format == kometa_codec::AudioFormat.WavPack && ds.info().seekable);
     let tot_wv0 = ds.info().total_frames;
-    let fr_wv0, rms_wv0 = decode_all_steps_rms(ds, dec, WV_LVL3_SHORT[..], WV_LVL3_SHORT.len, 256, g_pcm.len, ds.info().channels as i64);
+    let fr_wv0, rms_wv0 = decode_all_steps_rms(ds, dec, WV_LVL3_SHORT[..], WV_LVL3_SHORT.len, 256, g_pcm.len, ds.info().channels);
     assert(fr_wv0 == (tot_wv0 as! i64) && rms_wv0 > 0.01);
 
     ds.reset(WV_ST16.len, false);

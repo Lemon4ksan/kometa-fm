@@ -218,9 +218,8 @@ fn ogg_pkt_verify_page_crc(page: const u8[:]) -> bool {
     return crc == expected;
 }
 
-// Resets `r` to start scanning a fresh Ogg byte stream from offset 0.
-fn reset(r: OggPacketReader&) {
-    r.byte_pos = 0;
+inline fn ogg_pkt_seek_pos(r: OggPacketReader&, byte_pos: i64) {
+    r.byte_pos = byte_pos;
     r.page_off = 0;
     r.page_hdr_len = 0;
     r.page_total_len = 0;
@@ -229,8 +228,13 @@ fn reset(r: OggPacketReader&) {
     r.page_body_pos = 0;
     r.page_flags = 0;
     r.page_granule = 0;
-    r.page_serial = 0;
     r.have_page = false;
+}
+
+// Resets `r` to start scanning a fresh Ogg byte stream from offset 0.
+fn reset(r: OggPacketReader&) {
+    ogg_pkt_seek_pos(r, 0);
+    r.page_serial = 0;
     r.stream_serial = 0;
     r.has_stream_serial = false;
     r.data_start_pos = 0;
@@ -270,15 +274,16 @@ fn rebase(r: OggPacketReader&, shift: i64) -> bool {
 
 // Loads the next `OggS` page starting at or after `r.byte_pos`.
 fn ogg_pkt_load_page(r: OggPacketReader&, src: const u8[:]) -> CodecError {
+    let slen = src.len;
     var pos = r.byte_pos;
     // Locate "OggS" capture pattern.
-    while pos + 4 <= src.len {
+    while pos + 4 <= slen {
         if src[pos] == 'O' && src[pos + 1] == 'g' && src[pos + 2] == 'g' && src[pos + 3] == 'S' {
             break;
         }
         pos += 1;
     }
-    guard pos + OGG_PKT_MIN_PAGE_HDR <= src.len else {
+    guard pos + OGG_PKT_MIN_PAGE_HDR <= slen else {
         r.byte_pos = pos;
         return CodecError.NeedMoreInput;
     }
@@ -286,7 +291,7 @@ fn ogg_pkt_load_page(r: OggPacketReader&, src: const u8[:]) -> CodecError {
 
     let seg_count: i64 = src[pos + 26];
     let hdr_len = OGG_PKT_MIN_PAGE_HDR + seg_count;
-    guard pos + hdr_len <= src.len else { return CodecError.NeedMoreInput; }
+    guard pos + hdr_len <= slen else { return CodecError.NeedMoreInput; }
 
     var body_len: i64 = 0;
     for i in seg_count {
@@ -423,26 +428,27 @@ fn ogg_scan_next_page(
     has_serial: bool,
     verify_crc: bool,
 ) -> i64, i64, u8, u64, bool {
-    let lim = if limit_pos < src.len { limit_pos } else { src.len };
-    var pos = if from_pos > 0 { from_pos } else { 0 };
-    while pos + 4 <= lim && pos + OGG_PKT_MIN_PAGE_HDR <= src.len {
+    let slen = src.len;
+    let lim = min(limit_pos, slen);
+    var pos = max(from_pos, 0);
+    while pos + 4 <= lim && pos + OGG_PKT_MIN_PAGE_HDR <= slen {
         if src[pos] == 'O' && src[pos + 1] == 'g' && src[pos + 2] == 'g' && src[pos + 3] == 'S'
             && src[pos + 4] == 0 {
             let seg_count: i64 = src[pos + 26];
             let hdr_len = OGG_PKT_MIN_PAGE_HDR + seg_count;
-            if pos + hdr_len <= src.len {
+            if pos + hdr_len <= slen {
                 var body_len: i64 = 0;
                 for i in seg_count {
                     body_len += src[pos + OGG_PKT_MIN_PAGE_HDR + i];
                 }
                 let total_len = hdr_len + body_len;
-                if pos + total_len <= src.len {
+                if pos + total_len <= slen {
                     var valid = true;
                     if verify_crc {
                         valid = ogg_pkt_verify_page_crc(src[pos..pos + total_len]);
-                    } else if pos + total_len < src.len {
+                    } else if pos + total_len < slen {
                         let np = pos + total_len;
-                        valid = np + 4 <= src.len
+                        valid = np + 4 <= slen
                             && src[np] == 'O' && src[np + 1] == 'g' && src[np + 2] == 'g' && src[np + 3] == 'S';
                     }
                     if valid {
@@ -451,9 +457,9 @@ fn ogg_scan_next_page(
                             pos += total_len;
                             continue;
                         }
-                        let g_lo: u64 = codec_read_le_u32(src, pos + 6);
-                        let g_hi: u64 = codec_read_le_u32(src, pos + 10);
-                        return pos, total_len, src[pos + 5], g_lo | (g_hi << 32), true;
+                        return pos, total_len, src[pos + 5],
+                            codec_read_le_u32(src, pos + 6) | ((codec_read_le_u32(src, pos + 10) as u64) << 32),
+                            true;
                     }
                 }
             }
@@ -473,11 +479,8 @@ fn ogg_prev_page_granule(
     verify_crc:   bool,
 ) -> u64 {
     guard target_off > start_off else { return 0; }
-    var scan: i64 = target_off - 131072;
-    if scan < start_off {
-        scan = start_off;
-    }
-    var last_gran: u64 = 0;
+    var last_gran = 0 as! u64;
+    var scan: i64 = max(target_off - 131072, start_off);
     while scan < target_off {
         let p_off, p_len, _flags, p_gran, ok = ogg_scan_next_page(
             src, scan, target_off, match_serial, use_serial, verify_crc,
@@ -501,36 +504,28 @@ fn ogg_prev_page_granule(
 //   let start_gran, err = ogg_seek_granule(reader, ogg_bytes, 48000);
 //   assert(err.ok());
 fn ogg_seek_granule(r: OggPacketReader&, src: const u8[:], target_granule: u64) -> u64, CodecError {
-    guard src.len >= OGG_PKT_MIN_PAGE_HDR else {
+    let slen = src.len;
+    guard slen >= OGG_PKT_MIN_PAGE_HDR else {
         return 0, CodecError.NeedMoreInput;
     }
-    let start_off: i64 = if r.data_start_pos > 0 { r.data_start_pos } else { 0 };
-    guard start_off >= 0 && start_off < src.len else {
+    let start_off: i64 = max(r.data_start_pos, 0);
+    guard start_off < slen else {
         return 0, CodecError.NeedMoreInput;
     }
 
     if target_granule == 0 {
         let p_off, _, _, _, ok0 = ogg_scan_next_page(
-            src, start_off, src.len, r.stream_serial, r.has_stream_serial, r.verify_crc,
+            src, start_off, slen, r.stream_serial, r.has_stream_serial, r.verify_crc,
         );
         guard ok0 else { return 0, CodecError.NeedMoreInput; }
-        r.byte_pos = p_off;
-        r.page_off = 0;
-        r.page_hdr_len = 0;
-        r.page_total_len = 0;
-        r.page_seg_count = 0;
-        r.page_seg_idx = 0;
-        r.page_body_pos = 0;
-        r.page_flags = 0;
-        r.page_granule = 0;
-        r.have_page = false;
+        ogg_pkt_seek_pos(r, p_off);
         return 0, CodecError.None;
     }
 
+    var best_gran = 0 as! u64;
     var lo:             i64 = start_off;
-    var hi:             i64 = src.len;
+    var hi:             i64 = slen;
     var best_off:       i64 = start_off;
-    var best_gran:      u64 = 0;
     var prev_clean_off: i64 = start_off;
 
     while hi - lo > 8192 {
@@ -579,9 +574,9 @@ fn ogg_seek_granule(r: OggPacketReader&, src: const u8[:], target_granule: u64) 
     var scan = lo;
     var saw_any = best_gran > 0;
     var last_clean_off = prev_clean_off;
-    while scan < src.len {
+    while scan < slen {
         let p_off, p_len, p_flags, p_gran, ok = ogg_scan_next_page(
-            src, scan, src.len, r.stream_serial, r.has_stream_serial, r.verify_crc,
+            src, scan, slen, r.stream_serial, r.has_stream_serial, r.verify_crc,
         );
         if !ok {
             break;
@@ -612,31 +607,13 @@ fn ogg_seek_granule(r: OggPacketReader&, src: const u8[:], target_granule: u64) 
                 src, start_off, last_clean_off, r.stream_serial, r.has_stream_serial, r.verify_crc,
             );
         }
-        r.byte_pos = target_off;
-        r.page_off = 0;
-        r.page_hdr_len = 0;
-        r.page_total_len = 0;
-        r.page_seg_count = 0;
-        r.page_seg_idx = 0;
-        r.page_body_pos = 0;
-        r.page_flags = 0;
-        r.page_granule = 0;
-        r.have_page = false;
+        ogg_pkt_seek_pos(r, target_off);
         return out_gran, CodecError.None;
     }
 
     guard saw_any else {
         return 0, CodecError.NeedMoreInput;
     }
-    r.byte_pos = src.len;
-    r.page_off = 0;
-    r.page_hdr_len = 0;
-    r.page_total_len = 0;
-    r.page_seg_count = 0;
-    r.page_seg_idx = 0;
-    r.page_body_pos = 0;
-    r.page_flags = 0;
-    r.page_granule = 0;
-    r.have_page = false;
+    ogg_pkt_seek_pos(r, slen);
     return best_gran, CodecError.None;
 }

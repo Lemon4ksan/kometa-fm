@@ -484,40 +484,21 @@ fn flac_read_utf8_number(src: const u8[:], pos: i64, max_bytes: i64) -> u64, i64
         return b0, 1, CodecError.None;
     }
 
-    var byte_len: i64 = 0;
-    var val:      u64 = 0;
-    if (b0 & 0xE0) == 0xC0 {
-        byte_len = 2;
-        val = b0 & 0x1F;
-    } else if (b0 & 0xF0) == 0xE0 {
-        byte_len = 3;
-        val = b0 & 0x0F;
-    } else if (b0 & 0xF8) == 0xF0 {
-        byte_len = 4;
-        val = b0 & 0x07;
-    } else if (b0 & 0xFC) == 0xF8 {
-        byte_len = 5;
-        val = b0 & 0x03;
-    } else if (b0 & 0xFE) == 0xFC {
-        byte_len = 6;
-        val = b0 & 0x01;
-    } else if b0 == 0xFE {
-        byte_len = 7;
-        val = 0;
-    } else {
+    let inv: u64 = (~b0) & 0xFF;
+    let ones = clz(inv << 56);
+    guard ones >= 2 && ones <= 7 && ones <= max_bytes else {
         return 0, 0, CodecError.InvalidHeader;
     }
+    guard pos + ones <= src.len else { return 0, 0, CodecError.NeedMoreInput; }
 
-    guard byte_len <= max_bytes else { return 0, 0, CodecError.InvalidHeader; }
-    guard pos + byte_len <= src.len else { return 0, 0, CodecError.NeedMoreInput; }
-
-    for k in 1..byte_len {
+    var val: i64 = (b0 as i64) & ((1 << ((7 - ones) as! u64)) - 1);
+    for k in 1..ones {
         let c = src[pos + k];
         guard (c & 0xC0) == 0x80 else { return 0, 0, CodecError.InvalidHeader; }
         val = (val << 6) | (c & 0x3F);
     }
 
-    return val, byte_len, CodecError.None;
+    return val as! u64, ones, CodecError.None;
 }
 
 // Parses and CRC-8-verifies one FLAC frame header (RFC 9639 Section 9.1).
@@ -1362,9 +1343,10 @@ fn flac_find_sync(
     start_off:  i64,
     limit_off:  i64,
 ) -> i64, FlacFrameHeader, i64, bool {
-    let lim = if limit_off < frames_src.len { limit_off } else { frames_src.len };
-    var pos = if start_off > 0 { start_off } else { 0 };
-    while pos + 6 <= lim && pos + 6 <= frames_src.len {
+    let flen = frames_src.len;
+    let lim = min(limit_off, flen);
+    var pos = max(start_off, 0);
+    while pos + 6 <= lim {
         if frames_src[pos] == 0xFF && (frames_src[pos + 1] & 0xFC) == 0xF8 {
             let hdr, herr = dec.parse_frame_header(frames_src[pos..]);
             if herr.ok() {
@@ -1395,6 +1377,7 @@ fn flac_find_sync(
 //   let byte_off, start_sample, err = dec.seek_to_frame(flac_bytes[hdr_off..], 44100);
 fn seek_to_frame(dec: FlacDecoder&, frames_src: const u8[:], target_frame: u64) -> i64, u64, CodecError {
     guard dec.has_stream_info else { return 0, 0, CodecError.InvalidHeader; }
+    let flen = frames_src.len;
     var target = target_frame;
     if dec.stream_info.total_samples > 0 && target > dec.stream_info.total_samples {
         target = dec.stream_info.total_samples;
@@ -1403,16 +1386,15 @@ fn seek_to_frame(dec: FlacDecoder&, frames_src: const u8[:], target_frame: u64) 
         return 0, 0, CodecError.None;
     }
     if dec.stream_info.total_samples > 0 && target == dec.stream_info.total_samples {
-        return frames_src.len, target, CodecError.None;
+        return flen, target, CodecError.None;
     }
-    guard frames_src.len >= 6 else {
+    guard flen >= 6 else {
         return 0, 0, CodecError.NeedMoreInput;
     }
 
-    var lo:          i64 = 0;
-    var hi:          i64 = frames_src.len;
-    var best_off:    i64 = 0;
-    var best_sample: u64 = 0;
+    var lo:       i64 = 0;
+    var hi:       i64 = flen;
+    var best_off: i64 = 0;
 
     // Narrow range via parsed SEEKTABLE entries when available.
     if dec.seektable_len > 0 {
@@ -1427,18 +1409,17 @@ fn seek_to_frame(dec: FlacDecoder&, frames_src: const u8[:], target_frame: u64) 
             }
         }
         let sp = dec.seektable[sp_lo];
-        if sp.sample_number <= target && sp.stream_offset <= (frames_src.len as u64) {
+        if sp.sample_number <= target && sp.stream_offset <= (flen as u64) {
             let sp_off = sp.stream_offset as! i64;
-            let hdr, herr = dec.parse_frame_header(frames_src[sp_off..]);
+            let _, herr = dec.parse_frame_header(frames_src[sp_off..]);
             if herr.ok() {
                 lo = sp_off;
                 best_off = sp_off;
-                best_sample = flac_frame_start_sample(dec, hdr);
             }
         }
         if sp_lo + 1 < dec.seektable_len {
             let sp_next = dec.seektable[sp_lo + 1];
-            if sp_next.stream_offset <= (frames_src.len as u64) {
+            if sp_next.stream_offset <= (flen as u64) {
                 let next_off = sp_next.stream_offset as! i64;
                 if next_off > lo && next_off <= hi {
                     hi = next_off;
@@ -1458,7 +1439,6 @@ fn seek_to_frame(dec: FlacDecoder&, frames_src: const u8[:], target_frame: u64) 
         let fs = flac_frame_start_sample(dec, hdr);
         if fs <= target {
             best_off = sync_off;
-            best_sample = fs;
             lo = sync_off + consumed;
         } else {
             hi = sync_off;
@@ -1467,10 +1447,10 @@ fn seek_to_frame(dec: FlacDecoder&, frames_src: const u8[:], target_frame: u64) 
 
     // Exact CRC-validated frame walk from `best_off` until frame covers `target`.
     var pos = best_off;
-    while pos < frames_src.len {
+    while pos < flen {
         let hdr, herr = dec.parse_frame_header(frames_src[pos..]);
         if !herr.ok() {
-            let next_off, _, _, found = flac_find_sync(dec, frames_src, pos + 1, frames_src.len);
+            let next_off, _, _, found = flac_find_sync(dec, frames_src, pos + 1, flen);
             if !found {
                 break;
             }
@@ -1489,5 +1469,5 @@ fn seek_to_frame(dec: FlacDecoder&, frames_src: const u8[:], target_frame: u64) 
         pos += consumed;
     }
 
-    return frames_src.len, target, CodecError.None;
+    return flen, target, CodecError.None;
 }

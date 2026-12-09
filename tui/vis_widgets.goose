@@ -6,7 +6,7 @@ namespace kometa_tui;
 
 import std;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 
 const VIS_WF_ROWS: i64 = 64;
@@ -63,13 +63,30 @@ fn tui_vis_panel(frame: loon::Frame&, area: loon::Rect, title: const u8[:], is_a
 fn tui_vis_freq_axis(frame: loon::Frame&, box: loon::Rect, y: i32) {
     guard box.width >= 10 && y >= box.y && y < box.y + box.height else { return; }
     loon::text(frame, box, box.x, y, "20Hz", tui_dim_style());
-    if box.width >= 44 {
-        loon::text(frame, box, box.x + (box.width * 23) / 100, y, "100Hz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 56) / 100, y, "1kHz", tui_dim_style());
-        loon::text(frame, box, box.x + (box.width * 88) / 100, y, "10kHz", tui_dim_style());
-    }
+    var right_limit = box.x + box.width;
     if box.width >= 18 {
-        loon::text(frame, box, box.x + box.width - 5, y, "20kHz", tui_dim_style());
+        let x20 = box.x + box.width - 5;
+        if x20 >= box.x + 5 {
+            loon::text(frame, box, x20, y, "20kHz", tui_dim_style());
+            right_limit = x20 - 1;
+        }
+    }
+    var cur_end = box.x + 5;
+    if box.width >= 30 {
+        let x100 = box.x + (box.width * 23) / 100;
+        if x100 >= cur_end && x100 + 5 <= right_limit {
+            loon::text(frame, box, x100, y, "100Hz", tui_dim_style());
+            cur_end = x100 + 6;
+        }
+        let x1k = box.x + (box.width * 56) / 100;
+        if x1k >= cur_end && x1k + 4 <= right_limit {
+            loon::text(frame, box, x1k, y, "1kHz", tui_dim_style());
+            cur_end = x1k + 5;
+        }
+        let x10k = box.x + (box.width * 88) / 100;
+        if x10k >= cur_end && x10k + 5 <= right_limit {
+            loon::text(frame, box, x10k, y, "10kHz", tui_dim_style());
+        }
     }
 }
 
@@ -842,6 +859,7 @@ fn tui_draw_loudness_hist(
 }
 
 // Widget 13: Reactive Art (Plasma / Beat Particles / Ripples).
+// Widget 13: Reactive Art (Plasma / Beat Particles / Ripples), gated on live playback and audio energy.
 fn tui_draw_reactive_art(
     frame:     loon::Frame&,
     area:      loon::Rect,
@@ -854,46 +872,88 @@ fn tui_draw_reactive_art(
     let title = if mode == 1 { " Reactive Art [Particles] " } else if mode == 2 { " Reactive Art [Ripples] " } else { " Reactive Art [Plasma] " };
     let box = tui_vis_panel(frame, area, title, is_active, false);
     guard box.width >= 4 && box.height >= 2 else { return; }
+
+    let audio_active = (m.snap.playing && !m.snap.paused) || (!m.snap.playing && m.vis.playing && !m.vis.paused);
+    let bass = (m.vis.bass_energy as f64) / 255.0;
+    let mid = (m.vis.mid_energy as f64) / 255.0;
+    let high = (m.vis.high_energy as f64) / 255.0;
+    let beat = (m.vis.beat_pulse as f64) / 255.0;
+
+    let nb = clamp(m.vis.band_count as i64, 1, 64);
+    var spec32:   f64[32] = [0.0; 32];
+    var wave32:   f64[32] = [0.0; 32];
+    var spec_avg: f64     = 0.0;
+    for i in 32 {
+        let bi = clamp((i * nb) / 32, 0, nb - 1);
+        let sv = (m.vis.levels_q[bi] as f64) / 255.0;
+        spec32[i] = sv;
+        spec_avg += sv;
+    }
+    spec_avg /= 32.0;
+    let sl = clamp(m.vis.scope_len as i64, 1, 64);
+    for i in 32 {
+        let si = clamp((i * sl) / 32, 0, sl - 1);
+        wave32[i] = m.vis.scope_q[si] / 127.0;
+    }
+
+    let energy = max(max(bass, mid), max(max(high, beat), spec_avg));
+    if !audio_active || energy < 0.02 {
+        let idle_msg = if m.snap.paused { "Paused" } else if audio_active { "Silence" } else { "Stopped" };
+        if box.width >= (idle_msg.len as i32) {
+            let tx = box.x + max(0, (box.width - (idle_msg.len as i32)) / 2);
+            loon::text(frame, box, tx, box.y + box.height / 2, idle_msg, tui_dim_style());
+        }
+        return;
+    }
+
     let sw, sh = loon::surface_size_for(box, loon::SurfaceMode.HalfBlock);
     guard loon::surface_begin(g_vis_surface, sw, sh) else { return; }
     loon::surface_clear(g_vis_surface, tui_theme_surface_bg(g_ui_theme.chrome));
 
     let pw = g_vis_surface.width;
     let ph = g_vis_surface.height;
-    let bass = (m.vis.bass_energy as f64) / 255.0;
-    let mid = (m.vis.mid_energy as f64) / 255.0;
-    let high = (m.vis.high_energy as f64) / 255.0;
-    let beat = (m.vis.beat_pulse as f64) / 255.0;
-    let t = (m.tick_count as f64) * 0.12;
+    let t = m.vis_tick * 0.14 + bass * 0.9 + beat * 0.45;
+    let ct = kometa_dsp::dsp_cos(t * 0.55);
+    let st = kometa_dsp::dsp_sin(t * 0.55);
     let zoom = tui_vis_zoom_mul(node.zoom_gain);
 
     for py in ph {
         let ny = ((py * 2.0) / max(1, ph - 1)) - 1.0;
         for px in pw {
             let nx = ((px * 2.0) / max(1, pw - 1)) - 1.0;
+            let r = kometa_dsp::dsp_sqrt(nx * nx + ny * ny);
+            let bin_r = clamp((r * 22.0) as! i64, 0, 31);
+            let bin_x = clamp(((px * 31) / max(1, pw - 1)) as i64, 0, 31);
+            let s_rad = spec32[bin_r];
+            let s_col = spec32[bin_x];
             var val: f64 = 0.0;
             if mode == 1 {
-                let d = kometa_dsp::dsp_sqrt(nx * nx + ny * ny);
-                let ring = abs(d - (0.25 + 0.65 * beat));
-                let spokes = abs(kometa_dsp::dsp_sin(nx * 6.0 + t) * kometa_dsp::dsp_cos(ny * 6.0 - t));
-                val = clamp((1.0 - ring * 3.0) * (0.5 + 0.5 * high) + spokes * (0.4 + 0.6 * bass), 0.0, 1.0);
+                let rx = nx * ct - ny * st;
+                let ry = nx * st + ny * ct;
+                let spokes = abs(kometa_dsp::dsp_sin(rx * 5.0 + s_rad * 2.2) * kometa_dsp::dsp_cos(ry * 5.0 - s_col * 2.0));
+                let ring = clamp(1.0 - abs(r - (0.18 + 0.68 * beat)) * 4.2, 0.0, 1.0);
+                let core = clamp(1.0 - r * (3.0 - 1.4 * bass), 0.0, 1.0) * bass;
+                val = clamp(ring * (0.25 + 0.75 * beat) + spokes * (s_rad * 0.85 + high * 0.35) + core * 0.9, 0.0, 1.0);
             } else if mode == 2 {
-                let d = kometa_dsp::dsp_sqrt(nx * nx + ny * ny);
-                let wave = 0.5 + 0.5 * kometa_dsp::dsp_sin(d * (10.0 + 8.0 * bass) - t * 2.2);
-                val = clamp(wave * (0.35 + 0.65 * max(mid, beat)), 0.0, 1.0);
+                let r1 = kometa_dsp::dsp_sqrt((nx - 0.35 * bass) * (nx - 0.35 * bass) + ny * ny);
+                let r2 = kometa_dsp::dsp_sqrt((nx + 0.35 * mid) * (nx + 0.35 * mid) + ny * ny);
+                let ring1 = max(0.0, kometa_dsp::dsp_sin(r1 * (11.0 + 7.0 * bass) - t * 2.4));
+                let ring2 = max(0.0, kometa_dsp::dsp_sin(r2 * (11.0 + 7.0 * mid) - t * 2.0));
+                let crest = clamp(1.0 - abs(ny - wave32[bin_x] * 0.75) * 6.5, 0.0, 1.0) * s_col;
+                val = clamp(((ring1 + ring2) * 0.5) * (s_rad * 0.75 + beat * 0.55) + crest, 0.0, 1.0);
             } else {
-                let w1 = kometa_dsp::dsp_sin(nx * (3.0 + 2.0 * bass) + t);
-                let w2 = kometa_dsp::dsp_cos(ny * (3.0 + 2.0 * mid) - t * 0.8);
-                let w3 = kometa_dsp::dsp_sin((nx + ny) * 2.5 + t * 1.3);
-                val = clamp(((w1 + w2 + w3) / 6.0 + 0.5) * (0.45 + 0.55 * max(bass, high)), 0.0, 1.0);
+                let warp = 1.0 + 1.8 * bass + 1.1 * beat;
+                let w1 = kometa_dsp::dsp_sin(nx * (2.6 + 2.4 * bass) + t + s_col * 2.0);
+                let w2 = kometa_dsp::dsp_cos(ny * (2.6 + 2.4 * mid) - t * 0.85 + s_rad * 2.0);
+                let w3 = kometa_dsp::dsp_sin((nx * w2 - ny * w1) * (1.8 + 1.4 * high) + r * warp - t * 1.1);
+                let carrier = clamp((w1 + w2 + w3) / 6.0 + 0.5, 0.0, 1.0);
+                let drive = clamp(s_rad * 0.72 + s_col * 0.35 + beat * 0.35 + energy * 0.22, 0.0, 1.25);
+                let shaped = clamp((carrier * 1.35 - 0.18) * drive, 0.0, 1.0);
+                val = shaped * (0.45 + 0.55 * shaped);
             }
             let intensity = clamp(val * zoom, 0.0, 1.0);
-            if intensity > 0.08 {
-                let art_t = if pal.color_mode == VisColorMode.StereoPhase {
-                    clamp((tui_vis_corr_norm(m.vis) + intensity) * 0.5, 0.0, 1.0)
-                } else {
-                    intensity
-                };
+            if intensity > 0.06 {
+                let art_t = clamp(intensity * 0.85 + s_rad * 0.25, 0.0, 1.0);
                 loon::surface_set(g_vis_surface, px, py, tui_theme_sample(pal, art_t, pal.color_mode));
             }
         }
@@ -909,6 +969,41 @@ fn tui_vis_surface_mode(surface_mode: u8) -> loon::SurfaceMode {
     return loon::SurfaceMode.HalfBlock;
 }
 
+fn tui_draw_empty_slot_hint(
+    frame:   loon::Frame&,
+    box:     loon::Rect,
+    msg_lg:  const u8[:],
+    msg_md:  const u8[:],
+    msg_sm:  const u8[:],
+    dir:     const u8[:],
+    sub_msg: const u8[:],
+) {
+    let msg = if box.width >= (msg_lg.len as i32) + 2 {
+        msg_lg
+    } else if box.width >= (msg_md.len as i32) + 2 {
+        msg_md
+    } else {
+        msg_sm
+    };
+    let show_dir = box.height >= 3 && dir.len > 0 && box.width >= 16;
+    let show_sub = box.height >= 5 && sub_msg.len > 0 && box.width >= (sub_msg.len as i32) + 2;
+    var cy = box.y + box.height / 2;
+    if show_dir { cy = max(box.y, cy - 1); }
+    let tx = box.x + max(0, (box.width - (msg.len as i32)) / 2);
+    loon::text(frame, box, tx, cy, msg, tui_dim_style());
+    if show_dir && cy + 1 < box.y + box.height {
+        let dir_line = str("Folder: ", dir);
+        let max_len = min(dir_line.len, max(0, box.width as i64));
+        let shown = dir_line[..max_len];
+        let dx = box.x + max(0, (box.width - (shown.len as i32)) / 2);
+        loon::text(frame, box, dx, cy + 1, shown, tui_accent_style());
+    }
+    if show_sub && cy + 2 < box.y + box.height {
+        let sx = box.x + max(0, (box.width - (sub_msg.len as i32)) / 2);
+        loon::text(frame, box, sx, cy + 2, sub_msg, tui_dim_style());
+    }
+}
+
 fn tui_draw_wasm_plugin(
     frame:     loon::Frame&,
     area:      loon::Rect,
@@ -921,16 +1016,8 @@ fn tui_draw_wasm_plugin(
     if g_wasm_reg.count <= 0 {
         let box = tui_vis_panel(frame, area, " WASM Plugin ", is_active, false);
         guard box.width >= 6 && box.height >= 1 else { return; }
-        let msg = if box.width >= 30 {
-            "No .wasm plugins in plugins/"
-        } else if box.width >= 16 {
-            "No .wasm plugins"
-        } else {
-            "No wasm"
-        };
-        let tx = box.x + max(0, (box.width - (msg.len as i32)) / 2);
-        let ty = box.y + box.height / 2;
-        loon::text(frame, box, tx, ty, msg, tui_dim_style());
+        let dir = kometa_ipc::ipc_text(g_wasm_reg.last_dir[..], g_wasm_reg.last_dir_len);
+        tui_draw_empty_slot_hint(frame, box, "No .wasm plugins in plugins/", "No .wasm plugins", "No wasm", dir, "ABI: kometa_vis_v1 (.wasm)");
         return;
     }
     let cnt = g_wasm_reg.count;
@@ -948,23 +1035,27 @@ fn tui_draw_wasm_plugin(
         return;
     }
 
+    let audio_active = (m.snap.playing && !m.snap.paused) || (!m.snap.playing && m.vis.playing && !m.vis.paused);
     let slot .= g_wasm_pool.slots[slot_idx];
     var dt_ms: f32 = 0.0;
-    if slot.last_tick == 0 {
-        dt_ms = 33.333;
-        slot.last_tick = max(1, m.tick_count);
-    } else if m.tick_count > slot.last_tick {
-        dt_ms = clamp((m.tick_count - slot.last_tick) as f32 * 33.333, 1.0, 250.0);
-        slot.last_tick = m.tick_count;
+    if audio_active {
+        if slot.last_tick == 0 {
+            dt_ms = 33.333;
+            slot.last_tick = max(1, m.vis_tick);
+        } else if m.vis_tick > slot.last_tick {
+            dt_ms = clamp((m.vis_tick - slot.last_tick) as f32 * 33.333, 1.0, 250.0);
+            slot.last_tick = m.vis_tick;
+        } else if m.vis_tick == 0 {
+            dt_ms = 16.667;
+        }
     }
     slot.time_sec += dt_ms * 0.001;
 
     let smode = tui_vis_surface_mode(node.surface_mode);
     let sw, sh = loon::surface_size_for(box, smode);
-    let playing = m.snap.playing && !m.snap.paused;
     let ok_r = vis_plugin_render_slot(
         g_wasm_pool, g_wasm_reg, slot_idx, pidx as! i16, max(1, sw), max(1, sh),
-        dt_ms, slot.time_sec, m.vis, playing, g_ui_theme.chrome, pal, g_vis_surface,
+        dt_ms, slot.time_sec, m.vis, audio_active, g_ui_theme.chrome, pal, g_vis_surface,
     );
     if !ok_r {
         let err = if slot.fault_len > 0 { kometa_ipc::ipc_text(slot.fault_msg[..], slot.fault_len) } else { "fault" };
@@ -1015,13 +1106,52 @@ fn tui_draw_vis_widget(
     }
 }
 
+fn tui_vis_rail_active(m: const TuiModel&) -> bool {
+    return m.vis_layout.show_meter_rail && (m.last_area_w == 0 || m.last_area_w >= 90);
+}
+
+fn tui_vis_widget_cyclable(m: const TuiModel&, w: VisWidgetKind) -> bool {
+    return match w {
+        TapeDeck => false,
+        MetersTile => !tui_vis_rail_active(m),
+        WasmPlugin => g_wasm_reg.count > 0,
+        MilkDropSlot => g_milk_reg.count > 0,
+        _ => true,
+    };
+}
+
+fn tui_vis_picker_collect_widgets(rail_active: bool, out_slots: i64[>..]&) {
+    out_slots.clear();
+    let w_cnt = clamp(g_wasm_reg.count, 0, VIS_PLUGIN_MAX_FILES);
+    let m_cnt = clamp(g_milk_reg.count, 0, MILK_MAX_PRESETS);
+    for wi in VIS_WIDGET_COUNT {
+        let w = vis_widget_from_i64(wi);
+        if w == VisWidgetKind.TapeDeck { continue; }
+        if w == VisWidgetKind.MetersTile && rail_active { continue; }
+        if w == VisWidgetKind.WasmPlugin && w_cnt > 0 { continue; }
+        if w == VisWidgetKind.MilkDropSlot && m_cnt > 0 { continue; }
+        out_slots.push(wi);
+    }
+    for i in w_cnt { out_slots.push(VIS_WIDGET_COUNT + i); }
+    for i in m_cnt { out_slots.push(VIS_WIDGET_COUNT + w_cnt + i); }
+}
+
+fn tui_vis_picker_count_for(m: const TuiModel&, tab: u8) -> i64 {
+    tui_theme_ensure_init();
+    if tab == 1 { return VIS_PRESET_COUNT; }
+    if tab == 2 { return clamp(g_theme_reg.count, 1, TUI_THEME_CAP); }
+    var slots: i64[>..] = [];
+    tui_vis_picker_collect_widgets(tui_vis_rail_active(m), slots);
+    return slots.len;
+}
+
 fn tui_vis_picker_count(tab: u8) -> i64 {
     tui_theme_ensure_init();
     if tab == 1 { return VIS_PRESET_COUNT; }
     if tab == 2 { return clamp(g_theme_reg.count, 1, TUI_THEME_CAP); }
-    let w_cnt = clamp(g_wasm_reg.count, 0, VIS_PLUGIN_MAX_FILES);
-    let m_cnt = clamp(g_milk_reg.count, 0, MILK_MAX_PRESETS);
-    return VIS_WIDGET_COUNT + w_cnt + m_cnt;
+    var slots: i64[>..] = [];
+    tui_vis_picker_collect_widgets(true, slots);
+    return slots.len;
 }
 
 // Draws the centered 3-tab Picker modal (`0=Widget`, `1=Layout`, `2=Theme`) opened by `w` or `T`.
@@ -1050,7 +1180,11 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
         ..
     });
 
-    let total = tui_vis_picker_count(m.vis_picker_tab);
+    var slots: i64[>..] = [];
+    if m.vis_picker_tab == 0 {
+        tui_vis_picker_collect_widgets(tui_vis_rail_active(m), slots);
+    }
+    let total = if m.vis_picker_tab == 0 { slots.len } else { tui_vis_picker_count_for(m, m.vis_picker_tab) };
     let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
     let has_foot = box.height >= 5;
     let list_h: i64 = max(1, box.height - (if has_foot { 2 } else { 1 }));
@@ -1061,13 +1195,14 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
     let w_cnt = clamp(g_wasm_reg.count, 0, VIS_PLUGIN_MAX_FILES);
     for r in min(list_h, total - offset) {
         let idx = offset + r;
+        let raw = if m.vis_picker_tab == 0 { slots[idx] } else { idx };
         let is_cur = if m.vis_picker_tab == 0 {
-            if idx < VIS_WIDGET_COUNT {
-                idx == vis_widget_to_i64(cur_node.widget)
-            } else if idx < VIS_WIDGET_COUNT + w_cnt {
-                cur_node.widget == VisWidgetKind.WasmPlugin && (idx - VIS_WIDGET_COUNT) == cur_node.plugin_idx
+            if raw < VIS_WIDGET_COUNT {
+                raw == vis_widget_to_i64(cur_node.widget)
+            } else if raw < VIS_WIDGET_COUNT + w_cnt {
+                cur_node.widget == VisWidgetKind.WasmPlugin && (raw - VIS_WIDGET_COUNT) == cur_node.plugin_idx
             } else {
-                cur_node.widget == VisWidgetKind.MilkDropSlot && (idx - VIS_WIDGET_COUNT - w_cnt) == cur_node.milk_idx
+                cur_node.widget == VisWidgetKind.MilkDropSlot && (raw - VIS_WIDGET_COUNT - w_cnt) == cur_node.milk_idx
             }
         } else if m.vis_picker_tab == 1 {
             idx == vis_preset_to_i64(m.vis_layout.preset)
@@ -1076,14 +1211,23 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
         };
         let is_ovr = (m.vis_picker_tab == 2) && (idx == cur_node.palette_ovr);
         var nm: u8[>..] = [];
+        var is_empty_hint = false;
         if m.vis_picker_tab == 0 {
-            if idx < VIS_WIDGET_COUNT {
-                nm.append(vis_widget_title(vis_widget_from_i64(idx)));
-            } else if idx < VIS_WIDGET_COUNT + w_cnt {
+            if raw < VIS_WIDGET_COUNT {
+                let w = vis_widget_from_i64(raw);
+                nm.append(vis_widget_title(w));
+                if w == VisWidgetKind.WasmPlugin {
+                    nm.append(" [empty: plugins/]");
+                    is_empty_hint = true;
+                } else if w == VisWidgetKind.MilkDropSlot {
+                    nm.append(" [empty: milk/]");
+                    is_empty_hint = true;
+                }
+            } else if raw < VIS_WIDGET_COUNT + w_cnt {
                 nm.append("WASM: ");
-                nm.append(vis_plugin_entry_name(g_wasm_reg.entries[idx - VIS_WIDGET_COUNT]));
+                nm.append(vis_plugin_entry_name(g_wasm_reg.entries[raw - VIS_WIDGET_COUNT]));
             } else {
-                let me .= g_milk_reg.entries[idx - VIS_WIDGET_COUNT - w_cnt];
+                let me .= g_milk_reg.entries[raw - VIS_WIDGET_COUNT - w_cnt];
                 nm.append(if me.has_hlsl { "Milk [1.x]: " } else { "Milk: " });
                 nm.append(milk_preset_entry_name(me));
             }
@@ -1095,7 +1239,15 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
         let mark = if idx == sel { "> " } else { "  " };
         let tag = if is_cur && is_ovr { " [Active+Pane]" } else if is_cur { " [Active]" } else if is_ovr { " [Pane Ovr]" } else { "" };
         let line = str(mark, nm[..], tag);
-        let st = if idx == sel { g_ui_styles.sel_row } else if is_cur || is_ovr { g_ui_styles.surface_warn } else { tui_surface_style() };
+        let st = if idx == sel {
+            g_ui_styles.sel_row
+        } else if is_cur || is_ovr {
+            g_ui_styles.surface_warn
+        } else if is_empty_hint {
+            g_ui_styles.surface_dim
+        } else {
+            tui_surface_style()
+        };
         let row_r = loon::Rect { box.x, box.y + 1 + (r as i32), box.width, 1 };
         loon::fill(frame, row_r, st);
         loon::text(frame, row_r, box.x, row_r.y, line[..], st);

@@ -6,6 +6,7 @@ namespace kometa_tui;
 
 import std;
 import os;
+import json;
 import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
@@ -29,6 +30,14 @@ struct TuiWsStateMsg {
 
 struct TuiWsVisMsg {
     vis: kometa_ipc::DaemonVisPacket = kometa_ipc::DaemonVisPacket { .. },
+}
+
+struct TuiWsQueueMsg {
+    queue: kometa_ipc::DaemonQueueText = kometa_ipc::DaemonQueueText { .. },
+}
+
+struct TuiWsPlaylistsMsg {
+    playlists: kometa_ipc::DaemonPlaylistList = kometa_ipc::DaemonPlaylistList { .. },
 }
 
 struct TuiWsReqMsg {
@@ -63,6 +72,18 @@ fn tui_parse_status(head: const u8[:]) -> i64, bool {
     return c0 * 100 + c1 * 10 + c2, true;
 }
 
+fn tui_parse_content_length(head: const u8[:]) -> i64, bool {
+    let cl_val, cl_cnt = rt::find_http1_header_counted(head, "Content-Length");
+    guard cl_cnt == 1 && cl_val.len > 0 else { return 0, false; }
+    var v: i64 = 0;
+    for b in cl_val {
+        guard b >= '0' && b <= '9' else { return 0, false; }
+        v = v * 10 + (b - '0');
+        guard v <= 262144 else { return 0, false; }
+    }
+    return v, true;
+}
+
 fn tui_http_exchange(port: u16, req_wire: const u8[:], out_status: i64&, out_body: u8[>..]&) -> bool {
     out_status = 0;
     out_body.clear();
@@ -72,21 +93,40 @@ fn tui_http_exchange(port: u16, req_wire: const u8[:], out_status: i64&, out_bod
     defer net::tcp_close(fd);
     guard net::tcp_send(fd, req_wire) == req_wire.len else { return false; }
 
-    var raw:   u8[>..]  = [];
-    var chunk: u8[4096] = [0; 4096];
-    for _ in 64 {
+    var raw:    u8[>..]  = [];
+    var chunk:  u8[8192] = [0; 8192];
+    var hdr_at: i64      = -1;
+    var cl:     i64      = 0;
+    var has_cl: bool     = false;
+    for _ in 512 {
         let n = net::tcp_recv_slice(fd, chunk[..], 1500);
         if n <= 0 { break; }
         raw.append(chunk[..n]);
+        if hdr_at < 0 {
+            let he = core::fast_find_crlfcrlf(raw[..]);
+            if he > 0 {
+                hdr_at = he;
+                cl, has_cl = tui_parse_content_length(raw[..(he + 2)]);
+            }
+        }
+        if hdr_at > 0 && has_cl && raw.len >= hdr_at + 4 + cl {
+            break;
+        }
         if raw.len >= 262144 { break; }
     }
-    let hdr_end = core::fast_find_crlfcrlf(raw[..]);
-    guard hdr_end > 0 else { return false; }
-    let code, ok_c = tui_parse_status(raw[..hdr_end]);
+    if hdr_at < 0 {
+        hdr_at = core::fast_find_crlfcrlf(raw[..]);
+    }
+    guard hdr_at > 0 else { return false; }
+    let code, ok_c = tui_parse_status(raw[..hdr_at]);
     guard ok_c else { return false; }
+    if has_cl {
+        guard raw.len >= hdr_at + 4 + cl else { return false; }
+    }
     out_status = code;
-    if hdr_end + 4 < raw.len {
-        out_body.append(raw[(hdr_end + 4)..]);
+    let body_end = if has_cl { hdr_at + 4 + cl } else { raw.len };
+    if hdr_at + 4 < body_end {
+        out_body.append(raw[(hdr_at + 4)..body_end]);
     }
     return true;
 }
@@ -141,6 +181,64 @@ fn tui_http_post_apo(port: u16, apo_txt: const u8[:]) -> bool {
     return tui_http_exchange(port, wire[..], status, body) && status == 200;
 }
 
+fn tui_parse_queue_rev_json(raw: const u8[:], out_rev: u64&) -> bool {
+    out_rev = 0;
+    var r = json::reader(raw);
+    json::each_member(r) { key =>
+        if key == "rev" {
+            out_rev = max(0, json::read_int(r)) as! u64;
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r);
+}
+
+// Fetches full queue JSON snapshot via HTTP `GET /api/v1/queue` (up to `QUEUE_TEXT_CAP` bytes).
+fn tui_http_get_queue(port: u16, out_q: kometa_ipc::DaemonQueueText&) -> bool {
+    out_q = kometa_ipc::DaemonQueueText { .. };
+    let wire = str("GET ", kometa_ipc::API_ROUTE_QUEUE, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    var status: i64     = 0;
+    var body:   u8[>..] = [];
+    guard tui_http_exchange(port, wire[..], status, body) && status == 200 else { return false; }
+    guard body.len > 0 && body.len <= kometa_ipc::QUEUE_TEXT_CAP else { return false; }
+    var rev: u64 = 0;
+    guard tui_parse_queue_rev_json(body[..], rev) else { return false; }
+    out_q.rev = rev;
+    kometa_ipc::ipc_set_text16(out_q.data, out_q.len, body[..]);
+    return true;
+}
+
+// Fetches saved playlist names and active playlist via HTTP `GET /api/v1/playlists`.
+fn tui_http_get_playlists(port: u16, out_list: kometa_ipc::DaemonPlaylistList&) -> bool {
+    let wire = str("GET ", kometa_ipc::API_ROUTE_PLAYLISTS, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    var status: i64     = 0;
+    var body:   u8[>..] = [];
+    guard tui_http_exchange(port, wire[..], status, body) && status == 200 else { return false; }
+    return kometa_ipc::playlists_from_json(body[..], out_list);
+}
+
+// Sends a playlist CRUD request (`load` | `save` | `new` | `delete`) via HTTP `POST /api/v1/playlists`.
+fn tui_http_post_playlist(port: u16, action: const u8[:], name: const u8[:]) -> bool {
+    guard action.len > 0 && name.len > 0 && name.len <= 512 else { return false; }
+    var json_body: u8[>..] = [];
+    json_body.append("{\"action\":");
+    json::format_string(json_body, action);
+    json_body.append(",\"name\":");
+    json::format_string(json_body, name);
+    json_body.push('}');
+    let wire = str(
+        "POST ",
+        kometa_ipc::API_ROUTE_PLAYLISTS,
+        " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: ",
+        json_body.len,
+        "\r\nConnection: close\r\n\r\n",
+        json_body[..],
+    );
+    var status: i64     = 0;
+    var body:   u8[>..] = [];
+    return tui_http_exchange(port, wire[..], status, body) && status == 200;
+}
 // Marks and reports whether this is the first launch under `<data_dir>`.
 fn tui_mark_first_open(override_dir: const u8[:]) -> bool {
     var ddir: u8[>..] = [];
@@ -222,6 +320,24 @@ fn tui_ws_drain_queues() {
     loop { let _, ok = qpoll<TuiWsStatusMsg>(); if !ok { break; } }
     loop { let _, ok = qpoll<TuiWsStateMsg>(); if !ok { break; } }
     loop { let _, ok = qpoll<TuiWsVisMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsQueueMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsPlaylistsMsg>(); if !ok { break; } }
+}
+
+fn tui_ws_sync_queue(port: u16, last_q_rev: u64&, snap_rev: u64) {
+    var q = kometa_ipc::DaemonQueueText { .. };
+    if tui_http_get_queue(port, q) {
+        last_q_rev = if q.rev > 0 { q.rev } else { snap_rev };
+        let _ = qput(TuiWsQueueMsg { queue: q });
+    }
+}
+
+fn tui_ws_sync_playlists(port: u16, last_pl_rev: u64&, snap_rev: u64) {
+    var pl = kometa_ipc::DaemonPlaylistList { .. };
+    if tui_http_get_playlists(port, pl) {
+        last_pl_rev = if pl.rev > 0 { pl.rev } else { snap_rev };
+        let _ = qput(TuiWsPlaylistsMsg { playlists: pl });
+    }
 }
 
 // Background WebSocket + command queue actor pumping `state` JSON and binary `VIS1` frames.
@@ -230,8 +346,10 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
     let _ = net::tcp_init();
     var conn = rt::WsConn { .. };
     var was_open = false;
-    var op:      u8      = 0;
-    var payload: u8[>..] = [];
+    var last_q_rev:  u64     = 0;
+    var last_pl_rev: u64     = 0;
+    var op:          u8      = 0;
+    var payload:     u8[>..] = [];
 
     loop {
         let _, stop_req = qpoll<TuiWsStopMsg>();
@@ -251,6 +369,8 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
             if tui_ws_dial(args.port, conn) {
                 was_open = true;
                 let _ = qput(TuiWsStatusMsg { connected: true, port: args.port });
+                tui_ws_sync_queue(args.port, last_q_rev, 0);
+                tui_ws_sync_playlists(args.port, last_pl_rev, 0);
             } else {
                 sleep_ms(100);
                 continue;
@@ -263,6 +383,12 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
                 var snap = kometa_ipc::DaemonStateSnapshot { .. };
                 if kometa_ipc::snapshot_from_json(payload[..], snap) {
                     let _ = qput(TuiWsStateMsg { snap: snap });
+                    if snap.queue_rev != last_q_rev {
+                        tui_ws_sync_queue(args.port, last_q_rev, snap.queue_rev);
+                    }
+                    if snap.playlist_rev != last_pl_rev {
+                        tui_ws_sync_playlists(args.port, last_pl_rev, snap.playlist_rev);
+                    }
                 }
             } else if op == rfc::WS_OPCODE_BINARY {
                 var vis = kometa_ipc::DaemonVisPacket { .. };

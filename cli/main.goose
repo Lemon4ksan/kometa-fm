@@ -3,6 +3,7 @@
 
 // Standalone CLI entry point for kometa-fm.
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 fn main() {

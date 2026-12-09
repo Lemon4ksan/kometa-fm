@@ -158,14 +158,15 @@ fn silk_decode_nlsf(
     is_wb:    bool,
     nlsf_out: i16[:],
 ) {
+    guard nlsf_out.len >= 16 else { return; }
     let order:        i64 = if is_wb { 16 } else { 10 };
     let cb1_icdf_off: i64 = if sig_type == SILK_TYPE_VOICED { 32 } else { 0 };
-    var idx1: i64 = 0;
-    if is_wb {
-        idx1 = ec.ec_dec_icdf(pkt, SILK_NLSF_CB1_WB_ICDF[cb1_icdf_off..cb1_icdf_off + 32], 8);
+    let raw_idx1 = if is_wb {
+        ec.ec_dec_icdf(pkt, SILK_NLSF_CB1_WB_ICDF[cb1_icdf_off..cb1_icdf_off + 32], 8)
     } else {
-        idx1 = ec.ec_dec_icdf(pkt, SILK_NLSF_CB1_NB_MB_ICDF[cb1_icdf_off..cb1_icdf_off + 32], 8);
-    }
+        ec.ec_dec_icdf(pkt, SILK_NLSF_CB1_NB_MB_ICDF[cb1_icdf_off..cb1_icdf_off + 32], 8)
+    };
+    let idx1: i64 = raw_idx1 & 31;
 
     var res_q10:  i32[16] = [0; 16];
     var pred_sel: u8[16]  = [0; 16];
@@ -211,14 +212,14 @@ fn silk_decode_nlsf(
             w_q9 = SILK_NLSF_CB1_WB_WGHT_Q9[idx1 * 16 + i];
             cb_q8 = SILK_NLSF_CB1_WB_Q8[idx1 * 16 + i];
             if i + 1 < order {
-                let ps: i64 = pred_sel[i];
+                let ps: i64 = pred_sel[i] & 1;
                 pred_c = SILK_NLSF_PRED_WB_Q8[ps * 15 + i];
             }
         } else {
             w_q9 = SILK_NLSF_CB1_NB_MB_WGHT_Q9[idx1 * 10 + i];
             cb_q8 = SILK_NLSF_CB1_NB_MB_Q8[idx1 * 10 + i];
             if i + 1 < order {
-                let ps: i64 = pred_sel[i];
+                let ps: i64 = pred_sel[i] & 1;
                 pred_c = SILK_NLSF_PRED_NB_MB_Q8[ps * 9 + i];
             }
         }
@@ -243,15 +244,16 @@ fn silk_decode_nlsf(
 
 // Converts stabilized Q15 NLSFs to floating-point LPC predictor coefficients `a[0..order]` (RFC 6716 Section 4.2.7.5.5).
 fn silk_nlsf2a(nlsf: const i16[:], order: i64, a_out: f32[:]) {
+    guard (order == 10 || order == 16) && order >= 10 && order <= 16 && nlsf.len >= 16 && a_out.len >= 16 else { return; }
     let half = order >> 1;
     var cos_lsf: f64[16] = [0.0; 16];
     for i in order {
-        let idx = if order == 16 { SILK_NLSF2A_ORDERING_16[i] as i64 } else { SILK_NLSF2A_ORDERING_10[i] as i64 };
-        let f_q15: i32 = nlsf[idx];
+        let idx:   i64 = if order == 16 { SILK_NLSF2A_ORDERING_16[i] & 15 } else { SILK_NLSF2A_ORDERING_10[i] & 15 };
+        let f_q15: i32 = clamp(nlsf[idx] as i32, 0, 32767);
         let tab_i: i64 = (f_q15 >> 8);
         let frac:  f64 = ((f_q15 & 255)) * (1.0 / 256.0);
         let c0:    f64 = SILK_LSF_COS_TAB_Q12[tab_i];
-        let c1:    f64 = SILK_LSF_COS_TAB_Q12[min(tab_i + 1, 128)];
+        let c1:    f64 = SILK_LSF_COS_TAB_Q12[tab_i + 1];
         cos_lsf[i] = (c0 + (c1 - c0) * frac) * (1.0 / 8192.0);
     }
 
@@ -282,18 +284,18 @@ fn silk_nlsf2a(nlsf: const i16[:], order: i64, a_out: f32[:]) {
     }
 }
 
-// Splits `total` pulses into `(lo, hi)` using one SILK shell-code table.
-inline fn silk_shell_split(ec: OpusRangeDec&, pkt: const u8[:], total: i32, tbl: const u8[:]) -> i32, i32 {
+// Decodes the left-half pulse count `lo` (`0..total`) using one 152-byte SILK shell-code table.
+inline fn silk_shell_split_lo(ec: OpusRangeDec&, pkt: const u8[:], total: i32, tbl: const u8[152]&) -> i32 {
     if total <= 0 {
-        return 0, 0;
+        return 0;
     }
-    let off: i64 = SILK_SHELL_CODE_OFFSETS[clamp(total, 0, 16)];
-    let lo = ec.ec_dec_icdf(pkt, tbl[off..], 8);
-    return lo, total - lo;
+    let off: i64 = min(SILK_SHELL_CODE_OFFSETS[min(total as i64, 16)] as i64, 151);
+    return ec.ec_dec_icdf(pkt, tbl[off..], 8);
 }
 
 // Decodes one 16-sample SILK shell block in RFC 6716 Section 4.2.7.8.2 depth-first pre-order.
 fn silk_decode_shell_block(ec: OpusRangeDec&, pkt: const u8[:], sum_pulses: i32, out: i32[:]) {
+    guard out.len >= 16 else { return; }
     if sum_pulses <= 0 {
         for i in 16 {
             out[i] = 0;
@@ -301,27 +303,50 @@ fn silk_decode_shell_block(ec: OpusRangeDec&, pkt: const u8[:], sum_pulses: i32,
         return;
     }
 
-    let p8_0, p8_1 = silk_shell_split(ec, pkt, sum_pulses, SILK_SHELL_CODE_TABLE3[..]);
+    let p8_0 = silk_shell_split_lo(ec, pkt, sum_pulses, SILK_SHELL_CODE_TABLE3);
+    let p8_1 = sum_pulses - p8_0;
 
     // Left half (samples 0..7), depth-first.
-    let p4_0, p4_1 = silk_shell_split(ec, pkt, p8_0, SILK_SHELL_CODE_TABLE2[..]);
-    let p2_0, p2_1 = silk_shell_split(ec, pkt, p4_0, SILK_SHELL_CODE_TABLE1[..]);
-    out[0], out[1] = silk_shell_split(ec, pkt, p2_0, SILK_SHELL_CODE_TABLE0[..]);
-    out[2], out[3] = silk_shell_split(ec, pkt, p2_1, SILK_SHELL_CODE_TABLE0[..]);
+    let p4_0 = silk_shell_split_lo(ec, pkt, p8_0, SILK_SHELL_CODE_TABLE2);
+    let p4_1 = p8_0 - p4_0;
+    let p2_0 = silk_shell_split_lo(ec, pkt, p4_0, SILK_SHELL_CODE_TABLE1);
+    let p2_1 = p4_0 - p2_0;
+    let s0 = silk_shell_split_lo(ec, pkt, p2_0, SILK_SHELL_CODE_TABLE0);
+    out[0] = s0;
+    out[1] = p2_0 - s0;
+    let s2 = silk_shell_split_lo(ec, pkt, p2_1, SILK_SHELL_CODE_TABLE0);
+    out[2] = s2;
+    out[3] = p2_1 - s2;
 
-    let p2_2, p2_3 = silk_shell_split(ec, pkt, p4_1, SILK_SHELL_CODE_TABLE1[..]);
-    out[4], out[5] = silk_shell_split(ec, pkt, p2_2, SILK_SHELL_CODE_TABLE0[..]);
-    out[6], out[7] = silk_shell_split(ec, pkt, p2_3, SILK_SHELL_CODE_TABLE0[..]);
+    let p2_2 = silk_shell_split_lo(ec, pkt, p4_1, SILK_SHELL_CODE_TABLE1);
+    let p2_3 = p4_1 - p2_2;
+    let s4 = silk_shell_split_lo(ec, pkt, p2_2, SILK_SHELL_CODE_TABLE0);
+    out[4] = s4;
+    out[5] = p2_2 - s4;
+    let s6 = silk_shell_split_lo(ec, pkt, p2_3, SILK_SHELL_CODE_TABLE0);
+    out[6] = s6;
+    out[7] = p2_3 - s6;
 
     // Right half (samples 8..15), depth-first.
-    let p4_2, p4_3 = silk_shell_split(ec, pkt, p8_1, SILK_SHELL_CODE_TABLE2[..]);
-    let p2_4, p2_5 = silk_shell_split(ec, pkt, p4_2, SILK_SHELL_CODE_TABLE1[..]);
-    out[8], out[9] = silk_shell_split(ec, pkt, p2_4, SILK_SHELL_CODE_TABLE0[..]);
-    out[10], out[11] = silk_shell_split(ec, pkt, p2_5, SILK_SHELL_CODE_TABLE0[..]);
+    let p4_2 = silk_shell_split_lo(ec, pkt, p8_1, SILK_SHELL_CODE_TABLE2);
+    let p4_3 = p8_1 - p4_2;
+    let p2_4 = silk_shell_split_lo(ec, pkt, p4_2, SILK_SHELL_CODE_TABLE1);
+    let p2_5 = p4_2 - p2_4;
+    let s8 = silk_shell_split_lo(ec, pkt, p2_4, SILK_SHELL_CODE_TABLE0);
+    out[8] = s8;
+    out[9] = p2_4 - s8;
+    let s10 = silk_shell_split_lo(ec, pkt, p2_5, SILK_SHELL_CODE_TABLE0);
+    out[10] = s10;
+    out[11] = p2_5 - s10;
 
-    let p2_6, p2_7 = silk_shell_split(ec, pkt, p4_3, SILK_SHELL_CODE_TABLE1[..]);
-    out[12], out[13] = silk_shell_split(ec, pkt, p2_6, SILK_SHELL_CODE_TABLE0[..]);
-    out[14], out[15] = silk_shell_split(ec, pkt, p2_7, SILK_SHELL_CODE_TABLE0[..]);
+    let p2_6 = silk_shell_split_lo(ec, pkt, p4_3, SILK_SHELL_CODE_TABLE1);
+    let p2_7 = p4_3 - p2_6;
+    let s12 = silk_shell_split_lo(ec, pkt, p2_6, SILK_SHELL_CODE_TABLE0);
+    out[12] = s12;
+    out[13] = p2_6 - s12;
+    let s14 = silk_shell_split_lo(ec, pkt, p2_7, SILK_SHELL_CODE_TABLE0);
+    out[14] = s14;
+    out[15] = p2_7 - s14;
 }
 
 // Decodes the SILK pulse excitation vector `pulses[0..frame_len]` (RFC 6716 Section 4.2.7.8).
@@ -468,15 +493,28 @@ fn silk_apply_48k_delay(c: SilkChannelState&, buf: f32[:], n: i64) {
     }
 }
 
+const SILK_RESAMP_SCRATCH_LEN: i64 = 3216; // 640 (tmp1) + 1280 (tmp2) + 1296 (work)
+
 // Upsamples SILK channel audio from `fs_khz` (8, 12, or 16 kHz) to 48 kHz (`n_in * (48 / fs_khz)` samples).
-fn silk_resample_to_48k(c: SilkChannelState&, fs_khz: i64, in_buf: const f32[:], n_in: i64, out_48k: f32[:]) {
-    var tmp1: f32[640]  = [0.0; 640];
-    var tmp2: f32[1280] = [0.0; 1280];
+fn silk_resample_to_48k(
+    c:       SilkChannelState&,
+    fs_khz:  i64,
+    in_buf:  const f32[:],
+    n_in:    i64,
+    out_48k: f32[:],
+    scratch: f32[:],
+) {
+    guard n_in > 0 && n_in <= 320 && in_buf.len >= n_in else { return; }
+    guard scratch.len >= SILK_RESAMP_SCRATCH_LEN else { return; }
+    let tmp1 = scratch[0..640];
+    let tmp2 = scratch[640..1920];
+    let work = scratch[1920..3216];
 
     if fs_khz == 12 {
         // 12 -> 24 -> 48 kHz (exact 4x via 2 HQ 2x stages).
-        silk_resampler_up2_hq(c.up2_s0[0..3], c.up2_s1[0..3], in_buf, n_in, tmp1[..]);
-        silk_resampler_up2_hq(c.up2_s0[3..6], c.up2_s1[3..6], tmp1[..], n_in * 2, out_48k);
+        guard out_48k.len >= n_in * 4 else { return; }
+        silk_resampler_up2_hq(c.up2_s0[0..3], c.up2_s1[0..3], in_buf, n_in, tmp1);
+        silk_resampler_up2_hq(c.up2_s0[3..6], c.up2_s1[3..6], tmp1, n_in * 2, out_48k);
         silk_apply_48k_delay(c, out_48k, n_in * 4);
         return;
     }
@@ -485,20 +523,20 @@ fn silk_resample_to_48k(c: SilkChannelState&, fs_khz: i64, in_buf: const f32[:],
     // First bring 8 kHz up to 16 kHz via one 2x HQ stage, then 3x polyphase interpolation (16 -> 48 kHz).
     var src16_len = n_in;
     if fs_khz == 8 {
-        silk_resampler_up2_hq(c.up2_s0[0..3], c.up2_s1[0..3], in_buf, n_in, tmp1[..]);
+        silk_resampler_up2_hq(c.up2_s0[0..3], c.up2_s1[0..3], in_buf, n_in, tmp1);
         src16_len = n_in * 2;
     } else {
         for i in n_in {
             tmp1[i] = in_buf[i];
         }
     }
+    guard src16_len <= 320 && out_48k.len >= src16_len * 3 else { return; }
 
     // 16 -> 32 kHz (2x HQ), then linear/cubic 32 -> 48 kHz (ratio 2/3) using `SILK_RESAMPLER_FRAC_FIR_12`.
-    silk_resampler_up2_hq(c.up2_s0[3..6], c.up2_s1[3..6], tmp1[..], src16_len, tmp2[..]);
+    silk_resampler_up2_hq(c.up2_s0[3..6], c.up2_s1[3..6], tmp1, src16_len, tmp2);
     let n32 = src16_len * 2;
 
     // 32 -> 48 kHz: every 2 input samples produce 3 output samples via 4-point Catmull-Rom cubic interpolation.
-    var work: f32[1296] = [0.0; 1296];
     for i in 4 {
         work[i] = c.frac_hist[i];
     }
@@ -803,7 +841,9 @@ fn silk_decode_frame(
     channels:    i64,
     coded_ch:    i64,
     out_48k_pcm: f32[:],
+    scratch:     f32[:],
 ) -> CodecError {
+    guard scratch.len >= SILK_RESAMP_SCRATCH_LEN else { return CodecError.OutputBufferTooSmall; }
     guard fs_khz == 8 || fs_khz == 12 || fs_khz == 16 else { return CodecError.UnsupportedSampleRate; }
     guard frame_ms == 10 || frame_ms == 20 || frame_ms == 40 || frame_ms == 60 else {
         return CodecError.UnsupportedBlockSize;
@@ -908,10 +948,10 @@ fn silk_decode_frame(
         }
 
         // Resample to 48 kHz and write interleaved into `out_48k_pcm`.
-        silk_resample_to_48k(st.ch[0], fs_khz, mid_nat[..], native_len, pcm48_l[..]);
+        silk_resample_to_48k(st.ch[0], fs_khz, mid_nat[..], native_len, pcm48_l[..], scratch);
         let dst_off = f * out48_per_fr;
         if coded_ch == 2 {
-            silk_resample_to_48k(st.ch[1], fs_khz, side_nat[..], native_len, pcm48_r[..]);
+            silk_resample_to_48k(st.ch[1], fs_khz, side_nat[..], native_len, pcm48_r[..], scratch);
         }
 
         if channels == 1 {

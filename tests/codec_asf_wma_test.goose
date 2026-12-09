@@ -18,6 +18,7 @@
 // CHECK: corrupt pass
 
 import std;
+import etch from "../../goose-etch";
 import kometa from "..";
 
 const WMA_V1_ASF: u8[6902] = [

@@ -365,12 +365,11 @@ fn aiff_decode_f80_u32(src: const u8[:]) -> u32, bool {
     }
     let shift: u64 = (63 - e) as u64;
     let half:  u64 = (1 as u64) << (shift - 1);
-    var val: u64 = 0;
-    if mantissa <= 0xFFFF_FFFF_FFFF_FFFF - half {
-        val = (mantissa + half) >> shift;
+    let val: u64 = if mantissa <= 0xFFFF_FFFF_FFFF_FFFF - half {
+        (mantissa + half) >> shift
     } else {
-        val = (1 as u64) << ((e + 1) as u64);
-    }
+        (1 as u64) << ((e + 1) as u64)
+    };
     if val == 0 || val > AIFF_MAX_SAMPLE_RATE {
         return 0, false;
     }
@@ -427,7 +426,7 @@ fn aiff_finalize_frames(hdr: AiffHeader&, comm_frames: u64, raw_ssnd_bytes: u64)
     }
 }
 
-fn aiff_parse_comm(src: const u8[:], payload_off: i64, chunk_size_u32: u32, hdr: AiffHeader&) -> u64, CodecError {
+fn aiff_parse_comm(src: const u8[:], payload_off: i64, chunk_size_u32: u32, hdr: AiffHeader&) -> u32, CodecError {
     let min_comm = if hdr.is_aifc { AIFC_COMM_MIN_SIZE } else { AIFF_COMM_MIN_SIZE };
     guard chunk_size_u32 >= min_comm else { return 0, CodecError.InvalidHeader; }
 
@@ -462,13 +461,13 @@ fn aiff_parse_ssnd(
     payload_off:    i64,
     chunk_size_u32: u32,
     hdr:            AiffHeader&,
-) -> u64, CodecError {
+) -> u32, CodecError {
     guard chunk_size_u32 >= AIFF_SSND_HEADER_SIZE else { return 0, CodecError.InvalidHeader; }
     guard AIFF_SSND_HEADER_SIZE <= form_end - payload_off else { return 0, CodecError.NeedMoreInput; }
 
     let ssnd_off = codec_read_be_u32(src, payload_off);
     let ssnd_blk = codec_read_be_u32(src, payload_off + 4);
-    let avail_after_hdr: u64 = chunk_size_u32 - AIFF_SSND_HEADER_SIZE;
+    let avail_after_hdr: u32 = chunk_size_u32 - AIFF_SSND_HEADER_SIZE;
     guard ssnd_off <= avail_after_hdr else { return 0, CodecError.InvalidHeader; }
     let audio_off: i64 = payload_off + AIFF_SSND_HEADER_SIZE + ssnd_off;
     guard audio_off <= form_end else { return 0, CodecError.NeedMoreInput; }
@@ -514,8 +513,8 @@ fn aiff_parse_header(src: const u8[:]) -> AiffHeader, CodecError {
     var hdr = AiffHeader { is_aifc: is_aifc, .. };
     var have_comm = false;
     var have_ssnd = false;
-    var comm_frames:    u64 = 0;
-    var raw_ssnd_bytes: u64 = 0;
+    var comm_frames:    u32 = 0;
+    var raw_ssnd_bytes: u32 = 0;
     var pos:            i64 = AIFF_FORM_HEADER_SIZE;
 
     while pos < form_end {

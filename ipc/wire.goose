@@ -8,9 +8,9 @@ import std;
 import binary;
 import json;
 
-const CMD_COUNT: i64 = 43;
+const CMD_COUNT: i64 = 47;
 
-const CMD_NAMES: const u8[:][43] = [
+const CMD_NAMES: const u8[:][47] = [
     "none", "play", "pause", "toggle", "next", "prev",
     "seek_abs_ms", "seek_rel_ms", "volume", "volume_rel", "rate",
     "pitch", "crossfade", "crossfade_curve", "silence_trim", "repeat",
@@ -20,9 +20,10 @@ const CMD_NAMES: const u8[:][43] = [
     "open", "add", "q_remove", "q_move", "q_clear",
     "q_jump", "gen_start", "gen_stop", "rec_toggle", "clip",
     "cue", "swap", "quit",
+    "playlist_load", "playlist_save", "playlist_new", "playlist_delete",
 ];
 
-const CMD_KINDS: DaemonCmdKind[43] = [
+const CMD_KINDS: DaemonCmdKind[47] = [
     DaemonCmdKind.None, DaemonCmdKind.Play, DaemonCmdKind.Pause,
     DaemonCmdKind.Toggle, DaemonCmdKind.Next, DaemonCmdKind.Prev,
     DaemonCmdKind.SeekAbsMs, DaemonCmdKind.SeekRelMs, DaemonCmdKind.SetVolume,
@@ -39,6 +40,8 @@ const CMD_KINDS: DaemonCmdKind[43] = [
     DaemonCmdKind.RecordToggle, DaemonCmdKind.SaveClip,
     DaemonCmdKind.DeckCueUri, DaemonCmdKind.DeckSwap,
     DaemonCmdKind.Quit,
+    DaemonCmdKind.PlaylistLoad, DaemonCmdKind.PlaylistSave,
+    DaemonCmdKind.PlaylistNew, DaemonCmdKind.PlaylistDelete,
 ];
 
 fn cmd_kind_name(k: DaemonCmdKind) -> const u8[:] {
@@ -366,6 +369,13 @@ fn snapshot_to_json(snap: const DaemonStateSnapshot&, out: u8[>..]&) -> bool {
     if snap.clip_count > 0 { json_kv_int(out, true, "clips", snap.clip_count); }
     if snap.cued_active { json_kv_bool(out, true, "cued", true); }
     if snap.cued_title_len > 0 { json_kv_str(out, true, "cue_t", ipc_text(snap.cued_title, snap.cued_title_len)); }
+    json_kv_int(out, true, "q_rev", snap.queue_rev as! i64);
+    json_kv_int(out, true, "pl_rev", snap.playlist_rev as! i64);
+    if snap.active_playlist_len > 0 {
+        json_kv_str(out, true, "pl", ipc_text(snap.active_playlist, snap.active_playlist_len));
+    }
+    if snap.bitrate_kbps > 0 { json_kv_int(out, true, "br", snap.bitrate_kbps); }
+    if snap.bit_depth > 0 { json_kv_int(out, true, "bd", snap.bit_depth); }
     out.push('}');
     return true;
 }
@@ -375,6 +385,61 @@ fn presets_to_json(list: const DaemonPresetList&, out: u8[>..]&) {
     out.clear();
     out.append("{\"presets\":[");
     let n = clamp(list.count, 0, 64);
+    for i in n {
+        if i > 0 { out.push(','); }
+        json::format_string(out, ipc_text(list.names[i][..], list.lens[i]));
+    }
+    out.append("]}");
+}
+
+// Encodes full queue items into `DaemonQueueText` JSON (`{"rev":...,"cursor":...,"total":...,"items":[...]}`).
+// Excess items that would exceed `QUEUE_TEXT_CAP` (49152 bytes) are omitted safely so JSON stays valid.
+fn ipc_encode_queue_text(
+    rev:    u64,
+    cursor: i64,
+    total:  i64,
+    items:  const QueueItemRef[:],
+    out:    DaemonQueueText&,
+) -> bool {
+    out = DaemonQueueText { rev: rev, .. };
+    var buf: u8[>..] = [];
+    buf.push('{');
+    json_kv_int(buf, false, "rev", rev as! i64);
+    json_kv_int(buf, true, "cursor", cursor);
+    json_kv_int(buf, true, "total", total);
+    buf.append(",\"items\":[");
+    guard buf.len + 2 <= QUEUE_TEXT_CAP else { return false; }
+
+    var item_buf: u8[>..] = [];
+    var emitted:  i64     = 0;
+    for &it in items {
+        item_buf.clear();
+        if emitted > 0 { item_buf.push(','); }
+        item_buf.push('{');
+        json_kv_str(item_buf, false, "uri", it.uri);
+        json_kv_str(item_buf, true, "label", it.label);
+        json_kv_int(item_buf, true, "duration_ms", it.duration_ms as! i64);
+        json_kv_bool(item_buf, true, "is_stream", it.is_stream);
+        item_buf.push('}');
+        if buf.len + item_buf.len + 2 > QUEUE_TEXT_CAP {
+            break;
+        }
+        buf.append(item_buf[..]);
+        emitted += 1;
+    }
+    buf.append("]}");
+    ipc_set_text16(out.data, out.len, buf[..]);
+    return true;
+}
+
+// Serializes `list` to JSON (`{"rev":...,"active":"...","playlists":["..."]}`).
+fn playlists_to_json(list: const DaemonPlaylistList&, out: u8[>..]&) {
+    out.clear();
+    out.push('{');
+    json_kv_int(out, false, "rev", list.rev as! i64);
+    json_kv_str(out, true, "active", ipc_text(list.active, list.active_len));
+    out.append(",\"playlists\":[");
+    let n = clamp(list.count, 0, PLAYLIST_LIST_CAP);
     for i in n {
         if i > 0 { out.push(','); }
         json::format_string(out, ipc_text(list.names[i][..], list.lens[i]));
@@ -479,7 +544,58 @@ fn snapshot_from_json(raw: const u8[:], out: DaemonStateSnapshot&) -> bool {
         else if key == "clips" { out.clip_count = clamp(json::read_int(r), 0, 65535) as! u16; }
         else if key == "cued" { out.cued_active = json::read_bool(r); }
         else if key == "cue_t" { ipc_set_text8(out.cued_title, out.cued_title_len, json::read_string(r, scratch)); }
+        else if key == "q_rev" { out.queue_rev = max(0, json::read_int(r)) as! u64; }
+        else if key == "pl_rev" { out.playlist_rev = max(0, json::read_int(r)) as! u64; }
+        else if key == "pl" { ipc_set_text8(out.active_playlist, out.active_playlist_len, json::read_string(r, scratch)); }
+        else if key == "br" { out.bitrate_kbps = clamp(json::read_int(r), 0, 0xFFFF_FFFF) as! u32; }
+        else if key == "bd" { out.bit_depth = clamp(json::read_int(r), 0, 255) as! u8; }
         else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r);
+}
+
+fn wire_read_queue_json_item(r: json::Reader&, scratch: u8[>..]&) -> QueueJsonItem {
+    var it = QueueJsonItem { .. };
+    json::each_member(r) { key =>
+        if key == "uri" { ipc_set_text16(it.uri, it.uri_len, json::read_string(r, scratch)); }
+        else if key == "label" { ipc_set_text8(it.label, it.label_len, json::read_string(r, scratch)); }
+        else if key == "duration_ms" { it.duration_ms = max(0, json::read_int(r)) as! u64; }
+        else if key == "is_stream" { it.is_stream = json::read_bool(r); }
+        else { json::skip(r); }
+    };
+    return it;
+}
+
+// Parses a full queue JSON payload emitted by `ipc_encode_queue_text` (`GET /api/v1/queue`).
+fn queue_json_decode(
+    raw:        const u8[:],
+    out_rev:    u64&,
+    out_cursor: i64&,
+    out_total:  i64&,
+    out_items:  QueueJsonItem[:],
+    out_count:  i64&,
+) -> bool {
+    out_rev = 0;
+    out_cursor = -1;
+    out_total = 0;
+    out_count = 0;
+    var r = json::reader(raw);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { key =>
+        if key == "rev" { out_rev = max(0, json::read_int(r)) as! u64; }
+        else if key == "cursor" { out_cursor = json::read_int(r); }
+        else if key == "total" { out_total = max(0, json::read_int(r)); }
+        else if key == "items" {
+            json::each_element(r) {
+                let it = wire_read_queue_json_item(r, scratch);
+                if out_count < out_items.len {
+                    out_items[out_count] = it;
+                    out_count += 1;
+                }
+            };
+        } else {
             json::skip(r);
         }
     };
@@ -496,6 +612,33 @@ fn presets_from_json(raw: const u8[:], out: DaemonPresetList&) -> bool {
             json::each_element(r) {
                 let nm = json::read_string(r, scratch);
                 if out.count < 64 {
+                    var ln: u8 = 0;
+                    ipc_set_text8(out.names[out.count][..], ln, nm);
+                    out.lens[out.count] = ln;
+                    out.count += 1;
+                }
+            };
+        } else {
+            json::skip(r);
+        }
+    };
+    return json::finish(r);
+}
+
+// Parses `{"rev":...,"active":"...","playlists":["..."]}` into `out`.
+fn playlists_from_json(raw: const u8[:], out: DaemonPlaylistList&) -> bool {
+    out = DaemonPlaylistList { .. };
+    var r = json::reader(raw);
+    var scratch: u8[>..] = [];
+    json::each_member(r) { key =>
+        if key == "rev" {
+            out.rev = max(0, json::read_int(r)) as! u64;
+        } else if key == "active" {
+            ipc_set_text8(out.active, out.active_len, json::read_string(r, scratch));
+        } else if key == "playlists" {
+            json::each_element(r) {
+                let nm = json::read_string(r, scratch);
+                if out.count < PLAYLIST_LIST_CAP {
                     var ln: u8 = 0;
                     ipc_set_text8(out.names[out.count][..], ln, nm);
                     out.lens[out.count] = ln;

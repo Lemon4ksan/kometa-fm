@@ -126,7 +126,8 @@ inline fn codec_matches_prefix(s: const u8[:], lit: const u8[:]) -> bool {
 // Skips any leading ID3v2.2/2.3/2.4 tag(s) at offset 0 without importing `media/`.
 fn codec_skip_id3v2(src: const u8[:]) -> i64, CodecError {
     var pos: i64 = 0;
-    while pos + 3 <= src.len && src[pos] == 'I' && src[pos + 1] == 'D' && src[pos + 2] == '3' {
+    let slen = src.len;
+    while pos + 3 <= slen && src[pos] == 'I' && src[pos + 1] == 'D' && src[pos + 2] == '3' {
         guard pos + 10 <= src.len else { return 0, CodecError.NeedMoreInput; }
         let b6 = src[pos + 6];
         let b7 = src[pos + 7];
@@ -280,68 +281,25 @@ fn codec_probe_stream_format(rem: const u8[:], had_id3: bool, full_src: const u8
     return AudioFormat.Unknown, CodecError.InvalidMagic;
 }
 
-inline fn audio_sync_downmix_flags(dec: AudioDecoder&, enabled: bool) {
+inline fn audio_sync_downmix_flags<D>(dec: D&, enabled: bool) {
     dec.downmix_stereo = enabled;
-    dec.aac.downmix_stereo = enabled;
-    dec.alac.downmix_stereo = enabled;
-    dec.ac3.downmix_stereo = enabled;
-    dec.wma.downmix_stereo = enabled;
+    if dec.has_aac() {
+        dec.aac_ref().set_downmix_stereo(enabled);
+    }
+    if dec.has_alac() {
+        dec.alac_ref().set_downmix_stereo(enabled);
+    }
+    if dec.has_ac3() {
+        dec.ac3_ref().set_downmix_stereo(enabled);
+    }
+    if dec.has_wma() {
+        dec.wma_ref().set_downmix_stereo(enabled);
+    }
 }
 
 // Clears active sub-decoder state while preserving `downmix_stereo` preference.
-fn audio_decoder_clear_stream(dec: AudioDecoder&) {
-    match dec.format {
-        Wav => {
-            dec.wav = WavDecoder { .. };
-        },
-        Aiff => {
-            dec.aiff = AiffDecoder { .. };
-        },
-        Dsd => {
-            dec.dsd = DsdDecoder { .. };
-        },
-        Flac => {
-            dec.flac.reset();
-        },
-        Alac => {
-            dec.alac.reset();
-        },
-        OggFlac => {
-            dec.ogg_flac.reset();
-        },
-        Mp3 => {
-            dec.mp3.reset();
-        },
-        OggVorbis => {
-            dec.vorbis.reset();
-        },
-        OggOpus => {
-            dec.opus.reset();
-        },
-        AacAdts => {
-            dec.aac.reset();
-        },
-        Ac3 => {
-            dec.ac3.reset();
-        },
-        Eac3 => {
-            dec.ac3.reset();
-        },
-        WavPack => {
-            dec.wavpack.reset();
-        },
-        Ape => {
-            dec.ape.reset();
-        },
-        Mpc => {
-            dec.mpc.reset();
-        },
-        Wma => {
-            dec.wma.reset();
-        },
-        Pcm => {},
-        Unknown => {},
-    }
+fn audio_decoder_clear_stream<D>(dec: D&) {
+    dec.clear_stream_slots();
     dec.format = AudioFormat.Unknown;
     dec.stream_info = AudioStreamInfo { .. };
     dec.src_pos = 0;
@@ -358,67 +316,136 @@ fn audio_decoder_clear_stream(dec: AudioDecoder&) {
 
 // Resets all sub-decoder state, `downmix_stereo`, and cursor fields to uninitialized defaults.
 fn reset(dec: AudioDecoder&) {
-    audio_decoder_clear_stream(dec);
-    audio_sync_downmix_flags(dec, false);
+    codec_dec_reset(dec);
+}
+
+inline fn codec_dec_info<D>(dec: const D&) -> AudioStreamInfo {
+    return dec.stream_info;
 }
 
 // Returns the parsed `AudioStreamInfo` descriptor (`format == Unknown` if not initialized).
 inline fn info(dec: const AudioDecoder&) -> AudioStreamInfo {
-    return dec.stream_info;
+    return codec_dec_info(dec);
+}
+
+inline fn codec_dec_is_ready<D>(dec: const D&) -> bool {
+    return dec.ready;
 }
 
 // Returns `true` when `dec.init` or `dec.init_raw_*` succeeded and the decoder is ready.
 inline fn is_ready(dec: const AudioDecoder&) -> bool {
-    return dec.ready;
+    return codec_dec_is_ready(dec);
+}
+
+inline fn codec_dec_position_frames<D>(dec: const D&) -> u64 {
+    return dec.current_frame + (dec.seek_skip_frames as! u64);
 }
 
 // Returns the current 0-based output frame index (equal to the next emitted PCM frame).
 inline fn position_frames(dec: const AudioDecoder&) -> u64 {
-    return dec.current_frame + (dec.seek_skip_frames as! u64);
+    return codec_dec_position_frames(dec);
+}
+
+inline fn codec_dec_position_ms<D>(dec: const D&) -> u64 {
+    guard dec.ready && dec.stream_info.sample_rate > 0 else { return 0; }
+    let sr_u64: u64 = dec.stream_info.sample_rate;
+    return (codec_dec_position_frames(dec) * 1000) / sr_u64;
 }
 
 // Returns the current playhead position in milliseconds (`0` if sample rate unknown).
 inline fn position_ms(dec: const AudioDecoder&) -> u64 {
-    guard dec.ready && dec.stream_info.sample_rate > 0 else { return 0; }
-    let sr_u64: u64 = dec.stream_info.sample_rate;
-    return (dec.position_frames() * 1000) / sr_u64;
+    return codec_dec_position_ms(dec);
+}
+
+inline fn wav_ref(dec: AudioDecoder&) -> WavDecoder& { return dec.wav; }
+inline fn aiff_ref(dec: AudioDecoder&) -> AiffDecoder& { return dec.aiff; }
+inline fn dsd_ref(dec: AudioDecoder&) -> DsdDecoder& { return dec.dsd; }
+inline fn flac_ref(dec: AudioDecoder&) -> FlacDecoder& { return dec.flac; }
+inline fn alac_ref(dec: AudioDecoder&) -> AlacDecoder& { return dec.alac; }
+inline fn ogg_flac_ref(dec: AudioDecoder&) -> OggFlacDecoder& { return dec.ogg_flac; }
+inline fn mp3_ref(dec: AudioDecoder&) -> Mp3Decoder& { return dec.mp3; }
+inline fn vorbis_ref(dec: AudioDecoder&) -> OggVorbisDecoder& { return dec.vorbis; }
+inline fn opus_ref(dec: AudioDecoder&) -> OggOpusDecoder& { return dec.opus; }
+inline fn aac_ref(dec: AudioDecoder&) -> AacDecoder& { return dec.aac; }
+inline fn ac3_ref(dec: AudioDecoder&) -> Ac3Decoder& { return dec.ac3; }
+inline fn wavpack_ref(dec: AudioDecoder&) -> WavPackDecoder& { return dec.wavpack; }
+inline fn ape_ref(dec: AudioDecoder&) -> ApeDecoder& { return dec.ape; }
+inline fn mpc_ref(dec: AudioDecoder&) -> MpcDecoder& { return dec.mpc; }
+inline fn wma_ref(dec: AudioDecoder&) -> WmaDecoder& { return dec.wma; }
+
+inline fn has_wav(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_aiff(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_dsd(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_flac(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_alac(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_ogg_flac(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_mp3(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_vorbis(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_opus(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_aac(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_ac3(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_wavpack(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_ape(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_mpc(dec: const AudioDecoder&) -> bool { return true; }
+inline fn has_wma(dec: const AudioDecoder&) -> bool { return true; }
+
+inline fn ogg_flac_discard_pos(dec: const AudioDecoder&) -> i64 { return dec.ogg_flac.ogg.safe_discard_pos(); }
+inline fn vorbis_discard_pos(dec: const AudioDecoder&) -> i64 { return dec.vorbis.ogg.safe_discard_pos(); }
+inline fn opus_discard_pos(dec: const AudioDecoder&) -> i64 { return dec.opus.ogg.safe_discard_pos(); }
+inline fn mpc_discard_pos(dec: const AudioDecoder&) -> i64 { return dec.mpc.safe_discard_pos(); }
+
+fn clear_stream_slots(dec: AudioDecoder&) {
+    match dec.format {
+        Wav => { dec.wav = WavDecoder { .. }; },
+        Aiff => { dec.aiff = AiffDecoder { .. }; },
+        Dsd => { dec.dsd = DsdDecoder { .. }; },
+        Flac => { dec.flac.reset(); },
+        Alac => { dec.alac.reset(); },
+        OggFlac => { dec.ogg_flac.reset(); },
+        Mp3 => { dec.mp3.reset(); },
+        OggVorbis => { dec.vorbis.reset(); },
+        OggOpus => { dec.opus.reset(); },
+        AacAdts => { dec.aac.reset(); },
+        Ac3 => { dec.ac3.reset(); },
+        Eac3 => { dec.ac3.reset(); },
+        WavPack => { dec.wavpack.reset(); },
+        Ape => { dec.ape.reset(); },
+        Mpc => { dec.mpc.reset(); },
+        Wma => { dec.wma.reset(); },
+        Pcm => {},
+        Unknown => {},
+    }
+}
+
+fn codec_dec_reset<D>(dec: D&) {
+    audio_decoder_clear_stream(dec);
+    audio_sync_downmix_flags(dec, false);
+}
+
+// Generic `cursor_offset` implementation shared across `AudioDecoder` and lazy daemon decoders.
+inline fn codec_dec_cursor_offset<D>(dec: const D&) -> i64 {
+    if !dec.ready || dec.raw_mode {
+        return 0;
+    }
+    match dec.format {
+        OggFlac => { return dec.src_pos + dec.ogg_flac_discard_pos(); },
+        OggVorbis => { return dec.src_pos + dec.vorbis_discard_pos(); },
+        OggOpus => { return dec.src_pos + dec.opus_discard_pos(); },
+        Mpc => { return dec.src_pos + dec.mpc_discard_pos(); },
+        Wav, Pcm, Aiff, Dsd, Flac, Alac, Mp3, AacAdts, Ac3, Eac3, WavPack, Ape, Wma, Unknown => {
+            return dec.src_pos;
+        },
+    }
 }
 
 // Returns safe discard cursor in bytes from the start of `src`.
 // Preserves active Ogg page headers so callers can discard `src[..cursor]` and call `rebase_input`.
 inline fn cursor_offset(dec: const AudioDecoder&) -> i64 {
-    if !dec.ready || dec.raw_mode {
-        return 0;
-    }
-    match dec.format {
-        OggFlac => { return dec.src_pos + dec.ogg_flac.ogg.safe_discard_pos(); },
-        OggVorbis => { return dec.src_pos + dec.vorbis.ogg.safe_discard_pos(); },
-        OggOpus => { return dec.src_pos + dec.opus.ogg.safe_discard_pos(); },
-        Mpc => { return dec.src_pos + dec.mpc.safe_discard_pos(); },
-        Wav => { return dec.src_pos; },
-        Pcm => { return dec.src_pos; },
-        Aiff => { return dec.src_pos; },
-        Dsd => { return dec.src_pos; },
-        Flac => { return dec.src_pos; },
-        Alac => { return dec.src_pos; },
-        Mp3 => { return dec.src_pos; },
-        AacAdts => { return dec.src_pos; },
-        Ac3 => { return dec.src_pos; },
-        Eac3 => { return dec.src_pos; },
-        WavPack => { return dec.src_pos; },
-        Ape => { return dec.src_pos; },
-        Wma => { return dec.src_pos; },
-        Unknown => { return dec.src_pos; },
-    }
+    return codec_dec_cursor_offset(dec);
 }
 
-// Shifts `dec` internal cursors cleanly after caller discards `consumed` prefix bytes from the
-// streaming input buffer (enables O(1)-memory sliding-window decoding for live radio / MSE).
-//
-// Example:
-//   let drop = dec.cursor_offset();
-//   if drop > 0 { buf_shift(buf, drop); dec.rebase_input(drop); }
-fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
+// Generic `rebase_input` implementation shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_rebase_input<D>(dec: D&, consumed: i64) -> bool {
     guard consumed >= 0 else { return false; }
     if consumed == 0 {
         return true;
@@ -428,7 +455,7 @@ fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
     match dec.format {
         OggFlac => {
             if consumed > dec.src_pos {
-                guard dec.ogg_flac.ogg.rebase(consumed - dec.src_pos) else { return false; }
+                guard dec.ogg_flac_ref().ogg.rebase(consumed - dec.src_pos) else { return false; }
                 dec.src_pos = 0;
             } else {
                 dec.src_pos -= consumed;
@@ -436,7 +463,7 @@ fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
         },
         OggVorbis => {
             if consumed > dec.src_pos {
-                guard dec.vorbis.ogg.rebase(consumed - dec.src_pos) else { return false; }
+                guard dec.vorbis_ref().ogg.rebase(consumed - dec.src_pos) else { return false; }
                 dec.src_pos = 0;
             } else {
                 dec.src_pos -= consumed;
@@ -444,7 +471,7 @@ fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
         },
         OggOpus => {
             if consumed > dec.src_pos {
-                guard dec.opus.ogg.rebase(consumed - dec.src_pos) else { return false; }
+                guard dec.opus_ref().ogg.rebase(consumed - dec.src_pos) else { return false; }
                 dec.src_pos = 0;
             } else {
                 dec.src_pos -= consumed;
@@ -452,7 +479,7 @@ fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
         },
         Mpc => {
             if consumed > dec.src_pos {
-                guard dec.mpc.rebase(consumed - dec.src_pos) else { return false; }
+                guard dec.mpc_ref().rebase(consumed - dec.src_pos) else { return false; }
                 dec.src_pos = 0;
             } else {
                 dec.src_pos -= consumed;
@@ -470,6 +497,16 @@ fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
     dec.data_start_pos -= consumed;
     dec.rebased_bytes += consumed;
     return true;
+}
+
+// Shifts `dec` internal cursors cleanly after caller discards `consumed` prefix bytes from the
+// streaming input buffer (enables O(1)-memory sliding-window decoding for live radio / MSE).
+//
+// Example:
+//   let drop = dec.cursor_offset();
+//   if drop > 0 { buf_shift(buf, drop); dec.rebase_input(drop); }
+fn rebase_input(dec: AudioDecoder&, consumed: i64) -> bool {
+    return codec_dec_rebase_input(dec, consumed);
 }
 
 // Downmixes `frames` interleaved SMPTE PCM frames (`1..8` ch) into interleaved stereo `out_stereo`
@@ -593,19 +630,20 @@ fn downmix_to_stereo_inplace(pcm: f32[:], frames: i64, channels: i64) -> i64 {
     return frames;
 }
 
-// Enables or disables automatic ITU-R BS.775 stereo downmix for multichannel (>2 ch) streams.
-fn set_downmix_stereo(dec: AudioDecoder&, enabled: bool) {
-    dec.downmix_stereo = enabled;
-    dec.aac.set_downmix_stereo(enabled);
-    dec.alac.set_downmix_stereo(enabled);
-    dec.ac3.set_downmix_stereo(enabled);
-    dec.wma.set_downmix_stereo(enabled);
+// Generic `set_downmix_stereo` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_set_downmix_stereo<D>(dec: D&, enabled: bool) {
+    audio_sync_downmix_flags(dec, enabled);
     if dec.ready && dec.raw_channels > 2 {
         dec.stream_info.channels = if enabled { 2 } else { dec.raw_channels };
     }
 }
 
-inline fn audio_sync_stream_channels(dec: AudioDecoder&, raw_ch: u8) {
+// Enables or disables automatic ITU-R BS.775 stereo downmix for multichannel (>2 ch) streams.
+fn set_downmix_stereo(dec: AudioDecoder&, enabled: bool) {
+    codec_dec_set_downmix_stereo(dec, enabled);
+}
+
+inline fn audio_sync_stream_channels<D>(dec: D&, raw_ch: u8) {
     dec.raw_channels = raw_ch;
     if dec.downmix_stereo && raw_ch > 2 {
         dec.stream_info.channels = 2;
@@ -614,7 +652,7 @@ inline fn audio_sync_stream_channels(dec: AudioDecoder&, raw_ch: u8) {
     }
 }
 
-fn audio_init_ac3_stream(dec: AudioDecoder&, rem: const u8[:], id3_off: i64) -> CodecError {
+fn audio_init_ac3_stream<D>(dec: D&, rem: const u8[:], id3_off: i64) -> CodecError {
     let hdr, herr = ac3_parse_header(rem);
     if !herr.ok() {
         return herr;
@@ -636,7 +674,8 @@ fn audio_init_ac3_stream(dec: AudioDecoder&, rem: const u8[:], id3_off: i64) -> 
     var total_ch: i64 = hdr.channels;
     if hdr.is_eac3 {
         var n_dep: i64 = 0;
-        while n_dep < 3 && au_bytes + AC3_MIN_HEADER_BYTES <= rem.len {
+        let rlen = rem.len;
+        while n_dep < 3 && au_bytes + AC3_MIN_HEADER_BYTES <= rlen {
             if rem[au_bytes] != AC3_SYNC_HI || rem[au_bytes + 1] != AC3_SYNC_LO {
                 break;
             }
@@ -657,17 +696,18 @@ fn audio_init_ac3_stream(dec: AudioDecoder&, rem: const u8[:], id3_off: i64) -> 
     }
 
     let keep_dm = dec.downmix_stereo;
-    dec.ac3.reset();
-    dec.ac3.downmix_stereo = keep_dm;
-    dec.ac3.sample_rate = hdr.sample_rate;
-    dec.ac3.channels = total_ch as! u8;
-    dec.ac3.output_channels = if keep_dm && total_ch > 2 { 2 } else { total_ch as! u8 };
-    dec.ac3.acmod = hdr.acmod;
-    dec.ac3.lfe_on = hdr.lfe_on;
-    dec.ac3.is_eac3 = hdr.is_eac3;
-    dec.ac3.channel_mask = ac3_canon_channel_mask(hdr.acmod, hdr.lfe_on, total_ch);
+    let ac3 .= dec.ac3_ref();
+    ac3.reset();
+    ac3.downmix_stereo = keep_dm;
+    ac3.sample_rate = hdr.sample_rate;
+    ac3.channels = total_ch as! u8;
+    ac3.output_channels = if keep_dm && total_ch > 2 { 2 } else { total_ch as! u8 };
+    ac3.acmod = hdr.acmod;
+    ac3.lfe_on = hdr.lfe_on;
+    ac3.is_eac3 = hdr.is_eac3;
+    ac3.channel_mask = ac3_canon_channel_mask(hdr.acmod, hdr.lfe_on, total_ch);
     dec.format = if hdr.is_eac3 { AudioFormat.Eac3 } else { AudioFormat.Ac3 };
-    dec.stream_info = dec.ac3.to_audio_info();
+    dec.stream_info = ac3.to_audio_info();
     dec.stream_info.format = dec.format;
     dec.raw_channels = total_ch as! u8;
     dec.src_pos = id3_off;
@@ -675,14 +715,8 @@ fn audio_init_ac3_stream(dec: AudioDecoder&, rem: const u8[:], id3_off: i64) -> 
     return CodecError.None;
 }
 
-// Auto-detects audio format (skipping leading ID3v2 tags) and parses container/stream headers.
-// Preserves `dec.downmix_stereo` and rolls `dec` back cleanly on any error.
-//
-// Example:
-//   var dec = kometa_codec::AudioDecoder { .. };
-//   let err = dec.init(audio_bytes);
-//   assert(err.ok() && dec.is_ready());
-fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
+// Generic `init` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init<D>(dec: D&, src: const u8[:]) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
@@ -710,7 +744,8 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             if !err.ok() {
                 return err;
             }
-            dec.wav = wav_dec;
+            let wav .= dec.wav_ref();
+            wav = wav_dec;
             dec.format = AudioFormat.Wav;
             dec.stream_info = wav_dec.header.info;
             audio_sync_stream_channels(dec, dec.stream_info.channels);
@@ -722,7 +757,8 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             if !err.ok() {
                 return err;
             }
-            dec.aiff = aiff_dec;
+            let aiff .= dec.aiff_ref();
+            aiff = aiff_dec;
             dec.format = AudioFormat.Aiff;
             dec.stream_info = aiff_dec.to_audio_info();
             dec.stream_info.format = AudioFormat.Aiff;
@@ -735,7 +771,8 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             if !err.ok() {
                 return err;
             }
-            dec.dsd = dsd_dec;
+            let dsd .= dec.dsd_ref();
+            dsd = dsd_dec;
             dec.format = AudioFormat.Dsd;
             dec.stream_info = dsd_dec.to_audio_info();
             dec.stream_info.format = AudioFormat.Dsd;
@@ -744,81 +781,88 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             dec.data_start_pos = dec.src_pos;
         },
         Flac => {
-            dec.flac.reset();
-            let frame_off, err = dec.flac.parse_stream_header(rem);
+            let flac .= dec.flac_ref();
+            flac.reset();
+            let frame_off, err = flac.parse_stream_header(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.Flac;
-            dec.stream_info = dec.flac.stream_info.to_audio_info();
+            dec.stream_info = flac.stream_info.to_audio_info();
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off + frame_off;
             dec.data_start_pos = dec.src_pos;
         },
         OggFlac => {
-            let err = dec.ogg_flac.parse_headers(rem);
+            let ogg_flac .= dec.ogg_flac_ref();
+            let err = ogg_flac.parse_headers(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.OggFlac;
-            dec.stream_info = dec.ogg_flac.to_audio_info();
+            dec.stream_info = ogg_flac.to_audio_info();
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
         },
         OggVorbis => {
-            let err = dec.vorbis.parse_headers(rem);
+            let vorbis .= dec.vorbis_ref();
+            let err = vorbis.parse_headers(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.OggVorbis;
-            dec.stream_info = dec.vorbis.to_audio_info();
+            dec.stream_info = vorbis.to_audio_info();
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
         },
         OggOpus => {
-            let err = dec.opus.parse_headers(rem);
+            let opus .= dec.opus_ref();
+            let err = opus.parse_headers(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.OggOpus;
-            dec.stream_info = dec.opus.to_audio_info();
+            dec.stream_info = opus.to_audio_info();
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
         },
         WavPack => {
-            let err = dec.wavpack.init(rem);
+            let wv .= dec.wavpack_ref();
+            let err = wv.init(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.WavPack;
-            dec.stream_info = dec.wavpack.to_audio_info();
+            dec.stream_info = wv.to_audio_info();
             dec.stream_info.format = AudioFormat.WavPack;
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
         },
         Ape => {
-            let err = dec.ape.init(rem);
+            let ape .= dec.ape_ref();
+            let err = ape.init(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.Ape;
-            dec.stream_info = dec.ape.to_audio_info();
+            dec.stream_info = ape.to_audio_info();
             dec.stream_info.format = AudioFormat.Ape;
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
         },
         Mpc => {
-            let err = dec.mpc.init(rem);
+            let mpc .= dec.mpc_ref();
+            let err = mpc.init(rem);
             if !err.ok() {
                 return err;
             }
             dec.format = AudioFormat.Mpc;
-            dec.stream_info = dec.mpc.to_audio_info();
+            dec.stream_info = mpc.to_audio_info();
             audio_sync_stream_channels(dec, dec.stream_info.channels);
             dec.src_pos = id3_off;
             dec.data_start_pos = id3_off;
@@ -867,14 +911,15 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             if !ok {
                 return if !err0.ok() { err0 } else { CodecError.InvalidHeader };
             }
-            dec.mp3.reset();
-            dec.mp3.last_header = hdr;
+            let mp3 .= dec.mp3_ref();
+            mp3.reset();
+            mp3.last_header = hdr;
             dec.format = AudioFormat.Mp3;
             dec.stream_info = hdr.to_audio_info();
             if sync_off + hdr.frame_bytes <= src.len {
                 let xing, xok = mp3_parse_xing_header(src[sync_off..sync_off + hdr.frame_bytes], hdr);
                 if xok {
-                    dec.mp3.xing = xing;
+                    mp3.xing = xing;
                     if xing.has_frames {
                         dec.stream_info.total_frames = xing.total_frames * (hdr.samples_per_frame as! u64);
                     }
@@ -916,18 +961,20 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
             if !ok {
                 return if !err0.ok() { err0 } else { CodecError.InvalidHeader };
             }
-            dec.aac.reset();
-            dec.aac.last_header = hdr;
-            dec.aac.sample_rate = hdr.sample_rate;
-            dec.aac.core_sample_rate = hdr.sample_rate;
-            dec.aac.sr_idx = hdr.sr_idx;
-            dec.aac.raw_channels = hdr.channels;
-            dec.aac.channels = if dec.aac.downmix_stereo && hdr.channels > 2 { 2 } else { hdr.channels };
-            dec.aac.is_adts = true;
-            dec.aac.initialized = true;
+            let aac .= dec.aac_ref();
+            aac.reset();
+            aac.set_downmix_stereo(keep_dm);
+            aac.last_header = hdr;
+            aac.sample_rate = hdr.sample_rate;
+            aac.core_sample_rate = hdr.sample_rate;
+            aac.sr_idx = hdr.sr_idx;
+            aac.raw_channels = hdr.channels;
+            aac.channels = if aac.downmix_stereo && hdr.channels > 2 { 2 } else { hdr.channels };
+            aac.is_adts = true;
+            aac.initialized = true;
             dec.format = AudioFormat.AacAdts;
-            dec.stream_info = dec.aac.to_audio_info();
-            dec.raw_channels = dec.aac.raw_channels;
+            dec.stream_info = aac.to_audio_info();
+            dec.raw_channels = aac.raw_channels;
             dec.src_pos = sync_off;
             dec.data_start_pos = sync_off;
         },
@@ -941,9 +988,19 @@ fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
     return CodecError.None;
 }
 
-// Prepares a raw-initialized `AudioDecoder` for a container seek (clears overlap, MDCT, synthesis,
-// and bit-reservoir buffers while retaining container header/table/ASC state).
-fn flush_raw_state(dec: AudioDecoder&) -> bool {
+// Auto-detects audio format (skipping leading ID3v2 tags) and parses container/stream headers.
+// Preserves `dec.downmix_stereo` and rolls `dec` back cleanly on any error.
+//
+// Example:
+//   var dec = kometa_codec::AudioDecoder { .. };
+//   let err = dec.init(audio_bytes);
+//   assert(err.ok() && dec.is_ready());
+fn init(dec: AudioDecoder&, src: const u8[:]) -> CodecError {
+    return codec_dec_init(dec, src);
+}
+
+// Generic `flush_raw_state` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_flush_raw_state<D>(dec: D&) -> bool {
     guard dec.ready else { return false; }
     dec.seek_skip_frames = 0;
     dec.current_frame = 0;
@@ -951,68 +1008,71 @@ fn flush_raw_state(dec: AudioDecoder&) -> bool {
         Wav => { return true; },
         Pcm => { return true; },
         Aiff => {
-            dec.aiff.bytes_read = 0;
+            dec.aiff_ref().bytes_read = 0;
             return true;
         },
         Dsd => {
-            dec.dsd.flush();
+            dec.dsd_ref().flush();
             return true;
         },
         Flac => {
-            dec.flac.ch_buf[0] = 0;
+            dec.flac_ref().ch_buf[0] = 0;
             return true;
         },
         Alac => {
-            dec.alac.flush();
+            dec.alac_ref().flush();
             return true;
         },
         OggFlac => {
             return true;
         },
         Mp3 => {
-            let hdr = dec.mp3.last_header;
-            let xing = dec.mp3.xing;
-            dec.mp3.reset();
-            dec.mp3.last_header = hdr;
-            dec.mp3.xing = xing;
+            let mp3 .= dec.mp3_ref();
+            let hdr = mp3.last_header;
+            let xing = mp3.xing;
+            mp3.reset();
+            mp3.last_header = hdr;
+            mp3.xing = xing;
             return true;
         },
         OggVorbis => {
-            dec.vorbis.has_prev = false;
-            dec.vorbis.prev_n = 0;
+            let v .= dec.vorbis_ref();
+            v.has_prev = false;
+            v.prev_n = 0;
             return true;
         },
         OggOpus => {
-            opus_reset_streams(dec.opus);
-            dec.opus.skip_remaining = 0;
+            let op .= dec.opus_ref();
+            opus_reset_streams(op);
+            op.skip_remaining = 0;
             return true;
         },
         AacAdts => {
-            dec.aac.flush_for_seek();
+            dec.aac_ref().flush_for_seek();
             return true;
         },
         Ac3 => {
-            dec.ac3.flush();
+            dec.ac3_ref().flush();
             return true;
         },
         Eac3 => {
-            dec.ac3.flush();
+            dec.ac3_ref().flush();
             return true;
         },
         WavPack => {
-            dec.wavpack.flush();
+            dec.wavpack_ref().flush();
             return true;
         },
         Ape => {
-            dec.ape.flush_for_seek();
+            dec.ape_ref().flush_for_seek();
             return true;
         },
         Mpc => {
-            dec.mpc.flush();
+            dec.mpc_ref().flush();
             return true;
         },
         Wma => {
-            dec.wma.flush();
+            dec.wma_ref().flush();
             return true;
         },
         Unknown => {
@@ -1021,17 +1081,20 @@ fn flush_raw_state(dec: AudioDecoder&) -> bool {
     }
 }
 
-// Initializes `dec` in raw container-packet mode from an RFC 7845 `OpusHead` payload
-// (e.g., WebM `CodecPrivate` or MP4 `dOps` synthesized `OpusHead`). Feed frames via `decode_raw_packet`.
-//
-// Example:
-//   let err = dec.init_raw_opus(opus_head_bytes);
-fn init_raw_opus(dec: AudioDecoder&, head_bytes: const u8[:]) -> CodecError {
+// Prepares a raw-initialized `AudioDecoder` for a container seek (clears overlap, MDCT, synthesis,
+// and bit-reservoir buffers while retaining container header/table/ASC state).
+fn flush_raw_state(dec: AudioDecoder&) -> bool {
+    return codec_dec_flush_raw_state(dec);
+}
+
+// Generic `init_raw_opus` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_opus<D>(dec: D&, head_bytes: const u8[:]) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
 
-    let err = dec.opus.init_raw_head(head_bytes);
+    let op .= dec.opus_ref();
+    let err = op.init_raw_head(head_bytes);
     if !err.ok() {
         audio_decoder_clear_stream(dec);
         audio_sync_downmix_flags(dec, keep_dm);
@@ -1040,7 +1103,38 @@ fn init_raw_opus(dec: AudioDecoder&, head_bytes: const u8[:]) -> CodecError {
 
     dec.format = AudioFormat.OggOpus;
     dec.raw_mode = true;
-    dec.stream_info = dec.opus.to_audio_info();
+    dec.stream_info = op.to_audio_info();
+    audio_sync_stream_channels(dec, dec.stream_info.channels);
+    dec.ready = true;
+    return CodecError.None;
+}
+
+// Initializes `dec` in raw container-packet mode from an RFC 7845 `OpusHead` payload
+// (e.g., WebM `CodecPrivate` or MP4 `dOps` synthesized `OpusHead`). Feed frames via `decode_raw_packet`.
+//
+// Example:
+//   let err = dec.init_raw_opus(opus_head_bytes);
+fn init_raw_opus(dec: AudioDecoder&, head_bytes: const u8[:]) -> CodecError {
+    return codec_dec_init_raw_opus(dec, head_bytes);
+}
+
+// Generic `init_raw_vorbis` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_vorbis<D>(dec: D&, p0: const u8[:], p1: const u8[:], p2: const u8[:]) -> CodecError {
+    let keep_dm = dec.downmix_stereo;
+    audio_decoder_clear_stream(dec);
+    audio_sync_downmix_flags(dec, keep_dm);
+
+    let v .= dec.vorbis_ref();
+    let err = v.parse_header_packets(p0, p1, p2);
+    if !err.ok() {
+        audio_decoder_clear_stream(dec);
+        audio_sync_downmix_flags(dec, keep_dm);
+        return err;
+    }
+
+    dec.format = AudioFormat.OggVorbis;
+    dec.raw_mode = true;
+    dec.stream_info = v.to_audio_info();
     audio_sync_stream_channels(dec, dec.stream_info.channels);
     dec.ready = true;
     return CodecError.None;
@@ -1052,20 +1146,26 @@ fn init_raw_opus(dec: AudioDecoder&, head_bytes: const u8[:]) -> CodecError {
 // Example:
 //   let err = dec.init_raw_vorbis(p0, p1, p2);
 fn init_raw_vorbis(dec: AudioDecoder&, p0: const u8[:], p1: const u8[:], p2: const u8[:]) -> CodecError {
+    return codec_dec_init_raw_vorbis(dec, p0, p1, p2);
+}
+
+// Generic `init_raw_flac` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_flac<D>(dec: D&, streaminfo: const u8[:]) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
 
-    let err = dec.vorbis.parse_header_packets(p0, p1, p2);
+    let fl .= dec.flac_ref();
+    let err = fl.init_raw_streaminfo(streaminfo);
     if !err.ok() {
         audio_decoder_clear_stream(dec);
         audio_sync_downmix_flags(dec, keep_dm);
         return err;
     }
 
-    dec.format = AudioFormat.OggVorbis;
+    dec.format = AudioFormat.Flac;
     dec.raw_mode = true;
-    dec.stream_info = dec.vorbis.to_audio_info();
+    dec.stream_info = fl.stream_info.to_audio_info();
     audio_sync_stream_channels(dec, dec.stream_info.channels);
     dec.ready = true;
     return CodecError.None;
@@ -1077,21 +1177,27 @@ fn init_raw_vorbis(dec: AudioDecoder&, p0: const u8[:], p1: const u8[:], p2: con
 // Example:
 //   let err = dec.init_raw_flac(streaminfo_bytes);
 fn init_raw_flac(dec: AudioDecoder&, streaminfo: const u8[:]) -> CodecError {
+    return codec_dec_init_raw_flac(dec, streaminfo);
+}
+
+// Generic `init_raw_aac` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_aac<D>(dec: D&, asc: const u8[:]) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
 
-    let err = dec.flac.init_raw_streaminfo(streaminfo);
+    let aac .= dec.aac_ref();
+    let err = aac.init_raw_asc(asc);
     if !err.ok() {
         audio_decoder_clear_stream(dec);
         audio_sync_downmix_flags(dec, keep_dm);
         return err;
     }
 
-    dec.format = AudioFormat.Flac;
+    dec.format = AudioFormat.AacAdts;
     dec.raw_mode = true;
-    dec.stream_info = dec.flac.stream_info.to_audio_info();
-    audio_sync_stream_channels(dec, dec.stream_info.channels);
+    dec.raw_channels = aac.raw_channels;
+    dec.stream_info = aac.to_audio_info();
     dec.ready = true;
     return CodecError.None;
 }
@@ -1102,33 +1208,16 @@ fn init_raw_flac(dec: AudioDecoder&, streaminfo: const u8[:]) -> CodecError {
 // Example:
 //   let err = dec.init_raw_aac(asc_bytes);
 fn init_raw_aac(dec: AudioDecoder&, asc: const u8[:]) -> CodecError {
-    let keep_dm = dec.downmix_stereo;
-    audio_decoder_clear_stream(dec);
-    audio_sync_downmix_flags(dec, keep_dm);
-
-    let err = dec.aac.init_raw_asc(asc);
-    if !err.ok() {
-        audio_decoder_clear_stream(dec);
-        audio_sync_downmix_flags(dec, keep_dm);
-        return err;
-    }
-
-    dec.format = AudioFormat.AacAdts;
-    dec.raw_mode = true;
-    dec.raw_channels = dec.aac.raw_channels;
-    dec.stream_info = dec.aac.to_audio_info();
-    dec.ready = true;
-    return CodecError.None;
+    return codec_dec_init_raw_aac(dec, asc);
 }
 
-// Initializes `dec` in raw container-packet mode for self-framed MP3 samples (e.g., MP4 `.mp3`/`mp4a`).
-// Feed one MP3 frame per `decode_raw_packet` call; `stream_info` populates automatically on frame 0.
-fn init_raw_mp3(dec: AudioDecoder&, sample_rate: u32 = 0, channels: u8 = 0) -> CodecError {
+// Generic `init_raw_mp3` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_mp3<D>(dec: D&, sample_rate: u32 = 0, channels: u8 = 0) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
 
-    dec.mp3.reset();
+    dec.mp3_ref().reset();
     dec.format = AudioFormat.Mp3;
     dec.raw_mode = true;
     dec.stream_info = AudioStreamInfo {
@@ -1143,17 +1232,20 @@ fn init_raw_mp3(dec: AudioDecoder&, sample_rate: u32 = 0, channels: u8 = 0) -> C
     return CodecError.None;
 }
 
-// Initializes `dec` in raw container-packet mode from an ALAC `magic_cookie` (`24..36` bytes or `alac` box).
-// Feed raw ALAC packets via `decode_raw_packet`.
-//
-// Example:
-//   let err = dec.init_raw_alac(alac_cookie_bytes);
-fn init_raw_alac(dec: AudioDecoder&, cookie: const u8[:]) -> CodecError {
+// Initializes `dec` in raw container-packet mode for self-framed MP3 samples (e.g., MP4 `.mp3`/`mp4a`).
+// Feed one MP3 frame per `decode_raw_packet` call; `stream_info` populates automatically on frame 0.
+fn init_raw_mp3(dec: AudioDecoder&, sample_rate: u32 = 0, channels: u8 = 0) -> CodecError {
+    return codec_dec_init_raw_mp3(dec, sample_rate, channels);
+}
+
+// Generic `init_raw_alac` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_alac<D>(dec: D&, cookie: const u8[:]) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
 
-    let err = alac_init_magic_cookie(dec.alac, cookie);
+    let alac .= dec.alac_ref();
+    let err = alac_init_magic_cookie(alac, cookie);
     if !err.ok() {
         audio_decoder_clear_stream(dec);
         audio_sync_downmix_flags(dec, keep_dm);
@@ -1162,9 +1254,40 @@ fn init_raw_alac(dec: AudioDecoder&, cookie: const u8[:]) -> CodecError {
 
     dec.format = AudioFormat.Alac;
     dec.raw_mode = true;
-    dec.stream_info = dec.alac.to_audio_info();
+    dec.stream_info = alac.to_audio_info();
     dec.stream_info.format = AudioFormat.Alac;
-    dec.raw_channels = dec.alac.raw_channels;
+    dec.raw_channels = alac.raw_channels;
+    dec.ready = true;
+    return CodecError.None;
+}
+
+// Initializes `dec` in raw container-packet mode from an ALAC `magic_cookie` (`24..36` bytes or `alac` box).
+// Feed raw ALAC packets via `decode_raw_packet`.
+//
+// Example:
+//   let err = dec.init_raw_alac(alac_cookie_bytes);
+fn init_raw_alac(dec: AudioDecoder&, cookie: const u8[:]) -> CodecError {
+    return codec_dec_init_raw_alac(dec, cookie);
+}
+
+// Generic `init_raw_ac3` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_ac3<D>(dec: D&, is_eac3: bool = false, sample_rate: u32 = 0, channels: u8 = 0) -> CodecError {
+    let keep_dm = dec.downmix_stereo;
+    audio_decoder_clear_stream(dec);
+    audio_sync_downmix_flags(dec, keep_dm);
+
+    let ac3 .= dec.ac3_ref();
+    ac3.reset();
+    ac3.downmix_stereo = keep_dm;
+    ac3.is_eac3 = is_eac3;
+    ac3.sample_rate = sample_rate;
+    ac3.channels = channels;
+    ac3.output_channels = if keep_dm && channels > 2 { 2 } else { channels };
+    dec.format = if is_eac3 { AudioFormat.Eac3 } else { AudioFormat.Ac3 };
+    dec.raw_mode = true;
+    dec.stream_info = ac3.to_audio_info();
+    dec.stream_info.format = dec.format;
+    dec.raw_channels = channels;
     dec.ready = true;
     return CodecError.None;
 }
@@ -1175,21 +1298,40 @@ fn init_raw_alac(dec: AudioDecoder&, cookie: const u8[:]) -> CodecError {
 // Example:
 //   let err = dec.init_raw_ac3(true, 48000, 6);
 fn init_raw_ac3(dec: AudioDecoder&, is_eac3: bool = false, sample_rate: u32 = 0, channels: u8 = 0) -> CodecError {
+    return codec_dec_init_raw_ac3(dec, is_eac3, sample_rate, channels);
+}
+
+// Generic `init_raw_wma` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_wma<D>(
+    dec:               D&,
+    format_tag:        u16,
+    channels:          u16,
+    sample_rate:       u32,
+    avg_bytes_per_sec: u32,
+    block_align:       u16,
+    bits_per_sample:   u16,
+    codec_data:        const u8[:],
+) -> CodecError {
     let keep_dm = dec.downmix_stereo;
     audio_decoder_clear_stream(dec);
     audio_sync_downmix_flags(dec, keep_dm);
 
-    dec.ac3.reset();
-    dec.ac3.downmix_stereo = keep_dm;
-    dec.ac3.is_eac3 = is_eac3;
-    dec.ac3.sample_rate = sample_rate;
-    dec.ac3.channels = channels;
-    dec.ac3.output_channels = if keep_dm && channels > 2 { 2 } else { channels };
-    dec.format = if is_eac3 { AudioFormat.Eac3 } else { AudioFormat.Ac3 };
+    let wma .= dec.wma_ref();
+    let err = wma_init_waveformat_into(
+        wma, format_tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, codec_data,
+    );
+    if !err.ok() {
+        audio_decoder_clear_stream(dec);
+        audio_sync_downmix_flags(dec, keep_dm);
+        return err;
+    }
+
+    wma.set_downmix_stereo(keep_dm);
+    dec.format = AudioFormat.Wma;
     dec.raw_mode = true;
-    dec.stream_info = dec.ac3.to_audio_info();
-    dec.stream_info.format = dec.format;
-    dec.raw_channels = channels;
+    dec.raw_channels = channels as! u8;
+    dec.stream_info = wma.to_audio_info();
+    dec.stream_info.format = AudioFormat.Wma;
     dec.ready = true;
     return CodecError.None;
 }
@@ -1209,37 +1351,14 @@ fn init_raw_wma(
     bits_per_sample:   u16,
     codec_data:        const u8[:],
 ) -> CodecError {
-    let keep_dm = dec.downmix_stereo;
-    audio_decoder_clear_stream(dec);
-    audio_sync_downmix_flags(dec, keep_dm);
-
-    let wdec, err = wma_init_waveformat(
-        format_tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, codec_data,
+    return codec_dec_init_raw_wma(
+        dec, format_tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, codec_data,
     );
-    if !err.ok() {
-        audio_decoder_clear_stream(dec);
-        audio_sync_downmix_flags(dec, keep_dm);
-        return err;
-    }
-
-    dec.wma = wdec;
-    dec.wma.set_downmix_stereo(keep_dm);
-    dec.format = AudioFormat.Wma;
-    dec.raw_mode = true;
-    dec.raw_channels = channels as! u8;
-    dec.stream_info = dec.wma.to_audio_info();
-    dec.stream_info.format = AudioFormat.Wma;
-    dec.ready = true;
-    return CodecError.None;
 }
 
-// Initializes `dec` in raw PCM / G.711 packet mode (`PcmSampleEncoding` from `codec/aiff.goose`).
-// Feed packed interleaved PCM chunks via `decode_raw_packet`.
-//
-// Example:
-//   let err = dec.init_raw_pcm(kometa_codec::PcmSampleEncoding.PcmI16Le, 48000, 2);
-fn init_raw_pcm(
-    dec:             AudioDecoder&,
+// Generic `init_raw_pcm` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_pcm<D>(
+    dec:             D&,
     encoding:        PcmSampleEncoding,
     sample_rate:     u32,
     channels:        u8,
@@ -1271,21 +1390,37 @@ fn init_raw_pcm(
     return CodecError.None;
 }
 
-inline fn audio_sync_ac3_info(dec: AudioDecoder&) {
+// Initializes `dec` in raw PCM / G.711 packet mode (`PcmSampleEncoding` from `codec/aiff.goose`).
+// Feed packed interleaved PCM chunks via `decode_raw_packet`.
+//
+// Example:
+//   let err = dec.init_raw_pcm(kometa_codec::PcmSampleEncoding.PcmI16Le, 48000, 2);
+fn init_raw_pcm(
+    dec:             AudioDecoder&,
+    encoding:        PcmSampleEncoding,
+    sample_rate:     u32,
+    channels:        u8,
+    bits_per_sample: u8 = 0,
+) -> CodecError {
+    return codec_dec_init_raw_pcm(dec, encoding, sample_rate, channels, bits_per_sample);
+}
+
+inline fn audio_sync_ac3_info<D>(dec: D&) {
     let prev_tot = dec.stream_info.total_frames;
-    if dec.ac3.channels > 0 {
-        dec.raw_channels = dec.ac3.channels;
+    let ac3 .= dec.ac3_ref();
+    if ac3.channels > 0 {
+        dec.raw_channels = ac3.channels;
     }
-    dec.format = if dec.ac3.is_eac3 { AudioFormat.Eac3 } else { AudioFormat.Ac3 };
-    dec.stream_info = dec.ac3.to_audio_info();
+    dec.format = if ac3.is_eac3 { AudioFormat.Eac3 } else { AudioFormat.Ac3 };
+    dec.stream_info = ac3.to_audio_info();
     dec.stream_info.format = dec.format;
     if dec.stream_info.total_frames == 0 {
         dec.stream_info.total_frames = prev_tot;
     }
 }
 
-fn audio_decode_raw_pcm_chunk(
-    dec:     AudioDecoder&,
+fn audio_decode_raw_pcm_chunk<D>(
+    dec:     D&,
     pkt:     const u8[:],
     out_f32: f32[:],
     ch:      i64,
@@ -1313,17 +1448,17 @@ fn audio_decode_raw_pcm_chunk(
 }
 
 // Helper for decoding one raw packet on >2-ch externally-downmixed streams and downmixing to stereo.
-fn audio_decode_raw_downmixed(dec: AudioDecoder&, pkt: const u8[:], out_stereo: f32[:], raw_ch: i64) -> DecodeResult {
+fn audio_decode_raw_downmixed<D>(dec: D&, pkt: const u8[:], out_stereo: f32[:], raw_ch: i64) -> DecodeResult {
     guard out_stereo.len >= 2 else {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
     var raw_pcm: f32[AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; AUDIO_DECODE_CHUNK_MIN_F32];
     var res = DecodeResult { .. };
     match dec.format {
-        OggOpus => { res = dec.opus.decode_raw_packet(pkt, raw_pcm[..]); },
-        OggVorbis => { res = dec.vorbis.decode_raw_packet(pkt, raw_pcm[..]); },
-        Flac => { res = dec.flac.decode_frame_f32(pkt, raw_pcm[..]); },
-        OggFlac => { res = dec.ogg_flac.flac.decode_frame_f32(pkt, raw_pcm[..]); },
+        OggOpus => { res = dec.opus_ref().decode_raw_packet(pkt, raw_pcm[..]); },
+        OggVorbis => { res = dec.vorbis_ref().decode_raw_packet(pkt, raw_pcm[..]); },
+        Flac => { res = dec.flac_ref().decode_frame_f32(pkt, raw_pcm[..]); },
+        OggFlac => { res = dec.ogg_flac_ref().flac.decode_frame_f32(pkt, raw_pcm[..]); },
         Pcm => {
             let max_frames = out_stereo.len / 2;
             let raw_cap_frames = AUDIO_DECODE_CHUNK_MIN_F32 / raw_ch;
@@ -1347,13 +1482,8 @@ fn audio_decode_raw_downmixed(dec: AudioDecoder&, pkt: const u8[:], out_stereo: 
     return res;
 }
 
-// Decodes one container-demuxed elementary packet `pkt` after `init_raw_*`
-// (Opus, Vorbis, FLAC, AAC, MP3, ALAC, AC-3/E-AC-3, WMA, or raw PCM).
-// Automatically honors `dec.downmix_stereo`, updates stream metadata, and tracks `position_frames`.
-//
-// Example:
-//   let res = dec.decode_raw_packet(packet_bytes, pcm_buf);
-fn decode_raw_packet(dec: AudioDecoder&, pkt: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+// Generic `decode_raw_packet` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_decode_raw_packet<D>(dec: D&, pkt: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     guard dec.ready else { return DecodeResult { err: CodecError.InvalidHeader }; }
     if dec.format != AudioFormat.Wma {
         guard pkt.len > 0 else { return DecodeResult { err: CodecError.NeedMoreInput }; }
@@ -1377,60 +1507,62 @@ fn decode_raw_packet(dec: AudioDecoder&, pkt: const u8[:], out_interleaved_f32: 
     var res = DecodeResult { .. };
     match dec.format {
         OggOpus => {
-            res = dec.opus.decode_raw_packet(pkt, out_interleaved_f32);
+            res = dec.opus_ref().decode_raw_packet(pkt, out_interleaved_f32);
         },
         OggVorbis => {
-            res = dec.vorbis.decode_raw_packet(pkt, out_interleaved_f32);
+            res = dec.vorbis_ref().decode_raw_packet(pkt, out_interleaved_f32);
         },
         Flac => {
-            res = dec.flac.decode_frame_f32(pkt, out_interleaved_f32);
+            res = dec.flac_ref().decode_frame_f32(pkt, out_interleaved_f32);
         },
         OggFlac => {
-            res = dec.ogg_flac.flac.decode_frame_f32(pkt, out_interleaved_f32);
+            res = dec.ogg_flac_ref().flac.decode_frame_f32(pkt, out_interleaved_f32);
         },
         Alac => {
-            res = dec.alac.decode_packet_f32(pkt, out_interleaved_f32);
+            res = dec.alac_ref().decode_packet_f32(pkt, out_interleaved_f32);
         },
         AacAdts => {
-            res = dec.aac.decode_raw_block(pkt, out_interleaved_f32);
+            let aac .= dec.aac_ref();
+            res = aac.decode_raw_block(pkt, out_interleaved_f32);
             if res.err.ok() {
-                let cur_raw: u8 = if dec.aac.raw_channels > 0 { dec.aac.raw_channels } else { dec.aac.channels };
+                let cur_raw: u8 = if aac.raw_channels > 0 { aac.raw_channels } else { aac.channels };
                 if cur_raw > 0 {
                     dec.raw_channels = cur_raw;
                 }
-                dec.stream_info = dec.aac.to_audio_info();
+                dec.stream_info = aac.to_audio_info();
             }
         },
         Ac3 => {
-            res = dec.ac3.decode_packet_f32(pkt, out_interleaved_f32);
+            res = dec.ac3_ref().decode_packet_f32(pkt, out_interleaved_f32);
             if res.err.ok() {
                 audio_sync_ac3_info(dec);
             }
         },
         Eac3 => {
-            res = dec.ac3.decode_packet_f32(pkt, out_interleaved_f32);
+            res = dec.ac3_ref().decode_packet_f32(pkt, out_interleaved_f32);
             if res.err.ok() {
                 audio_sync_ac3_info(dec);
             }
         },
         Wma => {
-            res = dec.wma.decode_packet_f32(pkt, out_interleaved_f32);
+            res = dec.wma_ref().decode_packet_f32(pkt, out_interleaved_f32);
         },
         Pcm => {
             let ch: i64 = dec.raw_channels;
             res = audio_decode_raw_pcm_chunk(dec, pkt, out_interleaved_f32, ch, ch);
         },
         Mp3 => {
-            let iter_hdr = dec.mp3.last_header;
-            let iter_seen = dec.mp3.frames_seen;
-            res = dec.mp3.decode_frame(pkt, out_interleaved_f32);
+            let mp3 .= dec.mp3_ref();
+            let iter_hdr = mp3.last_header;
+            let iter_seen = mp3.frames_seen;
+            res = mp3.decode_frame(pkt, out_interleaved_f32);
             if !res.err.ok() {
-                dec.mp3.last_header = iter_hdr;
-                dec.mp3.frames_seen = iter_seen;
+                mp3.last_header = iter_hdr;
+                mp3.frames_seen = iter_seen;
                 return res;
             }
-            if dec.mp3.last_header.sample_rate > 0 {
-                let info_now = dec.mp3.last_header.to_audio_info();
+            if mp3.last_header.sample_rate > 0 {
+                let info_now = mp3.last_header.to_audio_info();
                 dec.raw_channels = info_now.channels;
                 dec.stream_info.sample_rate = info_now.sample_rate;
                 dec.stream_info.channels = info_now.channels;
@@ -1448,13 +1580,23 @@ fn decode_raw_packet(dec: AudioDecoder&, pkt: const u8[:], out_interleaved_f32: 
     return res;
 }
 
+// Decodes one container-demuxed elementary packet `pkt` after `init_raw_*`
+// (Opus, Vorbis, FLAC, AAC, MP3, ALAC, AC-3/E-AC-3, WMA, or raw PCM).
+// Automatically honors `dec.downmix_stereo`, updates stream metadata, and tracks `position_frames`.
+//
+// Example:
+//   let res = dec.decode_raw_packet(packet_bytes, pcm_buf);
+fn decode_raw_packet(dec: AudioDecoder&, pkt: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    return codec_dec_decode_raw_packet(dec, pkt, out_interleaved_f32);
+}
+
 // Seeks non-raw `src` stream to exact 0-based `target_frame`, resetting sub-decoder state cleanly
 // across WAV, AIFF, DSD, FLAC, MP3, Ogg, ADTS AAC, AC-3/E-AC-3, WavPack, APE, and MPC.
 // Sets `seek_skip_frames` so subsequent `decode_chunk` calls begin exactly at `target_frame`.
 //
 // Example:
 //   let err = dec.seek_to_frame(audio_bytes, 48000);
-fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> CodecError {
+fn codec_dec_seek_to_frame<D>(dec: D&, src: const u8[:], target_frame: u64) -> CodecError {
     guard dec.ready && !dec.raw_mode else { return CodecError.InvalidHeader; }
     guard dec.data_start_pos >= 0 && dec.data_start_pos <= src.len else {
         return CodecError.NeedMoreInput;
@@ -1462,7 +1604,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
 
     match dec.format {
         Wav => {
-            let landed, off, err = dec.wav.seek_to_frame(target_frame);
+            let landed, off, err = dec.wav_ref().seek_to_frame(target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + off;
             dec.current_frame = landed;
@@ -1470,7 +1612,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Aiff => {
-            let landed, off, err = dec.aiff.seek_to_frame(target_frame);
+            let landed, off, err = dec.aiff_ref().seek_to_frame(target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + off;
             dec.current_frame = landed;
@@ -1478,7 +1620,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Dsd => {
-            let landed, off, err = dec.dsd.seek_to_frame(target_frame);
+            let landed, off, err = dec.dsd_ref().seek_to_frame(target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + off;
             dec.current_frame = landed;
@@ -1486,7 +1628,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Flac => {
-            let byte_off, landed, err = dec.flac.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let byte_off, landed, err = dec.flac_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + byte_off;
             dec.current_frame = landed;
@@ -1494,7 +1636,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Mp3 => {
-            let byte_off, landed, err = dec.mp3.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let byte_off, landed, err = dec.mp3_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + byte_off;
             dec.current_frame = landed;
@@ -1502,7 +1644,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         OggFlac => {
-            let landed, err = dec.ogg_flac.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let landed, err = dec.ogg_flac_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos;
             dec.current_frame = landed;
@@ -1510,7 +1652,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         OggVorbis => {
-            let landed, err = dec.vorbis.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let landed, err = dec.vorbis_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos;
             dec.current_frame = landed;
@@ -1518,7 +1660,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         OggOpus => {
-            let landed, err = dec.opus.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let landed, err = dec.opus_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos;
             dec.current_frame = landed;
@@ -1526,7 +1668,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         WavPack => {
-            let byte_off, landed, err = dec.wavpack.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let byte_off, landed, err = dec.wavpack_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + byte_off;
             dec.current_frame = landed;
@@ -1534,7 +1676,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Ape => {
-            let off, skip, err = dec.ape.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let off, skip, err = dec.ape_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + off;
             let clamped = min(target_frame, dec.stream_info.total_frames);
@@ -1543,7 +1685,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Mpc => {
-            let _, landed, err = dec.mpc.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let _, landed, err = dec.mpc_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos;
             dec.current_frame = landed;
@@ -1551,7 +1693,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Ac3 => {
-            let byte_off, landed, err = dec.ac3.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let byte_off, landed, err = dec.ac3_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + byte_off;
             dec.current_frame = landed;
@@ -1559,7 +1701,7 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         Eac3 => {
-            let byte_off, landed, err = dec.ac3.seek_to_frame(src[dec.data_start_pos..], target_frame);
+            let byte_off, landed, err = dec.ac3_ref().seek_to_frame(src[dec.data_start_pos..], target_frame);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + byte_off;
             dec.current_frame = landed;
@@ -1567,10 +1709,12 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
             return CodecError.None;
         },
         AacAdts => {
-            let spf: u64 = if dec.aac.samples_per_frame > 0 { dec.aac.samples_per_frame as! u64 } else { 1024 };
+            let slen = src.len;
+            let target: i64 = if target_frame > 0x7FFF_FFFF_FFFF_FFFF { (0x7FFF_FFFF_FFFF_FFFF as! i64) } else { target_frame as! i64 };
+            let spf:    i64 = if dec.aac_ref().samples_per_frame > 0 { dec.aac_ref().samples_per_frame } else { 1024 };
             var pos: i64 = dec.data_start_pos;
-            var cur: u64 = 0;
-            while target_frame > 0 && pos < src.len {
+            var cur: i64 = 0;
+            while target > 0 && pos < slen {
                 let rem = src[pos..];
                 if codec_is_id3v1_tail(rem) {
                     break;
@@ -1585,27 +1729,27 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
                         break;
                     }
                     pos = sync_off;
-                    let blks: u64 = shdr.num_raw_blocks as! u64;
-                    let next_f = cur + blks * spf;
-                    if next_f > target_frame || pos + shdr.frame_bytes > src.len {
+                    let next_f = cur + shdr.num_raw_blocks * spf;
+                    if next_f > target || pos + shdr.frame_bytes > slen {
                         break;
                     }
                     cur = next_f;
                     pos += shdr.frame_bytes;
                     continue;
                 }
-                let blks: u64 = hdr.num_raw_blocks as! u64;
-                let next_f = cur + blks * spf;
-                if next_f > target_frame || pos + hdr.frame_bytes > src.len {
+                let next_f = cur + hdr.num_raw_blocks * spf;
+                if next_f > target || pos + hdr.frame_bytes > slen {
                     break;
                 }
                 cur = next_f;
                 pos += hdr.frame_bytes;
             }
-            let _ = flush_raw_state(dec);
+            let _ = codec_dec_flush_raw_state(dec);
             dec.src_pos = pos;
-            dec.current_frame = cur;
-            dec.seek_skip_frames = if target_frame > cur { (target_frame - cur) as! i64 } else { 0 };
+            let cur_u64 = cur as! u64;
+            dec.current_frame = cur_u64;
+            let rem_skip = if target_frame > cur_u64 { target_frame - cur_u64 } else { 0 };
+            dec.seek_skip_frames = if rem_skip > 0x7FFF_FFFF_FFFF_FFFF { (0x7FFF_FFFF_FFFF_FFFF as! i64) } else { rem_skip as! i64 };
             return CodecError.None;
         },
         Alac, Wma, Pcm, Unknown => {
@@ -1614,28 +1758,35 @@ fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> Cod
     }
 }
 
+fn seek_to_frame(dec: AudioDecoder&, src: const u8[:], target_frame: u64) -> CodecError {
+    return codec_dec_seek_to_frame(dec, src, target_frame);
+}
+
 // Seeks non-raw `src` stream to exact `target_ms` milliseconds (`target_frame = target_ms * sample_rate / 1000`).
 //
 // Example:
 //   let err = dec.seek_to_ms(audio_bytes, 1500);
-fn seek_to_ms(dec: AudioDecoder&, src: const u8[:], target_ms: u64) -> CodecError {
+fn codec_dec_seek_to_ms<D>(dec: D&, src: const u8[:], target_ms: u64) -> CodecError {
     guard dec.ready && dec.stream_info.sample_rate > 0 else { return CodecError.InvalidHeader; }
     let sr_u64: u64 = dec.stream_info.sample_rate;
-    var target_frame: u64 = 0;
-    if target_ms <= 0xFFFF_FFFF_FFFF_FFFF / sr_u64 {
-        target_frame = (target_ms * sr_u64) / 1000;
+    let target_frame: u64 = if target_ms <= 0xFFFF_FFFF_FFFF_FFFF / sr_u64 {
+        (target_ms * sr_u64) / 1000
     } else {
         let whole = target_ms / 1000;
         let rem = target_ms % 1000;
         let hi = if whole <= 0xFFFF_FFFF_FFFF_FFFF / sr_u64 { whole * sr_u64 } else { 0xFFFF_FFFF_FFFF_FFFF };
         let tail = (rem * sr_u64) / 1000;
-        target_frame = if tail <= 0xFFFF_FFFF_FFFF_FFFF - hi { hi + tail } else { 0xFFFF_FFFF_FFFF_FFFF };
-    }
-    return dec.seek_to_frame(src, target_frame);
+        if tail <= 0xFFFF_FFFF_FFFF_FFFF - hi { hi + tail } else { 0xFFFF_FFFF_FFFF_FFFF }
+    };
+    return codec_dec_seek_to_frame(dec, src, target_frame);
+}
+
+fn seek_to_ms(dec: AudioDecoder&, src: const u8[:], target_ms: u64) -> CodecError {
+    return codec_dec_seek_to_ms(dec, src, target_ms);
 }
 
 // Helper for decoding one stream chunk on >2-ch non-AAC formats and downmixing into `out_stereo`.
-fn audio_decode_stream_downmixed(dec: AudioDecoder&, src: const u8[:], out_stereo: f32[:], raw_ch: i64) -> DecodeResult {
+fn audio_decode_stream_downmixed<D>(dec: D&, src: const u8[:], out_stereo: f32[:], raw_ch: i64) -> DecodeResult {
     guard out_stereo.len >= 2 else {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
@@ -1647,33 +1798,33 @@ fn audio_decode_stream_downmixed(dec: AudioDecoder&, src: const u8[:], out_stere
     var res = DecodeResult { .. };
     match dec.format {
         Wav => {
-            res = dec.wav.decode_chunk(src[dec.src_pos..], raw_pcm[..cap_s]);
+            res = dec.wav_ref().decode_chunk(src[dec.src_pos..], raw_pcm[..cap_s]);
             if res.err.ok() { dec.src_pos += res.bytes_consumed; }
         },
         Aiff => {
-            res = dec.aiff.decode_pcm(src[dec.src_pos..], raw_pcm[..cap_s]);
+            res = dec.aiff_ref().decode_pcm(src[dec.src_pos..], raw_pcm[..cap_s]);
             if res.err.ok() { dec.src_pos += res.bytes_consumed; }
         },
         Dsd => {
-            res = dec.dsd.decode_chunk(src[dec.src_pos..], raw_pcm[..cap_s]);
+            res = dec.dsd_ref().decode_chunk(src[dec.src_pos..], raw_pcm[..cap_s]);
             if res.err.ok() { dec.src_pos += res.bytes_consumed; }
         },
         WavPack => {
-            res = dec.wavpack.decode_chunk(src[dec.src_pos..], raw_pcm[..cap_s]);
+            res = dec.wavpack_ref().decode_chunk(src[dec.src_pos..], raw_pcm[..cap_s]);
             if res.err.ok() { dec.src_pos += res.bytes_consumed; }
         },
         Flac => {
-            res = dec.flac.decode_frame_f32(src[dec.src_pos..], raw_pcm[..]);
+            res = dec.flac_ref().decode_frame_f32(src[dec.src_pos..], raw_pcm[..]);
             if res.err.ok() { dec.src_pos += res.bytes_consumed; }
         },
         OggFlac => {
-            res = dec.ogg_flac.decode_packet_f32(src[dec.src_pos..], raw_pcm[..]);
+            res = dec.ogg_flac_ref().decode_packet_f32(src[dec.src_pos..], raw_pcm[..]);
         },
         OggVorbis => {
-            res = dec.vorbis.decode_packet(src[dec.src_pos..], raw_pcm[..]);
+            res = dec.vorbis_ref().decode_packet(src[dec.src_pos..], raw_pcm[..]);
         },
         OggOpus => {
-            res = dec.opus.decode_packet(src[dec.src_pos..], raw_pcm[..]);
+            res = dec.opus_ref().decode_packet(src[dec.src_pos..], raw_pcm[..]);
         },
         _ => {
             return DecodeResult { err: CodecError.UnsupportedFormat };
@@ -1696,8 +1847,8 @@ fn audio_decode_stream_downmixed(dec: AudioDecoder&, src: const u8[:], out_stere
 
 // Advances `dec.current_frame` and trims pending `dec.seek_skip_frames` from `out_interleaved_f32`.
 // Returns `(done, res)` so callers continue looping when all decoded frames were skipped.
-fn audio_finish_decoded_frames(
-    dec:                 AudioDecoder&,
+fn audio_finish_decoded_frames<D>(
+    dec:                 D&,
     out_interleaved_f32: f32[:],
     total_consumed:      i64,
     frames_written:      i64,
@@ -1730,23 +1881,24 @@ fn audio_finish_decoded_frames(
 }
 
 // Dedicated DSD chunk helper keeping `DsdDecoder` rollback stack frames off sibling codec paths.
-fn audio_decode_dsd_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+fn audio_decode_dsd_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     let entry_src_pos = dec.src_pos;
     let entry_seek_skip = dec.seek_skip_frames;
     let entry_cur_frame = dec.current_frame;
-    var saved_dsd = dec.dsd;
+    var saved_dsd = dec.dsd_ref();
     let use_downmix = dec.downmix_stereo && dec.raw_channels > 2;
     var res = DecodeResult { .. };
     if use_downmix {
         res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
     } else {
-        res = dec.dsd.decode_chunk(src[dec.src_pos..], out_interleaved_f32);
+        res = dec.dsd_ref().decode_chunk(src[dec.src_pos..], out_interleaved_f32);
         if res.err.ok() {
             dec.src_pos += res.bytes_consumed;
         }
     }
     if !res.err.ok() {
-        dec.dsd = saved_dsd;
+        var dsd_r .= dec.dsd_ref();
+        dsd_r = saved_dsd;
         dec.src_pos = entry_src_pos;
         dec.seek_skip_frames = entry_seek_skip;
         dec.current_frame = entry_cur_frame;
@@ -1764,28 +1916,30 @@ fn audio_decode_dsd_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_
 }
 
 // Dedicated AC-3 / E-AC-3 chunk helper keeping OLA snapshot stack frames isolated from sibling codecs.
-fn audio_decode_ac3_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+fn audio_decode_ac3_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     let entry_src_pos = dec.src_pos;
     let entry_seek_skip = dec.seek_skip_frames;
     let entry_cur_frame = dec.current_frame;
-    var saved_ac3 = dec.ac3;
+    var saved_ac3 = dec.ac3_ref();
     var total_consumed: i64 = 0;
     loop {
         if dec.src_pos >= src.len {
             return DecodeResult { bytes_consumed: total_consumed, err: CodecError.NeedMoreInput };
         }
         let iter_src_pos = dec.src_pos;
-        let iter_ac3 = dec.ac3;
-        let res = dec.ac3.decode_frame_f32(src[dec.src_pos..], out_interleaved_f32);
+        let iter_ac3 = dec.ac3_ref();
+        let res = dec.ac3_ref().decode_frame_f32(src[dec.src_pos..], out_interleaved_f32);
         if !res.err.ok() {
             if res.err == CodecError.OutputBufferTooSmall {
-                dec.ac3 = saved_ac3;
+                var ac3_r .= dec.ac3_ref();
+                ac3_r = saved_ac3;
                 dec.src_pos = entry_src_pos;
                 dec.seek_skip_frames = entry_seek_skip;
                 dec.current_frame = entry_cur_frame;
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
-            dec.ac3 = iter_ac3;
+            var ac3_r .= dec.ac3_ref();
+            ac3_r = iter_ac3;
             dec.src_pos = iter_src_pos;
             return DecodeResult { bytes_consumed: total_consumed, err: res.err };
         }
@@ -1805,11 +1959,11 @@ fn audio_decode_ac3_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_
 }
 
 // Dedicated WavPack chunk helper keeping `WavPackDecoder` snapshot stack frames off sibling codecs.
-fn audio_decode_wavpack_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+fn audio_decode_wavpack_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     let entry_src_pos = dec.src_pos;
     let entry_seek_skip = dec.seek_skip_frames;
     let entry_cur_frame = dec.current_frame;
-    var saved_wv = dec.wavpack;
+    var saved_wv = dec.wavpack_ref();
     let use_downmix = dec.downmix_stereo && dec.raw_channels > 2;
     var total_consumed: i64 = 0;
     loop {
@@ -1817,26 +1971,198 @@ fn audio_decode_wavpack_chunk(dec: AudioDecoder&, src: const u8[:], out_interlea
             return DecodeResult { bytes_consumed: total_consumed, err: CodecError.NeedMoreInput };
         }
         let iter_src_pos = dec.src_pos;
-        let iter_wv = dec.wavpack;
+        let iter_wv = dec.wavpack_ref();
         var res = DecodeResult { .. };
         if use_downmix {
             res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
         } else {
-            res = dec.wavpack.decode_chunk(src[dec.src_pos..], out_interleaved_f32);
+            res = dec.wavpack_ref().decode_chunk(src[dec.src_pos..], out_interleaved_f32);
             if res.err.ok() {
                 dec.src_pos += res.bytes_consumed;
             }
         }
         if !res.err.ok() {
             if res.err == CodecError.OutputBufferTooSmall {
-                dec.wavpack = saved_wv;
+                var wv_r .= dec.wavpack_ref();
+                wv_r = saved_wv;
                 dec.src_pos = entry_src_pos;
                 dec.seek_skip_frames = entry_seek_skip;
                 dec.current_frame = entry_cur_frame;
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
-            dec.wavpack = iter_wv;
+            var wv_r .= dec.wavpack_ref();
+            wv_r = iter_wv;
             dec.src_pos = iter_src_pos;
+            return DecodeResult { bytes_consumed: total_consumed, err: res.err };
+        }
+        total_consumed += res.bytes_consumed;
+        if res.frames_written == 0 && res.bytes_consumed == 0 {
+            return DecodeResult { bytes_consumed: total_consumed, frames_written: 0, err: CodecError.None };
+        }
+        if res.frames_written > 0 {
+            let done, final_res = audio_finish_decoded_frames(dec, out_interleaved_f32, total_consumed, res.frames_written);
+            if done {
+                return final_res;
+            }
+        }
+    }
+}
+
+fn audio_decode_mp3_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    let entry_src_pos = dec.src_pos;
+    let entry_seek_skip = dec.seek_skip_frames;
+    let entry_cur_frame = dec.current_frame;
+    let entry_mp3_hdr = dec.mp3_ref().last_header;
+    let entry_mp3_seen = dec.mp3_ref().frames_seen;
+    var total_consumed: i64 = 0;
+    loop {
+        if dec.src_pos >= src.len {
+            return DecodeResult { bytes_consumed: total_consumed, err: CodecError.NeedMoreInput };
+        }
+        let rem = src[dec.src_pos..];
+        if codec_is_id3v1_tail(rem) {
+            dec.src_pos = src.len;
+            return DecodeResult { bytes_consumed: total_consumed, err: CodecError.NeedMoreInput };
+        }
+        let iter_src_pos = dec.src_pos;
+        let iter_mp3_hdr = dec.mp3_ref().last_header;
+        let iter_mp3_seen = dec.mp3_ref().frames_seen;
+        let res = dec.mp3_ref().decode_frame(rem, out_interleaved_f32);
+        if !res.err.ok() {
+            if res.err == CodecError.OutputBufferTooSmall {
+                dec.src_pos = entry_src_pos;
+                dec.seek_skip_frames = entry_seek_skip;
+                dec.current_frame = entry_cur_frame;
+                dec.mp3_ref().last_header = entry_mp3_hdr;
+                dec.mp3_ref().frames_seen = entry_mp3_seen;
+                return DecodeResult { err: CodecError.OutputBufferTooSmall };
+            }
+            dec.src_pos = iter_src_pos;
+            dec.mp3_ref().last_header = iter_mp3_hdr;
+            dec.mp3_ref().frames_seen = iter_mp3_seen;
+            return DecodeResult { bytes_consumed: total_consumed, err: res.err };
+        }
+        dec.src_pos += res.bytes_consumed;
+        total_consumed += res.bytes_consumed;
+        if res.frames_written == 0 && res.bytes_consumed == 0 {
+            return DecodeResult { bytes_consumed: total_consumed, frames_written: 0, err: CodecError.None };
+        }
+        if res.frames_written > 0 {
+            let done, final_res = audio_finish_decoded_frames(dec, out_interleaved_f32, total_consumed, res.frames_written);
+            if done {
+                return final_res;
+            }
+        }
+    }
+}
+
+fn audio_decode_ogg_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    let entry_src_pos = dec.src_pos;
+    let entry_seek_skip = dec.seek_skip_frames;
+    let entry_cur_frame = dec.current_frame;
+    let entry_ogg = if dec.format == AudioFormat.OggVorbis {
+        ogg_save_cursor(dec.vorbis_ref().ogg)
+    } else if dec.format == AudioFormat.OggFlac {
+        ogg_save_cursor(dec.ogg_flac_ref().ogg)
+    } else {
+        ogg_save_cursor(dec.opus_ref().ogg)
+    };
+    let entry_vorbis_has_prev = if dec.format == AudioFormat.OggVorbis { dec.vorbis_ref().has_prev } else { false };
+    let entry_vorbis_prev_n = if dec.format == AudioFormat.OggVorbis { dec.vorbis_ref().prev_n } else { 0 };
+    let entry_opus_skip = if dec.format == AudioFormat.OggOpus { dec.opus_ref().skip_remaining } else { 0 };
+    var total_consumed: i64 = 0;
+    loop {
+        let use_downmix = dec.downmix_stereo && dec.raw_channels > 2;
+        let iter_src_pos = dec.src_pos;
+        let iter_ogg = if dec.format == AudioFormat.OggVorbis {
+            ogg_save_cursor(dec.vorbis_ref().ogg)
+        } else if dec.format == AudioFormat.OggFlac {
+            ogg_save_cursor(dec.ogg_flac_ref().ogg)
+        } else {
+            ogg_save_cursor(dec.opus_ref().ogg)
+        };
+        let iter_vorbis_hp = if dec.format == AudioFormat.OggVorbis { dec.vorbis_ref().has_prev } else { false };
+        let iter_vorbis_pn = if dec.format == AudioFormat.OggVorbis { dec.vorbis_ref().prev_n } else { 0 };
+        let iter_opus_skip = if dec.format == AudioFormat.OggOpus { dec.opus_ref().skip_remaining } else { 0 };
+
+        var res = DecodeResult { .. };
+        if use_downmix {
+            res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
+        } else if dec.format == AudioFormat.OggFlac {
+            res = dec.ogg_flac_ref().decode_packet_f32(src[dec.src_pos..], out_interleaved_f32);
+        } else if dec.format == AudioFormat.OggVorbis {
+            res = dec.vorbis_ref().decode_packet(src[dec.src_pos..], out_interleaved_f32);
+        } else {
+            res = dec.opus_ref().decode_packet(src[dec.src_pos..], out_interleaved_f32);
+        }
+        if !res.err.ok() {
+            if res.err == CodecError.OutputBufferTooSmall {
+                dec.src_pos = entry_src_pos;
+                dec.seek_skip_frames = entry_seek_skip;
+                dec.current_frame = entry_cur_frame;
+                if dec.format == AudioFormat.OggFlac {
+                    ogg_restore_cursor(dec.ogg_flac_ref().ogg, entry_ogg);
+                } else if dec.format == AudioFormat.OggVorbis {
+                    ogg_restore_cursor(dec.vorbis_ref().ogg, entry_ogg);
+                    if !entry_vorbis_has_prev {
+                        dec.vorbis_ref().has_prev = false;
+                        dec.vorbis_ref().prev_n = 0;
+                    } else {
+                        dec.vorbis_ref().has_prev = true;
+                        dec.vorbis_ref().prev_n = entry_vorbis_prev_n;
+                    }
+                } else {
+                    ogg_restore_cursor(dec.opus_ref().ogg, entry_ogg);
+                    dec.opus_ref().skip_remaining = entry_opus_skip;
+                }
+                return DecodeResult { err: CodecError.OutputBufferTooSmall };
+            }
+            dec.src_pos = iter_src_pos;
+            if dec.format == AudioFormat.OggFlac {
+                ogg_restore_cursor(dec.ogg_flac_ref().ogg, iter_ogg);
+            } else if dec.format == AudioFormat.OggVorbis {
+                ogg_restore_cursor(dec.vorbis_ref().ogg, iter_ogg);
+                dec.vorbis_ref().has_prev = iter_vorbis_hp;
+                dec.vorbis_ref().prev_n = iter_vorbis_pn;
+            } else {
+                ogg_restore_cursor(dec.opus_ref().ogg, iter_ogg);
+                dec.opus_ref().skip_remaining = iter_opus_skip;
+            }
+            return DecodeResult { bytes_consumed: total_consumed, err: res.err };
+        }
+        total_consumed += res.bytes_consumed;
+        if res.frames_written == 0 && res.bytes_consumed == 0 {
+            return DecodeResult { bytes_consumed: total_consumed, frames_written: 0, err: CodecError.None };
+        }
+        if res.frames_written > 0 {
+            let done, final_res = audio_finish_decoded_frames(dec, out_interleaved_f32, total_consumed, res.frames_written);
+            if done {
+                return final_res;
+            }
+        }
+    }
+}
+
+fn audio_decode_mpc_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    let entry_src_pos = dec.src_pos;
+    let entry_seek_skip = dec.seek_skip_frames;
+    let entry_cur_frame = dec.current_frame;
+    let entry_mpc = mpc_save_cursor(dec.mpc_ref());
+    var total_consumed: i64 = 0;
+    loop {
+        let iter_src_pos = dec.src_pos;
+        let iter_mpc = mpc_save_cursor(dec.mpc_ref());
+        let res = dec.mpc_ref().decode_chunk(src[dec.src_pos..], out_interleaved_f32);
+        if !res.err.ok() {
+            if res.err == CodecError.OutputBufferTooSmall {
+                dec.src_pos = entry_src_pos;
+                dec.seek_skip_frames = entry_seek_skip;
+                dec.current_frame = entry_cur_frame;
+                mpc_restore_cursor(dec.mpc_ref(), entry_mpc);
+                return DecodeResult { err: CodecError.OutputBufferTooSmall };
+            }
+            dec.src_pos = iter_src_pos;
+            mpc_restore_cursor(dec.mpc_ref(), iter_mpc);
             return DecodeResult { bytes_consumed: total_consumed, err: res.err };
         }
         total_consumed += res.bytes_consumed;
@@ -1866,7 +2192,7 @@ fn audio_decode_wavpack_chunk(dec: AudioDecoder&, src: const u8[:], out_interlea
 //       if !res.err.ok() || (res.frames_written == 0 && res.bytes_consumed == 0) { break; }
 //       // consume out[..res.frames_written * dec.info().channels]
 //   }
-fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+fn codec_dec_decode_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     guard dec.ready && !dec.raw_mode else {
         return DecodeResult { err: CodecError.InvalidHeader };
     }
@@ -1887,36 +2213,27 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
     if dec.format == AudioFormat.WavPack {
         return audio_decode_wavpack_chunk(dec, src, out_interleaved_f32);
     }
+    if dec.format == AudioFormat.Mp3 {
+        return audio_decode_mp3_chunk(dec, src, out_interleaved_f32);
+    }
+    if dec.format == AudioFormat.OggFlac || dec.format == AudioFormat.OggVorbis || dec.format == AudioFormat.OggOpus {
+        return audio_decode_ogg_chunk(dec, src, out_interleaved_f32);
+    }
+    if dec.format == AudioFormat.Mpc {
+        return audio_decode_mpc_chunk(dec, src, out_interleaved_f32);
+    }
 
     let entry_src_pos = dec.src_pos;
-    let entry_aiff_bytes_read = dec.aiff.bytes_read;
     let entry_seek_skip = dec.seek_skip_frames;
     let entry_cur_frame = dec.current_frame;
-    let entry_mp3_hdr = dec.mp3.last_header;
-    let entry_mp3_seen = dec.mp3.frames_seen;
-    let entry_vorbis_ogg = ogg_save_cursor(dec.vorbis.ogg);
-    let entry_vorbis_has_prev = dec.vorbis.has_prev;
-    let entry_vorbis_prev_n = dec.vorbis.prev_n;
-    let entry_ogg_flac = ogg_save_cursor(dec.ogg_flac.ogg);
-    let entry_opus_ogg = ogg_save_cursor(dec.opus.ogg);
-    let entry_opus_skip = dec.opus.skip_remaining;
-    let entry_mpc = mpc_save_cursor(dec.mpc);
+    let entry_aiff_bytes_read = if dec.format == AudioFormat.Aiff { dec.aiff_ref().bytes_read } else { 0 };
 
     var total_consumed: i64 = 0;
     loop {
         var res = DecodeResult { .. };
         let use_downmix = dec.downmix_stereo && dec.raw_channels > 2 && dec.format != AudioFormat.AacAdts && dec.format != AudioFormat.Ac3 && dec.format != AudioFormat.Eac3 && dec.format != AudioFormat.Alac && dec.format != AudioFormat.Wma;
         let iter_src_pos = dec.src_pos;
-        let iter_aiff_bytes_read = dec.aiff.bytes_read;
-        let iter_mp3_hdr = dec.mp3.last_header;
-        let iter_mp3_seen = dec.mp3.frames_seen;
-        let iter_ogg_flac = ogg_save_cursor(dec.ogg_flac.ogg);
-        let iter_vorbis_ogg = ogg_save_cursor(dec.vorbis.ogg);
-        let iter_vorbis_hp = dec.vorbis.has_prev;
-        let iter_vorbis_pn = dec.vorbis.prev_n;
-        let iter_opus_ogg = ogg_save_cursor(dec.opus.ogg);
-        let iter_opus_skip = dec.opus.skip_remaining;
-        let iter_mpc = mpc_save_cursor(dec.mpc);
+        let iter_aiff_bytes_read = if dec.format == AudioFormat.Aiff { dec.aiff_ref().bytes_read } else { 0 };
 
         var eof_early = false;
         match dec.format {
@@ -1924,7 +2241,7 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                 if use_downmix {
                     res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
                 } else {
-                    res = dec.wav.decode_chunk(src[dec.src_pos..], out_interleaved_f32);
+                    res = dec.wav_ref().decode_chunk(src[dec.src_pos..], out_interleaved_f32);
                     if res.err.ok() {
                         dec.src_pos += res.bytes_consumed;
                     }
@@ -1946,7 +2263,7 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                 if use_downmix {
                     res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
                 } else {
-                    res = dec.aiff.decode_pcm(src[dec.src_pos..], out_interleaved_f32);
+                    res = dec.aiff_ref().decode_pcm(src[dec.src_pos..], out_interleaved_f32);
                     if res.err.ok() {
                         dec.src_pos += res.bytes_consumed;
                     }
@@ -1954,13 +2271,13 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                 if !res.err.ok() {
                     if res.err == CodecError.OutputBufferTooSmall {
                         dec.src_pos = entry_src_pos;
-                        dec.aiff.bytes_read = entry_aiff_bytes_read;
+                        dec.aiff_ref().bytes_read = entry_aiff_bytes_read;
                         dec.seek_skip_frames = entry_seek_skip;
                         dec.current_frame = entry_cur_frame;
                         return DecodeResult { err: CodecError.OutputBufferTooSmall };
                     }
                     dec.src_pos = iter_src_pos;
-                    dec.aiff.bytes_read = iter_aiff_bytes_read;
+                    dec.aiff_ref().bytes_read = iter_aiff_bytes_read;
                     return DecodeResult { bytes_consumed: total_consumed, err: res.err };
                 }
                 if res.frames_written == 0 && res.bytes_consumed == 0 {
@@ -1973,25 +2290,9 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                 } else if use_downmix {
                     res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
                 } else {
-                    res = dec.flac.decode_frame_f32(src[dec.src_pos..], out_interleaved_f32);
+                    res = dec.flac_ref().decode_frame_f32(src[dec.src_pos..], out_interleaved_f32);
                     if res.err.ok() {
                         dec.src_pos += res.bytes_consumed;
-                    }
-                }
-            },
-            Mp3 => {
-                if dec.src_pos >= src.len {
-                    eof_early = true;
-                } else {
-                    let rem = src[dec.src_pos..];
-                    if codec_is_id3v1_tail(rem) {
-                        dec.src_pos = src.len;
-                        eof_early = true;
-                    } else {
-                        res = dec.mp3.decode_frame(rem, out_interleaved_f32);
-                        if res.err.ok() {
-                            dec.src_pos += res.bytes_consumed;
-                        }
                     }
                 }
             },
@@ -2004,61 +2305,37 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
                         dec.src_pos = src.len;
                         eof_early = true;
                     } else {
-                        res = dec.aac.decode_adts_frame(rem, out_interleaved_f32);
+                        res = dec.aac_ref().decode_adts_frame(rem, out_interleaved_f32);
                         if res.err.ok() {
                             dec.src_pos += res.bytes_consumed;
-                            if dec.aac.channels > 0 {
-                                let cur_raw: u8 = if dec.aac.raw_channels > 0 { dec.aac.raw_channels } else { dec.aac.channels };
+                            if dec.aac_ref().channels > 0 {
+                                let cur_raw: u8 = if dec.aac_ref().raw_channels > 0 { dec.aac_ref().raw_channels } else { dec.aac_ref().channels };
                                 dec.raw_channels = cur_raw;
-                                if dec.stream_info.channels != dec.aac.channels
-                                    || dec.stream_info.sample_rate != dec.aac.sample_rate {
-                                    dec.stream_info = dec.aac.to_audio_info();
+                                if dec.stream_info.channels != dec.aac_ref().channels
+                                    || dec.stream_info.sample_rate != dec.aac_ref().sample_rate {
+                                    dec.stream_info = dec.aac_ref().to_audio_info();
                                 }
                             }
                         }
                     }
                 }
             },
-            OggFlac => {
-                if use_downmix {
-                    res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
-                } else {
-                    res = dec.ogg_flac.decode_packet_f32(src[dec.src_pos..], out_interleaved_f32);
-                }
-            },
-            OggVorbis => {
-                if use_downmix {
-                    res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
-                } else {
-                    res = dec.vorbis.decode_packet(src[dec.src_pos..], out_interleaved_f32);
-                }
-            },
-            OggOpus => {
-                if use_downmix {
-                    res = audio_decode_stream_downmixed(dec, src, out_interleaved_f32, dec.raw_channels);
-                } else {
-                    res = dec.opus.decode_packet(src[dec.src_pos..], out_interleaved_f32);
-                }
-            },
             Ape => {
                 let ch: i64 = dec.stream_info.channels;
-                if dec.ape.cur_ape_frame >= dec.ape.header.total_ape_frames {
+                if dec.ape_ref().cur_ape_frame >= dec.ape_ref().header.total_ape_frames {
                     res = DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
                 } else if dec.src_pos >= src.len {
                     eof_early = true;
                 } else if out_interleaved_f32.len < ch {
                     res = DecodeResult { err: CodecError.OutputBufferTooSmall };
                 } else {
-                    res = dec.ape.decode_chunk(src[dec.src_pos..], out_interleaved_f32);
+                    res = dec.ape_ref().decode_chunk(src[dec.src_pos..], out_interleaved_f32);
                     if res.err.ok() {
                         dec.src_pos += res.bytes_consumed;
                     }
                 }
             },
-            Mpc => {
-                res = dec.mpc.decode_chunk(src[dec.src_pos..], out_interleaved_f32);
-            },
-            Dsd, Ac3, Eac3, WavPack, Alac, Wma, Pcm, Unknown => {
+            Mp3, OggFlac, OggVorbis, OggOpus, Mpc, Dsd, Ac3, Eac3, WavPack, Alac, Wma, Pcm, Unknown => {
                 return DecodeResult { err: CodecError.UnsupportedFormat };
             },
         }
@@ -2070,39 +2347,16 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
         if !res.err.ok() {
             if res.err == CodecError.OutputBufferTooSmall {
                 dec.src_pos = entry_src_pos;
-                dec.aiff.bytes_read = entry_aiff_bytes_read;
                 dec.seek_skip_frames = entry_seek_skip;
                 dec.current_frame = entry_cur_frame;
-                dec.mp3.last_header = entry_mp3_hdr;
-                dec.mp3.frames_seen = entry_mp3_seen;
-                ogg_restore_cursor(dec.ogg_flac.ogg, entry_ogg_flac);
-                ogg_restore_cursor(dec.vorbis.ogg, entry_vorbis_ogg);
-                if !entry_vorbis_has_prev {
-                    dec.vorbis.has_prev = false;
-                    dec.vorbis.prev_n = 0;
-                } else {
-                    dec.vorbis.has_prev = true;
-                    dec.vorbis.prev_n = entry_vorbis_prev_n;
-                }
-                ogg_restore_cursor(dec.opus.ogg, entry_opus_ogg);
-                dec.opus.skip_remaining = entry_opus_skip;
-                if dec.format == AudioFormat.Mpc {
-                    mpc_restore_cursor(dec.mpc, entry_mpc);
+                if dec.format == AudioFormat.Aiff {
+                    dec.aiff_ref().bytes_read = entry_aiff_bytes_read;
                 }
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
             dec.src_pos = iter_src_pos;
-            dec.aiff.bytes_read = iter_aiff_bytes_read;
-            dec.mp3.last_header = iter_mp3_hdr;
-            dec.mp3.frames_seen = iter_mp3_seen;
-            ogg_restore_cursor(dec.ogg_flac.ogg, iter_ogg_flac);
-            ogg_restore_cursor(dec.vorbis.ogg, iter_vorbis_ogg);
-            dec.vorbis.has_prev = iter_vorbis_hp;
-            dec.vorbis.prev_n = iter_vorbis_pn;
-            ogg_restore_cursor(dec.opus.ogg, iter_opus_ogg);
-            dec.opus.skip_remaining = iter_opus_skip;
-            if dec.format == AudioFormat.Mpc {
-                mpc_restore_cursor(dec.mpc, iter_mpc);
+            if dec.format == AudioFormat.Aiff {
+                dec.aiff_ref().bytes_read = iter_aiff_bytes_read;
             }
             return DecodeResult { bytes_consumed: total_consumed, err: res.err };
         }
@@ -2124,6 +2378,10 @@ fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:
             continue;
         }
     }
+}
+
+fn decode_chunk(dec: AudioDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    return codec_dec_decode_chunk(dec, src, out_interleaved_f32);
 }
 
 // Counts total decodable PCM frames in an in-memory `src` buffer and returns `(info, total_frames, err)`.

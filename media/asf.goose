@@ -227,47 +227,46 @@ struct AsfCursorCheckpoint {
 // Zero-heap ASF packet and payload cursor supporting single, multiple, compressed,
 // fragmented media objects, and Audio Spread descrambling.
 struct AsfPacketCursor {
-    done:                bool      = false,
-    target_stream:       u8        = 0,
-    data_packets_offset: i64       = 0,
-    data_end:            i64       = -1,
-    min_packet_size:     u32       = 0,
-    max_packet_size:     u32       = 0,
-    total_packets:       u64       = 0,
-    preroll_ms:          u64       = 0,
-    spread_span:         u8        = 1,
-    spread_vpkt:         u16       = 0,
-    spread_vchunk:       u16       = 0,
-    pkt_pos:             i64       = 0,
-    pkt_idx:             u64       = 0,
-    in_packet:           bool      = false,
-    pkt_end:             i64       = 0,
-    pkt_data_end:        i64       = 0,
-    pkt_send_time_ms:    u32       = 0,
-    pkt_dur_ms:          u16       = 0,
-    prop_flags:          u8        = 0,
-    multi_payloads:      bool      = false,
-    payload_len_type:    u8        = 0,
-    payloads_rem:        u32       = 0,
-    payload_pos:         i64       = 0,
-    in_compressed:       bool      = false,
-    comp_pos:            i64       = 0,
-    comp_end:            i64       = 0,
-    comp_stream:         u8        = 0,
-    comp_keyframe:       bool      = false,
-    comp_obj_num:        u32       = 0,
-    comp_pts_ms:         u64       = 0,
-    comp_pts_delta:      u8        = 0,
-    comp_sub_idx:        u32       = 0,
-    reasm_active:        bool      = false,
-    reasm_stream:        u8        = 0,
-    reasm_obj_num:       u32       = 0,
-    reasm_obj_size:      u32       = 0,
-    reasm_written:       i64       = 0,
-    reasm_pts_ms:        u64       = 0,
-    reasm_keyframe:      bool      = false,
-    reasm_buf:           u8[65536] = [0; 65536],
-    scratch_buf:         u8[65536] = [0; 65536],
+    done:                bool    = false,
+    target_stream:       u8      = 0,
+    data_packets_offset: i64     = 0,
+    data_end:            i64     = -1,
+    min_packet_size:     u32     = 0,
+    max_packet_size:     u32     = 0,
+    total_packets:       u64     = 0,
+    preroll_ms:          u64     = 0,
+    spread_span:         u8      = 1,
+    spread_vpkt:         u16     = 0,
+    spread_vchunk:       u16     = 0,
+    pkt_pos:             i64     = 0,
+    pkt_idx:             u64     = 0,
+    in_packet:           bool    = false,
+    pkt_end:             i64     = 0,
+    pkt_data_end:        i64     = 0,
+    pkt_send_time_ms:    u32     = 0,
+    pkt_dur_ms:          u16     = 0,
+    prop_flags:          u8      = 0,
+    multi_payloads:      bool    = false,
+    payload_len_type:    u8      = 0,
+    payloads_rem:        u32     = 0,
+    payload_pos:         i64     = 0,
+    in_compressed:       bool    = false,
+    comp_pos:            i64     = 0,
+    comp_end:            i64     = 0,
+    comp_stream:         u8      = 0,
+    comp_keyframe:       bool    = false,
+    comp_obj_num:        u32     = 0,
+    comp_pts_ms:         u64     = 0,
+    comp_pts_delta:      u8      = 0,
+    comp_sub_idx:        u32     = 0,
+    reasm_active:        bool    = false,
+    reasm_stream:        u8      = 0,
+    reasm_obj_num:       u32     = 0,
+    reasm_obj_size:      u32     = 0,
+    reasm_written:       i64     = 0,
+    reasm_pts_ms:        u64     = 0,
+    reasm_keyframe:      bool    = false,
+    reasm_buf:           u8[>..] = [],
 }
 
 // Returns true when `st` is `AsfStatus.Ok`.
@@ -783,29 +782,61 @@ fn asf_restore_cursor(cur: AsfPacketCursor&, ckpt: const AsfCursorCheckpoint&) {
     cur.reasm_keyframe = ckpt.reasm_keyframe;
 }
 
+// Copies all packet cursor state and active fragment bytes from `src_cur` into `dst`.
+fn asf_copy_cursor_into(dst: AsfPacketCursor&, src_cur: const AsfPacketCursor&) {
+    dst.target_stream = src_cur.target_stream;
+    dst.data_packets_offset = src_cur.data_packets_offset;
+    dst.data_end = src_cur.data_end;
+    dst.min_packet_size = src_cur.min_packet_size;
+    dst.max_packet_size = src_cur.max_packet_size;
+    dst.total_packets = src_cur.total_packets;
+    dst.preroll_ms = src_cur.preroll_ms;
+    dst.spread_span = src_cur.spread_span;
+    dst.spread_vpkt = src_cur.spread_vpkt;
+    dst.spread_vchunk = src_cur.spread_vchunk;
+    let saved_ckpt = asf_save_cursor(src_cur);
+    asf_restore_cursor(dst, saved_ckpt);
+    dst.reasm_buf.clear();
+    if src_cur.reasm_active && src_cur.reasm_written > 0 && src_cur.reasm_written <= src_cur.reasm_buf.len {
+        dst.reasm_buf.resize(src_cur.reasm_written, 0);
+        dst.reasm_buf.copy_from(src_cur.reasm_buf[..src_cur.reasm_written]);
+    }
+}
+
+// Opens or resets an `AsfPacketCursor` in place over parsed `AsfContainerInfo`,
+// keeping any backing capacity on `cur.reasm_buf` without re-allocating.
+fn asf_open_packets_into(cur: AsfPacketCursor&, src: const u8[:], info: const AsfContainerInfo&) -> bool {
+    guard src.len >= 0 && info.has_data && info.audio.found else {
+        return false;
+    }
+    let empty_ckpt = AsfCursorCheckpoint {};
+    asf_restore_cursor(cur, empty_ckpt);
+    cur.target_stream = info.audio.stream_number;
+    cur.data_packets_offset = info.data_packets_offset;
+    cur.data_end = info.data_end;
+    cur.min_packet_size = info.file_props.min_packet_size;
+    cur.max_packet_size = info.file_props.max_packet_size;
+    cur.total_packets = info.total_data_packets;
+    cur.preroll_ms = info.file_props.preroll_ms;
+    cur.spread_span = if info.audio.has_audio_spread { info.audio.spread_span } else { 1 };
+    cur.spread_vpkt = info.audio.spread_virtual_pkt_len;
+    cur.spread_vchunk = info.audio.spread_virtual_chunk_len;
+    cur.pkt_pos = info.data_packets_offset;
+    cur.reasm_buf.clear();
+    return true;
+}
+
 // Opens a zero-allocation `AsfPacketCursor` over parsed `AsfContainerInfo`.
 //
 // Example:
 //   var cur, ok = kometa::asf_open_packets(wma_bytes, info);
 //   assert(ok);
 fn asf_open_packets(src: const u8[:], info: const AsfContainerInfo&) -> AsfPacketCursor, bool {
-    guard src.len >= 0 && info.has_data && info.audio.found else {
+    var cur = AsfPacketCursor { .. };
+    if !asf_open_packets_into(cur, src, info) {
         return AsfPacketCursor { .. }, false;
     }
-    return AsfPacketCursor {
-        target_stream:       info.audio.stream_number,
-        data_packets_offset: info.data_packets_offset,
-        data_end:            info.data_end,
-        min_packet_size:     info.file_props.min_packet_size,
-        max_packet_size:     info.file_props.max_packet_size,
-        total_packets:       info.total_data_packets,
-        preroll_ms:          info.file_props.preroll_ms,
-        spread_span:         if info.audio.has_audio_spread { info.audio.spread_span } else { 1 },
-        spread_vpkt:         info.audio.spread_virtual_pkt_len,
-        spread_vchunk:       info.audio.spread_virtual_chunk_len,
-        pkt_pos:             info.data_packets_offset,
-        ..
-    }, true;
+    return cur, true;
 }
 
 checkfree fn asf_read_typed_u32(src: const u8[:], pos: i64&, end: i64, len_type: u8, trunc_st: AsfStatus) -> u32, AsfStatus {
@@ -847,15 +878,17 @@ fn asf_descramble_audio_spread(cur: AsfPacketCursor&, total_len: i64) -> bool {
         return false;
     }
     let chunks_per_pkt = vpkt / vchunk;
+    guard cur.reasm_buf.len >= total_len else { return false; }
+    var scratch: u8[ASF_MAX_REASM_BYTES] = [0; ASF_MAX_REASM_BYTES];
     for i in total_len {
-        cur.scratch_buf[i] = cur.reasm_buf[i];
+        scratch[i] = cur.reasm_buf[i];
     }
     var dst_off: i64 = 0;
     for c in chunks_per_pkt {
         for r in span {
             let src_off = r * vpkt + c * vchunk;
             for b in vchunk {
-                cur.reasm_buf[dst_off + b] = cur.scratch_buf[src_off + b];
+                cur.reasm_buf[dst_off + b] = scratch[src_off + b];
             }
             dst_off += vchunk;
         }
@@ -1145,6 +1178,9 @@ fn asf_step_payload(cur: AsfPacketCursor&, src: const u8[:]) -> AsfPayload, AsfS
             cur.reasm_keyframe = keyframe;
         }
 
+        if cur.reasm_buf.len < obj_sz_i64 {
+            cur.reasm_buf.resize(obj_sz_i64, 0);
+        }
         for i in pay_len {
             cur.reasm_buf[obj_off + i] = src[pay_start + i];
         }
@@ -1324,13 +1360,13 @@ fn asf_seek_time_ms(cur: AsfPacketCursor&, src: const u8[:], info: const AsfCont
     guard ok_open else { return false; }
 
     if target_ms == 0 {
-        cur = work;
+        asf_copy_cursor_into(cur, work);
         committed = true;
         return true;
     }
     if info.duration_ms > 0 && target_ms >= info.duration_ms {
         work.done = true;
-        cur = work;
+        asf_copy_cursor_into(cur, work);
         committed = true;
         return true;
     }
@@ -1367,14 +1403,14 @@ fn asf_seek_time_ms(cur: AsfPacketCursor&, src: const u8[:], info: const AsfCont
             if has_best {
                 asf_restore_cursor(work, best_ckpt);
             }
-            cur = work;
+            asf_copy_cursor_into(cur, work);
             committed = true;
             return true;
         }
         guard st.ok() else {
             if st == AsfStatus.NeedMore && has_best {
                 asf_restore_cursor(work, best_ckpt);
-                cur = work;
+                asf_copy_cursor_into(cur, work);
                 committed = true;
                 return true;
             }
@@ -1392,7 +1428,7 @@ fn asf_seek_time_ms(cur: AsfPacketCursor&, src: const u8[:], info: const AsfCont
             } else {
                 asf_restore_cursor(work, prev_ckpt);
             }
-            cur = work;
+            asf_copy_cursor_into(cur, work);
             committed = true;
             return true;
         }

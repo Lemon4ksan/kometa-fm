@@ -7,7 +7,8 @@
 import std;
 import os;
 import loon from "../vendor/loon";
-import kometa_dsp from "..";
+import etch from "../../goose-etch";
+import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";

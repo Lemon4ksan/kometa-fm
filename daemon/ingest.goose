@@ -253,37 +253,151 @@ enum FeederKind {
     WingHls,
 }
 
+// Lazy-allocating daemon decoder wrapper: reserves 2 GB virtual data stacks only for codecs actually played.
+root struct DaemonLazyCodec {
+    format:           kometa_codec::AudioFormat           = kometa_codec::AudioFormat.Unknown,
+    stream_info:      kometa_codec::AudioStreamInfo       = kometa_codec::AudioStreamInfo { .. },
+    src_pos:          i64                                 = 0,
+    data_start_pos:   i64                                 = 0,
+    rebased_bytes:    i64                                 = 0,
+    raw_channels:     u8                                  = 0,
+    downmix_stereo:   bool                                = false,
+    raw_mode:         bool                                = false,
+    ready:            bool                                = false,
+    current_frame:    u64                                 = 0,
+    seek_skip_frames: i64                                 = 0,
+    raw_pcm_enc:      kometa_codec::PcmSampleEncoding     = kometa_codec::PcmSampleEncoding.Unknown,
+    raw_pcm_bps:      i64                                 = 0,
+    wav:              kometa_codec::WavDecoder            = kometa_codec::WavDecoder { .. },
+    aiff:             kometa_codec::AiffDecoder           = kometa_codec::AiffDecoder { .. },
+    dsd:              kometa_codec::DsdDecoder[>..]       = [],
+    flac:             kometa_codec::FlacDecoder[>..]      = [],
+    alac:             kometa_codec::AlacDecoder[>..]      = [],
+    ogg_flac:         kometa_codec::OggFlacDecoder[>..]   = [],
+    mp3:              kometa_codec::Mp3Decoder[>..]       = [],
+    vorbis:           kometa_codec::OggVorbisDecoder[>..] = [],
+    opus:             kometa_codec::OggOpusDecoder[>..]   = [],
+    aac:              kometa_codec::AacDecoder[>..]       = [],
+    ac3:              kometa_codec::Ac3Decoder[>..]       = [],
+    wavpack:          kometa_codec::WavPackDecoder[>..]   = [],
+    ape:              kometa_codec::ApeDecoder[>..]       = [],
+    mpc:              kometa_codec::MpcDecoder[>..]       = [],
+    wma:              kometa_codec::WmaDecoder[>..]       = [],
+}
+
+inline fn wav_ref(d: DaemonLazyCodec&) -> kometa_codec::WavDecoder& { return d.wav; }
+inline fn aiff_ref(d: DaemonLazyCodec&) -> kometa_codec::AiffDecoder& { return d.aiff; }
+fn dsd_ref(d: DaemonLazyCodec&) -> kometa_codec::DsdDecoder& { if d.dsd.len == 0 { d.dsd.push(kometa_codec::DsdDecoder { .. }); } return d.dsd[0]; }
+fn flac_ref(d: DaemonLazyCodec&) -> kometa_codec::FlacDecoder& { if d.flac.len == 0 { d.flac.push(kometa_codec::FlacDecoder { .. }); } return d.flac[0]; }
+fn alac_ref(d: DaemonLazyCodec&) -> kometa_codec::AlacDecoder& { if d.alac.len == 0 { d.alac.push(kometa_codec::AlacDecoder { .. }); } return d.alac[0]; }
+fn ogg_flac_ref(d: DaemonLazyCodec&) -> kometa_codec::OggFlacDecoder& { if d.ogg_flac.len == 0 { d.ogg_flac.push(kometa_codec::OggFlacDecoder { .. }); } return d.ogg_flac[0]; }
+fn mp3_ref(d: DaemonLazyCodec&) -> kometa_codec::Mp3Decoder& { if d.mp3.len == 0 { d.mp3.push(kometa_codec::Mp3Decoder { .. }); } return d.mp3[0]; }
+fn vorbis_ref(d: DaemonLazyCodec&) -> kometa_codec::OggVorbisDecoder& { if d.vorbis.len == 0 { d.vorbis.push(kometa_codec::OggVorbisDecoder { .. }); } return d.vorbis[0]; }
+fn opus_ref(d: DaemonLazyCodec&) -> kometa_codec::OggOpusDecoder& { if d.opus.len == 0 { d.opus.push(kometa_codec::OggOpusDecoder { .. }); } return d.opus[0]; }
+fn aac_ref(d: DaemonLazyCodec&) -> kometa_codec::AacDecoder& { if d.aac.len == 0 { d.aac.push(kometa_codec::AacDecoder { .. }); } return d.aac[0]; }
+fn ac3_ref(d: DaemonLazyCodec&) -> kometa_codec::Ac3Decoder& { if d.ac3.len == 0 { d.ac3.push(kometa_codec::Ac3Decoder { .. }); } return d.ac3[0]; }
+fn wavpack_ref(d: DaemonLazyCodec&) -> kometa_codec::WavPackDecoder& { if d.wavpack.len == 0 { d.wavpack.push(kometa_codec::WavPackDecoder { .. }); } return d.wavpack[0]; }
+fn ape_ref(d: DaemonLazyCodec&) -> kometa_codec::ApeDecoder& { if d.ape.len == 0 { d.ape.push(kometa_codec::ApeDecoder { .. }); } return d.ape[0]; }
+fn mpc_ref(d: DaemonLazyCodec&) -> kometa_codec::MpcDecoder& { if d.mpc.len == 0 { d.mpc.push(kometa_codec::MpcDecoder { .. }); } return d.mpc[0]; }
+fn wma_ref(d: DaemonLazyCodec&) -> kometa_codec::WmaDecoder& { if d.wma.len == 0 { d.wma.push(kometa_codec::WmaDecoder { .. }); } return d.wma[0]; }
+
+inline fn has_wav(d: const DaemonLazyCodec&) -> bool { let _ = d; return true; }
+inline fn has_aiff(d: const DaemonLazyCodec&) -> bool { let _ = d; return true; }
+inline fn has_dsd(d: const DaemonLazyCodec&) -> bool { return d.dsd.len > 0; }
+inline fn has_flac(d: const DaemonLazyCodec&) -> bool { return d.flac.len > 0; }
+inline fn has_alac(d: const DaemonLazyCodec&) -> bool { return d.alac.len > 0; }
+inline fn has_ogg_flac(d: const DaemonLazyCodec&) -> bool { return d.ogg_flac.len > 0; }
+inline fn has_mp3(d: const DaemonLazyCodec&) -> bool { return d.mp3.len > 0; }
+inline fn has_vorbis(d: const DaemonLazyCodec&) -> bool { return d.vorbis.len > 0; }
+inline fn has_opus(d: const DaemonLazyCodec&) -> bool { return d.opus.len > 0; }
+inline fn has_aac(d: const DaemonLazyCodec&) -> bool { return d.aac.len > 0; }
+inline fn has_ac3(d: const DaemonLazyCodec&) -> bool { return d.ac3.len > 0; }
+inline fn has_wavpack(d: const DaemonLazyCodec&) -> bool { return d.wavpack.len > 0; }
+inline fn has_ape(d: const DaemonLazyCodec&) -> bool { return d.ape.len > 0; }
+inline fn has_mpc(d: const DaemonLazyCodec&) -> bool { return d.mpc.len > 0; }
+inline fn has_wma(d: const DaemonLazyCodec&) -> bool { return d.wma.len > 0; }
+
+inline fn ogg_flac_discard_pos(d: const DaemonLazyCodec&) -> i64 { return if d.ogg_flac.len > 0 { d.ogg_flac[0].ogg.safe_discard_pos() } else { 0 }; }
+inline fn vorbis_discard_pos(d: const DaemonLazyCodec&) -> i64 { return if d.vorbis.len > 0 { d.vorbis[0].ogg.safe_discard_pos() } else { 0 }; }
+inline fn opus_discard_pos(d: const DaemonLazyCodec&) -> i64 { return if d.opus.len > 0 { d.opus[0].ogg.safe_discard_pos() } else { 0 }; }
+inline fn mpc_discard_pos(d: const DaemonLazyCodec&) -> i64 { return if d.mpc.len > 0 { d.mpc[0].safe_discard_pos() } else { 0 }; }
+
+fn clear_stream_slots(d: DaemonLazyCodec&) {
+    match d.format {
+        Wav => { d.wav = kometa_codec::WavDecoder { .. }; },
+        Aiff => { d.aiff = kometa_codec::AiffDecoder { .. }; },
+        Dsd => { if d.dsd.len > 0 { d.dsd[0] = kometa_codec::DsdDecoder { .. }; } },
+        Flac => { if d.flac.len > 0 { d.flac[0].reset(); } },
+        Alac => { if d.alac.len > 0 { d.alac[0].reset(); } },
+        OggFlac => { if d.ogg_flac.len > 0 { d.ogg_flac[0].reset(); } },
+        Mp3 => { if d.mp3.len > 0 { d.mp3[0].reset(); } },
+        OggVorbis => { if d.vorbis.len > 0 { d.vorbis[0].reset(); } },
+        OggOpus => { if d.opus.len > 0 { d.opus[0].reset(); } },
+        AacAdts => { if d.aac.len > 0 { d.aac[0].reset(); } },
+        Ac3, Eac3 => { if d.ac3.len > 0 { d.ac3[0].reset(); } },
+        WavPack => { if d.wavpack.len > 0 { d.wavpack[0].reset(); } },
+        Ape => { if d.ape.len > 0 { d.ape[0].reset(); } },
+        Mpc => { if d.mpc.len > 0 { d.mpc[0].reset(); } },
+        Wma => { if d.wma.len > 0 { d.wma[0].reset(); } },
+        Pcm, Unknown => {},
+    }
+}
+
+fn reset(d: DaemonLazyCodec&) { kometa_codec::codec_dec_reset(d); }
+inline fn info(d: const DaemonLazyCodec&) -> kometa_codec::AudioStreamInfo { return kometa_codec::codec_dec_info(d); }
+inline fn is_ready(d: const DaemonLazyCodec&) -> bool { return kometa_codec::codec_dec_is_ready(d); }
+inline fn position_frames(d: const DaemonLazyCodec&) -> u64 { return kometa_codec::codec_dec_position_frames(d); }
+inline fn position_ms(d: const DaemonLazyCodec&) -> u64 { return kometa_codec::codec_dec_position_ms(d); }
+inline fn cursor_offset(d: const DaemonLazyCodec&) -> i64 { return kometa_codec::codec_dec_cursor_offset(d); }
+fn rebase_input(d: DaemonLazyCodec&, consumed: i64) -> bool { return kometa_codec::codec_dec_rebase_input(d, consumed); }
+fn set_downmix_stereo(d: DaemonLazyCodec&, enabled: bool) { kometa_codec::codec_dec_set_downmix_stereo(d, enabled); }
+fn init(d: DaemonLazyCodec&, src: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init(d, src); }
+fn flush_raw_state(d: DaemonLazyCodec&) -> bool { return kometa_codec::codec_dec_flush_raw_state(d); }
+fn init_raw_opus(d: DaemonLazyCodec&, head_bytes: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_opus(d, head_bytes); }
+fn init_raw_vorbis(d: DaemonLazyCodec&, p0: const u8[:], p1: const u8[:], p2: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_vorbis(d, p0, p1, p2); }
+fn init_raw_flac(d: DaemonLazyCodec&, streaminfo: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_flac(d, streaminfo); }
+fn init_raw_aac(d: DaemonLazyCodec&, asc: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_aac(d, asc); }
+fn init_raw_mp3(d: DaemonLazyCodec&, sample_rate: u32 = 0, channels: u8 = 0) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_mp3(d, sample_rate, channels); }
+fn init_raw_alac(d: DaemonLazyCodec&, cookie: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_alac(d, cookie); }
+fn init_raw_ac3(d: DaemonLazyCodec&, is_eac3: bool = false, sample_rate: u32 = 0, channels: u8 = 0) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_ac3(d, is_eac3, sample_rate, channels); }
+fn init_raw_wma(d: DaemonLazyCodec&, format_tag: u16, channels: u16, sample_rate: u32, avg_bytes_per_sec: u32, block_align: u16, bits_per_sample: u16, codec_data: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_wma(d, format_tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, codec_data); }
+fn init_raw_pcm(d: DaemonLazyCodec&, encoding: kometa_codec::PcmSampleEncoding, sample_rate: u32, channels: u8, bits_per_sample: u8 = 0) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_pcm(d, encoding, sample_rate, channels, bits_per_sample); }
+fn decode_raw_packet(d: DaemonLazyCodec&, pkt: const u8[:], out_interleaved_f32: f32[:]) -> kometa_codec::DecodeResult { return kometa_codec::codec_dec_decode_raw_packet(d, pkt, out_interleaved_f32); }
+fn seek_to_frame(d: DaemonLazyCodec&, src: const u8[:], target_frame: u64) -> kometa_codec::CodecError { return kometa_codec::codec_dec_seek_to_frame(d, src, target_frame); }
+fn seek_to_ms(d: DaemonLazyCodec&, src: const u8[:], target_ms: u64) -> kometa_codec::CodecError { return kometa_codec::codec_dec_seek_to_ms(d, src, target_ms); }
+fn decode_chunk(d: DaemonLazyCodec&, src: const u8[:], out_interleaved_f32: f32[:]) -> kometa_codec::DecodeResult { return kometa_codec::codec_dec_decode_chunk(d, src, out_interleaved_f32); }
+
 // Top-level deck owners (Goose disallows nested `root struct` fields inside structs).
-var g_ds_a:      kometa::DeckSource          = kometa::DeckSource { .. };
-var g_ds_b:      kometa::DeckSource          = kometa::DeckSource { .. };
-var g_probe_ds:  kometa::DeckSource          = kometa::DeckSource { .. };
-var g_pipe_a:    kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
-var g_pipe_b:    kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
-var g_dec_a:     kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
-var g_dec_b:     kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
-var g_probe_dec: kometa_codec::AudioDecoder  = kometa_codec::AudioDecoder { .. };
-var g_sess_a:    wcli::Client                = wcli::Client { .. };
-var g_sess_b:    wcli::Client                = wcli::Client { .. };
-var g_stream_a:  wcli::ResponseStream        = wcli::ResponseStream { .. };
-var g_stream_b:  wcli::ResponseStream        = wcli::ResponseStream { .. };
-var g_sig_a:     wcli::AbortSignal           = wcli::AbortSignal { .. };
-var g_sig_b:     wcli::AbortSignal           = wcli::AbortSignal { .. };
-var g_hdr_a:     u8[..8192]                  = [];
-var g_hdr_b:     u8[..8192]                  = [];
-var g_hls_a:     kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
-var g_hls_b:     kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
-var g_m3u8_a:    u8[..65536]                 = [];
-var g_m3u8_b:    u8[..65536]                 = [];
+var g_ds_a:             kometa::DeckSource          = kometa::DeckSource { .. };
+var g_ds_b:             kometa::DeckSource          = kometa::DeckSource { .. };
+var g_pipe_a:           kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
+var g_pipe_b:           kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
+var g_dec_a:            DaemonLazyCodec             = DaemonLazyCodec { .. };
+var g_dec_b:            DaemonLazyCodec             = DaemonLazyCodec { .. };
+var g_sess:             wcli::Client                = wcli::Client { .. };
+var g_sess_ready:       bool                        = false;
+var g_sess_allow_local: bool                        = false;
+var g_slot_busy:        bool[2]                     = [false, false];
+var g_stream_a:         wcli::ResponseStream        = wcli::ResponseStream { .. };
+var g_stream_b:         wcli::ResponseStream        = wcli::ResponseStream { .. };
+var g_sig_a:            wcli::AbortSignal           = wcli::AbortSignal { .. };
+var g_sig_b:            wcli::AbortSignal           = wcli::AbortSignal { .. };
+var g_hdr_a:            u8[>..]                     = [];
+var g_hdr_b:            u8[>..]                     = [];
+var g_hls_a:            kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
+var g_hls_b:            kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
+var g_m3u8_a:           u8[>..]                     = [];
+var g_m3u8_b:           u8[>..]                     = [];
 
 inline fn feeder_ds(id: u8) -> kometa::DeckSource& { return if id == 0 { g_ds_a } else { g_ds_b }; }
 inline fn feeder_pipe(id: u8) -> kometa::AudioStreamPipeline& { return if id == 0 { g_pipe_a } else { g_pipe_b }; }
-inline fn feeder_dec(id: u8) -> kometa_codec::AudioDecoder& { return if id == 0 { g_dec_a } else { g_dec_b }; }
-inline fn feeder_sess(id: u8) -> wcli::Client& { return if id == 0 { g_sess_a } else { g_sess_b }; }
+inline fn feeder_dec(id: u8) -> DaemonLazyCodec& { return if id == 0 { g_dec_a } else { g_dec_b }; }
+inline fn feeder_sess(_id: u8) -> wcli::Client& { return g_sess; }
 inline fn feeder_stream(id: u8) -> wcli::ResponseStream& { return if id == 0 { g_stream_a } else { g_stream_b }; }
 inline fn feeder_sig(id: u8) -> wcli::AbortSignal& { return if id == 0 { g_sig_a } else { g_sig_b }; }
-inline fn feeder_hdr(id: u8) -> u8[..8192]& { return if id == 0 { g_hdr_a } else { g_hdr_b }; }
+inline fn feeder_hdr(id: u8) -> u8[>..]& { return if id == 0 { g_hdr_a } else { g_hdr_b }; }
 inline fn feeder_hls(id: u8) -> kometa::HlsPlaylistCursor& { return if id == 0 { g_hls_a } else { g_hls_b }; }
-inline fn feeder_m3u8_buf(id: u8) -> u8[..65536]& { return if id == 0 { g_m3u8_a } else { g_m3u8_b }; }
+inline fn feeder_m3u8_buf(id: u8) -> u8[>..]& { return if id == 0 { g_m3u8_a } else { g_m3u8_b }; }
 
 // Unified chunked media feeder supporting MmapFile local seeking and non-blocking HTTP/ICY/HLS.
 struct DeckFeeder {
@@ -382,6 +496,7 @@ fn feeder_close(f: DeckFeeder&) {
     feeder_m3u8_buf(id).clear();
     f.icy_len = 0;
     f.hls_reload_ns = 0;
+    g_slot_busy[(id & 1) as i64] = false;
 }
 
 fn feeder_open_tcp_icy(
@@ -432,7 +547,11 @@ fn feeder_wing_open_stream(id: u8, url: const u8[:], allow_local: bool, read_ms:
     if strm.active {
         wcli::close_response_stream(sess, strm);
     }
-    sess = wcli::new_client(cfg);
+    if !g_sess_ready || (g_sess_allow_local != allow_local && !g_stream_a.active && !g_stream_b.active) {
+        g_sess = wcli::new_client(cfg);
+        g_sess_ready = true;
+        g_sess_allow_local = allow_local;
+    }
     var req = http::Request { .. };
     guard req.url.try_set(url) else { return false; }
     sig = wcli::AbortSignal { .. };
@@ -502,7 +621,7 @@ fn ingest_resolve_url(base: const u8[:], rel: const u8[:], out: u8[>..]&) -> boo
     return out.len <= 512;
 }
 
-fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[..65536]&) -> bool {
+fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[>..]&) -> bool {
     out.clear();
     guard feeder_wing_open_stream(id, url, allow_local, 300) else { return false; }
     let sess .= feeder_sess(id);
@@ -510,11 +629,11 @@ fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[..655
     let sig .= feeder_sig(id);
     var tmp: u8[8192] = [0; 8192];
     for _ in 64 {
-        let space = out.cap - out.len;
+        let space = 65536 - out.len;
         if space <= 0 { break; }
         let want = min(space, 8192);
         let n, rst = wcli::read_response_stream_chunk(sess, strm, tmp[..want], sig);
-        if n > 0 { let _ = out.try_append(tmp[..n]); }
+        if n > 0 { out.append(tmp[..n]); }
         if rst == wcli::ResponseStreamReadStatus.Eof { break; }
         if rst == wcli::ResponseStreamReadStatus.Error || rst == wcli::ResponseStreamReadStatus.Aborted {
             wcli::close_response_stream(sess, strm);
@@ -562,7 +681,7 @@ fn feeder_hls_advance_segment(f: DeckFeeder&, allow_reload: bool) -> bool {
     var resolved: u8[>..] = [];
     if seg.has_init_map && seg.init_changed && seg.init_uri.len > 0 {
         guard ingest_resolve_url(base_url, seg.init_uri[..], resolved) else { return false; }
-        var init_buf: u8[..65536] = [];
+        var init_buf: u8[>..] = [];
         guard feeder_fetch_small(id, resolved[..], f.allow_local, init_buf) else { return false; }
         let _ = pipe.feed_bytes(init_buf[..]);
     }
@@ -629,12 +748,15 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
     let saved_attempts: u8 = if reset_retry { 0 } else { f.reconnect_attempts };
     let saved_reconn = !reset_retry && f.reconnecting;
     let id = f.slot_id;
+    var opened = false;
+    defer if !opened { g_slot_busy[(id & 1) as i64] = false; }
     var cur_uri: u8[>..] = [];
     cur_uri.append(uri);
     var allow_initial = false;
 
     for iter in 4 {
         feeder_close(f);
+        g_slot_busy[(id & 1) as i64] = true;
         f.reconnect_attempts = saved_attempts;
         f.reconnecting = saved_reconn;
         if reset_retry {
@@ -676,10 +798,14 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
             f.mf = mf;
             f.kind = FeederKind.Mmap;
             feeder_ds(id).reset(mf.size as! i64, true);
+            opened = true;
             return true;
         }
         if scheme == IngestScheme.HttpPlain {
-            if feeder_open_tcp_icy(f, host[..], port, path[..], 0) { return true; }
+            if feeder_open_tcp_icy(f, host[..], port, path[..], 0) {
+                opened = true;
+                return true;
+            }
             feeder_set_err(f, "Stream connect failed");
             return false;
         }
@@ -695,9 +821,13 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
                 cur_uri.append(next_uri[..]);
                 continue;
             }
+            opened = true;
             return true;
         }
-        if feeder_open_wing(f, cur_uri[..], f.allow_local) { return true; }
+        if feeder_open_wing(f, cur_uri[..], f.allow_local) {
+            opened = true;
+            return true;
+        }
         feeder_set_err(f, "HTTPS stream open failed");
         return false;
     }
@@ -710,9 +840,9 @@ fn feeder_open_uri(f: DeckFeeder&, uri: const u8[:]) -> bool {
     return feeder_open_uri_inner(f, uri, true);
 }
 
-fn ingest_pump_mmap_loop(
+fn ingest_pump_mmap_loop<D>(
     ds:        kometa::DeckSource&,
-    dec:       kometa_codec::AudioDecoder&,
+    dec:       D&,
     mf:        const kometa_ipc::MappedFile&,
     max_iters: i64,
     out_err:   bool&,
@@ -796,15 +926,32 @@ fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..
     guard ok_m && mf.size > 0 else { return false; }
     defer kometa_ipc::file_close(mf);
 
-    g_probe_ds.reset(mf.size as! i64, false);
-    g_probe_dec.reset();
     var io_err = false;
-    let _ = ingest_pump_mmap_loop(g_probe_ds, g_probe_dec, mf, 128, io_err);
-    let info = g_probe_ds.info();
-    g_probe_ds.reset(0, true);
-    g_probe_dec.reset();
-    guard !io_err && (info.sample_rate >= 8000 || info.duration_ms > 0) else { return false; }
-    out_dur_ms = info.duration_ms;
+    var sample_rate: u32 = 0;
+    var duration_ms: u64 = 0;
+    if !g_slot_busy[1] {
+        g_ds_b.reset(mf.size as! i64, false);
+        g_dec_b.reset();
+        defer {
+            g_ds_b.reset(0, true);
+            g_dec_b.reset();
+        }
+        let _ = ingest_pump_mmap_loop(g_ds_b, g_dec_b, mf, 128, io_err);
+        let info = g_ds_b.info();
+        sample_rate = info.sample_rate;
+        duration_ms = info.duration_ms;
+    } else {
+        var tmp_ds = kometa::DeckSource { .. };
+        var tmp_dec = DaemonLazyCodec { .. };
+        tmp_ds.reset(mf.size as! i64, false);
+        tmp_dec.reset();
+        let _ = ingest_pump_mmap_loop(tmp_ds, tmp_dec, mf, 128, io_err);
+        let info = tmp_ds.info();
+        sample_rate = info.sample_rate;
+        duration_ms = info.duration_ms;
+    }
+    guard !io_err && (sample_rate >= 8000 || duration_ms > 0) else { return false; }
+    out_dur_ms = duration_ms;
     return true;
 }
 
@@ -859,7 +1006,7 @@ fn feeder_pump_tcp_icy(f: DeckFeeder&) {
             break;
         }
         if !f.hdr_done {
-            let _ = hdr_buf.try_append(tmp[..n]);
+            hdr_buf.append(tmp[..n]);
             var hdr_end: i64 = 0;
             var metaint: i64 = 0;
             var is_icy = false;

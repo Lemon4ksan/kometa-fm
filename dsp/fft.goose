@@ -311,18 +311,6 @@ checkfree fn fft_butterfly_stage_slices(
     }
 }
 
-// Executes one Radix-2 Cooley-Tukey decimation-in-time butterfly stage.
-checkfree fn fft_butterfly_stage(
-    plan:     const FftPlan&,
-    re:       f32[:],
-    im:       f32[:],
-    n:        i64,
-    half_len: i64,
-    step:     i64,
-) {
-    fft_butterfly_stage_slices(plan.twiddle_re[..], plan.twiddle_im[..], re, im, n, half_len, step);
-}
-
 checkfree fn fft_execute_slices(
     re:       f32[:],
     im:       f32[:],
