@@ -114,13 +114,14 @@ fn test_flat_in_mode_and_parametric_preservation() {
     assert(r.bands[0].kind == kometa_dsp::BiquadKind.LowShelf && r.bands[0].channel == kometa_dsp::EqChannel.Left);
     assert(approx_eq(r.bands[1].freq_hz, 8500.0, 1e-4) && approx_eq(r.bands[1].gain_db, 0.0, 1e-6));
 
-    // Restore non-zero Parametric gains, visit Warm/Graphic15/Graphic31, then return to Parametric.
+    // Restore non-zero Parametric gains, visit Graphic10/Graphic15/Graphic31 via set_mode, then return to Parametric.
     var b0 = r.bands[0];
     b0.gain_db = 4.5;
     assert(r.set_band(0, b0));
     r.set_preamp(-2.5);
-    r.load_preset(kometa_dsp::EqPresetKind.Warm);
+    r.set_mode(kometa_dsp::EqMode.Graphic10);
     assert(r.mode == kometa_dsp::EqMode.Graphic10 && r.band_count == 10);
+    assert(approx_eq(r.bands[0].gain_db, 0.0, 1e-6));
     r.set_mode(kometa_dsp::EqMode.Graphic15);
     assert(r.band_count == 15);
     r.set_mode(kometa_dsp::EqMode.Graphic31);
@@ -139,6 +140,12 @@ fn test_flat_in_mode_and_parametric_preservation() {
     assert(r.mode == kometa_dsp::EqMode.Parametric && r.band_count == 2);
     assert(approx_eq(r.preamp_db, 0.0, 1e-6));
     assert(approx_eq(r.bands[0].gain_db, 0.0, 1e-6));
+
+    // load_preset in Parametric adapts in place without switching away from Parametric.
+    r.load_preset(kometa_dsp::EqPresetKind.Warm);
+    assert(r.mode == kometa_dsp::EqMode.Parametric);
+    assert(r.band_count == 4);
+    assert(r.preamp_db <= 0.0);
 
     // parse_apo_config clears stale saved Parametric snapshot before subsequent Graphic roundtrips.
     var r_apo = kometa_dsp::EqualizerRack { .. };
@@ -307,11 +314,285 @@ fn test_split_channel_eval_precision_low_sr_and_narrow_q() {
     assert(r.valid[0] && approx_eq(r.bands[0].freq_hz, 20.0, 0.1));
 }
 
+fn measure_k_weighted_loudness_db(r: const kometa_dsp::EqualizerRack&) -> f64 {
+    let k_pre, pre_ok = kometa_dsp::biquad_itu_k_pre(r.sample_rate);
+    let k_rlb, rlb_ok = kometa_dsp::biquad_itu_k_rlb(r.sample_rate);
+    assert(pre_ok && rlb_ok);
+    var freqs: f32[64] = [0.0; 64];
+    var mag:   f32[64] = [0.0; 64];
+    var ph:    f32[64] = [0.0; 64];
+    let log_lo = kometa_dsp::dsp_log2(20.0);
+    let log_span = kometa_dsp::dsp_log2(20000.0) - log_lo;
+    for i in 0..64 {
+        freqs[i] = kometa_dsp::dsp_exp2(log_lo + log_span * (i / 63.0)) as f32;
+    }
+    let _ = r.eval_response(freqs[..], mag[..], ph[..]);
+    var w_sum:  f64 = 0.0;
+    var wg_sum: f64 = 0.0;
+    for i in 0..64 {
+        let fh: f64 = freqs[i];
+        let mp, _ = k_pre.frequency_response(r.sample_rate, fh);
+        let mr, _ = k_rlb.frequency_response(r.sample_rate, fh);
+        let w = (mp * mr) * (mp * mr);
+        let lg = kometa_dsp::dsp_db_to_lin(mag[i]);
+        w_sum += w;
+        wg_sum += w * lg * lg;
+    }
+    return kometa_dsp::dsp_lin_to_db(kometa_dsp::dsp_sqrt(wg_sum / w_sum));
+}
+
+fn eval_grid_peak_db(r: const kometa_dsp::EqualizerRack&) -> f64 {
+    var freqs: f32[64] = [0.0; 64];
+    var mag:   f32[64] = [0.0; 64];
+    var ph:    f32[64] = [0.0; 64];
+    let log_lo = kometa_dsp::dsp_log2(20.0);
+    let log_span = kometa_dsp::dsp_log2(min(20000.0, 0.49 * r.sample_rate)) - log_lo;
+    for i in 0..64 {
+        freqs[i] = kometa_dsp::dsp_exp2(log_lo + log_span * (i / 63.0)) as f32;
+    }
+    return r.eval_response(freqs[..], mag[..], ph[..]);
+}
+
+fn test_presets_across_all_modes() {
+    let modes: kometa_dsp::EqMode[4] = [
+        kometa_dsp::EqMode.Parametric,
+        kometa_dsp::EqMode.Graphic10,
+        kometa_dsp::EqMode.Graphic15,
+        kometa_dsp::EqMode.Graphic31,
+    ];
+    let presets: kometa_dsp::EqPresetKind[5] = [
+        kometa_dsp::EqPresetKind.Flat,
+        kometa_dsp::EqPresetKind.Warm,
+        kometa_dsp::EqPresetKind.Vocal,
+        kometa_dsp::EqPresetKind.BassBoost,
+        kometa_dsp::EqPresetKind.Radio,
+    ];
+    let expected_cnt: i64[4] = [4, 10, 15, 31];
+    let probes:       f32[6] = [63.0, 250.0, 1000.0, 2000.0, 4000.0, 16000.0];
+    var mag: f32[6] = [0.0; 6];
+    var ph:  f32[6] = [0.0; 6];
+
+    for mi in 0..4 {
+        let mode = modes[mi];
+        var loud_min: f64 = 100.0;
+        var loud_max: f64 = -100.0;
+        for pi in 0..5 {
+            let preset = presets[pi];
+            var r = kometa_dsp::EqualizerRack { .. };
+            assert(r.init(48000.0, mode));
+            r.load_preset(preset);
+
+            // Active mode is always preserved rather than forced into Graphic10.
+            assert(r.mode == mode);
+            if preset == kometa_dsp::EqPresetKind.Flat {
+                assert(approx_eq(r.preamp_db, 0.0, 1e-6));
+                let pk = eval_grid_peak_db(r);
+                assert(approx_eq(pk, 0.0, 1e-4));
+                continue;
+            }
+
+            if mode == kometa_dsp::EqMode.Parametric {
+                let want_cnt: i64 = if preset == kometa_dsp::EqPresetKind.Radio { 5 } else { 4 };
+                assert(r.band_count == want_cnt);
+            } else {
+                assert(r.band_count == expected_cnt[mi]);
+                let want_q = match mode {
+                    Parametric => kometa_dsp::EQ_DEFAULT_Q,
+                    Graphic10 => kometa_dsp::EQ_GRAPHIC10_Q,
+                    Graphic15 => kometa_dsp::EQ_GRAPHIC15_Q,
+                    Graphic31 => kometa_dsp::EQ_GRAPHIC31_Q,
+                };
+                assert(approx_eq(r.bands[0].q, want_q, 1e-6));
+            }
+
+            // Headroom safety: preamp <= 0, peak <= 0.05 dB across 20 Hz..20 kHz.
+            assert(r.preamp_db <= 0.0);
+            assert(r.preamp_db <= r.recommended_preamp_db() + 1e-6);
+            assert(eval_grid_peak_db(r) <= 0.05);
+
+            // Tonal contour consistency across every mode.
+            let _ = r.eval_response(probes[..], mag[..], ph[..]);
+            match preset {
+                Flat => {},
+                Warm => {
+                    assert(mag[0] > mag[3] + 2.5);
+                },
+                Vocal => {
+                    assert(mag[2] > mag[0] + 4.0);
+                    assert(mag[2] > mag[5] + 3.0);
+                },
+                BassBoost => {
+                    assert(mag[0] > mag[2] + 4.0);
+                    assert(mag[5] > mag[2] + 0.3);
+                },
+                Radio => {
+                    assert(mag[0] > mag[1] + 2.0);
+                    assert(mag[4] > mag[1] + 2.0);
+                },
+            }
+
+            // Warm/Vocal/Radio perceived K-weighted loudness stays tightly balanced.
+            if preset != kometa_dsp::EqPresetKind.BassBoost {
+                let kl = measure_k_weighted_loudness_db(r);
+                if kl < loud_min { loud_min = kl; }
+                if kl > loud_max { loud_max = kl; }
+            }
+        }
+        assert(loud_max - loud_min <= 1.2);
+    }
+
+    // Verify Graphic15 / Graphic31 log-frequency piecewise interpolation on shared & intermediate bands.
+    var g15 = kometa_dsp::EqualizerRack { .. };
+    assert(g15.init(48000.0, kometa_dsp::EqMode.Graphic15));
+    g15.load_preset(kometa_dsp::EqPresetKind.BassBoost);
+    // Shared ISO10/ISO15 centers: 63 Hz (idx 2 = 5.0), 250 Hz (idx 5 = 1.5), 1000 Hz (idx 8 = 0.0).
+    assert(approx_eq(g15.bands[2].gain_db, 5.0, 1e-6));
+    assert(approx_eq(g15.bands[5].gain_db, 1.5, 1e-6));
+    assert(approx_eq(g15.bands[8].gain_db, 0.0, 1e-6));
+    // Intermediate bands 100 Hz (idx 3) and 160 Hz (idx 4) interpolate smoothly between 5.0 -> 3.5 -> 1.5.
+    assert(g15.bands[3].gain_db > 3.5 && g15.bands[3].gain_db < 5.0);
+    assert(g15.bands[4].gain_db > 1.5 && g15.bands[4].gain_db < 3.5);
+
+    var g31 = kometa_dsp::EqualizerRack { .. };
+    assert(g31.init(48000.0, kometa_dsp::EqMode.Graphic31));
+    g31.load_preset(kometa_dsp::EqPresetKind.Vocal);
+    // Endpoints < 31.5 Hz clamp to 31.5 Hz (-3.0), > 16 kHz clamp to 16 kHz (-1.0); 1 kHz (idx 17) == +3.5.
+    assert(approx_eq(g31.bands[0].gain_db, -3.0, 1e-6));
+    assert(approx_eq(g31.bands[17].gain_db, 3.5, 1e-6));
+    assert(approx_eq(g31.bands[30].gain_db, -1.0, 1e-6));
+}
+
+fn test_switch_mode_preserve_curve() {
+    // 1. Graphic10 <-> Graphic15 <-> Graphic31 <-> Graphic10 preserves curve without zeroing.
+    var r = kometa_dsp::EqualizerRack { .. };
+    assert(r.init(48000.0, kometa_dsp::EqMode.Graphic10));
+    r.load_preset(kometa_dsp::EqPresetKind.Warm);
+    var g10_orig: f64[10] = [0.0; 10];
+    for i in 0..10 { g10_orig[i] = r.bands[i].gain_db; }
+
+    r.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic15);
+    assert(r.mode == kometa_dsp::EqMode.Graphic15 && r.band_count == 15);
+    assert(approx_eq(r.bands[2].gain_db, 3.0, 1e-6));
+    assert(r.preamp_db <= 0.0 && eval_grid_peak_db(r) <= 0.05);
+
+    r.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic31);
+    assert(r.mode == kometa_dsp::EqMode.Graphic31 && r.band_count == 31);
+    assert(approx_eq(r.bands[5].gain_db, 3.0, 1e-4));
+    assert(approx_eq(r.bands[20].gain_db, -1.0, 0.25));
+    assert(r.preamp_db <= 0.0 && eval_grid_peak_db(r) <= 0.05);
+
+    r.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic10);
+    assert(r.mode == kometa_dsp::EqMode.Graphic10 && r.band_count == 10);
+    assert(approx_eq(r.bands[1].gain_db, g10_orig[1], 1e-4));
+    assert(approx_eq(r.bands[5].gain_db, g10_orig[5], 1e-4));
+
+    // Direct Graphic10 -> Graphic31 -> Graphic10 roundtrip is exact at all 10 ISO centers.
+    r.load_preset(kometa_dsp::EqPresetKind.Radio);
+    var radio_orig: f64[10] = [0.0; 10];
+    for i in 0..10 { radio_orig[i] = r.bands[i].gain_db; }
+    r.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic31);
+    r.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic10);
+    for i in 0..10 {
+        assert(approx_eq(r.bands[i].gain_db, radio_orig[i], 1e-5));
+    }
+
+    // 2. Entering Parametric from Graphic without saved_param seeds 5 representative stages matching tonal shape.
+    r.load_preset(kometa_dsp::EqPresetKind.BassBoost);
+    r.switch_mode_preserve_curve(kometa_dsp::EqMode.Parametric);
+    assert(r.mode == kometa_dsp::EqMode.Parametric && r.band_count == 5);
+    assert(r.bands[0].kind == kometa_dsp::BiquadKind.LowShelf);
+    assert(r.bands[4].kind == kometa_dsp::BiquadKind.HighShelf);
+    assert(r.preamp_db <= 0.0 && eval_grid_peak_db(r) <= 0.05);
+    let p2: f32[2] = [63.0, 1000.0];
+    var m2:  f32[2] = [0.0; 2];
+    var ph2: f32[2] = [0.0; 2];
+    let _ = r.eval_response(p2[..], m2[..], ph2[..]);
+    assert(m2[0] > m2[1] + 4.5);
+
+    // 3. Parametric -> Graphic10 -> Graphic15 -> Parametric preserves custom Parametric snapshot AND samples curve into Graphic.
+    var rp = kometa_dsp::EqualizerRack { .. };
+    assert(rp.init(48000.0, kometa_dsp::EqMode.Parametric));
+    rp.set_preamp(-2.0);
+    assert(rp.add_band(kometa_dsp::EqBand {
+        kind: kometa_dsp::BiquadKind.LowShelf, freq_hz: 120.0, q: 0.707, gain_db: 5.0, ..
+    }) == 0);
+    assert(rp.add_band(kometa_dsp::EqBand {
+        kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 4000.0, q: 1.4, gain_db: -3.5, ..
+    }) == 1);
+
+    rp.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic10);
+    assert(rp.mode == kometa_dsp::EqMode.Graphic10 && rp.band_count == 10);
+    assert(rp.bands[1].gain_db > 3.0);
+    assert(rp.bands[7].gain_db < -2.5);
+    assert(rp.preamp_db <= 0.0 && eval_grid_peak_db(rp) <= 0.05);
+
+    rp.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic15);
+    assert(rp.mode == kometa_dsp::EqMode.Graphic15 && rp.band_count == 15);
+    assert(rp.bands[2].gain_db > 3.0);
+
+    rp.switch_mode_preserve_curve(kometa_dsp::EqMode.Parametric);
+    assert(rp.mode == kometa_dsp::EqMode.Parametric && rp.band_count == 2);
+    assert(approx_eq(rp.preamp_db, -2.0, 1e-6));
+    assert(approx_eq(rp.bands[0].freq_hz, 120.0, 1e-4) && approx_eq(rp.bands[0].gain_db, 5.0, 1e-6));
+    assert(approx_eq(rp.bands[1].freq_hz, 4000.0, 1e-4) && approx_eq(rp.bands[1].gain_db, -3.5, 1e-6));
+
+    // Self-transition is a safe no-op, and 8000 Hz Graphic31 -> Graphic15 -> Parametric respects Nyquist.
+    rp.switch_mode_preserve_curve(kometa_dsp::EqMode.Parametric);
+    assert(rp.band_count == 2 && approx_eq(rp.bands[0].gain_db, 5.0, 1e-6));
+
+    var r8k = kometa_dsp::EqualizerRack { .. };
+    assert(r8k.init(8000.0, kometa_dsp::EqMode.Graphic31));
+    r8k.load_preset(kometa_dsp::EqPresetKind.Warm);
+    assert(!r8k.bands[30].enabled && approx_eq(r8k.bands[30].gain_db, 0.0, 1e-6));
+    r8k.switch_mode_preserve_curve(kometa_dsp::EqMode.Graphic15);
+    assert(r8k.valid[0] && !r8k.valid[14]);
+    r8k.switch_mode_preserve_curve(kometa_dsp::EqMode.Parametric);
+    assert(r8k.mode == kometa_dsp::EqMode.Parametric && r8k.band_count == 5);
+    assert(r8k.valid[0] && !r8k.valid[4]);
+    assert(eval_grid_peak_db(r8k) <= 0.05);
+}
+
+fn test_safe_preset_preamp_headroom() {
+    var r = kometa_dsp::EqualizerRack { .. };
+    assert(r.init(48000.0, kometa_dsp::EqMode.Parametric));
+    assert(approx_eq(r.safe_preset_preamp_db(), 0.0, 1e-9));
+
+    // Cut-only EQ needs no negative trim.
+    assert(r.add_band(kometa_dsp::EqBand {
+        kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 1000.0, q: 1.0, gain_db: -6.0, ..
+    }) == 0);
+    assert(approx_eq(r.safe_preset_preamp_db(), 0.0, 1e-9));
+
+    // Strong midrange boost applies peak headroom plus mild perceptual trim.
+    assert(r.set_band(0, kometa_dsp::EqBand {
+        kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 1500.0, q: 0.7, gain_db: 6.0, ..
+    }));
+    let rec = r.recommended_preamp_db();
+    let safe = r.safe_preset_preamp_db();
+    assert(rec <= -5.9 && safe < rec);
+
+    assert(r.set_band(0, kometa_dsp::EqBand {
+        kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 2000.0, q: 0.6, gain_db: 4.0, ..
+    }));
+    let rec2 = r.recommended_preamp_db();
+    let safe2 = r.safe_preset_preamp_db();
+    assert(rec2 <= -3.9 && safe2 <= rec2 - 1.0);
+
+    // Narrow high-Q peak boost still guarantees full peak headroom.
+    assert(r.set_band(0, kometa_dsp::EqBand {
+        kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 1137.0, q: 30.0, gain_db: 12.0, ..
+    }));
+    assert(r.safe_preset_preamp_db() <= r.recommended_preamp_db() && r.safe_preset_preamp_db() <= -11.5);
+}
+
 fn main() {
     test_modes_and_presets();
     test_flat_in_mode_and_parametric_preservation();
     test_parametric_response_and_processing();
     test_apo_config_roundtrip_and_malformed();
     test_split_channel_eval_precision_low_sr_and_narrow_q();
+    test_presets_across_all_modes();
+    test_switch_mode_preserve_curve();
+    test_safe_preset_preamp_headroom();
     print("dsp eq tests ok\n");
 }
