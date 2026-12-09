@@ -13,6 +13,7 @@ import .ring_buffer;
 import .mixer_bus;
 
 const KOMETA_AUDIO_VERSION: const u8[:] = "0.1.0";
+const AUDIO_DEVICE_ID_CAP:  i64         = 128;
 
 // Selectable audio output backend.
 // `Auto` attempts `OsNative` first and falls back cleanly to `Null` if no OS audio device exists.
@@ -22,27 +23,88 @@ enum AudioBackend {
     Null,
 }
 
+// Direction of an OS audio endpoint returned by `audio_enum_devices`.
+enum AudioDeviceFlow {
+    Render,
+    Capture,
+    All,
+}
+
+// Flat POD OS audio endpoint descriptor matching C ABI `KometaAudioDeviceEntry`.
+struct AudioDeviceEntry {
+    id:         u8[128] = [0; 128],
+    id_len:     u8      = 0,
+    name:       u8[128] = [0; 128],
+    name_len:   u8      = 0,
+    flow:       u8      = 0,
+    is_default: bool    = false,
+}
+
+// Audio capture input mode for `AudioCapture`.
+enum CaptureMode {
+    None,
+    Endpoint,
+    ProcessLoopback,
+}
+
+// Diagnostic status of the last `AudioCapture.open` / `audio_capture_open` attempt.
+enum CaptureStatus {
+    Ok,
+    InvalidConfig,
+    FeedbackBlocked,
+    DeviceNotFound,
+    Unsupported,
+    InitFailed,
+}
+
 // Output stream configuration for `AudioSink.open` and `audio_open`.
 struct AudioOutputConfig {
     sample_rate:   u32          = AUDIO_DEFAULT_SAMPLE_RATE,
     channels:      u8           = AUDIO_DEFAULT_CHANNELS,
     buffer_frames: u32          = AUDIO_DEFAULT_BUFFER_FRAMES,
     backend:       AudioBackend = AudioBackend.Auto,
+    device_id:     u8[128]      = [0; 128],
+    device_id_len: u8           = 0,
 }
 
 // Active audio playback sink handle (`Null` ring-backed or `OsNative` C11 hardware thread).
 struct AudioSink {
-    config:          AudioOutputConfig = AudioOutputConfig { .. },
-    active_backend:  AudioBackend      = AudioBackend.Null,
-    capacity_frames: u32               = 0,
-    native_handle:   u64               = 0,
-    null_slot:       i32               = -1,
-    null_gen:        u32               = 0,
-    is_open:         bool              = false,
-    paused:          bool              = false,
+    config:                 AudioOutputConfig = AudioOutputConfig { .. },
+    active_backend:         AudioBackend      = AudioBackend.Null,
+    capacity_frames:        u32               = 0,
+    native_handle:          u64               = 0,
+    null_slot:              i32               = -1,
+    null_gen:               u32               = 0,
+    is_open:                bool              = false,
+    paused:                 bool              = false,
+    resolved_device_id:     u8[128]           = [0; 128],
+    resolved_device_id_len: u8                = 0,
+    fallback_used:          bool              = false,
 }
 
 type AudioDevice = AudioSink;
+
+// Capture stream configuration for `AudioCapture.open` and `audio_capture_open`.
+// Capture normalizes audio to `48000 Hz`, stereo (`2` ch), interleaved `f32`.
+struct AudioCaptureConfig {
+    mode:          CaptureMode = CaptureMode.None,
+    sample_rate:   u32         = AUDIO_DEFAULT_SAMPLE_RATE,
+    channels:      u8          = AUDIO_DEFAULT_CHANNELS,
+    buffer_frames: u32         = AUDIO_DEFAULT_BUFFER_FRAMES,
+    device_id:     u8[128]     = [0; 128],
+    device_id_len: u8          = 0,
+    target_pid:    u32         = 0,
+}
+
+// Lock-free RAM-only OS audio capture handle (`48000 Hz`, `2ch`, interleaved `f32`).
+struct AudioCapture {
+    config:          AudioCaptureConfig = AudioCaptureConfig { .. },
+    mode:            CaptureMode        = CaptureMode.None,
+    status:          CaptureStatus      = CaptureStatus.Ok,
+    capacity_frames: u32                = 0,
+    native_handle:   u64                = 0,
+    is_open:         bool               = false,
+}
 
 struct NullSinkSlot {
     active:        bool           = false,
@@ -66,6 +128,14 @@ extern fn native_audio_open(
     channels:      i32,
     buffer_frames: u32,
 ) -> u64 = "kometa_audio_native_open";
+extern fn native_audio_open_device(
+    sample_rate:   u32,
+    channels:      i32,
+    buffer_frames: u32,
+    device_id:     const u8[:],
+) -> u64 = "kometa_audio_native_open_device";
+extern fn native_audio_resolved_device_id(handle: u64, out_id: u8[:]) -> i64 = "kometa_audio_native_resolved_device_id";
+extern fn native_audio_fallback_used(handle: u64) -> i32 = "kometa_audio_native_fallback_used";
 extern fn native_audio_close(handle: u64) = "kometa_audio_native_close";
 extern fn native_audio_write_f32(handle: u64, pcm: const f32[:]) -> i64 = "kometa_audio_native_write_f32";
 extern fn native_audio_queued_frames(handle: u64) -> i64 = "kometa_audio_native_queued_frames";
@@ -79,6 +149,29 @@ extern fn native_audio_flush(handle: u64) = "kometa_audio_native_flush";
 extern fn native_audio_drain(handle: u64, timeout_ms: u32) -> i32 = "kometa_audio_native_drain";
 extern fn native_audio_backend_kind(handle: u64) -> i32 = "kometa_audio_native_backend_kind";
 
+// ---- C11 OS audio capture & enum externs (audio/shim/capture_bridge.c) -----
+
+extern fn native_audio_enum_devices(
+    flow: i32,
+    out:  AudioDeviceEntry&,
+    cap:  i64,
+) -> i64 = "kometa_audio_enum_devices";
+extern fn native_audio_capture_open(
+    mode:          i32,
+    sample_rate:   u32,
+    channels:      i32,
+    buffer_frames: u32,
+    device_id:     const u8[:],
+    target_pid:    u32,
+    out_status:    i32&,
+) -> u64 = "kometa_audio_capture_open";
+extern fn native_audio_capture_close(handle: u64) = "kometa_audio_capture_close";
+extern fn native_audio_capture_read_f32(handle: u64, out_pcm: f32[:]) -> i64 = "kometa_audio_capture_read_f32";
+extern fn native_audio_capture_queued_frames(handle: u64) -> i64 = "kometa_audio_capture_queued_frames";
+extern fn native_audio_capture_overflow_frames(handle: u64) -> u64 = "kometa_audio_capture_overflow_frames";
+extern fn native_audio_capture_underrun_frames(handle: u64) -> u64 = "kometa_audio_capture_underrun_frames";
+extern fn native_audio_capture_flush(handle: u64) = "kometa_audio_capture_flush";
+
 // Returns the current semantic version string of kometa_audio.
 fn audio_version() -> const u8[:] {
     return KOMETA_AUDIO_VERSION;
@@ -89,12 +182,85 @@ fn audio_os_available() -> bool {
     return native_audio_probe() != 0;
 }
 
-// Returns true when `cfg` specifies a supported sample rate, channel count, and ring size.
+// Returns a read-only UTF-8 slice of `entry.id`.
+inline fn id_str(entry: const AudioDeviceEntry&) -> const u8[:] {
+    let n = min(entry.id_len as i64, AUDIO_DEVICE_ID_CAP);
+    return entry.id[0..n];
+}
+
+// Returns a read-only UTF-8 slice of `entry.name`.
+inline fn name_str(entry: const AudioDeviceEntry&) -> const u8[:] {
+    let n = min(entry.name_len as i64, AUDIO_DEVICE_ID_CAP);
+    return entry.name[0..n];
+}
+
+// Enumerates active OS audio endpoints matching `flow` into `out`, returning count written.
+// Returns `0` cleanly on non-Windows targets or when no active endpoints exist.
+//
+// Example:
+//   var devs: AudioDeviceEntry[16] = [AudioDeviceEntry { .. }; 16];
+//   let n = audio_enum_devices(AudioDeviceFlow.Render, devs[..]);
+fn audio_enum_devices(flow: AudioDeviceFlow, out: AudioDeviceEntry[:]) -> i64 {
+    guard out.len > 0 else { return 0; }
+    let flow_i32: i32 = match flow {
+        Render => 0,
+        Capture => 1,
+        All => 2,
+    };
+    return native_audio_enum_devices(flow_i32, out[0], out.len);
+}
+
+fn audio_device_id_valid(buf: const u8[:], len: u8) -> bool {
+    let n: i64 = len;
+    guard n <= buf.len && n <= AUDIO_DEVICE_ID_CAP else { return false; }
+    for i in n {
+        if buf[i] == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn audio_copy_device_id(dst: u8[:], src: const u8[:]) -> u8, bool {
+    guard dst.len >= AUDIO_DEVICE_ID_CAP && src.len <= AUDIO_DEVICE_ID_CAP else {
+        return 0, false;
+    }
+    for b in src {
+        if b == 0 {
+            return 0, false;
+        }
+    }
+    fill(dst, 0);
+    if src.len > 0 {
+        dst[0..src.len].copy_from(src);
+    }
+    return src.len as! u8, true;
+}
+
+// Copies `id` into `cfg.device_id` and updates `cfg.device_id_len`.
+// Rejects IDs exceeding `128` bytes or containing embedded NUL bytes.
+fn set_device_id(cfg: AudioOutputConfig&, id: const u8[:]) -> bool {
+    let n, ok = audio_copy_device_id(cfg.device_id[..], id);
+    guard ok else { return false; }
+    cfg.device_id_len = n;
+    return true;
+}
+
+// Returns the requested UTF-8 output device ID slice on `cfg`.
+inline fn device_id_str(cfg: const AudioOutputConfig&) -> const u8[:] {
+    let n = min(cfg.device_id_len as i64, AUDIO_DEVICE_ID_CAP);
+    return cfg.device_id[0..n];
+}
+
+// Returns true when `cfg` specifies a supported sample rate, channel count, ring size, and device ID.
 fn audio_config_valid(cfg: AudioOutputConfig) -> bool {
     guard cfg.sample_rate >= AUDIO_MIN_SAMPLE_RATE && cfg.sample_rate <= AUDIO_MAX_SAMPLE_RATE else {
         return false;
     }
     guard cfg.channels >= AUDIO_MIN_CHANNELS && cfg.channels <= AUDIO_MAX_CHANNELS else {
+        return false;
+    }
+    guard audio_device_id_valid(cfg.device_id, cfg.device_id_len) else {
         return false;
     }
     let _, pow_ok = ring_calc_pow2_frames(cfg.buffer_frames);
@@ -200,11 +366,18 @@ fn open_null_sink(sink: AudioSink&, cfg: AudioOutputConfig, cap_frames: u32) -> 
     sink.null_gen = gen;
     sink.is_open = true;
     sink.paused = false;
+    sink.resolved_device_id = [0; 128];
+    sink.resolved_device_id_len = 0;
+    sink.fallback_used = cfg.device_id_len > 0;
     return true;
 }
 
 fn open_native_sink(sink: AudioSink&, cfg: AudioOutputConfig, cap_frames: u32) -> bool {
-    let handle = native_audio_open(cfg.sample_rate, cfg.channels, cap_frames);
+    let handle = if cfg.device_id_len > 0 {
+        native_audio_open_device(cfg.sample_rate, cfg.channels, cap_frames, cfg.device_id_str())
+    } else {
+        native_audio_open(cfg.sample_rate, cfg.channels, cap_frames)
+    };
     guard handle != 0 else { return false; }
 
     sink.config = cfg;
@@ -215,6 +388,10 @@ fn open_native_sink(sink: AudioSink&, cfg: AudioOutputConfig, cap_frames: u32) -
     sink.null_gen = 0;
     sink.is_open = true;
     sink.paused = false;
+    sink.resolved_device_id = [0; 128];
+    let rid_len = native_audio_resolved_device_id(handle, sink.resolved_device_id[..]);
+    sink.resolved_device_id_len = clamp(rid_len, 0, AUDIO_DEVICE_ID_CAP) as! u8;
+    sink.fallback_used = native_audio_fallback_used(handle) != 0;
     return true;
 }
 
@@ -257,6 +434,37 @@ fn audio_open(cfg: AudioOutputConfig = AudioOutputConfig { .. }) -> AudioSink, b
     var sink = AudioSink { .. };
     let ok = sink.open(cfg);
     return sink, ok;
+}
+
+// Opens `sink` targeting explicit UTF-8 `device_id`, falling back to the default
+// endpoint when `device_id` is empty or unavailable (setting `sink.fallback_used`).
+//
+// Example:
+//   assert(sink.open_device(kometa_audio::AudioOutputConfig { .. }, dev_id));
+fn open_device(
+    sink:      AudioSink&,
+    cfg:       AudioOutputConfig,
+    device_id: const u8[:],
+) -> bool {
+    var next_cfg = cfg;
+    guard next_cfg.set_device_id(device_id) else {
+        if sink.is_open {
+            sink.close();
+        }
+        return false;
+    }
+    return sink.open(next_cfg);
+}
+
+// Returns the resolved UTF-8 endpoint ID active on `sink`.
+inline fn resolved_device_id_str(sink: const AudioSink&) -> const u8[:] {
+    let n = min(sink.resolved_device_id_len as i64, AUDIO_DEVICE_ID_CAP);
+    return sink.resolved_device_id[0..n];
+}
+
+// Returns true when `sink` fell back to the default endpoint instead of the requested `device_id`.
+inline fn used_fallback(sink: const AudioSink&) -> bool {
+    return sink.fallback_used;
 }
 
 // Closes `sink` and releases its OS audio stream or backing ring-buffer slot.
@@ -498,4 +706,188 @@ fn pump_to_sink(
         }
     }
     return total_pumped;
+}
+
+// ---- Lock-free RAM-only AudioCapture (Endpoint & ProcessLoopback) ----------
+
+// Copies `id` into `cfg.device_id` and updates `cfg.device_id_len`.
+// Rejects IDs exceeding `128` bytes or containing embedded NUL bytes.
+fn set_device_id(cfg: AudioCaptureConfig&, id: const u8[:]) -> bool {
+    let n, ok = audio_copy_device_id(cfg.device_id[..], id);
+    guard ok else { return false; }
+    cfg.device_id_len = n;
+    return true;
+}
+
+// Returns the target UTF-8 capture endpoint ID slice on `cfg`.
+inline fn device_id_str(cfg: const AudioCaptureConfig&) -> const u8[:] {
+    let n = min(cfg.device_id_len as i64, AUDIO_DEVICE_ID_CAP);
+    return cfg.device_id[0..n];
+}
+
+fn capture_status_from_i32(code: i32) -> CaptureStatus {
+    return match code {
+        0 => CaptureStatus.Ok,
+        1 => CaptureStatus.InvalidConfig,
+        2 => CaptureStatus.FeedbackBlocked,
+        3 => CaptureStatus.DeviceNotFound,
+        4 => CaptureStatus.Unsupported,
+        _ => CaptureStatus.InitFailed,
+    };
+}
+
+// Returns true when `cfg` specifies a valid 48 kHz stereo capture configuration.
+fn audio_capture_config_valid(cfg: AudioCaptureConfig) -> bool {
+    guard cfg.sample_rate == AUDIO_DEFAULT_SAMPLE_RATE && cfg.channels == AUDIO_DEFAULT_CHANNELS else {
+        return false;
+    }
+    let _, pow_ok = ring_calc_pow2_frames(cfg.buffer_frames);
+    guard pow_ok else { return false; }
+    match cfg.mode {
+        None => {
+            return false;
+        },
+        Endpoint => {
+            guard cfg.device_id_len > 0 else { return false; }
+            return audio_device_id_valid(cfg.device_id, cfg.device_id_len);
+        },
+        ProcessLoopback => {
+            return cfg.target_pid != 0;
+        },
+    }
+}
+
+// Opens an OS audio capture stream with `cfg`, closing any previously open handle on `cap`.
+// Sets `cap.status` on failure (`FeedbackBlocked`, `Unsupported`, `DeviceNotFound`, `InvalidConfig`, `InitFailed`).
+//
+// Example:
+//   var cap = kometa_audio::AudioCapture { .. };
+//   let ok = cap.open(kometa_audio::AudioCaptureConfig { mode: kometa_audio::CaptureMode.ProcessLoopback, target_pid: pid, .. });
+fn open(cap: AudioCapture&, cfg: AudioCaptureConfig = AudioCaptureConfig { .. }) -> bool {
+    if cap.is_open {
+        cap.close();
+    }
+    guard audio_capture_config_valid(cfg) else {
+        cap.status = CaptureStatus.InvalidConfig;
+        return false;
+    }
+    let cap_frames, pow_ok = ring_calc_pow2_frames(cfg.buffer_frames);
+    guard pow_ok else {
+        cap.status = CaptureStatus.InvalidConfig;
+        return false;
+    }
+    let mode_i32: i32 = match cfg.mode {
+        None => 0,
+        Endpoint => 1,
+        ProcessLoopback => 2,
+    };
+    var raw_status: i32 = 5;
+    let handle = native_audio_capture_open(
+        mode_i32,
+        cfg.sample_rate,
+        cfg.channels,
+        cap_frames,
+        cfg.device_id_str(),
+        cfg.target_pid,
+        raw_status,
+    );
+    guard handle != 0 else {
+        cap.status = capture_status_from_i32(raw_status);
+        cap.is_open = false;
+        return false;
+    }
+    cap.config = cfg;
+    cap.mode = cfg.mode;
+    cap.status = CaptureStatus.Ok;
+    cap.capacity_frames = cap_frames;
+    cap.native_handle = handle;
+    cap.is_open = true;
+    return true;
+}
+
+// Opens an `eCapture` endpoint stream targeting `device_id` (`48000 Hz`, `2ch`, `f32`).
+// Rejects active render endpoints via `kometa_audio_is_active_render_device` (`CaptureStatus.FeedbackBlocked`).
+fn open_endpoint(
+    cap:           AudioCapture&,
+    device_id:     const u8[:],
+    buffer_frames: u32 = AUDIO_DEFAULT_BUFFER_FRAMES,
+) -> bool {
+    var cfg = AudioCaptureConfig {
+        mode:          CaptureMode.Endpoint,
+        buffer_frames: buffer_frames,
+        ..
+    };
+    guard cfg.set_device_id(device_id) else {
+        if cap.is_open {
+            cap.close();
+        }
+        cap.status = CaptureStatus.InvalidConfig;
+        return false;
+    }
+    return cap.open(cfg);
+}
+
+// Opens a WASAPI `ProcessLoopback` capture stream for `target_pid`'s process tree.
+// Returns `false` with `cap.status == CaptureStatus.Unsupported` on unsupported OS versions.
+fn open_process_loopback(
+    cap:           AudioCapture&,
+    target_pid:    u32,
+    buffer_frames: u32 = AUDIO_DEFAULT_BUFFER_FRAMES,
+) -> bool {
+    return cap.open(AudioCaptureConfig {
+        mode:          CaptureMode.ProcessLoopback,
+        buffer_frames: buffer_frames,
+        target_pid:    target_pid,
+        ..
+    });
+}
+
+// Allocates and opens an `AudioCapture` stream with `cfg`, returning `(cap, ok)`.
+fn audio_capture_open(cfg: AudioCaptureConfig = AudioCaptureConfig { .. }) -> AudioCapture, bool {
+    var cap = AudioCapture { .. };
+    let ok = cap.open(cfg);
+    return cap, ok;
+}
+
+// Stops capture, zero-fills the RAM capture ring, and releases native OS handles.
+fn close(cap: AudioCapture&) {
+    if cap.is_open && cap.native_handle != 0 {
+        native_audio_capture_close(cap.native_handle);
+    }
+    cap = AudioCapture { .. };
+}
+
+// Pops interleaved stereo `48000 Hz` `f32` frames from `cap` into `out_pcm`, returning frames read.
+fn read_f32(cap: AudioCapture&, out_pcm: f32[:]) -> i64 {
+    guard cap.is_open && cap.native_handle != 0 else { return 0; }
+    return native_audio_capture_read_f32(cap.native_handle, out_pcm);
+}
+
+// Returns queued frames currently readable in `cap`.
+fn queued_frames(cap: const AudioCapture&) -> i64 {
+    guard cap.is_open && cap.native_handle != 0 else { return 0; }
+    return native_audio_capture_queued_frames(cap.native_handle);
+}
+
+// Returns cumulative capture frames dropped due to ring overflow.
+fn overflow_frames(cap: const AudioCapture&) -> u64 {
+    guard cap.is_open && cap.native_handle != 0 else { return 0; }
+    return native_audio_capture_overflow_frames(cap.native_handle);
+}
+
+// Returns cumulative reader shortfall frames observed in `read_f32`.
+fn underrun_frames(cap: const AudioCapture&) -> u64 {
+    guard cap.is_open && cap.native_handle != 0 else { return 0; }
+    return native_audio_capture_underrun_frames(cap.native_handle);
+}
+
+// Zero-fills and discards all queued frames in `cap`'s RAM ring.
+fn flush(cap: AudioCapture&) {
+    guard cap.is_open && cap.native_handle != 0 else { return; }
+    native_audio_capture_flush(cap.native_handle);
+}
+
+// Returns true when the last capture open attempt failed because the OS lacks support.
+inline fn is_unsupported(cap: const AudioCapture&) -> bool {
+    return cap.status == CaptureStatus.Unsupported;
 }

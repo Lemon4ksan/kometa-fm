@@ -43,6 +43,7 @@ struct MixerSlotConfig {
     muted:         bool = false,
     playback_rate: f64  = 1.0,
     playing:       bool = true,
+    live_input:    bool = false,
 }
 
 // Linear gain ramp state for click-free volume and mute transitions.
@@ -72,6 +73,7 @@ struct MixerSlotState {
     src_channels:   u8                = AUDIO_DEFAULT_CHANNELS,
     playing:        bool              = false,
     muted:          bool              = false,
+    live_input:     bool              = false,
     volume:         f32               = 1.0,
     playback_rate:  f64               = 1.0,
     eos:            bool              = false,
@@ -374,6 +376,7 @@ fn slot_open(bus: MixerBus&, cfg: MixerSlotConfig = MixerSlotConfig { .. }) -> u
         src_channels:  cfg.channels,
         playing:       cfg.playing,
         muted:         cfg.muted,
+        live_input:    cfg.live_input,
         volume:        cfg.volume,
         playback_rate: cfg.playback_rate,
         eos:           false,
@@ -664,7 +667,25 @@ fn slot_prime_resampler(slot: MixerSlotState&, ring_buf: const f32[:]) -> bool {
             continue;
         }
         if !slot.eos {
-            return false;
+            if !slot.live_input {
+                return false;
+            }
+            slot.ring.underrun_frames += 1;
+            if rs.prime_count == 0 {
+                rs.hist_l = [0.0; 4];
+                rs.hist_r = [0.0; 4];
+                rs.lookahead_real = 0;
+            } else if rs.prime_count == 1 {
+                rs.hist_l[2] = 0.0;
+                rs.hist_l[3] = 0.0;
+                rs.hist_r[2] = 0.0;
+                rs.hist_r[3] = 0.0;
+            } else {
+                rs.hist_l[3] = 0.0;
+                rs.hist_r[3] = 0.0;
+            }
+            rs.primed = true;
+            break;
         }
         if rs.prime_count == 0 {
             slot.eos_done = true;
@@ -699,7 +720,17 @@ fn slot_advance_frac(slot: MixerSlotState&, ring_buf: const f32[:]) -> bool {
             continue;
         }
         if !slot.eos {
-            return false;
+            if !slot.live_input {
+                return false;
+            }
+            slot_shift_history(rs, 0.0, 0.0);
+            slot.ring.underrun_frames += 1;
+            if rs.lookahead_real > 0 {
+                slot.played_frames += 1;
+                rs.lookahead_real -= 1;
+            }
+            rs.frac_pos -= 1.0;
+            continue;
         }
         slot_shift_history(rs, 0.0, 0.0);
         if rs.lookahead_real > 0 {
@@ -725,13 +756,15 @@ fn slot_mix_unity(
     if avail <= 0 {
         if slot.eos {
             slot.eos_done = true;
+            return 0;
         }
-        return 0;
+        guard slot.live_input else { return 0; }
     }
     let ch:       i64 = slot.src_channels;
     let mask_u64: u64 = slot.ring.mask;
     let n = min(avail, max_frames);
-    guard n * 2 <= out_pcm.len else { return 0; }
+    let out_count = if slot.live_input && !slot.eos { max_frames } else { n };
+    guard out_count > 0 && out_count * 2 <= out_pcm.len else { return 0; }
 
     var last_l: f32 = slot.resampler.hist_l[0];
     var last_r: f32 = slot.resampler.hist_r[0];
@@ -745,15 +778,25 @@ fn slot_mix_unity(
         last_l = l;
         last_r = r;
     }
-    slot.ring.read_cursor += n as! u64;
-    slot.played_frames += n as! u64;
+    if n > 0 {
+        slot.ring.read_cursor += n as! u64;
+        slot.played_frames += n as! u64;
+    }
+    if out_count > n {
+        for _ in n..out_count {
+            let _ = ramp_next_gain(slot.ramp);
+        }
+        slot.ring.underrun_frames += (out_count - n) as! u64;
+        last_l = 0.0;
+        last_r = 0.0;
+    }
     slot.resampler.hist_l[0] = last_l;
     slot.resampler.hist_r[0] = last_r;
 
     if slot.eos && ring_state_available_read(slot.ring) == 0 {
         slot.eos_done = true;
     }
-    return n;
+    return out_count;
 }
 
 fn slot_mix_into(

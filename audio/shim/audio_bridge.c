@@ -66,7 +66,21 @@ typedef struct {
     int64_t      len;
 } KometaAudioF32Ro;
 
+typedef struct {
+    const uint8_t *data;
+    int64_t        len;
+} KometaAudioU8Ro;
+
+typedef struct {
+    uint8_t *data;
+    int64_t  len;
+} KometaAudioU8Mut;
+
 _Static_assert(sizeof(KometaAudioF32Ro) == 16, "KometaAudioF32Ro must match Goose slice ABI");
+_Static_assert(sizeof(KometaAudioU8Ro) == 16, "KometaAudioU8Ro must match Goose slice ABI");
+_Static_assert(sizeof(KometaAudioU8Mut) == 16, "KometaAudioU8Mut must match Goose slice ABI");
+
+#define KOMETA_AUDIO_DEVICE_ID_CAP 128u
 
 #define KOMETA_AUDIO_MAX_SLOTS       32u
 #define KOMETA_AUDIO_MIN_RATE        8000u
@@ -270,6 +284,7 @@ typedef struct {
     KometaUnknownVtbl unk;
     HRESULT (WINAPI *EnumAudioEndpoints)(void *This, uint32_t dataFlow, uint32_t dwStateMask, void **ppDevices);
     HRESULT (WINAPI *GetDefaultAudioEndpoint)(void *This, uint32_t dataFlow, uint32_t role, void **ppEndpoint);
+    HRESULT (WINAPI *GetDevice)(void *This, const wchar_t *pwstrId, void **ppDevice);
 } KometaMMDeviceEnumeratorVtbl;
 
 typedef struct {
@@ -279,11 +294,22 @@ typedef struct {
 typedef struct {
     KometaUnknownVtbl unk;
     HRESULT (WINAPI *Activate)(void *This, const KometaGuid *iid, uint32_t dwClsCtx, void *pActivationParams, void **ppv);
+    HRESULT (WINAPI *OpenPropertyStore)(void *This, uint32_t stgmAccess, void **ppProperties);
+    HRESULT (WINAPI *GetId)(void *This, wchar_t **ppstrId);
 } KometaMMDeviceVtbl;
 
 typedef struct {
     const KometaMMDeviceVtbl *lpVtbl;
 } KometaMMDevice;
+
+typedef struct {
+    KometaUnknownVtbl unk;
+    HRESULT (WINAPI *GetDataFlow)(void *This, uint32_t *pDataFlow);
+} KometaMMEndpointVtbl;
+
+typedef struct {
+    const KometaMMEndpointVtbl *lpVtbl;
+} KometaMMEndpoint;
 
 typedef struct {
     KometaUnknownVtbl unk;
@@ -605,6 +631,12 @@ typedef struct {
     volatile uint32_t flush_req;
     volatile uint32_t flush_ack;
 
+    char     requested_device_id[KOMETA_AUDIO_DEVICE_ID_CAP + 1u];
+    uint8_t  requested_device_id_len;
+    uint8_t  resolved_device_id[KOMETA_AUDIO_DEVICE_ID_CAP];
+    uint8_t  resolved_device_id_len;
+    uint8_t  fallback_used;
+
 #ifdef _WIN32
     KometaWinAudio win;
 #elif defined(__APPLE__)
@@ -750,6 +782,26 @@ static uint32_t k_choose_chunk_frames(uint32_t cap_frames) {
     return chunk;
 }
 
+static int k_ascii_eq_nocase(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen != blen) {
+        return 0;
+    }
+    for (size_t i = 0; i < alen; i++) {
+        uint8_t ca = (uint8_t)a[i];
+        uint8_t cb = (uint8_t)b[i];
+        if (ca >= (uint8_t)'A' && ca <= (uint8_t)'Z') {
+            ca = (uint8_t)(ca + 32u);
+        }
+        if (cb >= (uint8_t)'A' && cb <= (uint8_t)'Z') {
+            cb = (uint8_t)(cb + 32u);
+        }
+        if (ca != cb) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int k_load_sym(void *lib, void *fn_ptr_out, const char *name) {
 #ifdef _WIN32
     FARPROC raw = GetProcAddress((HMODULE)lib, name);
@@ -780,6 +832,9 @@ static const KometaGuid KOMETA_CLSID_MMDEVICE_ENUMERATOR = {
 };
 static const KometaGuid KOMETA_IID_IMMDEVICE_ENUMERATOR = {
     0xa95664d2u, 0x9614u, 0x4f35u, { 0xa7u, 0x46u, 0xdeu, 0x8du, 0xb6u, 0x36u, 0x17u, 0xe6u }
+};
+static const KometaGuid KOMETA_IID_IMMENDPOINT = {
+    0x1be09788u, 0x6894u, 0x4089u, { 0x85u, 0x86u, 0x9au, 0x2au, 0x6cu, 0x26u, 0x5au, 0xc5u }
 };
 static const KometaGuid KOMETA_IID_IAUDIO_CLIENT = {
     0x1cb9ad4cu, 0xdbfau, 0x4c32u, { 0xb1u, 0x78u, 0xc2u, 0xf5u, 0x68u, 0xa7u, 0x03u, 0xb2u }
@@ -951,6 +1006,110 @@ static HRESULT k_wasapi_try_init_client(
     );
 }
 
+static uint8_t k_utf8_copy_from_wstr(const wchar_t *wstr, uint8_t *dst, uint8_t max_bytes) {
+    if (!wstr || !dst || max_bytes == 0u) {
+        return 0u;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, NULL, 0, NULL, NULL);
+    if (need <= 1) {
+        return 0u;
+    }
+    char stack_buf[512];
+    char *tmp = stack_buf;
+    if ((size_t)need > sizeof(stack_buf)) {
+        tmp = (char *)malloc((size_t)need);
+        if (!tmp) {
+            return 0u;
+        }
+    }
+    int written = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, tmp, need, NULL, NULL);
+    uint8_t out_len = 0u;
+    if (written > 1) {
+        size_t cut = (size_t)(written - 1);
+        if (cut > (size_t)max_bytes) {
+            cut = (size_t)max_bytes;
+            while (cut > 0u && (((uint8_t)tmp[cut]) & 0xC0u) == 0x80u) {
+                cut--;
+            }
+        }
+        if (cut > 0u) {
+            memcpy(dst, tmp, cut);
+        }
+        out_len = (uint8_t)cut;
+    }
+    if (tmp != stack_buf) {
+        free(tmp);
+    }
+    return out_len;
+}
+
+static int k_wasapi_open_render_device(
+    KometaAudioSlot  *slot,
+    KometaMMDevice   *device,
+    void            **out_client,
+    void            **out_render
+) {
+    *out_client = NULL;
+    *out_render = NULL;
+    void *client_raw = NULL;
+    void *render_raw = NULL;
+
+    HRESULT hr = device->lpVtbl->Activate(
+        device, &KOMETA_IID_IAUDIO_CLIENT, KOMETA_WASAPI_CLSCTX_ALL, NULL, &client_raw
+    );
+    if (hr < 0 || !client_raw) {
+        return 0;
+    }
+    KometaAudioClient *client = (KometaAudioClient *)client_raw;
+
+    int64_t def_period = 0;
+    int64_t min_period = 0;
+    if (client->lpVtbl->GetDevicePeriod(client, &def_period, &min_period) < 0 || def_period <= 0) {
+        def_period = 100000;
+    }
+    uint32_t p_fr = (uint32_t)(((uint64_t)slot->sample_rate * (uint64_t)def_period + 5000000ULL) / 10000000ULL);
+    if (p_fr < 64u) {
+        p_fr = 64u;
+    }
+    slot->win.wasapi_period_frames = p_fr;
+
+    // Request an 8-period (~80ms) shared buffer so OS scheduling spikes do not starve the endpoint,
+    // falling back cleanly to 4 periods then 1 period if the driver rejects larger buffers.
+    hr = k_wasapi_try_init_client(client, slot, def_period * 8);
+    if (hr < 0) {
+        hr = k_wasapi_try_init_client(client, slot, def_period * 4);
+    }
+    if (hr < 0) {
+        hr = k_wasapi_try_init_client(client, slot, def_period);
+    }
+    if (hr < 0) {
+        client->lpVtbl->unk.Release(client_raw);
+        return 0;
+    }
+
+    uint32_t buf_frames = 0u;
+    if (client->lpVtbl->GetBufferSize(client, &buf_frames) < 0 || buf_frames == 0u) {
+        client->lpVtbl->unk.Release(client_raw);
+        return 0;
+    }
+    slot->win.wasapi_buf_frames = buf_frames;
+
+    if (client->lpVtbl->SetEventHandle(client, slot->win.wasapi_event) < 0) {
+        client->lpVtbl->unk.Release(client_raw);
+        return 0;
+    }
+
+    hr = client->lpVtbl->GetService(client, &KOMETA_IID_IAUDIO_RENDER_CLIENT, &render_raw);
+    if (hr < 0 || !render_raw) {
+        client->lpVtbl->unk.Release(client_raw);
+        return 0;
+    }
+
+    *out_client = client_raw;
+    *out_render = render_raw;
+    return 1;
+}
+
 static DWORD WINAPI k_wasapi_feed_thread(LPVOID param) {
     KometaAudioSlot *slot = (KometaAudioSlot *)param;
     KometaWinAudio *win = &slot->win;
@@ -981,61 +1140,65 @@ static DWORD WINAPI k_wasapi_feed_thread(LPVOID param) {
     }
     KometaMMDeviceEnumerator *dev_enum = (KometaMMDeviceEnumerator *)dev_enum_raw;
 
-    hr = dev_enum->lpVtbl->GetDefaultAudioEndpoint(
-        dev_enum, KOMETA_WASAPI_ERENDER, KOMETA_WASAPI_EMULTIMEDIA, &device_raw
-    );
-    if (hr < 0 || !device_raw) {
-        goto init_fail;
+    int opened_requested = 0;
+    if (slot->requested_device_id_len > 0u) {
+        wchar_t id_w[256];
+        int wlen = MultiByteToWideChar(
+            CP_UTF8, 0x00000008u, slot->requested_device_id, -1, id_w, 256
+        );
+        if (wlen > 1) {
+            hr = dev_enum->lpVtbl->GetDevice(dev_enum, id_w, &device_raw);
+            if (hr >= 0 && device_raw) {
+                KometaMMDevice *req_dev = (KometaMMDevice *)device_raw;
+                int is_render = 1;
+                void *ep_raw = NULL;
+                if (req_dev->lpVtbl->unk.QueryInterface(device_raw, &KOMETA_IID_IMMENDPOINT, &ep_raw) >= 0 &&
+                    ep_raw) {
+                    uint32_t df = 0u;
+                    if (((KometaMMEndpoint *)ep_raw)->lpVtbl->GetDataFlow(ep_raw, &df) >= 0 &&
+                        df != KOMETA_WASAPI_ERENDER) {
+                        is_render = 0;
+                    }
+                    ((KometaMMEndpoint *)ep_raw)->lpVtbl->unk.Release(ep_raw);
+                }
+                if (is_render && k_wasapi_open_render_device(slot, req_dev, &client_raw, &render_raw)) {
+                    opened_requested = 1;
+                } else {
+                    req_dev->lpVtbl->unk.Release(device_raw);
+                    device_raw = NULL;
+                }
+            }
+        }
+        if (!opened_requested) {
+            slot->fallback_used = 1u;
+        }
     }
+
+    if (!opened_requested) {
+        hr = dev_enum->lpVtbl->GetDefaultAudioEndpoint(
+            dev_enum, KOMETA_WASAPI_ERENDER, KOMETA_WASAPI_EMULTIMEDIA, &device_raw
+        );
+        if (hr < 0 || !device_raw) {
+            goto init_fail;
+        }
+        if (!k_wasapi_open_render_device(slot, (KometaMMDevice *)device_raw, &client_raw, &render_raw)) {
+            goto init_fail;
+        }
+    }
+
     KometaMMDevice *device = (KometaMMDevice *)device_raw;
-
-    hr = device->lpVtbl->Activate(
-        device, &KOMETA_IID_IAUDIO_CLIENT, KOMETA_WASAPI_CLSCTX_ALL, NULL, &client_raw
-    );
-    if (hr < 0 || !client_raw) {
-        goto init_fail;
-    }
     KometaAudioClient *client = (KometaAudioClient *)client_raw;
-
-    int64_t def_period = 0;
-    int64_t min_period = 0;
-    if (client->lpVtbl->GetDevicePeriod(client, &def_period, &min_period) < 0 || def_period <= 0) {
-        def_period = 100000;
-    }
-    uint32_t p_fr = (uint32_t)(((uint64_t)slot->sample_rate * (uint64_t)def_period + 5000000ULL) / 10000000ULL);
-    if (p_fr < 64u) {
-        p_fr = 64u;
-    }
-    win->wasapi_period_frames = p_fr;
-
-    // Request an 8-period (~80ms) shared buffer so OS scheduling spikes do not starve the endpoint,
-    // falling back cleanly to 4 periods then 1 period if the driver rejects larger buffers.
-    hr = k_wasapi_try_init_client(client, slot, def_period * 8);
-    if (hr < 0) {
-        hr = k_wasapi_try_init_client(client, slot, def_period * 4);
-    }
-    if (hr < 0) {
-        hr = k_wasapi_try_init_client(client, slot, def_period);
-    }
-    if (hr < 0) {
-        goto init_fail;
-    }
-
-    uint32_t buf_frames = 0u;
-    if (client->lpVtbl->GetBufferSize(client, &buf_frames) < 0 || buf_frames == 0u) {
-        goto init_fail;
-    }
-    win->wasapi_buf_frames = buf_frames;
-
-    if (client->lpVtbl->SetEventHandle(client, win->wasapi_event) < 0) {
-        goto init_fail;
-    }
-
-    hr = client->lpVtbl->GetService(client, &KOMETA_IID_IAUDIO_RENDER_CLIENT, &render_raw);
-    if (hr < 0 || !render_raw) {
-        goto init_fail;
-    }
     KometaAudioRenderClient *render = (KometaAudioRenderClient *)render_raw;
+    uint32_t buf_frames = win->wasapi_buf_frames;
+
+    wchar_t *resolved_w = NULL;
+    if (device->lpVtbl->GetId(device, &resolved_w) >= 0 && resolved_w) {
+        memset(slot->resolved_device_id, 0, sizeof(slot->resolved_device_id));
+        slot->resolved_device_id_len = k_utf8_copy_from_wstr(
+            resolved_w, slot->resolved_device_id, (uint8_t)KOMETA_AUDIO_DEVICE_ID_CAP
+        );
+        win->wasapi_api.CoTaskMemFree(resolved_w);
+    }
 
     uint8_t *prime_buf = NULL;
     if (render->lpVtbl->GetBuffer(render, buf_frames, &prime_buf) < 0 || !prime_buf) {
@@ -1594,6 +1757,9 @@ static int k_winmm_open(KometaAudioSlot *slot) {
         k_win_cleanup(slot);
         return 0;
     }
+    if (slot->requested_device_id_len > 0u) {
+        slot->fallback_used = 1u;
+    }
     return 1;
 }
 
@@ -1819,6 +1985,9 @@ static int k_platform_open(KometaAudioSlot *slot) {
     if (slot->mac.AudioQueueStart(slot->mac.queue, NULL) != 0) {
         k_mac_cleanup(slot);
         return 0;
+    }
+    if (slot->requested_device_id_len > 0u) {
+        slot->fallback_used = 1u;
     }
     return 1;
 }
@@ -2226,6 +2395,9 @@ static int k_platform_open(KometaAudioSlot *slot) {
         return 0;
     }
     slot->lin.thread_started = 1;
+    if (slot->requested_device_id_len > 0u) {
+        slot->fallback_used = 1u;
+    }
     return 1;
 }
 
@@ -2307,11 +2479,23 @@ int32_t kometa_audio_native_probe(void) {
     return k_platform_probe();
 }
 
-uint64_t kometa_audio_native_open(uint32_t sample_rate, int32_t channels, uint32_t buffer_frames) {
+static uint64_t k_audio_open_impl(
+    uint32_t       sample_rate,
+    int32_t        channels,
+    uint32_t       buffer_frames,
+    const uint8_t *dev_data,
+    int64_t        dev_len
+) {
     if (sample_rate < KOMETA_AUDIO_MIN_RATE || sample_rate > KOMETA_AUDIO_MAX_RATE) {
         return 0u;
     }
     if (channels < (int32_t)KOMETA_AUDIO_MIN_CH || channels > (int32_t)KOMETA_AUDIO_MAX_CH) {
+        return 0u;
+    }
+    if (dev_len < 0 || dev_len > (int64_t)KOMETA_AUDIO_DEVICE_ID_CAP) {
+        return 0u;
+    }
+    if (dev_len > 0 && (!dev_data || memchr(dev_data, 0, (size_t)dev_len) != NULL)) {
         return 0u;
     }
     uint32_t cap = k_round_pow2_frames(buffer_frames);
@@ -2354,6 +2538,11 @@ uint64_t kometa_audio_native_open(uint32_t sample_rate, int32_t channels, uint32
     slot->capacity_frames = cap;
     slot->mask = cap - 1u;
     slot->samples = samples;
+    if (dev_len > 0) {
+        memcpy(slot->requested_device_id, dev_data, (size_t)dev_len);
+        slot->requested_device_id[dev_len] = '\0';
+        slot->requested_device_id_len = (uint8_t)dev_len;
+    }
 
     if (!k_platform_open(slot)) {
         slot->active = 0;
@@ -2367,6 +2556,70 @@ uint64_t kometa_audio_native_open(uint32_t sample_rate, int32_t channels, uint32
     uint64_t handle = k_make_handle(idx, gen);
     k_unlock_table();
     return handle;
+}
+
+uint64_t kometa_audio_native_open(uint32_t sample_rate, int32_t channels, uint32_t buffer_frames) {
+    return k_audio_open_impl(sample_rate, channels, buffer_frames, NULL, 0);
+}
+
+uint64_t kometa_audio_native_open_device(
+    uint32_t       sample_rate,
+    int32_t        channels,
+    uint32_t       buffer_frames,
+    KometaAudioU8Ro device_id
+) {
+    return k_audio_open_impl(sample_rate, channels, buffer_frames, device_id.data, device_id.len);
+}
+
+int64_t kometa_audio_native_resolved_device_id(uint64_t handle, KometaAudioU8Mut out_id) {
+    if (!out_id.data || out_id.len <= 0) {
+        return 0;
+    }
+    k_lock_table();
+    KometaAudioSlot *slot = k_lookup_slot_locked(handle);
+    if (!slot || slot->resolved_device_id_len == 0u) {
+        k_unlock_table();
+        return 0;
+    }
+    int64_t n = (int64_t)slot->resolved_device_id_len;
+    if (n > out_id.len) {
+        n = out_id.len;
+    }
+    memcpy(out_id.data, slot->resolved_device_id, (size_t)n);
+    k_unlock_table();
+    return n;
+}
+
+int32_t kometa_audio_native_fallback_used(uint64_t handle) {
+    k_lock_table();
+    KometaAudioSlot *slot = k_lookup_slot_locked(handle);
+    int32_t used = (slot && slot->fallback_used != 0u) ? 1 : 0;
+    k_unlock_table();
+    return used;
+}
+
+int kometa_audio_is_active_render_device(const char *id_utf8) {
+    if (!id_utf8 || id_utf8[0] == '\0') {
+        return 0;
+    }
+    size_t id_len = strlen(id_utf8);
+    int matched = 0;
+    k_lock_table();
+    for (uint32_t i = 0; i < KOMETA_AUDIO_MAX_SLOTS; i++) {
+        const KometaAudioSlot *slot = &g_slots[i];
+        if (!slot->active || slot->resolved_device_id_len == 0u) {
+            continue;
+        }
+        if (k_ascii_eq_nocase(
+                id_utf8, id_len,
+                (const char *)slot->resolved_device_id,
+                (size_t)slot->resolved_device_id_len)) {
+            matched = 1;
+            break;
+        }
+    }
+    k_unlock_table();
+    return matched;
 }
 
 void kometa_audio_native_close(uint64_t handle) {
