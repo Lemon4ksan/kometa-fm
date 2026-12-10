@@ -166,7 +166,7 @@ fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_
         let can_rec = model_policy_allows_record(m);
         let can_dvr = model_policy_allows_dvr(m);
         let _ = ui_draw_interactive_chip(
-            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[0], by, 9, 1 }, "zen_prev", "[<< Prev ]",
+            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[0], by, 9, 1 }, "zen_prev", "[|< Prev]",
             UiHitRole.Button, g_ui_hits, false, false, !can_prev, "warn", 0, 0,
         );
         let play_var = if s.playing && !s.paused { "play" } else { "active" };
@@ -179,7 +179,7 @@ fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_
             UiHitRole.Button, g_ui_hits, false, false, false, if s.vis_tap_pre_eq { "warn" } else { "accent" }, 0, 2,
         );
         let _ = ui_draw_interactive_chip(
-            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[3], by, 9, 1 }, "zen_next", "[>> Next]",
+            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[3], by, 9, 1 }, "zen_next", "[Next >|]",
             UiHitRole.Button, g_ui_hits, false, false, !can_next, "warn", 0, 3,
         );
         if bar_w >= TUI_ZEN_BAR_W {

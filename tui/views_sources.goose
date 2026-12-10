@@ -741,26 +741,41 @@ fn tui_sources_device_label(devs: const TuiAudioDeviceItem[:], count: i64, sel: 
     return if fallback_id.len > 0 { fallback_id } else { "Default" };
 }
 
+fn tui_sources_has_capture_setting(m: const TuiModel&) -> bool {
+    let sc = clamp(m.sources_cat.setting_count, 0, TUI_SOURCE_SETTINGS_CAP);
+    for i in sc {
+        if m.sources_cat.settings[i].kind == kometa_ipc::PluginSettingType.CaptureDevice {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn tui_sources_draw_left_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     guard area.width >= 16 && area.height >= 8 else { return; }
     var y = area.y;
     let max_y = area.y + area.height;
 
-    ui_divider(frame, loon::Rect { area.x, y, area.width, 1 }, "Audio Devices", true);
+    let dev_foc = m.sources_focus == SourcesDrawerFocus.DevicesList;
+    ui_divider(
+        frame, loon::Rect { area.x, y, area.width, 1 }, "Audio Devices",
+        if dev_foc { UiDividerTone.Focused } else { UiDividerTone.Surface },
+    );
     y += 1;
 
-    let dev_foc = m.sources_focus == SourcesDrawerFocus.DevicesList;
+    let has_cap_cfg = tui_sources_has_capture_setting(m);
+    let out_sel_idx = if has_cap_cfg { 0 } else { m.sources_drawer_tab };
     let out_lbl = tui_sources_device_label(
         m.audio_devs.out_devs[..], m.audio_devs.out_count, m.sources_dev_sel,
         kometa_ipc::ipc_text(m.audio_devs.active_out_id[..], m.audio_devs.active_out_len),
     );
     let _ = ui_select(
         frame, loon::Rect { area.x, y, area.width, 1 }, "src_out_dev", "Output",
-        out_lbl, g_ui_hits, dev_foc && m.sources_drawer_tab == 0, false, "accent", 0,
+        out_lbl, g_ui_hits, dev_foc && out_sel_idx == 0, false, "accent", 0,
     );
     y += 1;
 
-    if y < max_y {
+    if !has_cap_cfg && y < max_y {
         let cap_lbl = tui_sources_device_label(
             m.audio_devs.cap_devs[..], m.audio_devs.cap_count, m.sources_cap_sel,
             kometa_ipc::ipc_text(m.audio_devs.active_cap_id[..], m.audio_devs.active_cap_len),
@@ -782,8 +797,12 @@ fn tui_sources_draw_left_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel
         y += 1;
     }
 
+    let src_foc = m.sources_focus == SourcesDrawerFocus.SourcesList;
     if y < max_y {
-        ui_divider(frame, loon::Rect { area.x, y, area.width, 1 }, "Installed Sources", true);
+        ui_divider(
+            frame, loon::Rect { area.x, y, area.width, 1 }, "Installed Sources",
+            if src_foc { UiDividerTone.Focused } else { UiDividerTone.Surface },
+        );
         y += 1;
     }
 
@@ -791,7 +810,6 @@ fn tui_sources_draw_left_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel
     let list_h_i32 = max(1, max_y - y - reserve_bot);
     let list_h: i64 = list_h_i32;
     let src_n = clamp(m.sources_cat.count, 0, TUI_SOURCES_CAP);
-    let src_foc = m.sources_focus == SourcesDrawerFocus.SourcesList;
     if src_n == 0 {
         loon::text(frame, loon::Rect { area.x, y, area.width, 1 }, area.x, y, "(no source plugins)", g_ui_styles.surface_dim);
         y += 1;
@@ -813,7 +831,13 @@ fn tui_sources_draw_left_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel
             } else {
                 "ready"
             };
-            let prefix = if is_sel { if it.active { ">*" } else { "> " } } else if it.active { " *" } else { "  " };
+            let prefix = if is_sel && src_foc {
+                if it.active { ">*" } else { "> " }
+            } else if it.active {
+                " *"
+            } else {
+                "  "
+            };
             var row_s: u8[..128] = [];
             row_s.append(prefix);
             row_s.append(nm[..min(nm.len, 32)]);
@@ -827,8 +851,6 @@ fn tui_sources_draw_left_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel
                 g_ui_styles.sel_row
             } else if it.active {
                 g_ui_styles.surface_ok
-            } else if is_sel {
-                g_ui_styles.surface_warn
             } else {
                 g_ui_styles.surface
             };
@@ -861,15 +883,25 @@ fn tui_sources_draw_left_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel
     }
     if max_y > y {
         let ay = max_y - 1;
+        let sel_active = src_n > 0 && m.sources_cat.items[clamp(m.sources_sel, 0, src_n - 1)].active;
         var ax = area.x;
-        let b1 = ui_button(frame, loon::Rect { ax, ay, max(0, area.x + area.width - ax), 1 }, "src_activate", "Activate", g_ui_hits, false, false, src_n == 0, "ok");
+        let b1 = ui_button(
+            frame, loon::Rect { ax, ay, max(0, area.x + area.width - ax), 1 },
+            "src_activate", "Activate", g_ui_hits, false, false, src_n == 0 || sel_active, "ok",
+        );
         ax = b1.x + b1.width + 1;
         if ax + 6 <= area.x + area.width {
-            let b2 = ui_button(frame, loon::Rect { ax, ay, max(0, area.x + area.width - ax), 1 }, "src_stop", "Stop", g_ui_hits, false, false, false, "warn");
+            let b2 = ui_button(
+                frame, loon::Rect { ax, ay, max(0, area.x + area.width - ax), 1 },
+                "src_stop", "Stop", g_ui_hits, false, false, !(m.snap.ext_active || sel_active), "warn",
+            );
             ax = b2.x + b2.width + 1;
         }
         if ax + 9 <= area.x + area.width {
-            let _ = ui_button(frame, loon::Rect { ax, ay, max(0, area.x + area.width - ax), 1 }, "src_refresh", "Refresh", g_ui_hits, false, false, false, "accent");
+            let _ = ui_button(
+                frame, loon::Rect { ax, ay, max(0, area.x + area.width - ax), 1 },
+                "src_refresh", "Refresh", g_ui_hits, false, false, false, "accent",
+            );
         }
     }
 }
@@ -906,9 +938,11 @@ fn tui_sources_draw_right_pane(frame: loon::Frame&, area: loon::Rect, m: TuiMode
         hdr.append(": ");
         hdr.append(sel_id[..min(sel_id.len, 32)]);
     }
-    ui_divider(frame, loon::Rect { cfg_r.x, cfg_r.y, cfg_r.width, 1 }, hdr[..], true);
-
     let set_foc = m.sources_focus == SourcesDrawerFocus.SettingsPane;
+    ui_divider(
+        frame, loon::Rect { cfg_r.x, cfg_r.y, cfg_r.width, 1 }, hdr[..],
+        if set_foc { UiDividerTone.Focused } else { UiDividerTone.Surface },
+    );
     let form_y0 = cfg_r.y + 1;
     let form_rows = max(1, cfg_r.height - 2);
     if sc == 0 {
@@ -1009,9 +1043,14 @@ fn tui_sources_draw_right_pane(frame: loon::Frame&, area: loon::Rect, m: TuiMode
 
     if ui_h >= 3 {
         let ui_r = loon::Rect { area.x, area.y + cfg_h, area.width, ui_h };
-        ui_divider(frame, loon::Rect { ui_r.x, ui_r.y, ui_r.width, 1 }, "Plugin Live UI", true);
+        let ui_foc = m.sources_focus == SourcesDrawerFocus.PluginUiPane;
+        ui_divider(
+            frame, loon::Rect { ui_r.x, ui_r.y, ui_r.width, 1 }, "Plugin Live UI",
+            if ui_foc { UiDividerTone.Focused } else { UiDividerTone.Surface },
+        );
         let body_r = loon::Rect { ui_r.x, ui_r.y + 1, ui_r.width, ui_r.height - 1 };
         let ui_raw = kometa_ipc::ipc_text(m.plugin_ui.data[..], m.plugin_ui.len);
+        m.plugin_ui_state.pane_focused = ui_foc;
         if !ui_render_ui_json(frame, body_r, ui_raw, m.plugin_ui_state, g_ui_hits, g_cover_cache, g_cover_surface, true) {
             loon::text(frame, body_r, body_r.x, body_r.y, "Plugin UI unavailable", g_ui_styles.surface_dim);
         }
@@ -1020,13 +1059,13 @@ fn tui_sources_draw_right_pane(frame: loon::Frame&, area: loon::Rect, m: TuiMode
 
 // Renders the Sources & Audio Devices modal drawer into `area`.
 fn tui_draw_sources_drawer(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
-    let want_w = min(area.width - 2, 108);
-    let want_h = min(area.height - 2, 28);
+    let want_w = min(area.width - 4, 102);
+    let want_h = min(area.height - 2, 27);
     guard want_w >= 44 && want_h >= 12 else { return; }
 
     let lay = ui_modal(
         frame, area, " Sources & Audio Devices ", want_w, want_h, g_ui_hits,
-        "Tab Pane/Field | Enter Activate/Save | s Stop | Esc Close", "src_close",
+        " s Stop Source | r Refresh | Ctrl+S Save Config ", "src_close",
     );
     m.sources_modal_rect = lay.outer;
     let box = lay.inner;
@@ -1194,13 +1233,16 @@ fn tui_sources_handle_key(
 
     match m.sources_focus {
         DevicesList => {
+            let has_cap_cfg = tui_sources_has_capture_setting(m);
             if key.code == loon_terminal::KeyCode.Up || key.code == loon_terminal::KeyCode.Down {
-                m.sources_drawer_tab = if m.sources_drawer_tab == 0 { 1 } else { 0 };
+                if !has_cap_cfg {
+                    m.sources_drawer_tab = if m.sources_drawer_tab == 0 { 1 } else { 0 };
+                }
                 return loon_terminal::LoopAction.Draw;
             }
             if key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right || key.code == loon_terminal::KeyCode.Enter {
                 let d: i64 = if key.code == loon_terminal::KeyCode.Left { -1 } else { 1 };
-                if m.sources_drawer_tab == 0 {
+                if has_cap_cfg || m.sources_drawer_tab == 0 {
                     tui_sources_step_output_device(m, d);
                 } else {
                     tui_sources_step_capture_device(m, d);

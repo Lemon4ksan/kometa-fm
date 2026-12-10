@@ -1160,25 +1160,6 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
     let want_w = min(area.width, 62);
     let want_h = min(area.height, 22);
     guard want_w >= 20 && want_h >= 6 else { return; }
-    let modal = loon::Rect {
-        area.x + max(0, (area.width - want_w) / 2),
-        area.y + max(0, (area.height - want_h) / 2),
-        want_w,
-        want_h,
-    };
-    m.vis_picker_rect = modal;
-    loon::fill(frame, modal, tui_surface_style());
-    let box = loon::panel(frame, modal, " Visualizer & Theme Picker (Esc Close) ", tui_cream_style());
-    guard box.width >= 16 && box.height >= 4 else { return; }
-
-    let tabs_labels: const u8[:][3] = ["Widget", "Layout", "Theme"];
-    let tab_sel = clamp(m.vis_picker_tab as i64, 0, 2);
-    loon::tabs(frame, loon::Rect { box.x, box.y, box.width, 1 }, tabs_labels[..], tab_sel, loon::Tabs {
-        style:     g_ui_styles.surface_dim,
-        highlight: loon::StylePatch { fg: loon::ColorChange.Set { g_ui_styles.highlight_fg }, bg: loon::ColorChange.Set { g_ui_styles.surface.bg }, bold: loon::Toggle.On, .. },
-        divider:   " │ ",
-        ..
-    });
 
     var slots: i64[>..] = [];
     if m.vis_picker_tab == 0 {
@@ -1186,9 +1167,28 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
     }
     let total = if m.vis_picker_tab == 0 { slots.len } else { tui_vis_picker_count_for(m, m.vis_picker_tab) };
     let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
-    let has_foot = box.height >= 5;
-    let list_h: i64 = max(1, box.height - (if has_foot { 2 } else { 1 }));
-    let offset = clamp(sel - list_h / 2, 0, max(0, total - list_h));
+    let inner_h_est = max(1, (want_h - 3) as i64);
+    let offset = clamp(sel - inner_h_est / 2, 0, max(0, total - inner_h_est));
+    let modal_title = str(" Visualizer & Theme Picker (", sel + 1, "/", max(1, total), ") ");
+    let foot = if m.vis_picker_tab == 2 { " a Pane Override | r Reset Pane " } else { "" };
+    let lay = ui_modal(
+        frame, area, modal_title[..], want_w, want_h, g_ui_hits,
+        foot, "vis_picker_close", total, offset, inner_h_est,
+    );
+    m.vis_picker_rect = lay.outer;
+    let box = lay.inner;
+    guard box.width >= 16 && box.height >= 4 else { return; }
+
+    let tabs_labels: const u8[:][3] = ["Widget", "Layout", "Theme"];
+    let tab_sel = clamp(m.vis_picker_tab as i64, 0, 2);
+    loon::tabs(frame, loon::Rect { box.x, box.y, box.width, 1 }, tabs_labels[..], tab_sel, loon::Tabs {
+        style:     g_ui_styles.surface,
+        highlight: loon::StylePatch { fg: loon::ColorChange.Set { g_ui_styles.sel_row.fg }, bg: loon::ColorChange.Set { g_ui_styles.sel_row.bg }, bold: loon::Toggle.On, .. },
+        divider:   " │ ",
+        ..
+    });
+
+    let list_h: i64 = max(1, box.height - 1);
     let al = clamp(m.vis_layout.active_leaf as i64, 0, VIS_MAX_NODES - 1);
     let cur_node = m.vis_layout.nodes[al];
 
@@ -1251,14 +1251,5 @@ fn tui_draw_vis_picker_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
         let row_r = loon::Rect { box.x, box.y + 1 + (r as i32), box.width, 1 };
         loon::fill(frame, row_r, st);
         loon::text(frame, row_r, box.x, row_r.y, line[..], st);
-    }
-
-    if has_foot {
-        let fhint = if m.vis_picker_tab == 2 {
-            "Enter: Global | a: Pane Override | r: Reset Pane | Tab: Switch"
-        } else {
-            "Enter: Apply | Up/Down: Move | Tab: Switch Tab | Esc: Close"
-        };
-        loon::text(frame, box, box.x, box.y + box.height - 1, fhint, g_ui_styles.surface_dim);
     }
 }

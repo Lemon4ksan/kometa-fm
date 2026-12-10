@@ -102,7 +102,7 @@ fn tui_draw_focus_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     if dev_raw.len > 0 {
         tui_utf8_truncate_dots(dev_raw, 14, dev_fit);
     }
-    let dev_lbl: u8[>..] = if dev_fit.len > 0 { str("[Dev:", dev_fit[..], "]") } else { "[Device]" };
+    let dev_lbl: u8[>..] = if dev_fit.len > 0 { str("[Device: ", dev_fit[..], "]") } else { "[Device]" };
     let dev_w = loon::text_width(dev_lbl[..]) as i32;
     if right_x - dev_w > m.focus_back_rect.x + m.focus_back_rect.width + 2 {
         let dx = right_x - dev_w;
@@ -112,16 +112,18 @@ fn tui_draw_focus_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         );
         right_x = dx - 1;
     }
-    let src_lbl = "[P] Sources";
-    let src_w = src_lbl.len as i32;
-    if right_x - src_w > m.focus_back_rect.x + m.focus_back_rect.width + 2 {
-        let sx = right_x - src_w;
-        m.focus_sources_rect = ui_draw_interactive_chip(
-            frame, loon::Rect { sx, top_y, src_w, 1 }, "focus_sources", src_lbl,
-            UiHitRole.Pill, g_ui_hits, m.show_sources_drawer, false, false,
-            if s.ext_active { "ok" } else { "accent" }, 0, 0,
-        );
-        right_x = sx - 1;
+    if m.tab_sources_rect.width == 0 {
+        let src_lbl = "[P] Sources";
+        let src_w = src_lbl.len as i32;
+        if right_x - src_w > m.focus_back_rect.x + m.focus_back_rect.width + 2 {
+            let sx = right_x - src_w;
+            m.focus_sources_rect = ui_draw_interactive_chip(
+                frame, loon::Rect { sx, top_y, src_w, 1 }, "focus_sources", src_lbl,
+                UiHitRole.Pill, g_ui_hits, m.show_sources_drawer, false, false,
+                if s.ext_active { "ok" } else { "accent" }, 0, 0,
+            );
+            right_x = sx - 1;
+        }
     }
 
     if s.ext_active && right_x - (m.focus_back_rect.x + m.focus_back_rect.width) >= 16 {
@@ -236,9 +238,11 @@ fn tui_draw_focus_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         } else {
             0.0
         };
+        var fill_seek_st = g_ui_styles.accent;
+        fill_seek_st.bg = bg_st.bg;
         loon::line_gauge(frame, g_rect, frac, loon::LineGauge {
             style:    bg_st,
-            filled:   if can_seek { g_ui_styles.accent } else { dim_st },
+            filled:   if can_seek { fill_seek_st } else { dim_st },
             unfilled: dim_st,
             label:    "",
             ..
@@ -247,14 +251,14 @@ fn tui_draw_focus_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         cur_y += 1;
     }
 
-    // Centered ui_transport_bar
+    // Centered ui_transport_bar over the tinted backdrop without opaque black row fill.
     if cur_y < area.y + area.height {
         let tstate = tui_focus_transport_state(s);
-        let _ = ui_transport_bar(frame, loon::Rect { area.x + 1, cur_y, area.width - 2, 1 }, tstate, g_ui_hits, false);
+        let _ = ui_transport_bar(frame, loon::Rect { area.x + 1, cur_y, area.width - 2, 1 }, tstate, g_ui_hits, UiTransportBackdrop.Transparent);
         cur_y += 1;
     }
 
-    // Volume bar (ext_volume when external, s.volume when local)
+    // Volume bar (ext_volume when external, s.volume when local; line_gauge renders the % value).
     if show_vol && cur_y < area.y + area.height {
         let can_vol = model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME);
         let vol_pct: i64 = if s.ext_active {
@@ -265,18 +269,18 @@ fn tui_draw_focus_view(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let vol_max: f64 = if s.ext_active { 100.0 } else { 200.0 };
         let vw = min(area.width - 6, 44);
         let vx = area.x + max(0, (area.width - vw) / 2);
-        var vs: u8[>..] = [];
-        tui_fmt_pct3(vol_pct, vs);
-        let v_lbl = str("Vol:", vs[..]);
-        loon::text(frame, area, vx, cur_y, v_lbl[..], dim_st);
+        let v_lbl = "Vol:";
+        loon::text(frame, area, vx, cur_y, v_lbl, dim_st);
         let gauge_x = vx + (v_lbl.len as i32) + 1;
         let gauge_w = max(4, vw - (v_lbl.len as i32) - 1);
         let vr = loon::Rect { gauge_x, cur_y, gauge_w, 1 };
         m.focus_vol_rect = vr;
         let _ = g_ui_hits.add(vr, "focus_vol", UiHitRole.Slider, 0, 0, can_vol);
+        var fill_vol_st = g_ui_styles.ok;
+        fill_vol_st.bg = bg_st.bg;
         loon::line_gauge(frame, vr, clamp(vol_pct / vol_max, 0.0, 1.0), loon::LineGauge {
             style:    bg_st,
-            filled:   if can_vol { g_ui_styles.ok } else { dim_st },
+            filled:   if can_vol { fill_vol_st } else { dim_st },
             unfilled: dim_st,
             label:    "",
             ..

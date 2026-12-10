@@ -351,7 +351,7 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     tui_format_header_title(s, title_full);
     let title_cols = tui_utf8_display_width(title_full[..]) as i32;
     let want_gauge = mid_w >= 26;
-    let max_title_w = if want_gauge { clamp((mid_w * 38) / 100, 12, 34) } else { mid_w };
+    let max_title_w = if want_gauge { clamp((mid_w * 48) / 100, 14, 44) } else { mid_w };
     let title_w = clamp(min(title_cols, max_title_w), 0, mid_w);
     if title_w > 0 {
         var title_shown: u8[..512] = [];
@@ -462,7 +462,7 @@ fn tui_draw_tabs(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         if x >= right_edge { break; }
         let draw_w = min(lw, right_edge - x);
         guard draw_w >= 4 else { break; }
-        let is_act = i == active_idx && !m.zen_cassette && !m.show_help && !m.show_focus;
+        let is_act = i == active_idx && !m.zen_cassette && !m.show_help && !m.show_focus && !m.show_sources_drawer;
         m.tab_rects[i] = ui_draw_interactive_chip(
             frame, loon::Rect { x, area.y, draw_w, 1 }, tab_ids[i], lbl,
             UiHitRole.Pill, g_ui_hits, is_act, false, false, "dim", 0, i as! i32,
@@ -563,7 +563,7 @@ fn tui_draw_meter_rail(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
     m.meter_mode_rect = loon::Rect { area.x + 1, area.y, max(0, area.width - 1), 1 };
     let hdr = if m.vu_analog { " Meters [VU] " } else { " Meters [Bars] " };
-    let box = loon::panel(frame, area, hdr, tui_cream_style());
+    let box = loon::panel(frame, area, hdr, tui_border_idle_style());
     guard box.height >= 6 && box.width >= 14 else { return; }
     let v .= m.vis;
     var l_s:  u8[>..] = [];
@@ -711,7 +711,6 @@ fn tui_draw_welcome_overlay(frame: loon::Frame&, area: loon::Rect, _m: const Tui
 }
 
 fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
-    loon::fill(frame, area, tui_deck_style());
     let rows: const u8[:][18] = [
         "GLOBAL:   1-4 Tab/Focus | Space Play/Pause | -/= Vol | </> Rate | n/N Next/Prev",
         "          4/F Focus | P Sources & Audio | z Tape | v EQ Tap | V Bars/VU | T Themes",
@@ -739,8 +738,15 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
     guard box.height >= 2 && box.width >= 20 else { return; }
     let hdr_st = g_ui_styles.surface_accent;
     for i in min(rows.len, box.height) {
-        let st = if i == 0 || i == 3 || i == 7 || i == 11 || i == 13 || i == 15 || i == 16 || i == 17 { hdr_st } else { tui_surface_style() };
-        loon::text(frame, box, box.x + 1, box.y + (i as i32), rows[i], st);
+        let row = rows[i];
+        let y = box.y + (i as i32);
+        let is_hdr = i == 0 || i == 3 || i == 7 || i == 11 || i == 13 || i == 15 || i == 16 || i == 17;
+        if is_hdr && row.len > 10 {
+            loon::text(frame, box, box.x + 1, y, row[..10], hdr_st);
+            loon::text(frame, box, box.x + 11, y, row[10..], tui_surface_style());
+        } else {
+            loon::text(frame, box, box.x + 1, y, row, tui_surface_style());
+        }
     }
 }
 
@@ -786,28 +792,32 @@ fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let hints = if m.show_help {
         "Esc / ? Close"
     } else if m.show_sources_drawer {
-        "Tab Switch Pane/Field | Enter Select/Submit | Esc Close"
+        "Tab Switch Pane/Field | Up/Down Select | Left/Right Adjust | Enter Action | Esc Close"
     } else if m.pl_modal_open || m.pl_creating {
         "Enter Confirm | Tab Toggle Mode | Esc Cancel"
     } else if m.show_vis_picker {
-        "Tab Switch Tab | Up/Down/j/k Select | Enter Apply | a Pane Ovr | r Reset | Esc Close"
+        "Tab Switch Tab | Up/Down/j/k Move | Enter Apply | Esc Close"
     } else if m.show_welcome {
         "Enter / Esc Start"
     } else if m.show_focus {
         "Space Play/Pause | Left/Right Seek | -/= Vol | n/N Track | P Sources | Esc/f Back"
     } else if m.zen_cassette {
-        "←/→ Seek | </> Rate | v Tap | t/T Theme | f Focus | ? Help"
+        "←/→ Seek | </> Rate | v Tap | t/T Theme | 4/F Focus | ? Help"
     } else {
         match m.screen {
             EqAnalysis => if m.num_edit != NumEditTarget.None {
                 "Enter Apply | Tab Next | Esc Cancel | 0-9 . - k"
             } else if m.snap.eq_mode == 0 {
-                "Press 'i'/'+' Add | b Bypass | a AutoPre | u/U Pre | R Flat | Drag Plot/Div | ? Help"
+                "i/+ Add | f Type | C Ch | [/] Q | k/j Gain | p Presets | b Bypass | ? Help"
             } else {
                 "a AutoPre | p Presets | Drag/Wheel Fader | Enter Edit | ? Help"
             },
-            Visualizer => "e EQ-ovr | w Pick | t/T Theme | p/m/f Layout | Drag Splits | ? Help",
-            QueueSources => "Enter Open | a Queue | c NewPl | f Focus | P Sources | D DSP Tools | ? Help",
+            Visualizer => "e EQ-ovr | w Pick | t/T Theme | p/m/f Layout | 4/F Focus | ? Help",
+            QueueSources => match m.q_focus {
+                Playlists => "c/+ New | s Save | Enter Load | x Del | Tab Pane | ? Help",
+                FileBrowser, BrowserPath => "Enter Open | a Queue | B Cue B | f Filter | d Drives | ? Help",
+                _ => "Enter Play | a Queue | c NewPl | D DSP Tools | P Sources | ? Help",
+            },
         }
     };
     let err_txt = if m.snap.last_error_len > 0 { kometa_ipc::ipc_text(m.snap.last_error, m.snap.last_error_len) } else { "" };

@@ -179,6 +179,7 @@ struct UiWindowOptions {
     scroll_pos:   i64              = 0,
     scroll_view:  i64              = 0,
     surface_bg:   bool             = true,
+    dim_backdrop: bool             = false,
     close_tag:    i32              = 0,
 }
 
@@ -204,6 +205,15 @@ fn ui_window(frame: loon::Frame&, area: loon::Rect, opts: UiWindowOptions, hits:
         return UiWindowLayout { outer: outer, inner: loon::Rect { .. }, .. };
     }
 
+    if opts.dim_backdrop {
+        loon::style_area(frame, clipped, loon::StylePatch {
+            fg:   loon::ColorChange.Set { g_ui_styles.border_idle.fg },
+            bg:   loon::ColorChange.Set { g_ui_styles.deck.bg },
+            bold: loon::Toggle.Off,
+            dim:  loon::Toggle.On,
+            ..
+        });
+    }
     if opts.shadow {
         loon::shadow(frame, outer);
     }
@@ -233,8 +243,8 @@ fn ui_window(frame: loon::Frame&, area: loon::Rect, opts: UiWindowOptions, hits:
     var inner_r = loon::draw_block(frame, outer, blk, titles[..]);
 
     var close_rect = loon::Rect { .. };
-    if opts.closable && close_w > 0 && outer.width >= close_w + 4 {
-        let cx = outer.x + outer.width - 1 - close_w;
+    if opts.closable && close_w > 0 && outer.width >= close_w + 5 {
+        let cx = outer.x + outer.width - 2 - close_w;
         close_rect = loon::Rect { cx, outer.y, close_w, 1 };
         loon::text(frame, outer, cx, outer.y, opts.close_label, g_ui_styles.badge_pause);
         let _ = hits.add(close_rect, opts.close_id, UiHitRole.CloseWindow, opts.close_tag, 0, true);
@@ -284,6 +294,7 @@ fn ui_modal(
         scroll_pos:   scroll_pos,
         scroll_view:  scroll_view,
         surface_bg:   true,
+        dim_backdrop: true,
         ..
     }, hits);
 }
@@ -643,7 +654,8 @@ fn ui_draw_masked_value(
         if ph.len > 0 {
             var ph_fit: u8[..256] = [];
             tui_utf8_truncate_dots(ph, field.width, ph_fit);
-            loon::text(frame, field, field.x, field.y, ph_fit[..], g_ui_styles.surface_dim);
+            let ph_st = if focused && !disabled { style } else { g_ui_styles.surface_dim };
+            loon::text(frame, field, field.x, field.y, ph_fit[..], ph_st);
         }
         if focused && !disabled { loon::set_cursor(frame, field.x, field.y); }
         return;
@@ -687,7 +699,8 @@ fn ui_draw_plain_value(
         if placeholder.len > 0 {
             var ph_fit: u8[..256] = [];
             tui_utf8_truncate_dots(placeholder, field.width, ph_fit);
-            loon::text(frame, field, field.x, field.y, ph_fit[..], g_ui_styles.surface_dim);
+            let ph_st = if focused && !disabled { style } else { g_ui_styles.surface_dim };
+            loon::text(frame, field, field.x, field.y, ph_fit[..], ph_st);
         }
         if focused && !disabled { loon::set_cursor(frame, field.x, field.y); }
         return;
@@ -725,17 +738,15 @@ fn ui_split_input_label(
     ui_join_colon(label, lbl_colon);
     var lbl_fit: u8[..128] = [];
     tui_utf8_truncate_dots(lbl_colon[..], lw - 1, lbl_fit);
-    let lbl_st = if focused { g_ui_styles.border_active } else { g_ui_styles.surface_dim };
+    let lbl_st = if focused { g_ui_styles.surface_accent } else { g_ui_styles.surface_dim };
     loon::text(frame, loon::Rect { clip.x, clip.y, lw, 1 }, clip.x, clip.y, lbl_fit[..], lbl_st);
     return loon::Rect { clip.x + lw, clip.y, max(1, clip.width - lw), 1 };
 }
 
 fn ui_input_field_style(focused: bool, disabled: bool) -> loon::Style {
     if disabled { return g_ui_styles.surface_dim; }
-    if focused {
-        return loon::Style { fg: g_ui_styles.deck.fg, bg: g_ui_styles.surface.bg, bold: true, .. };
-    }
-    return g_ui_styles.surface;
+    if focused { return g_ui_styles.sel_row; }
+    return loon::Style { fg: g_ui_styles.surface.fg, bg: g_ui_styles.deck.bg, .. };
 }
 
 fn ui_text_input_value(
@@ -805,13 +816,15 @@ fn ui_text_input(
     let row = loon::Rect { clip.x, clip.y, clip.width, 1 };
     let field = ui_split_input_label(frame, row, label, focused && !disabled);
     let st = ui_input_field_style(focused, disabled);
+    let ph_st = if focused && !disabled { st } else { loon::Style { fg: g_ui_styles.surface_dim.fg, bg: st.bg, .. } };
+    loon::fill(frame, field, st);
     loon::editor_draw(frame, field, editor, loon::EditorOptions {
         multiline:         false,
         placeholder:       placeholder,
         masked:            false,
         focused:           focused && !disabled,
         style:             st,
-        placeholder_style: g_ui_styles.surface_dim,
+        placeholder_style: ph_st,
         ..
     });
     let _ = hits.add(field, id, UiHitRole.Input, tag, 0, !disabled);
@@ -980,15 +993,30 @@ fn ui_slider(
     return track;
 }
 
-fn ui_divider(frame: loon::Frame&, area: loon::Rect, label: const u8[:] = "", on_surface: bool = true) {
+enum UiDividerTone {
+    Deck,
+    Surface,
+    Focused,
+}
+
+fn ui_divider(frame: loon::Frame&, area: loon::Rect, label: const u8[:] = "", tone: UiDividerTone = UiDividerTone.Surface) {
     tui_theme_ensure_init();
     let clip = loon::intersect(frame.area, area);
     guard clip.width >= 1 && clip.height >= 1 else { return; }
-    let st = if on_surface { g_ui_styles.surface_dim } else { g_ui_styles.border_idle };
+    let rule_st = match tone {
+        Deck => g_ui_styles.border_idle,
+        Surface => g_ui_styles.surface_dim,
+        Focused => g_ui_styles.surface_accent,
+    };
+    let lbl_st = match tone {
+        Deck => g_ui_styles.border_idle,
+        Surface => g_ui_styles.surface_dim,
+        Focused => g_ui_styles.border_active,
+    };
     var rule: u8[..1024] = [];
     let cols = min(clip.width, 340);
     for _ in cols { rule.append("─"); }
-    loon::text(frame, loon::Rect { clip.x, clip.y, clip.width, 1 }, clip.x, clip.y, rule[..], st);
+    loon::text(frame, loon::Rect { clip.x, clip.y, clip.width, 1 }, clip.x, clip.y, rule[..], rule_st);
     if label.len > 0 && clip.width >= 6 {
         var fit: u8[..128] = [];
         tui_utf8_truncate_dots(label, clip.width - 4, fit);
@@ -998,8 +1026,14 @@ fn ui_divider(frame: loon::Frame&, area: loon::Rect, label: const u8[:] = "", on
         tag.push(' ');
         let tw = loon::text_width(tag[..]) as i32;
         let tx = clip.x + max(0, (clip.width - tw) / 2);
-        loon::text(frame, loon::Rect { clip.x, clip.y, clip.width, 1 }, tx, clip.y, tag[..], st);
+        loon::text(frame, loon::Rect { clip.x, clip.y, clip.width, 1 }, tx, clip.y, tag[..], lbl_st);
     }
+}
+
+enum UiTransportBackdrop {
+    Surface,
+    Deck,
+    Transparent,
 }
 
 struct UiTransportState {
@@ -1018,19 +1052,22 @@ struct UiTransportState {
 // `[Shuffle]  [|< Prev]  [|> Play / || Pause]  [Next >|]  [Repeat]`
 // registering each button hitbox in `hits` under `transport_{shuffle,prev,play,next,repeat}`.
 fn ui_transport_bar(
-    frame:      loon::Frame&,
-    area:       loon::Rect,
-    state:      const UiTransportState&,
-    hits:       UiHitRegistry&,
-    on_surface: bool = true,
+    frame:    loon::Frame&,
+    area:     loon::Rect,
+    state:    const UiTransportState&,
+    hits:     UiHitRegistry&,
+    backdrop: UiTransportBackdrop = UiTransportBackdrop.Surface,
 ) -> loon::Rect {
     tui_theme_ensure_init();
     let clip = loon::intersect(frame.area, area);
     guard clip.width >= 16 && clip.height >= 1 else { return loon::Rect { .. }; }
 
     let row = loon::Rect { clip.x, clip.y, clip.width, 1 };
-    let bg_st = if on_surface { g_ui_styles.surface } else { g_ui_styles.deck };
-    loon::fill(frame, row, bg_st);
+    match backdrop {
+        Surface => { loon::fill(frame, row, g_ui_styles.surface); },
+        Deck => { loon::fill(frame, row, g_ui_styles.deck); },
+        Transparent => {},
+    }
 
     let compact = clip.width < 58;
     let gap: i32 = if compact { 1 } else { 2 };
@@ -1074,11 +1111,11 @@ fn ui_transport_bar(
         let st = if !enabled[i] {
             g_ui_styles.surface_dim
         } else if i == 2 {
-            if state.playing && !state.paused { g_ui_styles.badge_play } else { g_ui_styles.sel_row }
+            if state.playing && !state.paused { g_ui_styles.surface_accent } else { g_ui_styles.sel_row }
         } else if i == 0 {
-            if state.shuffle { g_ui_styles.surface_ok } else { g_ui_styles.surface_dim }
+            if state.shuffle { g_ui_styles.surface_ok } else { g_ui_styles.surface }
         } else if i == 4 {
-            if state.repeat_mode != 0 { g_ui_styles.surface_ok } else { g_ui_styles.surface_dim }
+            if state.repeat_mode != 0 { g_ui_styles.surface_ok } else { g_ui_styles.surface }
         } else {
             g_ui_styles.surface_accent
         };
@@ -1113,6 +1150,7 @@ struct UiControlSlot {
 struct UiNodeState {
     focus_id:        u8[64]            = [0; 64],
     focus_id_len:    u8                = 0,
+    pane_focused:    bool              = true,
     synced_revision: u64               = 0,
     has_synced:      bool              = false,
     slots:           UiControlSlot[32] = [UiControlSlot { .. }; 32],
@@ -1863,7 +1901,7 @@ recursive fn ui_render_node(
 
     var eff_id: u8[..64] = [];
     ui_node_effective_id(tree, idx, eff_id);
-    let is_focused = !n.disabled && state.focused_id() == eff_id[..];
+    let is_focused = state.pane_focused && !n.disabled && state.focused_id() == eff_id[..];
     let si = state.find_slot(eff_id[..]);
 
     match n.kind {
@@ -2047,7 +2085,7 @@ recursive fn ui_render_node(
             tui_cover_draw_from_cache(frame, rect, cover_cache, false, 0, cover_surface);
         },
         Divider => {
-            ui_divider(frame, rect, lbl, on_surface);
+            ui_divider(frame, rect, lbl, if on_surface { UiDividerTone.Surface } else { UiDividerTone.Deck });
         },
         Menu => {
             var items: const u8[:][16] = [""; 16];

@@ -16,19 +16,19 @@ import kometa_ipc from "../ipc";
 const TUI_EQ_CURVE_POINTS:     i64 = 128;
 const TUI_GONIO_TRAIL_FRAMES:  i64 = 8;
 const TUI_GONIO_FRAME_PTS:     i64 = 32;
-const TUI_ZEN_BAR_W_CORE:      i32 = 47;
-const TUI_ZEN_BAR_W:           i32 = 64;
+const TUI_ZEN_BAR_W_CORE:      i32 = 46;
+const TUI_ZEN_BAR_W:           i32 = 63;
 const TUI_SOURCES_CAP:         i64 = 16;
 const TUI_AUDIO_DEVS_CAP:      i64 = 16;
 const TUI_SOURCE_SETTINGS_CAP: i64 = 16;
 
-// Shared button coordinates for Tab 1 Preset Strip (`[Flat] [Warm] [Vocal] [Bass] [Radio] │ [Byp:--] [Auto:--] │ [m:Param]`).
-const TUI_EQ_PILL_X0: i32[8] = [0, 7, 14, 22, 29, 39, 48, 60];
-const TUI_EQ_PILL_X1: i32[8] = [6, 13, 21, 28, 36, 47, 57, 69];
+// Shared button coordinates for Tab 1 Preset Strip (`[Flat] [Warm] [Vocal] [Bass] [Radio] │ [Byp:Off] [Auto:Off] │ [m:Param]`).
+const TUI_EQ_PILL_X0: i32[8] = [0, 7, 14, 22, 29, 39, 49, 62];
+const TUI_EQ_PILL_X1: i32[8] = [6, 13, 21, 28, 36, 48, 59, 71];
 
-// Shared button coordinates inside `m.zen_btns_rect` (`[<< Prev ] [Space Play/Pause] [v Tap] [>> Next] [o REC] [O Clip]`).
-const TUI_ZEN_BTN_X0: i32[6] = [0, 11, 30, 38, 48, 56];
-const TUI_ZEN_BTN_X1: i32[6] = [10, 29, 37, 47, 55, 64];
+// Shared button coordinates inside `m.zen_btns_rect` (`[|< Prev] [Space Play/Pause] [v Tap] [Next >|] [o REC] [O Clip]`).
+const TUI_ZEN_BTN_X0: i32[6] = [0, 10, 29, 37, 47, 55];
+const TUI_ZEN_BTN_X1: i32[6] = [9, 28, 36, 46, 54, 63];
 
 enum TuiScreen {
     EqAnalysis,

@@ -124,7 +124,7 @@ fn tui_paint(m: TuiModel&, frame: loon::Frame&) {
         tui_draw_vis_picker_modal(frame, main_area, m);
     }
     if m.show_sources_drawer && !m.show_help && !m.show_welcome {
-        tui_draw_sources_drawer(frame, main_area, m);
+        tui_draw_sources_drawer(frame, rows[2], m);
     }
 
     tui_draw_footer(frame, rows[3], m);

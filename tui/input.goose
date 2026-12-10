@@ -854,6 +854,10 @@ fn tui_handle_vis_picker_mouse(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) -> 
         m.show_vis_picker = false;
         return loon_terminal::LoopAction.Draw;
     }
+    if g_ui_hits.hit_id(mx, my) == "vis_picker_close" {
+        m.show_vis_picker = false;
+        return loon_terminal::LoopAction.Draw;
+    }
     let box = loon::Rect {
         m.vis_picker_rect.x + 1,
         m.vis_picker_rect.y + 1,
@@ -867,8 +871,7 @@ fn tui_handle_vis_picker_mouse(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) -> 
         return loon_terminal::LoopAction.Draw;
     }
     if box.height >= 2 {
-        let has_foot = box.height >= 5;
-        let list_h: i64 = max(1, box.height - (if has_foot { 2 } else { 1 }));
+        let list_h: i64 = max(1, box.height - 1);
         let total = tui_vis_picker_count_for(m, m.vis_picker_tab);
         let sel = clamp(m.vis_picker_sel, 0, max(0, total - 1));
         let offset = clamp(sel - list_h / 2, 0, max(0, total - list_h));
@@ -2818,7 +2821,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                                         model_recompute_curve(m);
                                     }
                                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetAutoPreamp, arg_bool: m.snap.eq_auto_preamp, .. });
-                                } else if m.eq_preset_bar_rect.width >= 68 {
+                                } else if m.eq_preset_bar_rect.width >= 70 {
                                     tui_cycle_eq_mode(m);
                                 }
                                 return loon_terminal::LoopAction.Draw;

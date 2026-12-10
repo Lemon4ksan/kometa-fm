@@ -514,10 +514,10 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(find(out[..], "[z] Tape") >= 0);
     assert(find(out[..], "z Tape") < 0);
     assert(find(out[..], "[ EQ APO ]") >= 0 && find(out[..], "1 EQ APO") < 0);
-    assert(find(out[..], "Drag Plot/Div") >= 0);
+    assert(find(out[..], "i/+ Add | f Type") >= 0);
     assert(find(out[..], "[m:Param]") >= 0);
-    assert(find(out[..], "[Byp:--]") >= 0);
-    assert(find(out[..], "[Auto:--]") >= 0);
+    assert(find(out[..], "[Byp:Off]") >= 0);
+    assert(find(out[..], "[Auto:Off]") >= 0);
     assert(find(out[..], "[PLAY]") < 0 && find(out[..], "PLAY") >= 0);
     assert(find(out[..], "Vol: 80%") >= 0);
     assert(find(out[..], "WSOLA") < 0);
@@ -1429,6 +1429,7 @@ fn test_focus_screen_and_cover_click() {
     assert(find(out[..], "[P] Sources") >= 0);
     assert(find(out[..], "Test FM") >= 0);
     assert(find(out[..], "[Shuffle]") >= 0 && find(out[..], "[Repeat]") >= 0);
+    assert(find(out[..], "Vol: 72% 72%") < 0);
 
     let nr, ok_n = kometa_tui::g_ui_hits.rect_of("transport_next");
     assert(ok_n);

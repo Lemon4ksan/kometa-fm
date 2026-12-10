@@ -515,10 +515,10 @@ fn tui_draw_queue_list(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let total_count = tui_queue_total_count(m);
     let q_hdr = str(" Queue (", total_count, ") ");
     let box = loon::panel(frame, area, q_hdr[..], if focused { tui_cream_style() } else { tui_border_idle_style() });
-    let rep_lbl = str("[Rep:", tui_repeat_label(m.snap.repeat_mode), "]");
-    let shuf_lbl = if m.snap.shuffle { "[Shuf:ON]" } else { "[Shuf:Off]" };
-    let shuf_x = area.x + area.width - 2 - (shuf_lbl.len as i32);
-    let rep_x = shuf_x - 1 - (rep_lbl.len as i32);
+    let rep_lbl = str("[Rep: ", tui_repeat_label(m.snap.repeat_mode), "]");
+    let shuf_lbl = if m.snap.shuffle { "[Shuf: ON]" } else { "[Shuf: Off]" };
+    let shuf_x = area.x + area.width - 3 - (shuf_lbl.len as i32);
+    let rep_x = shuf_x - 2 - (rep_lbl.len as i32);
     if area.height >= 1 && rep_x >= area.x + 1 + (q_hdr.len as i32) + 1 {
         let can_rep = model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_REPEAT);
         let can_shuf = model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_SHUFFLE);
@@ -630,6 +630,7 @@ fn tui_draw_playlists_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) 
 
     let bx = box.x;
     let by = box.y;
+    let has_pl = m.playlists.count > 0;
     if box.width >= 19 {
         m.q_pl_new_rect = ui_draw_interactive_chip(
             frame, loon::Rect { bx, by, 6, 1 }, "pl_new", "[+New]",
@@ -641,16 +642,13 @@ fn tui_draw_playlists_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) 
         );
         m.q_pl_del_rect = ui_draw_interactive_chip(
             frame, loon::Rect { bx + 14, by, 5, 1 }, "pl_del", "[Del]",
-            UiHitRole.Button, g_ui_hits, false, false, false, "warn", 0, 0,
+            UiHitRole.Button, g_ui_hits, false, false, !has_pl, "warn", 0, 0,
         );
         if box.width >= 26 {
             m.q_pl_load_rect = ui_draw_interactive_chip(
                 frame, loon::Rect { bx + 20, by, 6, 1 }, "pl_load", "[Load]",
-                UiHitRole.Button, g_ui_hits, false, false, false, "accent", 0, 0,
+                UiHitRole.Button, g_ui_hits, false, false, !has_pl, "accent", 0, 0,
             );
-            if box.width >= 35 {
-                loon::text(frame, box, bx + 27, by, "c/s/x", tui_dim_style());
-            }
         }
     }
 
@@ -661,7 +659,7 @@ fn tui_draw_playlists_pane(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) 
     let pl_n = clamp(m.playlists.count, 0, kometa_ipc::PLAYLIST_LIST_CAP);
     if pl_n == 0 {
         m.pl_sel = 0;
-        loon::text(frame, list_r, list_r.x, list_r.y, "No playlists yet (+New / c)", tui_dim_style());
+        loon::text(frame, list_r, list_r.x, list_r.y, "No playlists yet (press c or +New)", tui_dim_style());
         return;
     }
 
@@ -763,21 +761,12 @@ fn tui_draw_now_playing_card(frame: loon::Frame&, area: loon::Rect, m: TuiModel&
     let box = lay.inner;
     let dsp_lbl = "[D] DSP Tools";
     let d_w = dsp_lbl.len as i32;
-    let d_x = area.x + area.width - 2 - d_w;
+    let d_x = area.x + area.width - 3 - d_w;
     if area.height >= 1 && d_x >= area.x + 15 {
         m.q_dsp_btn_rect = ui_draw_interactive_chip(
             frame, loon::Rect { d_x, area.y, d_w, 1 }, "np_dsp", dsp_lbl,
             UiHitRole.Pill, g_ui_hits, m.show_dsp_modal, false, false, "accent", 0, 0,
         );
-        let foc_lbl = "[f] Focus";
-        let f_w = foc_lbl.len as i32;
-        let f_x = d_x - 1 - f_w;
-        if f_x >= area.x + 15 {
-            let _ = ui_draw_interactive_chip(
-                frame, loon::Rect { f_x, area.y, f_w, 1 }, "np_focus", foc_lbl,
-                UiHitRole.Pill, g_ui_hits, m.show_focus, false, false, "accent", 0, 0,
-            );
-        }
     }
     guard box.width >= 8 && box.height >= 2 else { return; }
 
@@ -858,34 +847,41 @@ fn tui_draw_file_browser(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
     let f_browser = m.q_focus == QueueSubFocus.FileBrowser && !m.show_dsp_modal;
     let f_path = (m.q_focus == QueueSubFocus.BrowserPath || m.browser_path_edit) && !m.show_dsp_modal;
-    let p_box = loon::panel(frame, area, " File Browser (Enter Open | a Queue | B Cue) ", if f_browser || f_path { tui_cream_style() } else { tui_border_idle_style() });
+    let p_box = loon::panel(frame, area, " File Browser ", if f_browser || f_path { tui_cream_style() } else { tui_border_idle_style() });
     tui_browser_ensure_ready(m);
     guard p_box.width >= 10 && p_box.height >= 3 else { return; }
 
     var bx = p_box.x;
     let by = p_box.y;
     let right_lim = p_box.x + p_box.width;
-    let drv_st = if g_browser.in_drives { g_ui_styles.sel_row } else { g_ui_styles.surface_accent };
     if bx + 8 <= right_lim {
-        m.q_drives_btn_rect = loon::Rect { bx, by, 8, 1 };
-        loon::text(frame, p_box, bx, by, "[Drives]", drv_st);
+        m.q_drives_btn_rect = ui_draw_interactive_chip(
+            frame, loon::Rect { bx, by, 8, 1 }, "fb_drives", "[Drives]",
+            UiHitRole.Pill, g_ui_hits, g_browser.in_drives, false, false, "accent", 0, 0,
+        );
         bx += 9;
     }
     if bx + 7 <= right_lim {
-        m.q_music_btn_rect = loon::Rect { bx, by, 7, 1 };
-        loon::text(frame, p_box, bx, by, "[Music]", g_ui_styles.surface_dim);
+        m.q_music_btn_rect = ui_draw_interactive_chip(
+            frame, loon::Rect { bx, by, 7, 1 }, "fb_music", "[Music]",
+            UiHitRole.Pill, g_ui_hits, false, false, false, "accent", 0, 0,
+        );
         bx += 8;
     }
     if bx + 6 <= right_lim {
-        m.q_home_btn_rect = loon::Rect { bx, by, 6, 1 };
-        loon::text(frame, p_box, bx, by, "[Home]", g_ui_styles.surface_dim);
+        m.q_home_btn_rect = ui_draw_interactive_chip(
+            frame, loon::Rect { bx, by, 6, 1 }, "fb_home", "[Home]",
+            UiHitRole.Pill, g_ui_hits, false, false, false, "accent", 0, 0,
+        );
         bx += 7;
     }
     let flt_lbl = if m.browser_filter_all { "[All]" } else { "[Media]" };
     let fw = flt_lbl.len as i32;
     if bx + fw <= right_lim {
-        m.q_all_btn_rect = loon::Rect { bx, by, fw, 1 };
-        loon::text(frame, p_box, bx, by, flt_lbl, if m.browser_filter_all { g_ui_styles.surface_warn } else { g_ui_styles.surface_dim });
+        m.q_all_btn_rect = ui_draw_interactive_chip(
+            frame, loon::Rect { bx, by, fw, 1 }, "fb_filter", flt_lbl,
+            UiHitRole.Toggle, g_ui_hits, m.browser_filter_all, false, false, "accent", 0, 0,
+        );
     }
 
     m.q_path_rect = loon::Rect { p_box.x, p_box.y + 1, p_box.width, 1 };
@@ -984,16 +980,17 @@ fn tui_draw_dsp_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let want_h = min(area.height, 12);
     guard want_w >= 24 && want_h >= 6 else { return; }
     let lay = ui_window(frame, area, UiWindowOptions {
-        title:       " DSP & Audio Tools ",
-        focused:     true,
-        closable:    true,
-        close_id:    "dsp_close",
-        close_label: "[Esc/X Close]",
-        shadow:      true,
-        centered:    true,
-        max_w:       want_w,
-        max_h:       want_h,
-        surface_bg:  true,
+        title:        " DSP & Audio Tools ",
+        focused:      true,
+        closable:     true,
+        close_id:     "dsp_close",
+        close_label:  "[Esc/X Close]",
+        shadow:       true,
+        centered:     true,
+        max_w:        want_w,
+        max_h:        want_h,
+        surface_bg:   true,
+        dim_backdrop: true,
         ..
     }, g_ui_hits);
     m.q_dsp_modal_rect = lay.outer;
@@ -1007,29 +1004,29 @@ fn tui_draw_dsp_modal(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     let can_dvr = model_policy_allows_dvr(m);
 
     var x = box.x;
-    x = tui_dsp_pill(frame, box, x, box.y, "dsp_0", if s.pitch_preserve { "[w]Pitch:ON " } else { "[w]Pitch:OFF" }, if s.pitch_preserve { "ok" } else { "dim" }, false, 0, m.q_dsp_ctrl_rects[0]);
-    x = tui_dsp_pill(frame, box, x, box.y, "dsp_1", if s.lufs_norm { "[l]Norm:ON " } else { "[l]Norm:OFF" }, if s.lufs_norm { "ok" } else { "dim" }, false, 1, m.q_dsp_ctrl_rects[1]);
-    let _ = tui_dsp_pill(frame, box, x, box.y, "dsp_2", if s.limiter_enabled { "[k]Lim:ON " } else { "[k]Lim:OFF" }, if s.limiter_enabled { "ok" } else { "dim" }, false, 2, m.q_dsp_ctrl_rects[2]);
+    x = tui_dsp_pill(frame, box, x, box.y, "dsp_0", if s.pitch_preserve { "[w]Pitch:ON" } else { "[w]Pitch:Off" }, if s.pitch_preserve { "ok" } else { "dim" }, false, 0, m.q_dsp_ctrl_rects[0]);
+    x = tui_dsp_pill(frame, box, x, box.y, "dsp_1", if s.lufs_norm { "[l]Norm:ON" } else { "[l]Norm:Off" }, if s.lufs_norm { "ok" } else { "dim" }, false, 1, m.q_dsp_ctrl_rects[1]);
+    let _ = tui_dsp_pill(frame, box, x, box.y, "dsp_2", if s.limiter_enabled { "[k]Lim:ON" } else { "[k]Lim:Off" }, if s.limiter_enabled { "ok" } else { "dim" }, false, 2, m.q_dsp_ctrl_rects[2]);
 
     x = box.x;
-    x = tui_dsp_pill(frame, box, x, box.y + 1, "dsp_3", if s.silence_trim { "[t]Trim:ON " } else { "[t]Trim:OFF" }, if s.silence_trim { "ok" } else { "dim" }, false, 3, m.q_dsp_ctrl_rects[3]);
-    let _ = tui_dsp_pill(frame, box, x, box.y + 1, "dsp_6", if s.vis_tap_pre_eq { "[v]Tap:Pre " } else { "[v]Tap:Post" }, "accent", false, 6, m.q_dsp_ctrl_rects[6]);
+    x = tui_dsp_pill(frame, box, x, box.y + 1, "dsp_3", if s.silence_trim { "[t]Trim:ON" } else { "[t]Trim:Off" }, if s.silence_trim { "ok" } else { "dim" }, false, 3, m.q_dsp_ctrl_rects[3]);
+    let _ = tui_dsp_pill(frame, box, x, box.y + 1, "dsp_6", if s.vis_tap_pre_eq { "[v]Tap:Pre" } else { "[v]Tap:Post" }, "accent", false, 6, m.q_dsp_ctrl_rects[6]);
 
     x = box.x;
-    let curve_s = if s.crossfade_curve == 1 { "[c]Curve:Lin  " } else { "[c]Curve:EqPow" };
+    let curve_s = if s.crossfade_curve == 1 { "[c]Curve:Lin" } else { "[c]Curve:EqPow" };
     x = tui_dsp_pill(frame, box, x, box.y + 2, "dsp_4", curve_s, "default", !can_xf, 4, m.q_dsp_ctrl_rects[4]);
     let xf_s = str("[{/}]XF:", s.crossfade_ms, "ms");
     let _ = tui_dsp_pill(frame, box, x, box.y + 2, "dsp_5", xf_s[..], "accent", !can_xf, 5, m.q_dsp_ctrl_rects[5]);
 
     x = box.x;
-    let gen_s = if s.gen_active { "[g]Gen:RUN " } else { "[g]Gen:STOP" };
+    let gen_s = if s.gen_active { "[g]Gen:RUN" } else { "[g]Gen:Off" };
     x = tui_dsp_pill(frame, box, x, box.y + 3, "dsp_7", gen_s, if s.gen_active { "ok" } else { "dim" }, false, 7, m.q_dsp_ctrl_rects[7]);
     let wave_s = str("[G]Wave:", tui_gen_label(m.selected_gen));
     let _ = tui_dsp_pill(frame, box, x, box.y + 3, "dsp_8", wave_s[..], if s.gen_active { "ok" } else { "default" }, false, 8, m.q_dsp_ctrl_rects[8]);
 
     if box.height >= 5 {
         x = box.x;
-        x = tui_dsp_pill(frame, box, x, box.y + 4, "dsp_9", if s.recording { "[o]Rec:ON " } else { "[o]Rec:OFF" }, if s.recording { "danger" } else { "dim" }, !can_rec, 9, m.q_dsp_ctrl_rects[9]);
+        x = tui_dsp_pill(frame, box, x, box.y + 4, "dsp_9", if s.recording { "[o]Rec:ON" } else { "[o]Rec:Off" }, if s.recording { "danger" } else { "dim" }, !can_rec, 9, m.q_dsp_ctrl_rects[9]);
         let clip_s = str("[O]Clip(B):", s.clip_count);
         x = tui_dsp_pill(frame, box, x, box.y + 4, "dsp_10", clip_s[..], "warn", !can_dvr, 10, m.q_dsp_ctrl_rects[10]);
         let cue_s = if s.cued_active { kometa_ipc::ipc_text(s.cued_title, s.cued_title_len) } else { "--" };
@@ -1079,12 +1076,10 @@ fn tui_draw_sources_right(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     m.url_rect = brows[1];
     let u_box = loon::panel(frame, brows[1], " Stream URL / .m3u8 (Enter Open) ", if f_url { tui_cream_style() } else { tui_border_idle_style() });
     if u_box.width >= 6 && u_box.height >= 1 {
-        loon::editor_draw(frame, u_box, g_url_editor, loon::EditorOptions {
-            placeholder: "http://host:port/radio.mp3 or .m3u8",
-            focused:     f_url,
-            style:       tui_surface_style(),
-            ..
-        });
+        let _ = ui_text_input(
+            frame, u_box, "q_url_input", g_url_editor, f_url,
+            g_ui_hits, "http://host:port/radio.mp3 or .m3u8",
+        );
     }
 }
 

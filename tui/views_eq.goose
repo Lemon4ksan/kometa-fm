@@ -230,7 +230,7 @@ fn tui_append_pad_left(out: u8[>..]&, s: const u8[:], width: i64) {
 
 fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " Parametric Bands (f Type | C Ch | Press 'i'/'+' Add | x Del | e On | Enter/DblClick Edit) ", tui_dim_style());
+    let box = loon::panel(frame, area, " Parametric Bands ", tui_dim_style());
     guard box.height >= 2 && box.width >= 20 else { return; }
     m.eq_body_rect = loon::Rect { box.x, box.y + 1, box.width, max(0, box.height - 1) };
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
@@ -397,7 +397,7 @@ fn tui_eq_mode_pill_label(mode: u8, avail_w: i32) -> const u8[:] {
     if mode == 1 { return "[m:G-10]"; }
     if mode == 2 { return "[m:G-15]"; }
     if mode == 3 { return "[m:G-31]"; }
-    return if avail_w >= 69 { "[m:Param]" } else { "[m:Mode]" };
+    return if avail_w >= 71 { "[m:Param]" } else { "[m:Mode]" };
 }
 
 fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
@@ -418,22 +418,22 @@ fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     }
 
     loon::text(frame, area, area.x + 37, area.y, "│", g_ui_styles.surface_dim);
-    let byp_lbl = if m.snap.eq_bypass { "[Byp:ON]" } else { "[Byp:--]" };
+    let byp_lbl = if m.snap.eq_bypass { "[Byp: ON]" } else { "[Byp:Off]" };
     let byp_var = if m.snap.eq_bypass { "xfade" } else { "default" };
     let _ = ui_draw_interactive_chip(
-        frame, loon::Rect { area.x + TUI_EQ_PILL_X0[5], area.y, 8, 1 }, "eq_bypass", byp_lbl,
-        UiHitRole.Toggle, g_ui_hits, false, false, false, byp_var, 0, 0,
+        frame, loon::Rect { area.x + TUI_EQ_PILL_X0[5], area.y, 9, 1 }, "eq_bypass", byp_lbl,
+        UiHitRole.Toggle, g_ui_hits, m.snap.eq_bypass, false, false, byp_var, 0, 0,
     );
 
-    let auto_lbl = if m.snap.eq_auto_preamp { "[Auto:ON]" } else { "[Auto:--]" };
+    let auto_lbl = if m.snap.eq_auto_preamp { "[Auto: ON]" } else { "[Auto:Off]" };
     let auto_var = if !m.snap.eq_auto_preamp && m.peak_gain_db > 0.5 && !m.snap.eq_bypass { "warn" } else { "default" };
     let _ = ui_draw_interactive_chip(
-        frame, loon::Rect { area.x + TUI_EQ_PILL_X0[6], area.y, 9, 1 }, "eq_auto", auto_lbl,
+        frame, loon::Rect { area.x + TUI_EQ_PILL_X0[6], area.y, 10, 1 }, "eq_auto", auto_lbl,
         UiHitRole.Toggle, g_ui_hits, m.snap.eq_auto_preamp, false, false, auto_var, 0, 0,
     );
 
-    if area.width >= 68 {
-        loon::text(frame, area, area.x + 58, area.y, "│", g_ui_styles.surface_dim);
+    if area.width >= 70 {
+        loon::text(frame, area, area.x + 60, area.y, "│", g_ui_styles.surface_dim);
         let mode_lbl = tui_eq_mode_pill_label(m.snap.eq_mode, area.width);
         let mp_w = min((mode_lbl.len as i32), area.width - TUI_EQ_PILL_X0[7]);
         let _ = ui_draw_interactive_chip(
@@ -441,8 +441,8 @@ fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
             UiHitRole.Pill, g_ui_hits, false, false, false, "accent", 0, 0,
         );
     }
-    if m.snap.eq_mode == 0 && area.width >= 78 && m.snap.eq_band_count < kometa_dsp::EQ_MAX_BANDS {
-        let ax = area.x + 71;
+    if m.snap.eq_mode == 0 && area.width >= 79 && m.snap.eq_band_count < kometa_dsp::EQ_MAX_BANDS {
+        let ax = area.x + 72;
         let aw = min(7, area.x + area.width - ax);
         if aw >= 7 {
             m.eq_add_btn_rect = ui_draw_interactive_chip(
