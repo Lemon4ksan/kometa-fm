@@ -1,0 +1,69 @@
+{
+  "id": "soloist",
+  "name": "Spotify Connect (Soloist)",
+  "version": "0.1.0",
+  "abi": "kometa_source_v1",
+  "entry_windows": "kometa-soloist.exe",
+  "entry_linux": "kometa-soloist",
+  "entry_macos": "kometa-soloist",
+  "attribution_label": "Spotify",
+  "attribution_url": "https://open.spotify.com",
+  "capabilities": [
+    "play",
+    "pause",
+    "next",
+    "prev",
+    "seek",
+    "volume",
+    "shuffle",
+    "repeat",
+    "queue",
+    "toggle",
+    "plugin_ui"
+  ],
+  "policy": {
+    "allow_dvr": false,
+    "allow_record": false,
+    "allow_restream": false,
+    "allow_crossfade": false,
+    "require_attribution": true
+  },
+  "settings_schema": [
+    {
+      "key": "soloist_path",
+      "label": "Soloist Executable",
+      "type": "path",
+      "required": true,
+      "default": "",
+      "placeholder": "C:\\path\\to\\soloist.exe",
+      "description": "Path to official Spotify Soloist binary (soloist.exe on Windows, soloist on Linux/macOS)."
+    },
+    {
+      "key": "api_key",
+      "label": "Soloist API Key",
+      "type": "secret",
+      "required": true,
+      "default": "",
+      "placeholder": "Spotify Soloist API key",
+      "description": "API key generated from the Spotify for Developers dashboard."
+    },
+    {
+      "key": "device_name",
+      "label": "Device Name",
+      "type": "string",
+      "required": false,
+      "default": "Kometa FM",
+      "placeholder": "Kometa FM",
+      "description": "Spotify Connect speaker name advertised on the local network."
+    },
+    {
+      "key": "capture_device_id",
+      "label": "Virtual Cable Capture Device",
+      "type": "capture_device",
+      "required": false,
+      "default": "",
+      "placeholder": "",
+      "description": "Optional virtual audio cable capture endpoint for EQ/Limiter/Visualizer routing; empty falls back to Process Loopback visualizer-only mode."
+    }
+  ]
+}

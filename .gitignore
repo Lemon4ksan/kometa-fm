@@ -1,6 +1,7 @@
 # Binaries for programs and plugins
 bin/
 build/
+plugins/sources/soloist/kometa-soloist
 *.tmp
 *.exe
 *.exe~

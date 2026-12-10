@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Library package sidecar for importing kometa_soloist in standalone plugin tests.
+c_sources_windows = ["shim/soloist_proc.c"];
+c_sources_linux = ["shim/soloist_proc.c"];
+c_sources_macos = ["shim/soloist_proc.c"];
+c_libs_linux = ["pthread"];
+c_flags_cc = ["-std=c11", "-Wall", "-Wextra", "-mstackrealign"];
+c_flags_cc_windows = ["-std=c11", "-Wall", "-Wextra", "-mstackrealign", "-Wl,--stack,33554432"];
+c_flags_msvc = ["/std:c11"];

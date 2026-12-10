@@ -65,6 +65,95 @@ build-cli:
     $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose build -O2 -o bin/kometa-fm.exe cli/main.goose
 
 [unix]
+build-daemon:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p bin
+    if [ -z "${CLUTCH_DISABLE:-}" ] || [ "${CLUTCH_DISABLE:-}" = "0" ]; then
+        if command -v clutch >/dev/null 2>&1; then
+            export GOOSE_CC=clutch
+        fi
+    fi
+    goose build -O2 -o bin/kometa-d daemon/main.goose
+
+[windows]
+build-daemon:
+    New-Item -ItemType Directory -Force -Path bin | Out-Null
+    $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose build -O2 -o bin/kometa-d.exe daemon/main.goose
+
+[unix]
+build-tui:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p bin
+    if [ -z "${CLUTCH_DISABLE:-}" ] || [ "${CLUTCH_DISABLE:-}" = "0" ]; then
+        if command -v clutch >/dev/null 2>&1; then
+            export GOOSE_CC=clutch
+        fi
+    fi
+    goose build -O2 -o bin/kometa-tui tui/main.goose
+
+[windows]
+build-tui:
+    New-Item -ItemType Directory -Force -Path bin | Out-Null
+    $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose build -O2 -o bin/kometa-tui.exe tui/main.goose
+
+[unix]
+build-ctl:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p bin
+    if [ -z "${CLUTCH_DISABLE:-}" ] || [ "${CLUTCH_DISABLE:-}" = "0" ]; then
+        if command -v clutch >/dev/null 2>&1; then
+            export GOOSE_CC=clutch
+        fi
+    fi
+    goose build -O2 -o bin/kometa-ctl ctl/main.goose
+
+[windows]
+build-ctl:
+    New-Item -ItemType Directory -Force -Path bin | Out-Null
+    $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose build -O2 -o bin/kometa-ctl.exe ctl/main.goose
+
+[unix]
+build-plugins:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p bin
+    if [ -z "${CLUTCH_DISABLE:-}" ] || [ "${CLUTCH_DISABLE:-}" = "0" ]; then
+        if command -v clutch >/dev/null 2>&1; then
+            export GOOSE_CC=clutch
+        fi
+    fi
+    goose build -O2 -o plugins/sources/soloist/kometa-soloist plugins/sources/soloist/soloist.goose
+    cp plugins/sources/soloist/kometa-soloist bin/kometa-soloist
+
+[windows]
+build-plugins:
+    New-Item -ItemType Directory -Force -Path bin | Out-Null
+    $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose build -O2 -o plugins/sources/soloist/kometa-soloist.exe plugins/sources/soloist/soloist.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    Copy-Item -Force plugins/sources/soloist/kometa-soloist.exe bin/kometa-soloist.exe
+
+[unix]
+test-plugins:
+    #!/usr/bin/env sh
+    set -eu
+    mkdir -p bin
+    if [ -z "${CLUTCH_DISABLE:-}" ] || [ "${CLUTCH_DISABLE:-}" = "0" ]; then
+        if command -v clutch >/dev/null 2>&1; then
+            export GOOSE_CC=clutch
+        fi
+    fi
+    goose check plugins/sources/soloist/soloist.goose
+    goose build -O2 -o bin/soloist_protocol_test plugins/sources/soloist/tests/soloist_protocol_test.goose
+    ./bin/soloist_protocol_test
+
+[windows]
+test-plugins:
+    New-Item -ItemType Directory -Force -Path bin | Out-Null
+    $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose check plugins/sources/soloist/soloist.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; goose build -O2 -o bin/soloist_protocol_test.exe plugins/sources/soloist/tests/soloist_protocol_test.goose; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; & .\bin\soloist_protocol_test.exe
+
+[unix]
 bloat target="--last" top="10" sort="text":
     clutch bloat "{{ target }}" --top "{{ top }}" --sort "{{ sort }}"
 
