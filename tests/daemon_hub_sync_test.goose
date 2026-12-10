@@ -9,6 +9,7 @@ import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "../../goose-etch";
+import smtc from "../../goose-smtc";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
@@ -293,7 +294,7 @@ fn test_hub_multi_client_sync_and_vis() {
     assert(pl_list.count == 1 && kometa_ipc::ipc_text(pl_list.active, pl_list.active_len) == "HubMix");
     assert(kometa_ipc::ipc_text(pl_list.names[0][..], pl_list.lens[0]) == "HubMix");
 
-    // Create new empty playlist -> queue clears on GET /api/v1/queue, then reload HubMix -> 22 tracks back
+    // Create new empty playlist -> active queue is preserved, then explicit load("EmptyMix") empties it, then reload HubMix -> 22 tracks back
     let new_pl_body = "{\"action\":\"new\",\"name\":\"EmptyMix\"}";
     let new_pl_req = str(
         "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
@@ -307,6 +308,21 @@ fn test_hub_multi_client_sync_and_vis() {
     assert(http_exchange_localhost(port, "GET /api/v1/queue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
     let qhdr2 = core::fast_find_crlfcrlf(http_resp[..]);
     assert(qhdr2 > 0 && kometa_ipc::queue_json_decode(http_resp[(qhdr2 + 4)..], q_rev, q_cur, q_tot, q_items[..], q_cnt));
+    assert(q_tot == 22 && q_cnt == 22);
+
+    let load_empty_body = "{\"action\":\"load\",\"name\":\"EmptyMix\"}";
+    let load_empty_req = str(
+        "POST /api/v1/playlists HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: ",
+        load_empty_body.len,
+        "\r\nConnection: close\r\n\r\n",
+        load_empty_body,
+    );
+    assert(http_exchange_localhost(port, load_empty_req[..], http_resp));
+    daemon_pump_steps(eng, meta, 6, last_sent);
+
+    assert(http_exchange_localhost(port, "GET /api/v1/queue HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", http_resp));
+    let qhdr2_empty = core::fast_find_crlfcrlf(http_resp[..]);
+    assert(qhdr2_empty > 0 && kometa_ipc::queue_json_decode(http_resp[(qhdr2_empty + 4)..], q_rev, q_cur, q_tot, q_items[..], q_cnt));
     assert(q_tot == 0 && q_cnt == 0);
 
     let load_pl_body = "{\"action\":\"load\",\"name\":\"HubMix\"}";

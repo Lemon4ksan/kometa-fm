@@ -10,6 +10,7 @@ import binary;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "../../goose-etch";
+import smtc from "../../goose-smtc";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
@@ -529,16 +530,17 @@ fn test_eq_mode_preserve_and_flatten() {
     assert(snap.eq_bands[0].freq_hz > 219.0 && snap.eq_bands[0].freq_hz < 221.0);
     assert(snap.eq_bands[0].gain_db == 0.0 && snap.eq_preamp_db == 0.0);
 
-    // Restore gain, load Warm (switches to Graphic-10), cycle back to Parametric -> original band survives.
+    // Restore gain, cycle Parametric -> Graphic-10 -> Parametric -> original band survives via curve-preserving switch.
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
         kind:     kometa_ipc::DaemonCmdKind.EqSetBand, arg_i64: 0, arg_bool: true,
         arg_u8_b: 0, arg_u8_c: 5, arg_f64: 220.0, arg_f32: 1.2, arg_f64_b: 5.0, ..
     }));
-    var warm_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
-    kometa_ipc::ipc_set_text16(warm_c.text, warm_c.text_len, "Warm");
-    assert(eng.apply_cmd(warm_c));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetAutoPreamp, arg_bool: true, .. }));
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 1, .. }));
     eng.export_snapshot(snap);
-    assert(snap.eq_mode == 1 && eng.cfg.eq_mode == 1);
+    assert(snap.eq_mode == 1 && eng.cfg.eq_mode == 1 && snap.eq_band_count == 10);
+    assert(snap.eq_preamp_db <= eng.eq.safe_preset_preamp_db() + 0.001);
+    assert(snap.eq_bands[3].gain_db > 0.5);
 
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 0, .. }));
     eng.export_snapshot(snap);
@@ -546,12 +548,37 @@ fn test_eq_mode_preserve_and_flatten() {
     assert(snap.eq_bands[0].freq_hz > 219.0 && snap.eq_bands[0].freq_hz < 221.0);
     assert(snap.eq_bands[0].gain_db == 5.0);
 
-    // EqResetFlat flattens gain to 0.0 while keeping Parametric band definitions.
+    // EqLoadPreset keeps active mode (Parametric, Graphic15, Graphic31) and never raises preamp above safe_preset_preamp_db().
+    var warm_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
+    kometa_ipc::ipc_set_text16(warm_c.text, warm_c.text_len, "Warm");
+    assert(eng.apply_cmd(warm_c));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 0 && eng.cfg.eq_mode == 0);
+    assert(kometa_ipc::ipc_text(snap.eq_preset, snap.eq_preset_len) == "Warm");
+    assert(snap.eq_preamp_db <= eng.eq.safe_preset_preamp_db() + 0.001);
+
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 2, .. }));
+    assert(eng.apply_cmd(warm_c));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 2 && snap.eq_band_count == 15);
+    assert(snap.eq_preamp_db <= eng.eq.safe_preset_preamp_db() + 0.001);
+
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 3, .. }));
+    var vocal_c = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqLoadPreset, .. };
+    kometa_ipc::ipc_set_text16(vocal_c.text, vocal_c.text_len, "Vocal");
+    assert(eng.apply_cmd(vocal_c));
+    eng.export_snapshot(snap);
+    assert(snap.eq_mode == 3 && snap.eq_band_count == 31);
+    assert(snap.eq_preamp_db <= eng.eq.safe_preset_preamp_db() + 0.001);
+
+    // Switch back to Parametric via curve-preserving switch and test EqResetFlat.
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 0, .. }));
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqResetFlat, .. }));
     eng.export_snapshot(snap);
-    assert(snap.eq_mode == 0 && snap.eq_band_count == 1 && snap.eq_bands[0].gain_db == 0.0);
+    assert(snap.eq_mode == 0 && snap.eq_band_count >= 1 && snap.eq_bands[0].gain_db == 0.0);
 
     // apply_apo_text from Warm Graphic-10 fails closed on invalid text and clears preset/mode on valid import.
+    assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetMode, arg_u8: 1, .. }));
     assert(eng.apply_cmd(warm_c));
     assert(!eng.apply_apo_text("Filter 1: ON BOGUS Fc 1000 Hz Gain 2 dB\n", true));
     eng.export_snapshot(snap);
@@ -996,12 +1023,28 @@ fn test_queue_revs_playlists_and_telemetry() {
     assert(kometa_ipc::ipc_text(snap.active_playlist, snap.active_playlist_len) == "Favorites");
     let p_after_save = snap.playlist_rev;
 
+    // PlaylistNew & PlaylistNewPreserve create empty playlist files WITHOUT clearing active queue.
     var pl_new = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistNew, .. };
     kometa_ipc::ipc_set_text16(pl_new.text, pl_new.text_len, "Fresh");
     assert(eng.apply_cmd(pl_new));
     eng.export_snapshot(snap);
+    assert(snap.queue_count == 24 && snap.queue_idx == 1);
+    assert(snap.queue_rev == last_qr && snap.playlist_rev > p_after_save);
+    assert(kometa_ipc::ipc_text(snap.active_playlist, snap.active_playlist_len) == "Favorites");
+
+    var pl_pres = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistNewPreserve, .. };
+    kometa_ipc::ipc_set_text16(pl_pres.text, pl_pres.text_len, "Ambient");
+    assert(eng.apply_cmd(pl_pres));
+    eng.export_snapshot(snap);
+    assert(snap.queue_count == 24 && snap.playlist_rev > p_after_save + 1);
+
+    // Explicit PlaylistLoad("Fresh") replaces the queue with Fresh (0 tracks).
+    var pl_load_fresh = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistLoad, .. };
+    kometa_ipc::ipc_set_text16(pl_load_fresh.text, pl_load_fresh.text_len, "Fresh");
+    assert(eng.apply_cmd(pl_load_fresh));
+    eng.export_snapshot(snap);
     assert(snap.queue_count == 0 && snap.queue_idx == -1 && !snap.playing);
-    assert(snap.queue_rev > last_qr && snap.playlist_rev > p_after_save);
+    assert(snap.queue_rev > last_qr);
     assert(kometa_ipc::ipc_text(snap.active_playlist, snap.active_playlist_len) == "Fresh");
     last_qr = snap.queue_rev;
 
@@ -1012,6 +1055,10 @@ fn test_queue_revs_playlists_and_telemetry() {
     kometa_ipc::ipc_set_text16(pl_bad.text, pl_bad.text_len, "../evil.m3u8");
     assert(!eng.apply_cmd(pl_bad));
     pl_bad.kind = kometa_ipc::DaemonCmdKind.PlaylistSave;
+    assert(!eng.apply_cmd(pl_bad));
+    pl_bad.kind = kometa_ipc::DaemonCmdKind.PlaylistNew;
+    assert(!eng.apply_cmd(pl_bad));
+    pl_bad.kind = kometa_ipc::DaemonCmdKind.PlaylistNewPreserve;
     assert(!eng.apply_cmd(pl_bad));
     pl_bad.kind = kometa_ipc::DaemonCmdKind.PlaylistDelete;
     assert(!eng.apply_cmd(pl_bad));
@@ -1042,7 +1089,9 @@ fn test_queue_revs_playlists_and_telemetry() {
 
     var plist = kometa_ipc::DaemonPlaylistList { .. };
     eng.export_playlists(plist);
-    assert(plist.count == 1 && kometa_ipc::ipc_text(plist.names[0][..], plist.lens[0]) == "Fresh");
+    assert(plist.count == 2);
+    assert(kometa_ipc::ipc_text(plist.names[0][..], plist.lens[0]) == "Ambient");
+    assert(kometa_ipc::ipc_text(plist.names[1][..], plist.lens[1]) == "Fresh");
 }
 
 fn write_test_sq_wav(path: const u8[:], sample_rate: u32, frames: i64, amp: i16, lead_sil: i64) {

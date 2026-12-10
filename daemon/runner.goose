@@ -6,6 +6,7 @@ namespace kometa_daemon;
 
 import std;
 import os;
+import smtc from "../../goose-smtc";
 import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
@@ -40,10 +41,62 @@ fn daemon_publish_playlists_sidecar(eng: const PlayerEngine&) {
     let _ = qput(pllist);
 }
 
+fn daemon_publish_sources_sidecar(eng: const PlayerEngine&) {
+    var slist = kometa_ipc::DaemonSourcesListJson { .. };
+    eng.export_sources_list(slist);
+    let _ = qput(slist);
+}
+
+fn daemon_publish_audio_devices_sidecar(eng: const PlayerEngine&) {
+    var dlist = kometa_ipc::DaemonAudioDevicesJson { .. };
+    eng.export_audio_devices(dlist);
+    let _ = qput(dlist);
+}
+
 fn daemon_publish_sidecars(eng: const PlayerEngine&) {
     daemon_publish_eq_sidecars(eng);
     daemon_publish_queue_sidecar(eng);
     daemon_publish_playlists_sidecar(eng);
+    daemon_publish_sources_sidecar(eng);
+    daemon_publish_audio_devices_sidecar(eng);
+}
+
+fn daemon_drain_plugin_ipc(eng: PlayerEngine&) {
+    loop {
+        let hello, ok_h = qpoll<kometa_ipc::PluginHelloMsg>();
+        if !ok_h { break; }
+        engine_handle_plugin_hello(eng, hello);
+    }
+    loop {
+        let st, ok_s = qpoll<kometa_ipc::PluginStateMsg>();
+        if !ok_s { break; }
+        engine_handle_plugin_state(eng, st);
+    }
+    loop {
+        let pq, ok_q = qpoll<kometa_ipc::PluginQueueMsg>();
+        if !ok_q { break; }
+        engine_handle_plugin_queue(eng, pq);
+    }
+    loop {
+        let pe, ok_e = qpoll<kometa_ipc::PluginErrorMsg>();
+        if !ok_e { break; }
+        engine_handle_plugin_error(eng, pe);
+    }
+    loop {
+        let pd, ok_d = qpoll<kometa_ipc::PluginDisconnectMsg>();
+        if !ok_d { break; }
+        engine_handle_plugin_disconnect(eng, pd);
+    }
+    loop {
+        let cfg_msg, ok_cfg = qpoll<kometa_ipc::DaemonSourceConfigSaveMsg>();
+        if !ok_cfg { break; }
+        let ack = engine_handle_source_config_save(eng, cfg_msg);
+        if eng.sources_rev != eng.pub_sources_rev {
+            daemon_publish_sources_sidecar(eng);
+            eng.pub_sources_rev = eng.sources_rev;
+        }
+        let _ = qput(ack);
+    }
 }
 
 // Executes one main-thread coordinator tick: drains commands/APO uploads, steps audio DSP,
@@ -64,6 +117,8 @@ fn daemon_step_once(
         if !ok_h { break; }
         meta = hm;
     }
+
+    daemon_drain_plugin_ipc(eng);
 
     loop {
         let cmd, ok_c = qpoll<kometa_ipc::DaemonCmd>();
@@ -114,6 +169,14 @@ fn daemon_step_once(
         daemon_publish_playlists_sidecar(eng);
         eng.pub_playlist_rev = eng.playlist_rev;
     }
+    if eng.sources_rev != eng.pub_sources_rev {
+        daemon_publish_sources_sidecar(eng);
+        eng.pub_sources_rev = eng.sources_rev;
+    }
+    if eng.audio_devs_rev != eng.pub_audio_devs_rev {
+        daemon_publish_audio_devices_sidecar(eng);
+        eng.pub_audio_devs_rev = eng.audio_devs_rev;
+    }
     if meta.vis_subscribers > 0 {
         eng.export_vis(vis_tmp);
         let _ = qput(vis_tmp);
@@ -121,7 +184,7 @@ fn daemon_step_once(
     return quit_req;
 }
 
-// Runs the complete `kometa-d` background daemon (engine + hub + lockfile lifecycle) until Quit or signal.
+// Runs the complete `kometa-d` background daemon (engine + hub + SMTC + lockfile lifecycle) until Quit or signal.
 fn daemon_run(
     data_dir: const u8[:],
     port:     u16,
@@ -131,8 +194,14 @@ fn daemon_run(
     if backend != kometa_audio::AudioBackend.Null {
         let _ = kometa_ipc::proc_boost_audio_priority();
     }
+    var api_tok:  u8[>..] = [];
+    var plug_tok: u8[>..] = [];
+    guard kometa_ipc::random_token_hex(api_tok, 32) else { return false; }
+    guard kometa_ipc::random_token_hex(plug_tok, 32) else { return false; }
+
     var eng = PlayerEngine { .. };
     guard eng.init(data_dir, backend) else { return false; }
+    kometa_ipc::ipc_set_text8(eng.plugin_token, eng.plugin_token_len, plug_tok[..]);
 
     var snap = kometa_ipc::DaemonStateSnapshot { .. };
     var vis = kometa_ipc::DaemonVisPacket { .. };
@@ -141,15 +210,27 @@ fn daemon_run(
     daemon_publish_sidecars(eng);
     eng.pub_queue_rev = eng.queue_rev;
     eng.pub_playlist_rev = eng.playlist_rev;
+    eng.pub_sources_rev = eng.sources_rev;
+    eng.pub_audio_devs_rev = eng.audio_devs_rev;
 
-    let tid = thread_spawn(hub_worker, HubArgs { port: port });
+    var hargs = HubArgs { port: port, .. };
+    kometa_ipc::ipc_set_text8(hargs.api_token, hargs.api_token_len, api_tok[..]);
+    kometa_ipc::ipc_set_text8(hargs.plugin_token, hargs.plugin_token_len, plug_tok[..]);
+    let tid = thread_spawn(hub_worker, hargs);
     var meta = qget<kometa_ipc::HubMetaMsg>();
     guard meta.ready && meta.port > 0 else {
         let _ = thread_wait(tid);
         eng.shutdown();
         return false;
     }
-    let _ = kometa_ipc::lockfile_write(data_dir, kometa_ipc::proc_pid(), meta.port);
+    eng.hub_port = meta.port;
+    let _ = storage_write_daemon_json(data_dir, kometa_ipc::proc_pid(), meta.port, api_tok[..]);
+
+    var smtc_ctx = smtc::SmtcContext { .. };
+    let _ = smtc_ctx.open("Kometa.FM");
+    defer smtc_ctx.close();
+    var smtc_trk = SmtcSyncTracker { .. };
+    smtc_sync_push(smtc_ctx, smtc_trk, eng);
 
     var last_ver = eng.state_ver;
     var last_ns = clock_ns();
@@ -158,14 +239,17 @@ fn daemon_run(
         let now_ns = clock_ns();
         let dt_ms = clamp((now_ns - last_ns) / 1_000_000, 4, 50);
         last_ns = now_ns;
+        smtc_poll_into_engine(smtc_ctx, eng);
         if daemon_step_once(eng, meta, dt_ms, last_ver, snap, vis) {
             break;
         }
+        smtc_sync_push(smtc_ctx, smtc_trk, eng);
         sleep_ms(5);
     }
 
     let _ = qput(kometa_ipc::HubStopMsg { stop: true });
     let _ = thread_wait(tid);
+    smtc_ctx.close();
     kometa_ipc::lockfile_remove(data_dir);
     eng.shutdown();
     return true;

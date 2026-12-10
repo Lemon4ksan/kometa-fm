@@ -4,6 +4,8 @@
 namespace kometa_ctl;
 
 import std;
+import os;
+import json;
 import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
@@ -25,6 +27,7 @@ fn ctl_http_request(
     req_body:     const u8[:],
     out_status:   i64&,
     out_body:     u8[>..]&,
+    token:        const u8[:] = "",
 ) -> bool {
     out_status = 0;
     out_body.clear();
@@ -40,6 +43,9 @@ fn ctl_http_request(
     let url = str("http://127.0.0.1:", port, route);
     var req = http::new_request(method, url[..]);
     http::set_header(req, "Connection", "close");
+    if token.len > 0 {
+        http::set_header(req, "X-Kometa-Token", token);
+    }
     if content_type.len > 0 {
         http::set_header(req, "Content-Type", content_type);
     }
@@ -60,15 +66,90 @@ fn ctl_http_request(
     return true;
 }
 
-fn ctl_resolve_port(req: const CtlRequest&) -> u16, bool {
-    if req.port > 0 { return req.port, true; }
+fn ctl_read_daemon_json(
+    dir:       const u8[:],
+    out_pid:   u64&,
+    out_port:  u16&,
+    out_token: u8[>..]&,
+) -> bool {
+    out_pid = 0;
+    out_port = 0;
+    out_token.clear();
+    guard dir.len > 0 else { return false; }
+    var path: u8[>..] = [];
+    path.append(dir);
+    if path.len > 0 && path[path.len - 1] != '/' && path[path.len - 1] != '\\' {
+        path.push('/');
+    }
+    path.append(kometa_ipc::LOCKFILE_NAME);
+    var raw: u8[>..] = [];
+    guard read_file(path[..], raw) && raw.len > 0 else { return false; }
+
+    var r = json::reader(raw[..]);
+    var scratch: u8[>..] = [];
+    var pid_v:   i64     = 0;
+    var port_v:  i64     = 0;
+    json::each_member(r) { key =>
+        if key == "pid" {
+            pid_v = json::read_int(r);
+        } else if key == "port" {
+            port_v = json::read_int(r);
+        } else if key == "token" && json::peek(r) == '"' {
+            out_token.clear();
+            out_token.append(json::read_string(r, scratch));
+        } else {
+            json::skip(r);
+        }
+    };
+    guard r.finish() else {
+        out_token.clear();
+        return false;
+    }
+    guard pid_v > 0 && port_v > 0 && port_v <= 65535 else {
+        out_token.clear();
+        return false;
+    }
+    let pid = pid_v as! u64;
+    guard kometa_ipc::proc_is_alive(pid) else {
+        out_token.clear();
+        return false;
+    }
+    out_pid = pid;
+    out_port = port_v as! u16;
+    return true;
+}
+
+fn ctl_resolve_conn(req: const CtlRequest&, out_port: u16&, out_token: u8[>..]&) -> bool {
+    out_port = 0;
+    out_token.clear();
     var ddir: u8[>..] = [];
     let ov = kometa_ipc::ipc_text(req.dir_override, req.dir_len);
-    guard kometa_ipc::resolve_data_dir(ov, ddir) else { return 0, false; }
-    var pid:  u64 = 0;
-    var port: u16 = 0;
-    guard kometa_ipc::lockfile_read(ddir[..], pid, port) && port > 0 else { return 0, false; }
-    return port, true;
+    let ok_d = kometa_ipc::resolve_data_dir(ov, ddir);
+    var fpid:  u64 = 0;
+    var fport: u16 = 0;
+    if req.port > 0 {
+        out_port = req.port;
+        if ok_d {
+            var tmp_tok: u8[>..] = [];
+            if ctl_read_daemon_json(ddir[..], fpid, fport, tmp_tok) && fport == req.port {
+                out_token.append(tmp_tok[..]);
+            }
+        }
+        return true;
+    }
+    guard ok_d && ctl_read_daemon_json(ddir[..], fpid, fport, out_token) && fport > 0 else {
+        out_token.clear();
+        return false;
+    }
+    out_port = fport;
+    return true;
+}
+
+fn ctl_resolve_port(req: const CtlRequest&) -> u16, bool {
+    var port: u16     = 0;
+    var tok:  u8[>..] = [];
+    let ok = ctl_resolve_conn(req, port, tok);
+    return port, ok;
 }
 
 fn ctl_append_mmss(ms: u64, out: u8[>..]&) {
@@ -132,8 +213,9 @@ fn ctl_format_status(snap: const kometa_ipc::DaemonStateSnapshot&, out: u8[>..]&
 // Example: `status` queries `GET /api/v1/state`; `vol 72` posts `POST /api/v1/cmd`.
 fn ctl_execute(req: const CtlRequest&, out_msg: u8[>..]&) -> bool {
     out_msg.clear();
-    let port, ok_p = ctl_resolve_port(req);
-    guard ok_p else {
+    var port:  u16     = 0;
+    var token: u8[>..] = [];
+    guard ctl_resolve_conn(req, port, token) else {
         out_msg.append("daemon is not running");
         return false;
     }
@@ -141,7 +223,7 @@ fn ctl_execute(req: const CtlRequest&, out_msg: u8[>..]&) -> bool {
     var status: i64     = 0;
     var body:   u8[>..] = [];
     if req.action == CtlAction.Status {
-        guard ctl_http_request(port, "GET", kometa_ipc::API_ROUTE_STATE, "", "", status, body) && status == 200 else {
+        guard ctl_http_request(port, "GET", kometa_ipc::API_ROUTE_STATE, "", "", status, body, token[..]) && status == 200 else {
             out_msg.append("failed to query daemon state");
             return false;
         }
@@ -163,7 +245,7 @@ fn ctl_execute(req: const CtlRequest&, out_msg: u8[>..]&) -> bool {
         out_msg.append("failed to encode command");
         return false;
     }
-    guard ctl_http_request(port, "POST", kometa_ipc::API_ROUTE_CMD, "application/json", json_cmd[..], status, body)
+    guard ctl_http_request(port, "POST", kometa_ipc::API_ROUTE_CMD, "application/json", json_cmd[..], status, body, token[..])
         && status == 200 else {
         out_msg.append("daemon rejected command");
         return false;

@@ -15,29 +15,32 @@ const EQ_FILE_NAME:       const u8[:] = "eq.txt";
 const QUEUE_FILE_NAME:    const u8[:] = "queue.m3u8";
 const PRESETS_DIR_NAME:   const u8[:] = "presets";
 const PLAYLISTS_DIR_NAME: const u8[:] = "playlists";
+const PLUGIN_DATA_DIR:    const u8[:] = "plugin_data";
 
 // Persisted player configuration and resume cursor.
 struct DaemonConfig {
-    volume:              f64    = 1.0,
-    playback_rate:       f64    = 1.0,
-    pitch_preserve:      bool   = true,
-    crossfade_ms:        u32    = 2500,
-    crossfade_curve:     u8     = 0,
-    silence_trim:        bool   = false,
-    silence_trim_db:     f32    = -55.0,
-    lufs_norm:           bool   = false,
-    limiter_enabled:     bool   = true,
-    vis_tap_pre_eq:      bool   = false,
-    repeat_mode:         u8     = 0,
-    shuffle:             bool   = false,
-    eq_mode:             u8     = 0,
-    auto_preamp:         bool   = false,
-    active_preset:       u8[64] = [0; 64],
-    active_preset_len:   u8     = 0,
-    active_playlist:     u8[48] = [0; 48],
-    active_playlist_len: u8     = 0,
-    current_idx:         i64    = -1,
-    current_pos_ms:      u64    = 0,
+    volume:               f64     = 1.0,
+    playback_rate:        f64     = 1.0,
+    pitch_preserve:       bool    = true,
+    crossfade_ms:         u32     = 2500,
+    crossfade_curve:      u8      = 0,
+    silence_trim:         bool    = false,
+    silence_trim_db:      f32     = -55.0,
+    lufs_norm:            bool    = false,
+    limiter_enabled:      bool    = true,
+    vis_tap_pre_eq:       bool    = false,
+    repeat_mode:          u8      = 0,
+    shuffle:              bool    = false,
+    eq_mode:              u8      = 0,
+    auto_preamp:          bool    = false,
+    active_preset:        u8[64]  = [0; 64],
+    active_preset_len:    u8      = 0,
+    active_playlist:      u8[48]  = [0; 48],
+    active_playlist_len:  u8      = 0,
+    output_device_id:     u8[128] = [0; 128],
+    output_device_id_len: u8      = 0,
+    current_idx:          i64     = -1,
+    current_pos_ms:       u64     = 0,
 }
 
 fn storage_join(base: const u8[:], leaf: const u8[:], out: u8[>..]&) {
@@ -155,6 +158,11 @@ fn storage_save_state(data_dir: const u8[:], cfg: const DaemonConfig&) -> bool {
         json::format_key(out, "playlist");
         json::format_string(out, kometa_ipc::ipc_text(cfg.active_playlist, cfg.active_playlist_len));
     }
+    if cfg.output_device_id_len > 0 {
+        out.push(',');
+        json::format_key(out, "out_dev_id");
+        json::format_string(out, kometa_ipc::ipc_text(cfg.output_device_id, cfg.output_device_id_len));
+    }
     storage_kv_int(out, true, "idx", cfg.current_idx);
     storage_kv_int(out, true, "pos_ms", cfg.current_pos_ms as! i64);
     out.append("}\n");
@@ -196,6 +204,11 @@ fn storage_load_state(data_dir: const u8[:], cfg: DaemonConfig&) -> bool {
             let pl_s = json::read_string(r, scratch);
             if storage_is_valid_preset_name(pl_s) {
                 kometa_ipc::ipc_set_text8(loaded.active_playlist, loaded.active_playlist_len, pl_s);
+            }
+        } else if key == "out_dev_id" || key == "output_device_id" {
+            let dev_s = json::read_string(r, scratch);
+            if dev_s.len <= 128 {
+                kometa_ipc::ipc_set_text8(loaded.output_device_id, loaded.output_device_id_len, dev_s);
             }
         } else if key == "idx" { loaded.current_idx = json::read_int(r); }
         else if key == "pos_ms" { loaded.current_pos_ms = max(0, json::read_int(r)) as! u64; }
@@ -463,5 +476,44 @@ fn storage_load_all(
     } else {
         cfg.current_idx = if queue.len > 0 { 0 } else { -1 };
     }
+    return true;
+}
+
+// Atomically writes `daemon.json` (`pid`, `port`, `token`) with private permissions (`0600` / user-only DACL).
+fn storage_write_daemon_json(dir: const u8[:], pid: u64, port: u16, token: const u8[:]) -> bool {
+    guard dir.len > 0 && pid > 0 && port > 0 && token.len >= 16 else { return false; }
+    var path: u8[>..] = [];
+    storage_join(dir, kometa_ipc::LOCKFILE_NAME, path);
+    var body: u8[>..] = [];
+    body.append("{\"pid\":");
+    json::format_int(body, pid as! i64);
+    body.append(",\"port\":");
+    json::format_int(body, port);
+    body.append(",\"token\":");
+    json::format_string(body, token);
+    body.append("}\n");
+    return kometa_ipc::write_file_private(path[..], body[..]);
+}
+
+// Resolves and ensures `<data_dir>/plugin_data/<plugin_id>` exists, returning its path in `out`.
+fn storage_plugin_data_dir(data_dir: const u8[:], plugin_id: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    guard data_dir.len > 0 && kometa_ipc::is_valid_plugin_id(plugin_id) else { return false; }
+    guard storage_ensure_subdir(data_dir, PLUGIN_DATA_DIR) else { return false; }
+    var root: u8[>..] = [];
+    storage_join(data_dir, PLUGIN_DATA_DIR, root);
+    storage_join(root[..], plugin_id, out);
+    return make_dir(out[..]);
+}
+
+// Resolves `<data_dir>/plugin_data/<plugin_id>/config.json` into `out` without creating directories.
+fn storage_plugin_config_path(data_dir: const u8[:], plugin_id: const u8[:], out: u8[>..]&) -> bool {
+    out.clear();
+    guard data_dir.len > 0 && kometa_ipc::is_valid_plugin_id(plugin_id) else { return false; }
+    var root: u8[>..] = [];
+    storage_join(data_dir, PLUGIN_DATA_DIR, root);
+    var pdir: u8[>..] = [];
+    storage_join(root[..], plugin_id, pdir);
+    storage_join(pdir[..], "config.json", out);
     return true;
 }

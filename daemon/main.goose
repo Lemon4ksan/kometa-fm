@@ -7,6 +7,7 @@ import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "../../goose-etch";
+import smtc from "../../goose-smtc";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";

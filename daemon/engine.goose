@@ -6,6 +6,7 @@ namespace kometa_daemon;
 
 import std;
 import os;
+import etch from "../../goose-etch";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";
@@ -20,11 +21,16 @@ const ENGINE_LUFS_RAMP_FR:       i64 = 1024;
 const ENGINE_PREOPEN_LEAD_MS:    u64 = 350;
 const ENGINE_LIMITER_KNEE_START: f32 = 0.96;
 const ENGINE_LIMITER_HEADROOM:   f32 = 0.0285;
+const ENGINE_SMTC_HEAD_READ_CAP: i64 = 524288;
+const ENGINE_SMTC_MAX_PROBE_CAP: i64 = 2097152;
+const ENGINE_SMTC_COVER_CAP:     i64 = 1048576;
 
-// Top-level MixerBus, PlaylistQueue, and decode scratch owners (Goose forbids nested `root struct` fields).
-var g_bus:          kometa_audio::MixerBus = kometa_audio::MixerBus { .. };
-var g_queue:        kometa::PlaylistQueue  = kometa::PlaylistQueue { .. };
-var g_pump_pcm_raw: f32[>..]               = [];
+// Top-level MixerBus, PlaylistQueue, and decode/artwork scratch owners (Goose forbids nested `root struct` fields).
+var g_bus:            kometa_audio::MixerBus = kometa_audio::MixerBus { .. };
+var g_queue:          kometa::PlaylistQueue  = kometa::PlaylistQueue { .. };
+var g_pump_pcm_raw:   f32[>..]               = [];
+var g_smtc_probe_buf: u8[>..]                = [];
+var g_smtc_cover:     u8[..1048576]          = [];
 
 // One physical playback deck owning decode handles, WSOLA time-stretch, and LUFS metering.
 struct DeckSlot {
@@ -544,6 +550,22 @@ struct PlayerEngine {
     deck_b_cued:         bool                           = false,
     limiter_active:      bool                           = false,
     initialized:         bool                           = false,
+    ext:                 ExtSourceRuntime               = ExtSourceRuntime { .. },
+    audio_backend:       kometa_audio::AudioBackend     = kometa_audio::AudioBackend.Auto,
+    out_dev_id:          u8[128]                        = [0; 128],
+    out_dev_id_len:      u8                             = 0,
+    out_dev_fallback:    bool                           = false,
+    hub_port:            u16                            = 0,
+    plugin_token:        u8[64]                         = [0; 64],
+    plugin_token_len:    u8                             = 0,
+    sources_rev:         u64                            = 0,
+    pub_sources_rev:     u64                            = 0,
+    audio_devs_rev:      u64                            = 0,
+    pub_audio_devs_rev:  u64                            = 0,
+    cur_meta:            etch::TagMeta                  = etch::TagMeta { .. },
+    cur_meta_uri:        u8[512]                        = [0; 512],
+    cur_meta_uri_len:    u16                            = 0,
+    cur_cover_seq:       u64                            = 0,
 }
 
 fn engine_probe_queue_item(item_idx: i64) {
@@ -564,6 +586,71 @@ fn engine_capture_pos(eng: PlayerEngine&) {
     }
 }
 
+fn engine_open_output_sink(eng: PlayerEngine&, req_dev_id: const u8[:]) -> bool {
+    let out_cfg = kometa_audio::AudioOutputConfig {
+        sample_rate:   ENGINE_SAMPLE_RATE,
+        channels:      2,
+        buffer_frames: ENGINE_SINK_BUF_FRAMES,
+        backend:       eng.audio_backend,
+        ..
+    };
+    let ok = if req_dev_id.len > 0 {
+        eng.sink.open_device(out_cfg, req_dev_id)
+    } else {
+        eng.sink.open(out_cfg)
+    };
+    guard ok else { return false; }
+    kometa_ipc::ipc_set_text8(eng.out_dev_id, eng.out_dev_id_len, eng.sink.resolved_device_id_str());
+    eng.out_dev_fallback = eng.sink.used_fallback();
+    return true;
+}
+
+fn engine_probe_local_tags(eng: PlayerEngine&, uri: const u8[:]) {
+    let cur_u = kometa_ipc::ipc_text(eng.cur_meta_uri, eng.cur_meta_uri_len);
+    if uri == cur_u { return; }
+
+    eng.cur_meta = etch::TagMeta { .. };
+    g_smtc_cover.clear();
+    kometa_ipc::ipc_set_text16(eng.cur_meta_uri, eng.cur_meta_uri_len, uri);
+    eng.cur_cover_seq += 1;
+    guard uri.len > 0 else { return; }
+
+    let mf, ok_m = kometa_ipc::file_open(uri);
+    guard ok_m && mf.size > 0 else { return; }
+    defer kometa_ipc::file_close(mf);
+
+    let fsz = mf.size as! i64;
+    var head_cap = min(fsz, ENGINE_SMTC_HEAD_READ_CAP);
+    g_smtc_probe_buf.resize(head_cap, 0);
+    let n_rd, ok_rd = kometa_ipc::file_read(mf, 0, g_smtc_probe_buf[..head_cap]);
+    guard ok_rd && n_rd > 0 else {
+        g_smtc_probe_buf.clear();
+        return;
+    }
+
+    var ps = etch::ProbeSession { .. };
+    var bag = etch::TagBag { .. };
+    ps.begin(fsz);
+    var req, st = ps.feed_head(g_smtc_probe_buf[..n_rd], bag, eng.cur_meta, g_smtc_cover);
+    if st == etch::Status.NeedMore && fsz > head_cap {
+        head_cap = min(fsz, ENGINE_SMTC_MAX_PROBE_CAP);
+        g_smtc_probe_buf.resize(head_cap, 0);
+        let n_big, ok_big = kometa_ipc::file_read(mf, 0, g_smtc_probe_buf[..head_cap]);
+        if ok_big && n_big > 0 {
+            ps.begin(fsz);
+            req, st = ps.feed_head(g_smtc_probe_buf[..n_big], bag, eng.cur_meta, g_smtc_cover);
+        }
+    }
+    if st == etch::Status.NeedRange && req.valid && req.length > 0 && req.length <= ENGINE_SMTC_MAX_PROBE_CAP {
+        g_smtc_probe_buf.resize(req.length, 0);
+        let n_tail, ok_tail = kometa_ipc::file_read(mf, req.offset as! u64, g_smtc_probe_buf[..req.length]);
+        if ok_tail && n_tail > 0 {
+            let _ = ps.feed_range(g_smtc_probe_buf[..n_tail], bag, eng.cur_meta, g_smtc_cover);
+        }
+    }
+    g_smtc_probe_buf.clear();
+}
+
 // Initializes persistence, MixerBus, AudioSink, EqualizerRack, Limiter, and VisualizerEngine.
 fn init(
     eng:      PlayerEngine&,
@@ -571,6 +658,12 @@ fn init(
     backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
 ) -> bool {
     dvr_reset(eng.dvr);
+    eng.ext = ExtSourceRuntime { .. };
+    g_ext_queue = kometa_ipc::PluginQueueMsg { .. };
+    eng.cur_meta = etch::TagMeta { .. };
+    eng.cur_meta_uri_len = 0;
+    g_smtc_cover.clear();
+    eng.audio_backend = backend;
     if g_pump_pcm_raw.len < kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32 {
         g_pump_pcm_raw.resize(kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32, 0.0);
     }
@@ -579,6 +672,7 @@ fn init(
     eng.deck_b.feeder.slot_id = 1;
     guard storage_load_all(data_dir, eng.cfg, eng.eq, g_queue) else { return false; }
     kometa_ipc::ipc_set_text16(eng.data_dir, eng.data_dir_len, data_dir);
+    sources_discover_all(data_dir);
 
     g_bus.close();
     let bus_ok = g_bus.init(kometa_audio::MixerBusConfig {
@@ -590,13 +684,8 @@ fn init(
     });
     guard bus_ok else { return false; }
 
-    let sink_ok = eng.sink.open(kometa_audio::AudioOutputConfig {
-        sample_rate:   ENGINE_SAMPLE_RATE,
-        channels:      2,
-        buffer_frames: ENGINE_SINK_BUF_FRAMES,
-        backend:       backend,
-    });
-    guard sink_ok else {
+    let req_dev = kometa_ipc::ipc_text(eng.cfg.output_device_id, eng.cfg.output_device_id_len);
+    guard engine_open_output_sink(eng, req_dev) else {
         g_bus.close();
         return false;
     }
@@ -639,8 +728,12 @@ fn init(
     );
     eng.queue_rev = 1;
     eng.playlist_rev = 1;
+    eng.sources_rev = 1;
+    eng.audio_devs_rev = 1;
     eng.pub_queue_rev = 0;
     eng.pub_playlist_rev = 0;
+    eng.pub_sources_rev = 0;
+    eng.pub_audio_devs_rev = 0;
     eng.initialized = true;
     if g_queue.len > 0 && eng.cfg.current_idx >= 0 && eng.cfg.current_idx < g_queue.len {
         let b_idx = g_queue.order[eng.cfg.current_idx];
@@ -659,9 +752,10 @@ fn init(
     return true;
 }
 
-// Closes decks, mixer bus, and audio sink, flushing final state to disk.
+// Closes decks, external sources, mixer bus, and audio sink, flushing final state to disk.
 fn shutdown(eng: PlayerEngine&) {
     guard eng.initialized else { return; }
+    engine_deactivate_source(eng);
     if eng.dvr.recording {
         let _ = dvr_stop_rec(eng.dvr);
     }
@@ -676,6 +770,7 @@ fn shutdown(eng: PlayerEngine&) {
     }
     eng.sink.close();
     g_bus.close();
+    g_smtc_cover.clear();
     eng.initialized = false;
 }
 
@@ -692,6 +787,11 @@ fn apply_apo_text(eng: PlayerEngine&, txt: const u8[:], reset_first: bool) -> bo
     engine_persist_eq_and_state(eng);
     eng.state_ver += 1;
     return true;
+}
+
+inline fn engine_cur_deck_ro(eng: const PlayerEngine&) -> const DeckSlot& {
+    if eng.active_deck == 0 { return eng.deck_a; }
+    return eng.deck_b;
 }
 
 inline fn engine_cur_deck(eng: PlayerEngine&) -> DeckSlot& {
@@ -719,6 +819,11 @@ fn engine_finish_crossfade(eng: PlayerEngine&) {
     let want_g = if eng.cfg.lufs_norm { in_slot.lufs_gain } else { 1.0 };
     in_slot.lufs_gain = want_g;
     deck_sync_active_gain(in_slot, want_g, ENGINE_XFADE_RAMP_FR);
+    if in_slot.feeder.kind == FeederKind.Mmap {
+        engine_probe_local_tags(eng, in_slot.uri[..in_slot.uri_len]);
+    } else {
+        engine_probe_local_tags(eng, "");
+    }
     eng.state_ver += 1;
 }
 
@@ -745,6 +850,11 @@ fn engine_finish_gapless(eng: PlayerEngine&) {
         let _ = g_bus.slot_set_gain(in_slot.slot_handle, want_g, false, 0);
         let _ = g_bus.slot_play(in_slot.slot_handle);
     }
+    if in_slot.feeder.kind == FeederKind.Mmap {
+        engine_probe_local_tags(eng, in_slot.uri[..in_slot.uri_len]);
+    } else {
+        engine_probe_local_tags(eng, "");
+    }
     eng.state_ver += 1;
 }
 
@@ -761,6 +871,11 @@ fn engine_open_at_index(eng: PlayerEngine&, q_idx: i64, start_playing: bool) -> 
     eng.active_deck = 0;
     let ok = deck_slot_open(eng.deck_a, 0, item, q_idx, eng.cfg, start_playing, 1.0);
     if ok {
+        if eng.deck_a.feeder.kind == FeederKind.Mmap {
+            engine_probe_local_tags(eng, item.uri[..]);
+        } else {
+            engine_probe_local_tags(eng, "");
+        }
         eng.playing = start_playing;
         eng.paused = !start_playing;
         if start_playing && eng.sink.is_open { let _ = eng.sink.resume(); }
@@ -942,10 +1057,443 @@ fn engine_mix_write_chunk(eng: PlayerEngine&, max_fr: i64) -> i64 {
         eng.vis.feed_stereo(view, ENGINE_SAMPLE_RATE);
     }
     let wrote = eng.sink.write_f32(view);
-    if wrote > 0 && dvr_push_stereo(eng.dvr, view[..(wrote * 2)]) {
+    let allow_dvr = !eng.ext.active || eng.ext.policy.allow_dvr;
+    if wrote > 0 && allow_dvr && dvr_push_stereo(eng.dvr, view[..(wrote * 2)]) {
         eng.state_ver += 1;
     }
     return wrote;
+}
+
+fn engine_zero_dvr_for_external(eng: PlayerEngine&) {
+    if eng.dvr.recording {
+        let _ = dvr_stop_rec(eng.dvr);
+    }
+    for i in g_dvr_pcm.len {
+        g_dvr_pcm[i] = 0;
+    }
+    dvr_reset(eng.dvr);
+}
+
+fn engine_close_ext_capture(eng: PlayerEngine&) {
+    if eng.ext.slot_handle != 0 {
+        let _ = g_bus.slot_close(eng.ext.slot_handle);
+        eng.ext.slot_handle = 0;
+    }
+    if eng.ext.cap.is_open {
+        eng.ext.cap.close();
+    }
+    eng.ext.drift_rate = 1.0;
+}
+
+fn engine_setup_ext_capture(eng: PlayerEngine&) {
+    engine_close_ext_capture(eng);
+    var vc_reason: u8[>..] = [];
+    let cap_dev = kometa_ipc::ipc_text(eng.ext.cap_dev_id, eng.ext.cap_dev_len);
+    if cap_dev.len > 0 {
+        if eng.ext.cap.open_endpoint(cap_dev) {
+            let h = g_bus.slot_open(kometa_audio::MixerSlotConfig {
+                sample_rate:   ENGINE_SAMPLE_RATE,
+                channels:      2,
+                ring_frames:   ENGINE_SLOT_RING_FRAMES,
+                volume:        1.0,
+                muted:         false,
+                playback_rate: 1.0,
+                playing:       !eng.paused,
+                live_input:    true,
+            });
+            if h != 0 {
+                eng.ext.slot_handle = h;
+                eng.ext.route_mode = kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE;
+                eng.ext.drift_rate = 1.0;
+                eng.ext.notice_len = 0;
+                return;
+            }
+            eng.ext.cap.close();
+            vc_reason.append("Live mixer slot unavailable");
+        } else if eng.ext.cap.status == kometa_audio::CaptureStatus.FeedbackBlocked {
+            vc_reason.append("Virtual cable blocked (feedback loop)");
+        } else {
+            vc_reason.append("Virtual cable unavailable");
+        }
+    }
+
+    if eng.ext.target_pid > 0 && eng.ext.target_pid <= 0xFFFF_FFFF {
+        if eng.ext.cap.open_process_loopback(eng.ext.target_pid as! u32) {
+            eng.ext.route_mode = kometa_ipc::EXT_ROUTE_PROCESS_LOOPBACK;
+            if vc_reason.len > 0 {
+                kometa_ipc::ipc_set_text8(
+                    eng.ext.notice,
+                    eng.ext.notice_len,
+                    str(vc_reason[..], "; using Process Loopback (vis only)")[..],
+                );
+            }
+            return;
+        }
+        if vc_reason.len == 0 {
+            if eng.ext.cap.is_unsupported() {
+                vc_reason.append("Process loopback unavailable on this OS");
+            } else {
+                vc_reason.append("Process loopback unavailable");
+            }
+        }
+    }
+
+    eng.ext.route_mode = kometa_ipc::EXT_ROUTE_CONTROL_ONLY;
+    if vc_reason.len > 0 {
+        kometa_ipc::ipc_set_text8(
+            eng.ext.notice,
+            eng.ext.notice_len,
+            str(vc_reason[..], "; control-only mode")[..],
+        );
+    } else if eng.ext.notice_len == 0 {
+        kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, "Control-only mode (no audio capture)");
+    }
+}
+
+fn engine_pump_ext_capture(eng: PlayerEngine&) {
+    guard eng.ext.active && eng.ext.cap.is_open else { return; }
+    if g_ext_cap_pcm.len < EXT_CAP_PCM_CAP {
+        g_ext_cap_pcm.resize(EXT_CAP_PCM_CAP, 0.0);
+    }
+    if eng.ext.route_mode == kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE && eng.ext.slot_handle != 0 {
+        if eng.paused {
+            let _ = g_bus.slot_pause(eng.ext.slot_handle);
+            for _ in 4 {
+                let rd_fr = eng.ext.cap.read_f32(g_ext_cap_pcm[..]);
+                if rd_fr <= 0 { break; }
+            }
+            return;
+        }
+        let _ = g_bus.slot_play(eng.ext.slot_handle);
+        for _ in 4 {
+            let free_fr = g_bus.slot_available_write(eng.ext.slot_handle);
+            if free_fr < 64 { break; }
+            let want_fr = min(free_fr, 2048);
+            let rd_fr = eng.ext.cap.read_f32(g_ext_cap_pcm[..(want_fr * 2)]);
+            if rd_fr <= 0 { break; }
+            let _ = g_bus.slot_write_f32(eng.ext.slot_handle, g_ext_cap_pcm[..(rd_fr * 2)]);
+        }
+        let q_fr = g_bus.slot_queued_frames(eng.ext.slot_handle);
+        let err_fr = (q_fr - EXT_LIVE_CUSHION_FR) as f64;
+        let tgt_rate = clamp(1.0 + err_fr * EXT_DRIFT_GAIN, EXT_DRIFT_MIN, EXT_DRIFT_MAX);
+        eng.ext.drift_rate = clamp(eng.ext.drift_rate * 0.9 + tgt_rate * 0.1, EXT_DRIFT_MIN, EXT_DRIFT_MAX);
+        let _ = g_bus.slot_set_playback_rate(eng.ext.slot_handle, eng.ext.drift_rate);
+    } else if eng.ext.route_mode == kometa_ipc::EXT_ROUTE_PROCESS_LOOPBACK {
+        for _ in 4 {
+            let rd_fr = eng.ext.cap.read_f32(g_ext_cap_pcm[..]);
+            if rd_fr <= 0 { break; }
+            if eng.ext.status == kometa_ipc::PLUGIN_STATUS_PLAYING && eng.ext.volume > 0 {
+                let sc_cnt = rd_fr * 2;
+                if eng.ext.volume < 100 {
+                    let gain = (eng.ext.volume as f32) / 100.0;
+                    for i in sc_cnt {
+                        g_ext_cap_pcm[i] *= gain;
+                    }
+                }
+                eng.vis.feed_stereo(g_ext_cap_pcm[..sc_cnt], ENGINE_SAMPLE_RATE);
+            }
+        }
+    }
+}
+
+fn engine_deactivate_source(eng: PlayerEngine&) {
+    guard eng.ext.active || eng.ext.proc_handle != 0 || eng.ext.cap.is_open || eng.ext.slot_handle != 0 else { return; }
+    if eng.ext.id_len > 0 {
+        var sd_js: u8[>..] = [];
+        if kometa_ipc::host_shutdown_to_json("source_deactivated", sd_js) {
+            let _ = sources_queue_outbound_json(kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len), sd_js[..], true);
+        }
+    }
+    engine_close_ext_capture(eng);
+    if eng.ext.proc_handle != 0 {
+        kometa_ipc::proc_terminate(eng.ext.proc_handle);
+        eng.ext.proc_handle = 0;
+    }
+    eng.ext = ExtSourceRuntime { .. };
+    g_ext_queue = kometa_ipc::PluginQueueMsg { .. };
+    eng.playing = false;
+    eng.paused = false;
+    eng.sources_rev += 1;
+    eng.queue_rev += 1;
+    eng.state_ver += 1;
+}
+
+fn engine_activate_source(eng: PlayerEngine&, id: const u8[:]) -> bool {
+    let idx = sources_find_manifest_idx(id);
+    guard idx >= 0 else { return false; }
+    let mf .= g_plugins[idx];
+    guard mf.status == kometa_ipc::SourcePluginStatus.Ready else { return false; }
+
+    engine_deactivate_source(eng);
+    deck_slot_close(eng.deck_a);
+    deck_slot_close(eng.deck_b);
+    eng.crossfading = false;
+    eng.xfade_elapsed_ms = 0.0;
+    eng.xfade_dur_ms = 0.0;
+    eng.next_preopened = false;
+    eng.deck_b_cued = false;
+    eng.gen_active = false;
+    eng.playing = false;
+    eng.paused = false;
+    eng.last_error_len = 0;
+    if eng.sink.is_open { eng.sink.flush(); }
+
+    engine_zero_dvr_for_external(eng);
+
+    eng.ext = ExtSourceRuntime {
+        active:     true,
+        route_mode: kometa_ipc::EXT_ROUTE_CONTROL_ONLY,
+        policy:     mf.policy,
+        volume:     100,
+        speed:      1.0,
+        drift_rate: 1.0,
+        ..
+    };
+    kometa_ipc::ipc_set_text8(eng.ext.id, eng.ext.id_len, kometa_ipc::ipc_text(mf.id, mf.id_len));
+    kometa_ipc::ipc_set_text8(eng.ext.name, eng.ext.name_len, kometa_ipc::ipc_text(mf.name, mf.name_len));
+    kometa_ipc::ipc_set_text8(
+        eng.ext.attrib_label,
+        eng.ext.attrib_len,
+        kometa_ipc::ipc_text(mf.attribution_label, mf.attribution_label_len),
+    );
+    kometa_ipc::ipc_set_text8(
+        eng.ext.attrib_url,
+        eng.ext.attrib_url_len,
+        kometa_ipc::ipc_text(mf.attribution_url, mf.attribution_url_len),
+    );
+    let saved_cap = sources_saved_capture_device(idx);
+    kometa_ipc::ipc_set_text8(eng.ext.cap_dev_id, eng.ext.cap_dev_len, saved_cap);
+
+    let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
+    if eng.hub_port > 0 && eng.plugin_token_len > 0 {
+        var pdir: u8[>..] = [];
+        guard storage_plugin_data_dir(ddir, id, pdir) else {
+            eng.ext = ExtSourceRuntime { .. };
+            return false;
+        }
+        var env_nul: u8[>..] = [];
+        guard kometa_ipc::proc_build_plugin_env(
+            eng.hub_port,
+            kometa_ipc::ipc_text(eng.plugin_token, eng.plugin_token_len),
+            pdir[..],
+            env_nul,
+        ) else {
+            eng.ext = ExtSourceRuntime { .. };
+            return false;
+        }
+        let h = kometa_ipc::proc_spawn_supervised(
+            kometa_ipc::ipc_text(mf.entry_path, mf.entry_path_len),
+            "",
+            env_nul[..],
+            pdir[..],
+        );
+        guard h != 0 else {
+            eng.ext = ExtSourceRuntime { .. };
+            kometa_ipc::ipc_set_text8(eng.last_error, eng.last_error_len, "Failed to spawn source plugin");
+            eng.state_ver += 1;
+            return false;
+        }
+        eng.ext.proc_handle = h;
+    } else if saved_cap.len > 0 {
+        engine_setup_ext_capture(eng);
+    }
+
+    eng.sources_rev += 1;
+    eng.queue_rev += 1;
+    eng.state_ver += 1;
+    return true;
+}
+
+// Handles an incoming `plugin_hello` message on the main thread.
+fn engine_handle_plugin_hello(eng: PlayerEngine&, hello: const kometa_ipc::PluginHelloMsg&) {
+    guard eng.ext.active else { return; }
+    let hid = kometa_ipc::ipc_text(hello.id, hello.id_len);
+    guard hid == kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) else { return; }
+
+    eng.ext.connected = true;
+    eng.ext.target_pid = hello.target_pid;
+    if hello.capture_dev_len > 0 {
+        kometa_ipc::ipc_set_text8(
+            eng.ext.cap_dev_id,
+            eng.ext.cap_dev_len,
+            kometa_ipc::ipc_text(hello.capture_device_id, hello.capture_dev_len),
+        );
+    }
+    if hello.audio_badge_len > 0 {
+        kometa_ipc::ipc_set_text8(
+            eng.ext.audio_badge,
+            eng.ext.audio_badge_len,
+            kometa_ipc::ipc_text(hello.audio_badge, hello.audio_badge_len),
+        );
+    }
+    if hello.has_policy {
+        eng.ext.policy.allow_dvr = eng.ext.policy.allow_dvr && hello.allow_dvr;
+        eng.ext.policy.allow_record = eng.ext.policy.allow_record && hello.allow_record;
+        eng.ext.policy.allow_restream = eng.ext.policy.allow_restream && hello.allow_restream;
+        eng.ext.policy.allow_crossfade = eng.ext.policy.allow_crossfade && hello.allow_crossfade;
+        eng.ext.policy.require_attribution = eng.ext.policy.require_attribution || hello.require_attrib;
+    }
+    if !eng.ext.policy.allow_dvr || !eng.ext.policy.allow_record {
+        engine_zero_dvr_for_external(eng);
+    }
+
+    let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
+    let out_dev = kometa_ipc::ipc_text(eng.out_dev_id, eng.out_dev_id_len);
+    let _ = sources_send_host_config(ddir, out_dev, hid);
+    let _ = sources_send_host_cmd(eng.ext, kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Activate, .. });
+    engine_setup_ext_capture(eng);
+    eng.state_ver += 1;
+}
+
+// Handles an incoming `plugin_state` update on the main thread.
+fn engine_handle_plugin_state(eng: PlayerEngine&, st: const kometa_ipc::PluginStateMsg&) {
+    guard eng.ext.active else { return; }
+    let sid = kometa_ipc::ipc_text(st.id, st.id_len);
+    guard sid.len == 0 || sid == kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) else { return; }
+
+    eng.ext.connected = st.connected;
+    eng.ext.logged_in = st.logged_in;
+    eng.ext.is_active = st.is_active;
+    eng.ext.status = st.status;
+    kometa_ipc::ipc_set_text8(eng.ext.device_name, eng.ext.device_name_len, kometa_ipc::ipc_text(st.device_name, st.device_name_len));
+    kometa_ipc::ipc_set_text8(eng.ext.title, eng.ext.title_len, kometa_ipc::ipc_text(st.title, st.title_len));
+    kometa_ipc::ipc_set_text8(eng.ext.artist, eng.ext.artist_len, kometa_ipc::ipc_text(st.artist, st.artist_len));
+    kometa_ipc::ipc_set_text8(eng.ext.album, eng.ext.album_len, kometa_ipc::ipc_text(st.album, st.album_len));
+    kometa_ipc::ipc_set_text8(eng.ext.url, eng.ext.url_len, kometa_ipc::ipc_text(st.external_url, st.external_url_len));
+    kometa_ipc::ipc_set_text8(eng.ext.cover_url, eng.ext.cover_url_len, kometa_ipc::ipc_text(st.cover_url, st.cover_url_len));
+    kometa_ipc::ipc_set_text8(eng.ext.audio_badge, eng.ext.audio_badge_len, kometa_ipc::ipc_text(st.audio_badge, st.audio_badge_len));
+    if st.notice_len > 0 {
+        kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, kometa_ipc::ipc_text(st.notice, st.notice_len));
+    }
+    eng.ext.dur_ms = st.duration_ms;
+    eng.ext.pos_ms = st.position_ms;
+    let now_mono = max(0, clock_ns() / 1_000_000) as! u64;
+    eng.ext.sync_mono_ms = if st.recv_mono_ms > 0 { st.recv_mono_ms } else { now_mono };
+    eng.ext.speed = if st.speed > 0.0 && st.speed <= 4.0 { st.speed } else { 1.0 };
+    eng.ext.volume = clamp(st.volume as i64, 0, 100) as! u8;
+    eng.ext.shuffle = st.shuffle;
+    eng.ext.repeat = clamp(st.repeat as i64, 0, 2) as! u8;
+    eng.ext.actions_mask = st.available_actions;
+
+    if st.status == kometa_ipc::PLUGIN_STATUS_PLAYING || st.status == kometa_ipc::PLUGIN_STATUS_BUFFERING {
+        eng.playing = true;
+        eng.paused = false;
+    } else if st.status == kometa_ipc::PLUGIN_STATUS_PAUSED {
+        eng.playing = true;
+        eng.paused = true;
+    } else {
+        eng.playing = false;
+        eng.paused = false;
+    }
+    if eng.ext.route_mode == kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE && eng.sink.is_open {
+        if eng.paused { let _ = eng.sink.pause(); }
+        else if eng.playing { let _ = eng.sink.resume(); }
+    }
+    eng.state_ver += 1;
+}
+
+// Handles an incoming `plugin_queue` snapshot on the main thread without overwriting local `g_queue`.
+fn engine_handle_plugin_queue(eng: PlayerEngine&, pq: const kometa_ipc::PluginQueueMsg&) {
+    guard eng.ext.active else { return; }
+    let qid = kometa_ipc::ipc_text(pq.id, pq.id_len);
+    guard qid.len == 0 || qid == kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) else { return; }
+    g_ext_queue = pq;
+    eng.queue_rev += 1;
+    eng.state_ver += 1;
+}
+
+// Handles an incoming `plugin_error` notice on the main thread.
+fn engine_handle_plugin_error(eng: PlayerEngine&, pe: const kometa_ipc::PluginErrorMsg&) {
+    guard eng.ext.active else { return; }
+    let pid = kometa_ipc::ipc_text(pe.id, pe.id_len);
+    guard pid.len == 0 || pid == kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) else { return; }
+    let msg = kometa_ipc::ipc_text(pe.message, pe.message_len);
+    let url = kometa_ipc::ipc_text(pe.action_url, pe.action_url_len);
+    if msg.len > 0 {
+        kometa_ipc::ipc_set_text8(eng.last_error, eng.last_error_len, msg);
+        if url.len > 0 {
+            kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, str(msg, " (", url, ")")[..]);
+        } else {
+            kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, msg);
+        }
+    }
+    eng.state_ver += 1;
+}
+
+// Handles source plugin WebSocket disconnect or unexpected exit on the main thread.
+fn engine_handle_plugin_disconnect(eng: PlayerEngine&, pd: const kometa_ipc::PluginDisconnectMsg&) {
+    guard eng.ext.active else { return; }
+    let pid = kometa_ipc::ipc_text(pd.id, pd.id_len);
+    guard pid.len == 0 || pid == kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) else { return; }
+    eng.ext.connected = false;
+    eng.playing = false;
+    eng.paused = false;
+    engine_close_ext_capture(eng);
+    eng.ext.route_mode = kometa_ipc::EXT_ROUTE_CONTROL_ONLY;
+    let rsn = kometa_ipc::ipc_text(pd.reason, pd.reason_len);
+    if rsn.len > 0 {
+        kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, rsn);
+    }
+    eng.state_ver += 1;
+}
+
+// Validates and saves write-only source config (preserving masked secrets), returning synchronous ACK.
+fn engine_handle_source_config_save(
+    eng: PlayerEngine&,
+    msg: const kometa_ipc::DaemonSourceConfigSaveMsg&,
+) -> kometa_ipc::DaemonSourceConfigAck {
+    let id = kometa_ipc::ipc_text(msg.id, msg.id_len);
+    var ack = kometa_ipc::DaemonSourceConfigAck { req_id: msg.req_id, .. };
+    kometa_ipc::ipc_set_text8(ack.id, ack.id_len, id);
+
+    let idx = sources_find_manifest_idx(id);
+    guard idx >= 0 else {
+        ack.ok = false;
+        ack.status = 404;
+        kometa_ipc::ipc_set_text8(ack.message, ack.msg_len, "unknown source plugin");
+        return ack;
+    }
+
+    var err_msg: u8[>..] = [];
+    guard sources_apply_config_json_to_saved(
+        g_plugins[idx],
+        kometa_ipc::ipc_text(msg.json, msg.len),
+        g_plugin_cfgs[idx],
+        err_msg,
+    ) else {
+        ack.ok = false;
+        ack.status = 400;
+        kometa_ipc::ipc_set_text8(ack.message, ack.msg_len, err_msg[..]);
+        return ack;
+    }
+
+    let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
+    if ddir.len > 0 {
+        guard sources_write_saved_config(ddir, g_plugins[idx], g_plugin_cfgs[idx]) else {
+            ack.ok = false;
+            ack.status = 500;
+            kometa_ipc::ipc_set_text8(ack.message, ack.msg_len, "failed to persist plugin config");
+            return ack;
+        }
+    }
+
+    eng.sources_rev += 1;
+    eng.state_ver += 1;
+    if eng.ext.active && kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) == id {
+        let out_dev = kometa_ipc::ipc_text(eng.out_dev_id, eng.out_dev_id_len);
+        let _ = sources_send_host_config(ddir, out_dev, id);
+        let next_cap = sources_saved_capture_device(idx);
+        let cur_cap = kometa_ipc::ipc_text(eng.ext.cap_dev_id, eng.ext.cap_dev_len);
+        if next_cap != cur_cap {
+            kometa_ipc::ipc_set_text8(eng.ext.cap_dev_id, eng.ext.cap_dev_len, next_cap);
+            engine_setup_ext_capture(eng);
+        }
+    }
+
+    ack.ok = true;
+    ack.status = 200;
+    kometa_ipc::ipc_set_text8(ack.message, ack.msg_len, "saved");
+    return ack;
 }
 
 inline fn engine_deck_pump_role(eng: const PlayerEngine&, slot_id: u8) -> DeckPumpRole {
@@ -975,6 +1523,31 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     deck_slot_pump(eng.deck_a, eng.cfg, engine_deck_pump_role(eng, 0));
     deck_slot_pump(eng.deck_b, eng.cfg, engine_deck_pump_role(eng, 1));
     engine_step_playback_flags(eng, dt_ms);
+
+    if eng.ext.active {
+        if eng.ext.proc_handle != 0 {
+            var drain_log: u8[>..] = [];
+            let _ = kometa_ipc::proc_read_log(eng.ext.proc_handle, drain_log);
+            drain_log.clear();
+            var exit_code: i32 = 0;
+            if kometa_ipc::proc_poll_exit(eng.ext.proc_handle, exit_code) {
+                kometa_ipc::proc_terminate(eng.ext.proc_handle);
+                eng.ext.proc_handle = 0;
+                eng.ext.connected = false;
+                eng.playing = false;
+                eng.paused = false;
+                engine_close_ext_capture(eng);
+                eng.ext.route_mode = kometa_ipc::EXT_ROUTE_CONTROL_ONLY;
+                if exit_code == 10 {
+                    kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, "Plugin binary expired (exit 10)");
+                } else {
+                    kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, "Source plugin exited");
+                }
+                eng.state_ver += 1;
+            }
+        }
+        engine_pump_ext_capture(eng);
+    }
 
     if eng.deck_a.meta_dirty || eng.deck_b.meta_dirty {
         eng.deck_a.meta_dirty = false;
@@ -1008,27 +1581,35 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     if !eng.playing || eng.paused {
         eng.limiter_active = false;
     }
+    let ext_has_audio = eng.ext.active && eng.ext.route_mode == kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE;
+    let ext_queued = ext_has_audio && eng.ext.slot_handle != 0 && g_bus.slot_queued_frames(eng.ext.slot_handle) > 0;
+    let should_mix_out = (!eng.ext.active || ext_has_audio) && ((eng.playing && !eng.paused) || (ext_queued && !eng.paused));
+
     var total_out: i64 = 0;
     if eng.sink.active_backend == kometa_audio::AudioBackend.Null {
         let want_fr = clamp((ENGINE_SAMPLE_RATE * max(1, dt_ms)) / 1000, 128, 2048);
         let sink_free = eng.sink.available_write();
         let max_fr = min(want_fr, sink_free);
-        if max_fr > 0 && eng.playing && !eng.paused {
+        if max_fr > 0 && should_mix_out {
             total_out = engine_mix_write_chunk(eng, max_fr);
         } else {
             let _ = eng.sink.drain_pending(0);
         }
-    } else if eng.playing && !eng.paused {
+    } else if should_mix_out {
         // Keep the OS audio ring topped up against the hardware clock rather than throttling to `dt_ms`.
         var passes: i64 = 0;
-        while passes < 8 && eng.playing && !eng.paused {
+        while passes < 8 && should_mix_out {
             passes += 1;
             let sink_free = eng.sink.available_write();
             let max_fr = min(sink_free, 2048);
             guard max_fr >= 256 || (passes == 1 && max_fr > 0) else { break; }
             if passes > 1 && !eng.gen_active {
-                deck_slot_pump(eng.deck_a, eng.cfg, engine_deck_pump_role(eng, 0));
-                deck_slot_pump(eng.deck_b, eng.cfg, engine_deck_pump_role(eng, 1));
+                if eng.ext.active {
+                    engine_pump_ext_capture(eng);
+                } else {
+                    deck_slot_pump(eng.deck_a, eng.cfg, engine_deck_pump_role(eng, 0));
+                    deck_slot_pump(eng.deck_b, eng.cfg, engine_deck_pump_role(eng, 1));
+                }
             }
             let wrote = engine_mix_write_chunk(eng, max_fr);
             total_out += wrote;
@@ -1155,10 +1736,13 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         eng.cfg.auto_preamp = cmd.arg_bool;
         engine_apply_auto_preamp(eng);
     } else if k == kometa_ipc::DaemonCmdKind.EqSetMode {
-        eng.cfg.eq_mode = cmd.arg_u8;
+        let target_mode = engine_u8_to_eq_mode(cmd.arg_u8);
+        eng.cfg.eq_mode = engine_eq_mode_to_u8(target_mode);
         eng.cfg.active_preset_len = 0;
-        eng.eq.set_mode(engine_u8_to_eq_mode(cmd.arg_u8));
-        engine_apply_auto_preamp(eng);
+        eng.eq.switch_mode_preserve_curve(target_mode);
+        if eng.cfg.auto_preamp {
+            eng.eq.set_preamp(min(eng.eq.recommended_preamp_db(), eng.eq.safe_preset_preamp_db()));
+        }
     } else if k == kometa_ipc::DaemonCmdKind.EqSetBand {
         let ch = if cmd.arg_u8_b == 1 {
             kometa_dsp::EqChannel.Left
@@ -1198,17 +1782,26 @@ fn engine_apply_eq_cmd(eng: PlayerEngine&, cmd: const kometa_ipc::DaemonCmd&) ->
         kometa_ipc::ipc_set_text8(eng.cfg.active_preset, eng.cfg.active_preset_len, "");
     } else if k == kometa_ipc::DaemonCmdKind.EqLoadPreset {
         let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        var is_builtin = true;
         if nm == "flat" || nm == "Flat" { eng.eq.load_preset(kometa_dsp::EqPresetKind.Flat); }
         else if nm == "warm" || nm == "Warm" { eng.eq.load_preset(kometa_dsp::EqPresetKind.Warm); }
         else if nm == "vocal" || nm == "Vocal" { eng.eq.load_preset(kometa_dsp::EqPresetKind.Vocal); }
         else if nm == "bass" || nm == "BassBoost" { eng.eq.load_preset(kometa_dsp::EqPresetKind.BassBoost); }
         else if nm == "radio" || nm == "Radio" { eng.eq.load_preset(kometa_dsp::EqPresetKind.Radio); }
         else {
+            is_builtin = false;
             guard ddir.len > 0 && storage_load_preset(ddir, nm, eng.eq) else { return false; }
         }
         eng.cfg.eq_mode = engine_eq_mode_to_u8(eng.eq.mode);
         kometa_ipc::ipc_set_text8(eng.cfg.active_preset, eng.cfg.active_preset_len, nm);
-        engine_apply_auto_preamp(eng);
+        if eng.cfg.auto_preamp {
+            let cap_pre = min(eng.eq.recommended_preamp_db(), eng.eq.safe_preset_preamp_db());
+            if is_builtin {
+                eng.eq.set_preamp(min(eng.eq.preamp_db, cap_pre));
+            } else {
+                eng.eq.set_preamp(cap_pre);
+            }
+        }
     } else if k == kometa_ipc::DaemonCmdKind.EqSavePreset {
         let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
         guard ddir.len > 0 && storage_save_preset(ddir, nm, eng.eq) else { return false; }
@@ -1358,8 +1951,10 @@ fn engine_reset_playback_for_queue(eng: PlayerEngine&) {
     deck_slot_close(eng.deck_a);
     deck_slot_close(eng.deck_b);
     eng.active_deck = 0;
-    eng.playing = false;
-    eng.paused = false;
+    if !eng.ext.active {
+        eng.playing = false;
+        eng.paused = false;
+    }
     eng.crossfading = false;
     eng.xfade_elapsed_ms = 0.0;
     eng.xfade_dur_ms = 0.0;
@@ -1368,7 +1963,7 @@ fn engine_reset_playback_for_queue(eng: PlayerEngine&) {
     eng.gen_active = false;
     eng.last_error_len = 0;
     eng.last_reconnecting = false;
-    if eng.sink.is_open { eng.sink.flush(); }
+    if eng.sink.is_open && !eng.ext.active { eng.sink.flush(); }
     eng.cfg.current_idx = if g_queue.len > 0 { g_queue.cursor } else { -1 };
     eng.cfg.current_pos_ms = 0;
 }
@@ -1379,6 +1974,9 @@ fn engine_finalize_loaded_playlist(
     name:      const u8[:],
     auto_play: bool,
 ) -> bool {
+    if auto_play && eng.ext.active {
+        engine_deactivate_source(eng);
+    }
     let q_rep = if eng.cfg.repeat_mode == 1 {
         kometa::RepeatMode.One
     } else if eng.cfg.repeat_mode == 2 {
@@ -1412,6 +2010,158 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
     guard eng.initialized else { return false; }
     let k = cmd.kind;
     let ddir = kometa_ipc::ipc_text(eng.data_dir, eng.data_dir_len);
+
+    // Enforce hard SourcePolicy lockouts while an external source is active.
+    if eng.ext.active {
+        if k == kometa_ipc::DaemonCmdKind.RecordToggle && !eng.ext.policy.allow_record {
+            return false;
+        }
+        if k == kometa_ipc::DaemonCmdKind.SaveClip && (!eng.ext.policy.allow_dvr || !eng.ext.policy.allow_record) {
+            return false;
+        }
+        if k == kometa_ipc::DaemonCmdKind.SetCrossfade && !eng.ext.policy.allow_crossfade && cmd.arg_i64 > 0 {
+            return false;
+        }
+        if (k == kometa_ipc::DaemonCmdKind.DeckCueUri || k == kometa_ipc::DaemonCmdKind.DeckSwap)
+            && !eng.ext.policy.allow_crossfade
+        {
+            return false;
+        }
+    }
+
+    if k == kometa_ipc::DaemonCmdKind.SourceActivate {
+        return engine_activate_source(eng, kometa_ipc::ipc_text(cmd.text, cmd.text_len));
+    }
+    if k == kometa_ipc::DaemonCmdKind.SourceDeactivate {
+        let was_active = eng.ext.active;
+        engine_deactivate_source(eng);
+        return was_active;
+    }
+    if k == kometa_ipc::DaemonCmdKind.SourceRestart {
+        let req_id = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        var tgt:     u8[32] = [0; 32];
+        var tgt_len: u8     = 0;
+        if req_id.len > 0 {
+            kometa_ipc::ipc_set_text8(tgt, tgt_len, req_id);
+        } else if eng.ext.active {
+            kometa_ipc::ipc_set_text8(tgt, tgt_len, kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len));
+        }
+        guard tgt_len > 0 else { return false; }
+        return engine_activate_source(eng, kometa_ipc::ipc_text(tgt, tgt_len));
+    }
+    if k == kometa_ipc::DaemonCmdKind.SourceUiAction {
+        guard eng.ext.active else { return false; }
+        var uia = kometa_ipc::HostUiActionMsg { .. };
+        guard sources_parse_ui_action(kometa_ipc::ipc_text(cmd.text, cmd.text_len), uia) else { return false; }
+        var js: u8[>..] = [];
+        guard kometa_ipc::host_ui_action_to_json(uia, js) else { return false; }
+        return sources_queue_outbound_json(kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len), js[..], false);
+    }
+    if k == kometa_ipc::DaemonCmdKind.SetOutputDevice {
+        let dev_id = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
+        guard dev_id.len <= 128 && !sources_has_ctrl_or_nul(dev_id) else { return false; }
+        guard engine_open_output_sink(eng, dev_id) else { return false; }
+        if !eng.playing || eng.paused {
+            let _ = eng.sink.pause();
+        }
+        kometa_ipc::ipc_set_text8(eng.cfg.output_device_id, eng.cfg.output_device_id_len, dev_id);
+        if ddir.len > 0 {
+            let _ = storage_save_state(ddir, eng.cfg);
+        }
+        if eng.ext.active {
+            let eid = kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len);
+            let _ = sources_send_host_config(ddir, kometa_ipc::ipc_text(eng.out_dev_id, eng.out_dev_id_len), eid);
+            if eng.ext.cap_dev_len > 0 {
+                engine_setup_ext_capture(eng);
+            }
+        }
+        eng.audio_devs_rev += 1;
+        eng.state_ver += 1;
+        return true;
+    }
+    if k == kometa_ipc::DaemonCmdKind.RefreshAudioDevices {
+        eng.audio_devs_rev += 1;
+        return true;
+    }
+
+    if eng.ext.active {
+        if k == kometa_ipc::DaemonCmdKind.Play {
+            return sources_send_host_cmd(eng.ext, kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Play, .. });
+        }
+        if k == kometa_ipc::DaemonCmdKind.Pause {
+            return sources_send_host_cmd(eng.ext, kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Pause, .. });
+        }
+        if k == kometa_ipc::DaemonCmdKind.Toggle {
+            return sources_send_host_cmd(eng.ext, kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Toggle, .. });
+        }
+        if k == kometa_ipc::DaemonCmdKind.Next {
+            return sources_send_host_cmd(eng.ext, kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Next, .. });
+        }
+        if k == kometa_ipc::DaemonCmdKind.Prev {
+            return sources_send_host_cmd(eng.ext, kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Prev, .. });
+        }
+        if k == kometa_ipc::DaemonCmdKind.SeekAbsMs {
+            let tgt = max(0, cmd.arg_i64) as! u64;
+            return sources_send_host_cmd(
+                eng.ext,
+                kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Seek, position_ms: tgt, .. },
+            );
+        }
+        if k == kometa_ipc::DaemonCmdKind.SeekRelMs {
+            let cur_p = sources_effective_pos_ms(eng.ext) as! i64;
+            let tgt = max(0, cur_p + cmd.arg_i64) as! u64;
+            return sources_send_host_cmd(
+                eng.ext,
+                kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.Seek, position_ms: tgt, .. },
+            );
+        }
+        if k == kometa_ipc::DaemonCmdKind.SetVolume || k == kometa_ipc::DaemonCmdKind.SetVolumeRel {
+            let base_v = if eng.ext.route_mode == kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE {
+                eng.cfg.volume
+            } else {
+                (eng.ext.volume as f64) / 100.0
+            };
+            let next_v = if k == kometa_ipc::DaemonCmdKind.SetVolumeRel { base_v + cmd.arg_f64 } else { cmd.arg_f64 };
+            eng.cfg.volume = clamp(next_v, 0.0, 2.0);
+            if eng.ext.route_mode == kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE {
+                let _ = g_bus.set_master_gain(eng.cfg.volume as f32);
+            }
+            let pct = clamp((next_v * 100.0 + 0.5) as! i64, 0, 100) as! u8;
+            eng.ext.volume = pct;
+            let ok_v = sources_send_host_cmd(
+                eng.ext,
+                kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.SetVolume, volume: pct, .. },
+            );
+            eng.state_ver += 1;
+            return ok_v;
+        }
+        if k == kometa_ipc::DaemonCmdKind.SetShuffle {
+            eng.ext.shuffle = cmd.arg_bool;
+            let ok_s = sources_send_host_cmd(
+                eng.ext,
+                kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.SetShuffle, enabled: cmd.arg_bool, .. },
+            );
+            eng.state_ver += 1;
+            return ok_s;
+        }
+        if k == kometa_ipc::DaemonCmdKind.SetRepeat {
+            let rm = clamp(cmd.arg_u8, 0, 2);
+            eng.ext.repeat = rm;
+            let ok_r = sources_send_host_cmd(
+                eng.ext,
+                kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.SetRepeat, mode: rm, .. },
+            );
+            eng.state_ver += 1;
+            return ok_r;
+        }
+        if k == kometa_ipc::DaemonCmdKind.QueueJumpIndex {
+            return sources_send_host_cmd(
+                eng.ext,
+                kometa_ipc::HostCommandMsg { command: kometa_ipc::HostCommandKind.PlayQueueIdx, index: cmd.arg_i64, .. },
+            );
+        }
+    }
+
     if k == kometa_ipc::DaemonCmdKind.Play {
         if !engine_cur_deck(eng).active && !eng.gen_active && g_queue.len > 0 {
             let idx = if g_queue.cursor >= 0 { g_queue.cursor } else { 0 };
@@ -1527,6 +2277,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         return true;
     }
     if k == kometa_ipc::DaemonCmdKind.QueueOpenUri {
+        if eng.ext.active { engine_deactivate_source(eng); }
         let uri = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
         if engine_is_local_m3u_path(uri) {
             let first_idx = g_queue.len;
@@ -1638,6 +2389,7 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         return engine_open_at_index(eng, cmd.arg_i64, true);
     }
     if k == kometa_ipc::DaemonCmdKind.GeneratorStart {
+        if eng.ext.active { engine_deactivate_source(eng); }
         let w = if cmd.arg_u8 == 1 {
             kometa_dsp::GeneratorWave.LogSweep
         } else if cmd.arg_u8 == 2 {
@@ -1683,10 +2435,12 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         return ok;
     }
     if k == kometa_ipc::DaemonCmdKind.DeckCueUri {
+        if eng.ext.active { engine_deactivate_source(eng); }
         let uri = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
         return engine_cue_deck_b(eng, uri);
     }
     if k == kometa_ipc::DaemonCmdKind.DeckSwap {
+        if eng.ext.active { engine_deactivate_source(eng); }
         return engine_swap_decks(eng);
     }
     if k == kometa_ipc::DaemonCmdKind.PlaylistLoad {
@@ -1718,11 +2472,12 @@ fn apply_cmd(eng: PlayerEngine&, cmd: kometa_ipc::DaemonCmd) -> bool {
         eng.state_ver += 1;
         return true;
     }
-    if k == kometa_ipc::DaemonCmdKind.PlaylistNew {
+    if k == kometa_ipc::DaemonCmdKind.PlaylistNew || k == kometa_ipc::DaemonCmdKind.PlaylistNewPreserve {
         let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
         guard ddir.len > 0 && storage_create_playlist(ddir, nm) else { return false; }
-        g_queue.clear();
-        return engine_finalize_loaded_playlist(eng, ddir, nm, false);
+        eng.playlist_rev += 1;
+        eng.state_ver += 1;
+        return true;
     }
     if k == kometa_ipc::DaemonCmdKind.PlaylistDelete {
         let nm = kometa_ipc::ipc_text(cmd.text, cmd.text_len);
@@ -1847,10 +2602,119 @@ fn export_snapshot(eng: const PlayerEngine&, out: kometa_ipc::DaemonStateSnapsho
         out.active_playlist_len,
         eng.active_playlist[..eng.active_playlist_len],
     );
+    kometa_ipc::ipc_set_text8(out.out_dev_id, out.out_dev_id_len, eng.out_dev_id[..eng.out_dev_id_len]);
+    out.out_dev_fallback = eng.out_dev_fallback;
+
+    if eng.ext.active {
+        out.ext_active = true;
+        kometa_ipc::ipc_set_text8(out.ext_id, out.ext_id_len, eng.ext.id[..eng.ext.id_len]);
+        kometa_ipc::ipc_set_text8(out.ext_name, out.ext_name_len, eng.ext.name[..eng.ext.name_len]);
+        kometa_ipc::ipc_set_text8(out.ext_artist, out.ext_artist_len, eng.ext.artist[..eng.ext.artist_len]);
+        kometa_ipc::ipc_set_text8(out.ext_album, out.ext_album_len, eng.ext.album[..eng.ext.album_len]);
+        kometa_ipc::ipc_set_text8(
+            out.ext_attrib_label,
+            out.ext_attrib_label_len,
+            eng.ext.attrib_label[..eng.ext.attrib_len],
+        );
+        kometa_ipc::ipc_set_text8(
+            out.ext_attrib_url,
+            out.ext_attrib_url_len,
+            eng.ext.attrib_url[..eng.ext.attrib_url_len],
+        );
+        kometa_ipc::ipc_set_text8(out.ext_url, out.ext_url_len, eng.ext.url[..eng.ext.url_len]);
+        kometa_ipc::ipc_set_text8(out.ext_cover_url, out.ext_cover_url_len, eng.ext.cover_url[..eng.ext.cover_url_len]);
+        kometa_ipc::ipc_set_text8(
+            out.ext_audio_badge,
+            out.ext_audio_badge_len,
+            eng.ext.audio_badge[..eng.ext.audio_badge_len],
+        );
+        kometa_ipc::ipc_set_text8(
+            out.ext_device_name,
+            out.ext_device_name_len,
+            eng.ext.device_name[..eng.ext.device_name_len],
+        );
+        kometa_ipc::ipc_set_text8(out.ext_notice, out.ext_notice_len, eng.ext.notice[..eng.ext.notice_len]);
+        out.ext_route_mode = eng.ext.route_mode;
+        out.ext_connected = eng.ext.connected;
+        out.ext_logged_in = eng.ext.logged_in;
+        out.ext_is_active = eng.ext.is_active;
+        out.ext_shuffle = eng.ext.shuffle;
+        out.ext_repeat = eng.ext.repeat;
+        out.ext_volume = eng.ext.volume;
+        out.ext_pos_ms = eng.ext.pos_ms;
+        out.ext_sync_mono_ms = eng.ext.sync_mono_ms;
+        out.ext_speed = eng.ext.speed;
+        out.ext_dur_ms = eng.ext.dur_ms;
+        out.ext_actions_mask = eng.ext.actions_mask;
+        out.policy_no_dvr = !eng.ext.policy.allow_dvr;
+        out.policy_no_record = !eng.ext.policy.allow_record;
+        out.policy_no_restream = !eng.ext.policy.allow_restream;
+        out.policy_no_crossfade = !eng.ext.policy.allow_crossfade;
+
+        let ext_title = if eng.ext.title_len > 0 {
+            eng.ext.title[..eng.ext.title_len]
+        } else {
+            eng.ext.name[..eng.ext.name_len]
+        };
+        kometa_ipc::ipc_set_text8(out.title, out.title_len, ext_title);
+        out.position_ms = eng.ext.pos_ms;
+        out.duration_ms = eng.ext.dur_ms;
+        out.sample_rate = ENGINE_SAMPLE_RATE;
+        out.channels = 2;
+        kometa_ipc::ipc_set_text8(
+            out.format_name,
+            out.format_len,
+            eng.ext.audio_badge[..eng.ext.audio_badge_len],
+        );
+        kometa_ipc::ipc_set_text8(
+            out.meta_codec,
+            out.meta_codec_len,
+            eng.ext.audio_badge[..eng.ext.audio_badge_len],
+        );
+        out.seekable = (eng.ext.actions_mask & kometa_ipc::PLUGIN_ACT_SEEK) != 0 && eng.ext.dur_ms > 0;
+
+        let uc = clamp(g_ext_queue.upcoming_count as i64, 0, kometa_ipc::PLUGIN_QUEUE_UPCOMING_CAP);
+        out.queue_count = uc;
+        out.queue_idx = -1;
+        out.queue_window_start = 0;
+        out.queue_window_len = min(uc, kometa_ipc::SNAPSHOT_QUEUE_CAP);
+        for i in out.queue_window_len {
+            let qe .= g_ext_queue.upcoming[i];
+            let qtitle = if qe.title_len > 0 { qe.title[..qe.title_len] } else { qe.uri[..qe.uri_len] };
+            kometa_ipc::ipc_set_text8(out.queue_items[i].title, out.queue_items[i].title_len, qtitle);
+            kometa_ipc::ipc_set_text8(out.queue_items[i].uri, out.queue_items[i].uri_len, qe.uri[..qe.uri_len]);
+            out.queue_items[i].duration_ms = qe.duration_ms;
+            out.queue_items[i].is_stream = false;
+        }
+    } else {
+        out.meta_track_num = eng.cur_meta.track_num;
+        kometa_ipc::ipc_set_text8(out.meta_genre, out.meta_genre_len, etch::genre_slice(eng.cur_meta));
+        let cur .= engine_cur_deck_ro(eng);
+        if cur.active {
+            kometa_ipc::ipc_set_text8(out.meta_codec, out.meta_codec_len, cur.format_name[..cur.format_len]);
+            out.meta_lufs_db = cur.lufs.current().short_term_lufs as f32;
+        }
+    }
 }
 
 // Exports all queue items (up to 128, bounded safely at 49152 JSON bytes) into `out`.
 fn export_queue_text(eng: const PlayerEngine&, out: kometa_ipc::DaemonQueueText&) {
+    if eng.ext.active {
+        var refs: kometa_ipc::QueueItemRef[kometa_ipc::PLUGIN_QUEUE_UPCOMING_CAP] = [kometa_ipc::QueueItemRef { .. }; kometa_ipc::PLUGIN_QUEUE_UPCOMING_CAP];
+        let uc = clamp(g_ext_queue.upcoming_count as i64, 0, kometa_ipc::PLUGIN_QUEUE_UPCOMING_CAP);
+        for i in uc {
+            let qe .= g_ext_queue.upcoming[i];
+            let lbl = if qe.title_len > 0 { qe.title[..qe.title_len] } else { qe.uri[..qe.uri_len] };
+            refs[i] = kometa_ipc::QueueItemRef {
+                uri:         qe.uri[..qe.uri_len],
+                label:       lbl,
+                duration_ms: qe.duration_ms,
+                is_stream:   false,
+            };
+        }
+        let _ = kometa_ipc::ipc_encode_queue_text(eng.queue_rev, -1, uc, refs[..uc], out);
+        return;
+    }
     var refs: kometa_ipc::QueueItemRef[kometa::PLAYLIST_MAX_ITEMS] = [kometa_ipc::QueueItemRef { .. }; kometa::PLAYLIST_MAX_ITEMS];
     let n = clamp(g_queue.len, 0, kometa::PLAYLIST_MAX_ITEMS);
     var ref_cnt: i64 = 0;
@@ -1868,6 +2732,23 @@ fn export_queue_text(eng: const PlayerEngine&, out: kometa_ipc::DaemonQueueText&
         ref_cnt += 1;
     }
     let _ = kometa_ipc::ipc_encode_queue_text(eng.queue_rev, g_queue.cursor, g_queue.len, refs[..ref_cnt], out);
+}
+
+// Exports discovered source plugins, policies, schemas, and masked settings into `out`.
+fn export_sources_list(eng: const PlayerEngine&, out: kometa_ipc::DaemonSourcesListJson&) {
+    let active_id = if eng.ext.active { kometa_ipc::ipc_text(eng.ext.id, eng.ext.id_len) } else { "" };
+    let _ = sources_encode_list_json(active_id, out, eng.sources_rev);
+}
+
+// Exports enumerated render/capture audio endpoints into `out`.
+fn export_audio_devices(eng: const PlayerEngine&, out: kometa_ipc::DaemonAudioDevicesJson&) {
+    let _ = sources_encode_audio_devices_json(
+        kometa_ipc::ipc_text(eng.cfg.output_device_id, eng.cfg.output_device_id_len),
+        kometa_ipc::ipc_text(eng.out_dev_id, eng.out_dev_id_len),
+        eng.out_dev_fallback,
+        out,
+        eng.audio_devs_rev,
+    );
 }
 
 // Exports saved `.m3u8` playlist names, active playlist, and `playlist_rev` into `out`.
@@ -1937,7 +2818,10 @@ fn export_vis(eng: const PlayerEngine&, out: kometa_ipc::DaemonVisPacket&) {
     out.clip_l = v.clip_l;
     out.clip_r = v.clip_r;
     out.lim_active = eng.limiter_active;
-    if eng.active_deck == 0 {
+    if eng.ext.active {
+        out.position_ms = 0;
+        out.duration_ms = 0;
+    } else if eng.active_deck == 0 {
         export_vis_deck(eng.deck_a, out);
     } else {
         export_vis_deck(eng.deck_b, out);
