@@ -2075,6 +2075,22 @@ fn tui_plus_is_local_bind(m: const TuiModel&) -> bool {
     return false;
 }
 
+fn tui_f_is_local_bind(m: const TuiModel&) -> bool {
+    if m.zen_cassette || m.show_focus || m.show_help || m.show_vis_picker || m.show_sources_drawer {
+        return false;
+    }
+    if m.screen == TuiScreen.EqAnalysis && !m.show_presets && !m.show_apo_drawer && m.snap.eq_mode == 0 {
+        return true;
+    }
+    if m.screen == TuiScreen.Visualizer {
+        return true;
+    }
+    if m.screen == TuiScreen.QueueSources && !m.show_dsp_modal && (m.q_focus == QueueSubFocus.FileBrowser || m.browser_path_edit) {
+        return true;
+    }
+    return false;
+}
+
 // Processes a terminal key or mouse event against `m`.
 fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8[:]) -> loon_terminal::LoopAction {
     match event {
@@ -2165,7 +2181,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     tui_open_sources_drawer(m, SourcesDrawerFocus.SourcesList);
                     return loon_terminal::LoopAction.Draw;
                 }
-                if ch == 'f' || ch == '4' {
+                if ch == '4' || ch == 'F' || (ch == 'f' && !tui_f_is_local_bind(m)) {
                     tui_reset_vis_drag(m);
                     m.zen_cassette = false;
                     m.show_dsp_modal = false;

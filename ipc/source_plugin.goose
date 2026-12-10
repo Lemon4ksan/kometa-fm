@@ -669,13 +669,13 @@ fn manifest_parse(raw: const u8[:], plugin_dir: const u8[:], out: PluginManifest
     return true;
 }
 
-fn manifest_seen_id(out: const PluginManifest[:], id: const u8[:]) -> bool {
-    for &m in out {
+fn manifest_find_id(out: const PluginManifest[:], id: const u8[:]) -> i64 {
+    for &m, i in out {
         if ipc_text(m.id, m.id_len) == id {
-            return true;
+            return i;
         }
     }
-    return false;
+    return -1;
 }
 
 fn discover_try_plugin_dir(
@@ -687,7 +687,9 @@ fn discover_try_plugin_dir(
     out:         PluginManifest[>..]&,
 ) -> bool {
     guard sub.len > 0 && is_valid_plugin_id(sub) else { return false; }
-    guard out.len < SOURCE_MAX_PLUGINS else { return false; }
+    let prev = manifest_find_id(out[..], sub);
+    if prev >= 0 && out[prev].status == SourcePluginStatus.Ready { return false; }
+    guard prev >= 0 || out.len < SOURCE_MAX_PLUGINS else { return false; }
     ipc_path_join(sources_dir, sub, pdir);
     guard is_dir(pdir[..]) else { return false; }
     ipc_path_join(pdir[..], "manifest.json", mpath);
@@ -697,7 +699,14 @@ fn discover_try_plugin_dir(
     var mf = PluginManifest { .. };
     guard manifest_parse(raw[..], pdir[..], mf) else { return false; }
     let id = ipc_text(mf.id, mf.id_len);
-    guard id == sub && !manifest_seen_id(out[..], id) else { return false; }
+    guard id == sub else { return false; }
+    if prev >= 0 {
+        if out[prev].status != SourcePluginStatus.Ready && mf.status == SourcePluginStatus.Ready {
+            out[prev] = mf;
+            return true;
+        }
+        return false;
+    }
     out.push(mf);
     return true;
 }
@@ -715,7 +724,8 @@ fn discover_source_plugins_in_dir(sources_dir: const u8[:], out: PluginManifest[
 
     each_split(listing[..], '\n') { line =>
         let sub = trim(line);
-        if discover_try_plugin_dir(sources_dir, sub, pdir, mpath, raw, out) {
+        let before = out.len;
+        if discover_try_plugin_dir(sources_dir, sub, pdir, mpath, raw, out) && out.len > before {
             added += 1;
         }
     };
@@ -723,7 +733,8 @@ fn discover_source_plugins_in_dir(sources_dir: const u8[:], out: PluginManifest[
 }
 
 // Scans `<exe_dir>/plugins/sources/`, `<cwd>/plugins/sources/`, and `<data_dir>/plugins/sources/`
-// in order, deduplicating canonical root paths and plugin IDs. Returns total plugins found.
+// in order, deduplicating canonical root paths and plugin IDs (upgrading an earlier non-`Ready`
+// entry if a later root provides a `Ready` manifest). Returns total plugins found.
 fn discover_source_plugins(data_dir_override: const u8[:], out: PluginManifest[>..]&) -> i64 {
     out.clear();
     var roots:      u8[512][3] = [[0; 512]; 3];

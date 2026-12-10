@@ -350,9 +350,22 @@ fn test_manifest_and_discovery(base: const u8[:]) {
         "{\"id\":\"other\",\"name\":\"Other\",\"abi\":\"kometa_source_v1\"}",
     ));
     var found: kometa_ipc::PluginManifest[>..] = [];
-    let cnt = kometa_ipc::discover_source_plugins(data_root, found);
+    let cnt = kometa_ipc::discover_source_plugins_in_dir(sources_dir, found);
     assert(cnt == 1 && found.len == 1);
     assert(kometa_ipc::ipc_text(found[0].id, found[0].id_len) == "soloist");
+
+    // Global discovery must upgrade an unbuilt CWD `MissingBinary` `"soloist"` with `<data_root>`'s `Ready` one
+    var global_found: kometa_ipc::PluginManifest[>..] = [];
+    let gcnt = kometa_ipc::discover_source_plugins(data_root, global_found);
+    assert(gcnt >= 1 && gcnt == global_found.len);
+    var saw_ready_soloist = false;
+    for &gm in global_found {
+        if kometa_ipc::ipc_text(gm.id, gm.id_len) == "soloist" {
+            assert(gm.status == kometa_ipc::SourcePluginStatus.Ready);
+            saw_ready_soloist = true;
+        }
+    }
+    assert(saw_ready_soloist);
 
     // `sources_list_encode_json` must NOT leak secret default values
     var list_json = kometa_ipc::DaemonSourcesListJson { .. };

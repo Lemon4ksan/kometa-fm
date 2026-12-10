@@ -686,7 +686,7 @@ fn tui_draw_welcome_overlay(frame: loon::Frame&, area: loon::Rect, _m: const Tui
         "  q        Close TUI window only (music keeps playing in background)",
         "  Ctrl+Q   Stop playback and shut down background daemon completely",
         "CONTROLS:",
-        "  1-4 Tab  1 EQ APO | 2 Visualizer | 3 Queue & Files | 4/f Focus",
+        "  1-4 Tab  1 EQ APO | 2 Visualizer | 3 Queue & Files | 4/F Focus",
         "  Drop     Drag & drop audio files or URLs anywhere to play immediately",
         "  Space    Play/Pause | -/= Vol | P Sources & Audio | z Tape | ? Keymap",
         "Press Enter, Esc, or click anywhere to start...",
@@ -714,7 +714,7 @@ fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiMod
     loon::fill(frame, area, tui_deck_style());
     let rows: const u8[:][18] = [
         "GLOBAL:   1-4 Tab/Focus | Space Play/Pause | -/= Vol | </> Rate | n/N Next/Prev",
-        "          f Focus | P Sources & Audio | z Tape | v EQ Tap | V Bars/VU | T Themes",
+        "          4/F Focus | P Sources & Audio | z Tape | v EQ Tap | V Bars/VU | T Themes",
         "          q Close TUI (bg) | Ctrl+Q Stop daemon | ? Help",
         "EQ APO:   m Mode (Param/G10/G15/G31) | b Bypass | a AutoPreamp | u/U Preamp | R Flat",
         "          p Presets | A Import APO | E Export APO | h Phase Curve",

@@ -394,7 +394,53 @@ fn test_tui_integration_rail_telemetry_and_hotkeys() {
         assert(kometa_tui::tui_run(sess, m, 15));
         true
     });
-    assert(m.vis_layout.solo_zoom);
+    assert(m.vis_layout.solo_zoom && !m.show_focus);
+
+    // 'F' toggles Focus even from Visualizer while 'f' exits Focus without clearing solo_zoom
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Fq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.show_focus && m.vis_layout.solo_zoom);
+
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "fq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_focus && m.vis_layout.solo_zoom);
+
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "fq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_focus && !m.vis_layout.solo_zoom);
+
+    // On Parametric EQ (eq_mode == 0), 'f' cycles band filter type while 'F' toggles Focus
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "1ifq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.screen == kometa_tui::TuiScreen.EqAnalysis && !m.show_focus);
+    assert(m.snap.eq_band_count == 1 && m.snap.eq_bands[0].kind == 6);
+
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Fq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(m.show_focus);
+
+    assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
+        assert(loon_test::send(sess, "Fq"));
+        assert(kometa_tui::tui_run(sess, m, 15));
+        true
+    });
+    assert(!m.show_focus);
+    m.screen = kometa_tui::TuiScreen.Visualizer;
 }
 
 fn test_mouse_scroll_zoom_and_kbd_resize_clamp() {
