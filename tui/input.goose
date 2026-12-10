@@ -144,7 +144,8 @@ fn tui_handle_drop_payload(m: TuiModel&, payload: const u8[:]) -> bool {
 fn tui_emit(m: TuiModel&, cmd: kometa_ipc::DaemonCmd) {
     model_record_cmd(m, cmd);
     if !m.offline_mode && m.port > 0 {
-        let _ = tui_ws_send_req(cmd);
+        let tok = kometa_ipc::ipc_text(m.api_token[..], m.api_token_len);
+        let _ = tui_ws_send_req(cmd, tok);
     }
 }
 
@@ -545,6 +546,38 @@ fn tui_handle_num_key(
     return loon_terminal::LoopAction.Draw;
 }
 
+fn tui_eq_add_band(m: TuiModel&) -> bool {
+    guard m.snap.eq_mode == 0 && m.snap.eq_band_count < kometa_dsp::EQ_MAX_BANDS else { return false; }
+    let nb = kometa_dsp::EqBand {
+        enabled: true,
+        channel: kometa_dsp::EqChannel.All,
+        kind:    kometa_dsp::BiquadKind.Peaking,
+        freq_hz: 1000.0,
+        q:       1.41,
+        gain_db: 0.0,
+    };
+    let idx = m.local_eq.add_band(nb);
+    guard idx >= 0 else { return false; }
+    m.snap.eq_preset_len = 0;
+    tui_sync_auto_preamp_local(m);
+    model_recompute_curve(m);
+    tui_sync_snap_bands_from_local(m);
+    m.selected_band = idx;
+    m.eq_table.row = idx;
+    tui_emit(m, kometa_ipc::DaemonCmd {
+        kind:      kometa_ipc::DaemonCmdKind.EqSetBand,
+        arg_i64:   -1,
+        arg_bool:  true,
+        arg_u8_b:  0,
+        arg_u8_c:  5,
+        arg_f64:   1000.0,
+        arg_f32:   1.41,
+        arg_f64_b: 0.0,
+        ..
+    });
+    return true;
+}
+
 fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u8[:], key: loon_terminal::Key) -> loon_terminal::LoopAction {
     let ch = tui_hotkey(key);
     if m.show_presets { return tui_handle_eq_preset_key(m, key); }
@@ -592,7 +625,7 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
         tui_cycle_eq_mode(m);
         return loon_terminal::LoopAction.Draw;
     }
-    if ch == 'p' || ch == 'P' {
+    if ch == 'p' {
         tui_reset_vis_drag(m);
         m.show_presets = true;
         if !m.offline_mode && m.port > 0 { let _ = tui_http_get_presets(m.port, m.presets); }
@@ -658,18 +691,8 @@ fn tui_handle_eq_key(m: TuiModel&, event: loon_terminal::Event, payload: const u
     }
 
     let bc = m.snap.eq_band_count;
-    if m.snap.eq_mode == 0 && (ch == 'i' || key.code == loon_terminal::KeyCode.Insert) && bc < kometa_dsp::EQ_MAX_BANDS {
-        let nb = kometa_dsp::EqBand { enabled: true, channel: kometa_dsp::EqChannel.All, kind: kometa_dsp::BiquadKind.Peaking, freq_hz: 1000.0, q: 1.41, gain_db: 0.0 };
-        let idx = m.local_eq.add_band(nb);
-        if idx >= 0 {
-            m.snap.eq_preset_len = 0;
-            tui_sync_auto_preamp_local(m);
-            model_recompute_curve(m);
-            tui_sync_snap_bands_from_local(m);
-            m.selected_band = idx;
-            m.eq_table.row = idx;
-            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.EqSetBand, arg_i64: -1, arg_bool: true, arg_u8_b: 0, arg_u8_c: 5, arg_f64: 1000.0, arg_f32: 1.41, arg_f64_b: 0.0, .. });
-        }
+    if m.snap.eq_mode == 0 && (ch == 'i' || ch == '+' || key.code == loon_terminal::KeyCode.Insert) && bc < kometa_dsp::EQ_MAX_BANDS {
+        let _ = tui_eq_add_band(m);
         return loon_terminal::LoopAction.Draw;
     }
     guard bc > 0 else { return loon_terminal::LoopAction.Wait; }
@@ -1029,6 +1052,10 @@ fn tui_handle_vis_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::L
         }
     }
     if (key.code == loon_terminal::KeyCode.Left || key.code == loon_terminal::KeyCode.Right) && !key.modifiers.alt {
+        guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_SEEK) else {
+            model_set_status(m, "Seek disabled by active source");
+            return loon_terminal::LoopAction.Draw;
+        }
         let ms: i64 = if key.code == loon_terminal::KeyCode.Left { -5000 } else { 5000 };
         tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SeekRelMs, arg_i64: ms, .. });
         return loon_terminal::LoopAction.Draw;
@@ -1093,6 +1120,63 @@ fn tui_playlist_load_sel(m: TuiModel&) {
     model_set_status(m, str("Loaded playlist: ", nm));
 }
 
+fn tui_open_playlist_modal(m: TuiModel&, save_cur: bool = true) {
+    m.q_focus = QueueSubFocus.Playlists;
+    m.browser_path_edit = false;
+    m.pl_creating = true;
+    m.pl_modal_open = true;
+    m.pl_save_current = save_cur;
+    m.pl_input_len = 0;
+    loon::editor_set(g_pl_editor, "", loon::EditorOptions { max_bytes: kometa_ipc::PLAYLIST_NAME_CAP, focused: true, .. });
+}
+
+fn tui_close_playlist_modal(m: TuiModel&) {
+    m.pl_creating = false;
+    m.pl_modal_open = false;
+    m.pl_input_len = 0;
+    g_pl_editor.value.clear();
+    g_pl_editor.caret = 0;
+}
+
+fn tui_commit_playlist_modal(m: TuiModel&, save_cur: bool) {
+    let nm = if g_pl_editor.value.len > 0 {
+        g_pl_editor.value[..]
+    } else {
+        kometa_ipc::ipc_text(m.pl_input, m.pl_input_len)
+    };
+    if nm.len > 0 {
+        var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistNewPreserve, .. };
+        kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, nm);
+        tui_emit(m, cmd);
+        if save_cur {
+            var sv = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistSave, .. };
+            kometa_ipc::ipc_set_text16(sv.text, sv.text_len, nm);
+            tui_emit(m, sv);
+        }
+        if m.offline_mode {
+            var found: i64 = -1;
+            let pl_n = clamp(m.playlists.count, 0, kometa_ipc::PLAYLIST_LIST_CAP);
+            for pi in pl_n {
+                if kometa_ipc::ipc_text(m.playlists.names[pi][..], m.playlists.lens[pi]) == nm {
+                    found = pi;
+                    break;
+                }
+            }
+            if found < 0 && pl_n < kometa_ipc::PLAYLIST_LIST_CAP {
+                kometa_ipc::ipc_set_text8(m.playlists.names[pl_n][..], m.playlists.lens[pl_n], nm);
+                m.playlists.count = pl_n + 1;
+                found = pl_n;
+            }
+            if found >= 0 { m.pl_sel = found; }
+            kometa_ipc::ipc_set_text8(m.playlists.active, m.playlists.active_len, nm);
+            kometa_ipc::ipc_set_text8(m.snap.active_playlist, m.snap.active_playlist_len, nm);
+        }
+        let st_msg: u8[>..] = if save_cur { str("Created + saved: ", nm) } else { str("Created empty: ", nm) };
+        model_set_status(m, st_msg[..]);
+    }
+    tui_close_playlist_modal(m);
+}
+
 fn tui_playlist_save_cur(m: TuiModel&) {
     let act_a = kometa_ipc::ipc_text(m.playlists.active, m.playlists.active_len);
     let act_b = kometa_ipc::ipc_text(m.snap.active_playlist, m.snap.active_playlist_len);
@@ -1106,8 +1190,7 @@ fn tui_playlist_save_cur(m: TuiModel&) {
         nm.append(kometa_ipc::ipc_text(m.playlists.names[m.pl_sel][..], m.playlists.lens[m.pl_sel]));
     }
     if nm.len == 0 {
-        m.pl_creating = true;
-        m.pl_input_len = 0;
+        tui_open_playlist_modal(m, true);
         return;
     }
     var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistSave, .. };
@@ -1143,11 +1226,19 @@ fn tui_handle_dsp_shortcut(m: TuiModel&, ch: i64) -> bool {
         return true;
     }
     if ch == 'c' {
+        guard model_policy_allows_crossfade(m) else {
+            model_set_status(m, "Crossfade disabled by active source policy");
+            return true;
+        }
         m.snap.crossfade_curve = if m.snap.crossfade_curve == 0 { 1 } else { 0 };
         tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfadeCurve, arg_u8: m.snap.crossfade_curve, .. });
         return true;
     }
     if ch == '{' || ch == '}' {
+        guard model_policy_allows_crossfade(m) else {
+            model_set_status(m, "Crossfade disabled by active source policy");
+            return true;
+        }
         let step: i64 = if ch == '{' { -500 } else { 500 };
         let next_ms = clamp(m.snap.crossfade_ms + step, 0, 12000);
         m.snap.crossfade_ms = next_ms as! u32;
@@ -1201,59 +1292,26 @@ fn tui_handle_dsp_shortcut(m: TuiModel&, ch: i64) -> bool {
     return false;
 }
 
-fn tui_handle_pl_creating_key(m: TuiModel&, key: loon_terminal::Key) -> loon_terminal::LoopAction {
+fn tui_handle_pl_creating_key(
+    m:       TuiModel&,
+    event:   loon_terminal::Event,
+    payload: const u8[:],
+    key:     loon_terminal::Key,
+) -> loon_terminal::LoopAction {
     if key.code == loon_terminal::KeyCode.Escape {
-        m.pl_creating = false;
-        m.pl_input_len = 0;
+        tui_close_playlist_modal(m);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if key.code == loon_terminal::KeyCode.Tab {
+        m.pl_save_current = !m.pl_save_current;
         return loon_terminal::LoopAction.Draw;
     }
     if key.code == loon_terminal::KeyCode.Enter {
-        let nm = kometa_ipc::ipc_text(m.pl_input, m.pl_input_len);
-        if nm.len > 0 {
-            var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.PlaylistNew, .. };
-            kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, nm);
-            tui_emit(m, cmd);
-            if m.offline_mode {
-                var found: i64 = -1;
-                let pl_n = clamp(m.playlists.count, 0, kometa_ipc::PLAYLIST_LIST_CAP);
-                for pi in pl_n {
-                    if kometa_ipc::ipc_text(m.playlists.names[pi][..], m.playlists.lens[pi]) == nm {
-                        found = pi;
-                        break;
-                    }
-                }
-                if found < 0 && pl_n < kometa_ipc::PLAYLIST_LIST_CAP {
-                    kometa_ipc::ipc_set_text8(m.playlists.names[pl_n][..], m.playlists.lens[pl_n], nm);
-                    m.playlists.count = pl_n + 1;
-                    found = pl_n;
-                }
-                if found >= 0 { m.pl_sel = found; }
-                kometa_ipc::ipc_set_text8(m.playlists.active, m.playlists.active_len, nm);
-                kometa_ipc::ipc_set_text8(m.snap.active_playlist, m.snap.active_playlist_len, nm);
-            }
-            model_set_status(m, str("Created playlist: ", nm));
-        }
-        m.pl_creating = false;
-        m.pl_input_len = 0;
+        tui_commit_playlist_modal(m, m.pl_save_current);
         return loon_terminal::LoopAction.Draw;
     }
-    if key.code == loon_terminal::KeyCode.Backspace {
-        var ln = clamp(m.pl_input_len as i64, 0, kometa_ipc::PLAYLIST_NAME_CAP);
-        if ln > 0 {
-            ln -= 1;
-            while ln > 0 && (m.pl_input[ln] & 0xC0) == 0x80 { ln -= 1; }
-            m.pl_input_len = ln as! u8;
-        }
-        return loon_terminal::LoopAction.Draw;
-    }
-    if key.code == loon_terminal::KeyCode.Character && !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key && key.scalar >= 32 {
-        var utf: u8[>..] = [];
-        push_utf8(utf, key.scalar);
-        let cur_len = clamp(m.pl_input_len as i64, 0, kometa_ipc::PLAYLIST_NAME_CAP);
-        if cur_len + utf.len <= kometa_ipc::PLAYLIST_NAME_CAP {
-            for i in utf.len { m.pl_input[cur_len + i] = utf[i]; }
-            m.pl_input_len = (cur_len + utf.len) as! u8;
-        }
+    if loon::editor_handle(g_pl_editor, event, payload, loon::EditorOptions { max_bytes: kometa_ipc::PLAYLIST_NAME_CAP, focused: true, .. }) {
+        kometa_ipc::ipc_set_text8(m.pl_input, m.pl_input_len, g_pl_editor.value[..]);
         return loon_terminal::LoopAction.Draw;
     }
     return loon_terminal::LoopAction.Wait;
@@ -1313,9 +1371,8 @@ fn tui_handle_playlists_key(m: TuiModel&, key: loon_terminal::Key, ch: i64) -> l
         tui_playlist_load_sel(m);
         return loon_terminal::LoopAction.Draw;
     }
-    if ch == 'n' {
-        m.pl_creating = true;
-        m.pl_input_len = 0;
+    if ch == 'c' || ch == '+' {
+        tui_open_playlist_modal(m, true);
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 's' {
@@ -1370,6 +1427,14 @@ fn tui_handle_browser_key(m: TuiModel&, key: loon_terminal::Key, ch: i64) -> loo
         return loon_terminal::LoopAction.Draw;
     }
     if (ch == 'a' || ch == 'B') && g_browser.selected >= 0 && g_browser.selected < bn {
+        if ch == 'B' && !model_policy_allows_crossfade(m) {
+            model_set_status(m, "Deck B cue disabled by active source policy");
+            return loon_terminal::LoopAction.Draw;
+        }
+        if ch == 'a' && !model_policy_allows_queue_edit(m) {
+            model_set_status(m, "Queue edit disabled by active source");
+            return loon_terminal::LoopAction.Draw;
+        }
         let e = g_browser.entries[g_browser.selected];
         guard !e.is_up && !e.is_drv else { return loon_terminal::LoopAction.Wait; }
         var full: u8[>..] = [];
@@ -1426,6 +1491,10 @@ fn tui_handle_queue_list_key(m: TuiModel&, key: loon_terminal::Key, ch: i64) -> 
     let is_move_up = ch == 'K' || ((key.modifiers.shift || key.modifiers.alt) && key.code == loon_terminal::KeyCode.Up);
     let is_move_dn = ch == 'J' || ((key.modifiers.shift || key.modifiers.alt) && key.code == loon_terminal::KeyCode.Down);
     if is_move_up || is_move_dn {
+        guard model_policy_allows_queue_edit(m) else {
+            model_set_status(m, "Queue reorder disabled by active source");
+            return loon_terminal::LoopAction.Draw;
+        }
         let max_q = max(0, max(tui_queue_total_count(m), n) - 1);
         let dst_idx = clamp(if is_move_up { abs_idx - 1 } else { abs_idx + 1 }, 0, max_q);
         if dst_idx != abs_idx {
@@ -1456,17 +1525,29 @@ fn tui_handle_queue_list_key(m: TuiModel&, key: loon_terminal::Key, ch: i64) -> 
     }
 
     if key.code == loon_terminal::KeyCode.Enter {
+        guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_QUEUE) else {
+            model_set_status(m, "Queue jump disabled by active source");
+            return loon_terminal::LoopAction.Draw;
+        }
         m.sel_marquee_gen = m.ui_tick;
         tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueJumpIndex, arg_i64: abs_idx, .. });
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'x' || key.code == loon_terminal::KeyCode.Delete {
+        guard model_policy_allows_queue_edit(m) else {
+            model_set_status(m, "Queue remove disabled by active source");
+            return loon_terminal::LoopAction.Draw;
+        }
         m.sel_marquee_gen = m.ui_tick;
         tui_queue_local_remove(m, abs_idx);
         tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueRemoveAt, arg_i64: abs_idx, .. });
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'X' {
+        guard model_policy_allows_queue_edit(m) else {
+            model_set_status(m, "Queue clear disabled by active source");
+            return loon_terminal::LoopAction.Draw;
+        }
         m.q_table.row = 0;
         m.q_table.offset = 0;
         m.q_scroll = 0;
@@ -1476,6 +1557,10 @@ fn tui_handle_queue_list_key(m: TuiModel&, key: loon_terminal::Key, ch: i64) -> 
         return loon_terminal::LoopAction.Draw;
     }
     if ch == 'B' {
+        guard model_policy_allows_crossfade(m) else {
+            model_set_status(m, "Deck B cue disabled by active source policy");
+            return loon_terminal::LoopAction.Draw;
+        }
         let qv = tui_queue_entry_at(m, m.q_table.row);
         let uri = kometa_ipc::ipc_text(qv.uri, qv.uri_len);
         if uri.len > 0 {
@@ -1502,8 +1587,8 @@ fn tui_handle_queue_key(m: TuiModel&, event: loon_terminal::Event, payload: cons
         if tui_handle_dsp_shortcut(m, ch) { return loon_terminal::LoopAction.Draw; }
         return loon_terminal::LoopAction.Wait;
     }
-    if m.pl_creating {
-        return tui_handle_pl_creating_key(m, key);
+    if m.pl_creating || m.pl_modal_open {
+        return tui_handle_pl_creating_key(m, event, payload, key);
     }
     if key.code == loon_terminal::KeyCode.Tab {
         m.browser_path_edit = false;
@@ -1578,14 +1663,10 @@ fn tui_handle_queue_key(m: TuiModel&, event: loon_terminal::Event, payload: cons
     }
 
     if ch == 's' {
-        m.snap.shuffle = !m.snap.shuffle;
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetShuffle, arg_bool: m.snap.shuffle, .. });
-        return loon_terminal::LoopAction.Draw;
+        return tui_handle_focus_hit(m, "transport_shuffle", 0);
     }
     if ch == 'r' {
-        m.snap.repeat_mode = ((m.snap.repeat_mode + 1) % 3);
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetRepeat, arg_u8: m.snap.repeat_mode, .. });
-        return loon_terminal::LoopAction.Draw;
+        return tui_handle_focus_hit(m, "transport_repeat", 0);
     }
     if tui_handle_dsp_shortcut(m, ch) { return loon_terminal::LoopAction.Draw; }
     return loon_terminal::LoopAction.Wait;
@@ -1610,12 +1691,22 @@ fn tui_fader_band_at_x(m: const TuiModel&, mx: i32) -> i64 {
 }
 
 fn tui_seek_from_mouse(m: TuiModel&, mx: i32) -> bool {
-    guard m.snap.duration_ms > 0 && m.seek_rect.width >= 2 else { return false; }
+    guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_SEEK) else {
+        model_set_status(m, "Seek disabled by active source");
+        return false;
+    }
+    let dur_ms = model_effective_dur_ms(m);
+    guard dur_ms > 0 && m.seek_rect.width >= 2 else { return false; }
     let rel = mx - m.seek_rect.x;
     let frac = clamp((rel * 1.0) / ((m.seek_rect.width - 1) * 1.0), 0.0, 1.0);
-    let target_ms = (frac * (m.snap.duration_ms * 1.0) + 0.5) as! i64;
-    m.snap.position_ms = target_ms as! u64;
-    m.vis.position_ms = m.snap.position_ms;
+    let target_ms = (frac * (dur_ms * 1.0) + 0.5) as! i64;
+    if m.snap.ext_active {
+        m.snap.ext_pos_ms = target_ms as! u64;
+        m.snap.ext_sync_mono_ms = model_now_mono_ms(m);
+    } else {
+        m.snap.position_ms = target_ms as! u64;
+        m.vis.position_ms = m.snap.position_ms;
+    }
     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SeekAbsMs, arg_i64: target_ms, .. });
     return true;
 }
@@ -1702,16 +1793,28 @@ fn tui_handle_dsp_modal_mouse(m: TuiModel&, mx: i32, my: i32) -> loon_terminal::
             } else if ci == 7 { let _ = tui_handle_dsp_shortcut(m, 'g'); }
             else if ci == 8 { let _ = tui_handle_dsp_shortcut(m, 'G'); }
             else if ci == 9 {
-                m.snap.recording = !m.snap.recording;
-                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
-                model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                if model_policy_allows_record(m) {
+                    m.snap.recording = !m.snap.recording;
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
+                    model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                } else {
+                    model_set_status(m, "Recording disabled by active source policy");
+                }
             } else if ci == 10 {
-                if m.offline_mode { m.snap.clip_count += 1; }
-                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
-                model_set_status(m, "Saved 15s DVR clip");
+                if model_policy_allows_dvr(m) {
+                    if m.offline_mode { m.snap.clip_count += 1; }
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
+                    model_set_status(m, "Saved 15s DVR clip");
+                } else {
+                    model_set_status(m, "DVR clip disabled by active source policy");
+                }
             } else if ci == 11 {
-                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. });
-                model_set_status(m, if m.snap.cued_active { "Swap A <-> B" } else { "Swap A/B sent" });
+                if model_policy_allows_crossfade(m) {
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. });
+                    model_set_status(m, if m.snap.cued_active { "Swap A <-> B" } else { "Swap A/B sent" });
+                } else {
+                    model_set_status(m, "Deck swap disabled by active source policy");
+                }
             }
             return loon_terminal::LoopAction.Draw;
         }
@@ -1805,13 +1908,14 @@ fn tui_handle_queue_mouse_press(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) ->
         return loon_terminal::LoopAction.Draw;
     }
     if tui_in_rect(m.q_rep_rect, mx, my) {
-        m.snap.repeat_mode = ((m.snap.repeat_mode + 1) % 3);
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetRepeat, arg_u8: m.snap.repeat_mode, .. });
-        return loon_terminal::LoopAction.Draw;
+        return tui_handle_focus_hit(m, "transport_repeat", 0);
     }
     if tui_in_rect(m.q_shuf_rect, mx, my) {
-        m.snap.shuffle = !m.snap.shuffle;
-        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetShuffle, arg_bool: m.snap.shuffle, .. });
+        return tui_handle_focus_hit(m, "transport_shuffle", 0);
+    }
+    if tui_in_rect(m.q_cover_rect, mx, my) || g_ui_hits.hit_id(mx, my) == "np_focus" {
+        m.show_dsp_modal = false;
+        m.show_focus = true;
         return loon_terminal::LoopAction.Draw;
     }
     if tui_in_rect(m.q_dsp_btn_rect, mx, my) {
@@ -1849,10 +1953,13 @@ fn tui_handle_queue_mouse_press(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) ->
         return loon_terminal::LoopAction.Draw;
     }
     if tui_in_rect(m.q_pl_new_rect, mx, my) {
+        tui_open_playlist_modal(m, true);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if tui_in_rect(m.q_pl_load_rect, mx, my) {
         m.q_focus = QueueSubFocus.Playlists;
         m.browser_path_edit = false;
-        m.pl_creating = true;
-        m.pl_input_len = 0;
+        tui_playlist_load_sel(m);
         return loon_terminal::LoopAction.Draw;
     }
     if tui_in_rect(m.q_pl_save_rect, mx, my) {
@@ -1896,8 +2003,12 @@ fn tui_handle_queue_mouse_press(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) ->
             if row_idx != m.q_table.row { m.sel_marquee_gen = m.ui_tick; }
             m.q_table.row = row_idx;
             if is_dbl {
-                let abs_idx = tui_queue_start_idx(m) + row_idx;
-                tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueJumpIndex, arg_i64: abs_idx, .. });
+                if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_QUEUE) {
+                    let abs_idx = tui_queue_start_idx(m) + row_idx;
+                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueJumpIndex, arg_i64: abs_idx, .. });
+                } else {
+                    model_set_status(m, "Queue jump disabled by active source");
+                }
             }
         }
         return loon_terminal::LoopAction.Draw;
@@ -1923,11 +2034,54 @@ fn tui_handle_queue_mouse_press(m: TuiModel&, mx: i32, my: i32, is_dbl: bool) ->
     return loon_terminal::LoopAction.Wait;
 }
 
+fn tui_handle_pl_modal_mouse(m: TuiModel&, mx: i32, my: i32) -> loon_terminal::LoopAction {
+    if !tui_in_rect(m.pl_modal_rect, mx, my) {
+        tui_close_playlist_modal(m);
+        return loon_terminal::LoopAction.Draw;
+    }
+    let hid = g_ui_hits.hit_id(mx, my);
+    if hid == "pl_modal_close" {
+        tui_close_playlist_modal(m);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if hid == "pl_mode_toggle" {
+        m.pl_save_current = !m.pl_save_current;
+        return loon_terminal::LoopAction.Draw;
+    }
+    if hid == "pl_btn_save" {
+        tui_commit_playlist_modal(m, true);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if hid == "pl_btn_empty" {
+        tui_commit_playlist_modal(m, false);
+        return loon_terminal::LoopAction.Draw;
+    }
+    if hid == "pl_name_input" {
+        return loon_terminal::LoopAction.Draw;
+    }
+    return loon_terminal::LoopAction.Wait;
+}
+
+fn tui_plus_is_local_bind(m: const TuiModel&) -> bool {
+    if m.zen_cassette || m.show_focus || m.show_help || m.show_vis_picker || m.show_sources_drawer {
+        return false;
+    }
+    if m.screen == TuiScreen.EqAnalysis && !m.show_presets && !m.show_apo_drawer && m.snap.eq_mode == 0 {
+        return true;
+    }
+    if m.screen == TuiScreen.QueueSources && !m.show_dsp_modal && m.q_focus == QueueSubFocus.Playlists {
+        return true;
+    }
+    return false;
+}
+
 // Processes a terminal key or mouse event against `m`.
 fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8[:]) -> loon_terminal::LoopAction {
     match event {
         Paste => {
-            if m.screen == TuiScreen.EqAnalysis && m.show_apo_drawer {
+            if m.show_sources_drawer && !m.show_help && !m.show_welcome {
+                return tui_sources_handle_paste(m, event, payload);
+            } else if m.screen == TuiScreen.EqAnalysis && m.show_apo_drawer {
                 if loon::editor_handle(g_apo_editor, event, payload, loon::EditorOptions { multiline: true, focused: true, .. }) {
                     return loon_terminal::LoopAction.Draw;
                 }
@@ -1940,6 +2094,11 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if loon::editor_handle(g_num_editor, event, payload, loon::EditorOptions { max_bytes: 16, focused: true, .. }) {
                     return loon_terminal::LoopAction.Draw;
                 }
+            } else if !m.zen_cassette && !m.show_presets && !m.show_help && !m.show_dsp_modal && m.screen == TuiScreen.QueueSources && (m.pl_creating || m.pl_modal_open) {
+                if loon::editor_handle(g_pl_editor, event, payload, loon::EditorOptions { max_bytes: kometa_ipc::PLAYLIST_NAME_CAP, focused: true, .. }) {
+                    kometa_ipc::ipc_set_text8(m.pl_input, m.pl_input_len, g_pl_editor.value[..]);
+                    return loon_terminal::LoopAction.Draw;
+                }
             } else if !m.zen_cassette && !m.show_presets && !m.show_help && !m.show_dsp_modal && m.screen == TuiScreen.QueueSources && m.q_focus == QueueSubFocus.UrlInput {
                 if loon::editor_handle(g_url_editor, event, payload, loon::EditorOptions { focused: true, .. }) {
                     return loon_terminal::LoopAction.Draw;
@@ -1949,14 +2108,6 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     tui_sync_browser_path_buf(m);
                     return loon_terminal::LoopAction.Draw;
                 }
-            } else if !m.zen_cassette && !m.show_presets && !m.show_help && !m.show_dsp_modal && m.screen == TuiScreen.QueueSources && m.pl_creating {
-                var clean: u8[>..] = [];
-                tui_clean_dropped_uri(payload, clean);
-                let cur_len = clamp(m.pl_input_len as i64, 0, kometa_ipc::PLAYLIST_NAME_CAP);
-                let take = min(clean.len, kometa_ipc::PLAYLIST_NAME_CAP - cur_len);
-                for pi in take { m.pl_input[cur_len + pi] = clean[pi]; }
-                m.pl_input_len = (cur_len + take) as! u8;
-                return loon_terminal::LoopAction.Draw;
             } else if !m.show_presets && !m.show_help {
                 m.show_welcome = false;
                 if tui_handle_drop_payload(m, payload) {
@@ -1980,8 +2131,10 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 }
             }
             let typing = m.show_presets || m.show_apo_drawer
+                || tui_sources_is_typing(m)
+                || m.pl_creating || m.pl_modal_open
                 || (m.screen == TuiScreen.EqAnalysis && m.num_edit != NumEditTarget.None)
-                || (m.screen == TuiScreen.QueueSources && (m.q_focus == QueueSubFocus.UrlInput || m.browser_path_edit || m.q_focus == QueueSubFocus.BrowserPath || m.pl_creating));
+                || (m.screen == TuiScreen.QueueSources && !m.show_focus && !m.show_sources_drawer && (m.q_focus == QueueSubFocus.UrlInput || m.browser_path_edit || m.q_focus == QueueSubFocus.BrowserPath));
 
             if !typing {
                 if (ch == 'q' || ch == 'Q') && !key.modifiers.control && !key.modifiers.alt && !key.modifiers.super_key {
@@ -1999,30 +2152,49 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     m.show_help = true;
                     return loon_terminal::LoopAction.Draw;
                 }
+            }
+            if m.show_sources_drawer && !m.show_help {
+                return tui_sources_handle_key(m, event, payload, key);
+            }
+            if !typing {
                 if m.show_vis_picker {
                     return tui_handle_vis_picker_key(m, key);
+                }
+                if ch == 'P' {
+                    tui_reset_vis_drag(m);
+                    tui_open_sources_drawer(m, SourcesDrawerFocus.SourcesList);
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if ch == 'f' || ch == '4' {
+                    tui_reset_vis_drag(m);
+                    m.zen_cassette = false;
+                    m.show_dsp_modal = false;
+                    m.show_focus = if ch == '4' { true } else { !m.show_focus };
+                    return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'T' {
                     tui_open_vis_picker(m, 2);
                     return loon_terminal::LoopAction.Draw;
                 }
-                if ch == 't' && (m.screen != TuiScreen.QueueSources || m.zen_cassette) {
+                if ch == 't' && !m.show_focus && (m.screen != TuiScreen.QueueSources || m.zen_cassette) {
                     tui_set_active_theme(m, m.active_theme + 1);
                     model_set_status(m, str("Theme: ", tui_theme_get_name(m.active_theme)));
                     return loon_terminal::LoopAction.Draw;
                 }
-                if ch == 'w' && (m.screen != TuiScreen.QueueSources || m.zen_cassette) {
+                if ch == 'w' && !m.show_focus && (m.screen != TuiScreen.QueueSources || m.zen_cassette) {
                     tui_open_vis_picker(m, 0);
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'z' {
                     tui_reset_vis_drag(m);
+                    m.show_focus = false;
                     m.zen_cassette = !m.zen_cassette;
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == '1' {
                     tui_reset_vis_drag(m);
                     m.zen_cassette = false;
+                    m.show_focus = false;
                     m.show_dsp_modal = false;
                     m.screen = TuiScreen.EqAnalysis;
                     return loon_terminal::LoopAction.Draw;
@@ -2030,6 +2202,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if ch == '2' {
                     tui_reset_vis_drag(m);
                     m.zen_cassette = false;
+                    m.show_focus = false;
                     m.show_dsp_modal = false;
                     m.screen = TuiScreen.Visualizer;
                     return loon_terminal::LoopAction.Draw;
@@ -2037,11 +2210,16 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                 if ch == '3' {
                     tui_reset_vis_drag(m);
                     m.zen_cassette = false;
+                    m.show_focus = false;
                     m.screen = TuiScreen.QueueSources;
                     return loon_terminal::LoopAction.Draw;
                 }
                 if key.code == loon_terminal::KeyCode.Character && ch == ' ' {
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
+                    if model_ext_allows_play_toggle(m) {
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
+                    } else {
+                        model_set_status(m, "Play/Pause disabled by active source");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == '>' || ch == '.' {
@@ -2054,14 +2232,36 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetRate, arg_f64: m.snap.playback_rate, .. });
                     return loon_terminal::LoopAction.Draw;
                 }
-                if ch == '+' || ch == '=' {
-                    m.snap.volume = clamp(m.snap.volume + 0.05, 0.0, 2.0);
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: 0.05, .. });
+                if ch == '=' || (ch == '+' && !tui_plus_is_local_bind(m)) {
+                    if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME) {
+                        if m.snap.ext_active {
+                            let pct = clamp((m.snap.ext_volume as i64) + 5, 0, 100);
+                            m.snap.ext_volume = pct as! u8;
+                            m.snap.volume = pct / 100.0;
+                            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolume, arg_f64: m.snap.volume, .. });
+                        } else {
+                            m.snap.volume = clamp(m.snap.volume + 0.05, 0.0, 2.0);
+                            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: 0.05, .. });
+                        }
+                    } else {
+                        model_set_status(m, "Volume disabled by active source");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == '-' {
-                    m.snap.volume = clamp(m.snap.volume - 0.05, 0.0, 2.0);
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: -0.05, .. });
+                    if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME) {
+                        if m.snap.ext_active {
+                            let pct = clamp((m.snap.ext_volume as i64) - 5, 0, 100);
+                            m.snap.ext_volume = pct as! u8;
+                            m.snap.volume = pct / 100.0;
+                            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolume, arg_f64: m.snap.volume, .. });
+                        } else {
+                            m.snap.volume = clamp(m.snap.volume - 0.05, 0.0, 2.0);
+                            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: -0.05, .. });
+                        }
+                    } else {
+                        model_set_status(m, "Volume disabled by active source");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'v' {
@@ -2079,33 +2279,56 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     model_set_status(m, if m.vis_layout.show_meter_rail { "Meters rail: ON" } else { "Meters rail: OFF" });
                     return loon_terminal::LoopAction.Draw;
                 }
-                if ch == 'n' && !(m.screen == TuiScreen.QueueSources && !m.zen_cassette && !m.show_dsp_modal && m.q_focus == QueueSubFocus.Playlists) {
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                if ch == 'n' {
+                    if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_NEXT) {
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                    } else {
+                        model_set_status(m, "Next disabled by active source");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'N' {
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
+                    if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_PREV) {
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
+                    } else {
+                        model_set_status(m, "Prev disabled by active source");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'o' {
-                    m.snap.recording = !m.snap.recording;
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
-                    model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                    if model_policy_allows_record(m) {
+                        m.snap.recording = !m.snap.recording;
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
+                        model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                    } else {
+                        model_set_status(m, "Recording disabled by active source policy");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'O' {
-                    if m.offline_mode { m.snap.clip_count += 1; }
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
-                    model_set_status(m, "Saved 15s DVR clip");
+                    if model_policy_allows_dvr(m) {
+                        if m.offline_mode { m.snap.clip_count += 1; }
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
+                        model_set_status(m, "Saved 15s DVR clip");
+                    } else {
+                        model_set_status(m, "DVR clip disabled by active source policy");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if ch == 'W' {
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. });
-                    model_set_status(m, if m.snap.cued_active { "Swap A <-> B" } else { "Swap A/B sent" });
+                    if model_policy_allows_crossfade(m) {
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.DeckSwap, .. });
+                        model_set_status(m, if m.snap.cued_active { "Swap A <-> B" } else { "Swap A/B sent" });
+                    } else {
+                        model_set_status(m, "Deck swap disabled by active source policy");
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if m.zen_cassette {
                     return tui_handle_vis_key(m, key);
+                }
+                if m.show_focus {
+                    return tui_handle_focus_key(m, key);
                 }
             }
 
@@ -2160,6 +2383,14 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     if tui_seek_from_mouse(m, mx) { return loon_terminal::LoopAction.Draw; }
                     return loon_terminal::LoopAction.Wait;
                 }
+                if m.mouse_drag == MouseDragTarget.FocusSeek {
+                    if tui_focus_seek_at(m, mx) { return loon_terminal::LoopAction.Draw; }
+                    return loon_terminal::LoopAction.Wait;
+                }
+                if m.mouse_drag == MouseDragTarget.FocusVol {
+                    if tui_focus_vol_at(m, mx) { return loon_terminal::LoopAction.Draw; }
+                    return loon_terminal::LoopAction.Wait;
+                }
                 if m.mouse_drag == MouseDragTarget.EqDivider && m.eq_view_rect.height >= 12 {
                     let max_top = max(6, m.eq_view_rect.height - 6);
                     let target_h = clamp(m.eq_drag_start_h + (my - m.eq_drag_start_y), 6, max_top);
@@ -2180,9 +2411,15 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     return loon_terminal::LoopAction.Wait;
                 }
                 if m.mouse_drag == MouseDragTarget.FooterVol && m.vol_rect.width > 0 {
+                    guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME) else {
+                        return loon_terminal::LoopAction.Wait;
+                    }
                     let span_w = max(8, m.vol_rect.width + 6);
-                    let frac = clamp((mx - (m.vol_rect.x - 3)) / (span_w * 1.0), 0.0, 1.5);
+                    let frac = clamp((mx - (m.vol_rect.x - 3)) / (span_w * 1.0), 0.0, if m.snap.ext_active { 1.0 } else { 1.5 });
                     m.snap.volume = frac;
+                    if m.snap.ext_active {
+                        m.snap.ext_volume = clamp((frac * 100.0 + 0.5) as! i64, 0, 100) as! u8;
+                    }
                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolume, arg_f64: frac, .. });
                     return loon_terminal::LoopAction.Draw;
                 }
@@ -2225,10 +2462,24 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         return loon_terminal::LoopAction.Draw;
                     }
                     if tui_in_rect(m.vol_rect, mx, my) {
+                        guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME) else {
+                            model_set_status(m, "Volume disabled by active source");
+                            return loon_terminal::LoopAction.Draw;
+                        }
                         let dv = if up { 0.03 } else { -0.03 };
-                        m.snap.volume = clamp(m.snap.volume + dv, 0.0, 2.0);
-                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: dv, .. });
+                        m.snap.volume = clamp(m.snap.volume + dv, 0.0, if m.snap.ext_active { 1.0 } else { 2.0 });
+                        if m.snap.ext_active {
+                            m.snap.ext_volume = clamp((m.snap.volume * 100.0 + 0.5) as! i64, 0, 100) as! u8;
+                            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolume, arg_f64: m.snap.volume, .. });
+                        } else {
+                            tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: dv, .. });
+                        }
                         return loon_terminal::LoopAction.Draw;
+                    }
+                    if m.show_sources_drawer && !m.show_help {
+                        let res = tui_sources_handle_mouse(m, event, mx, my, false);
+                        if res != loon_terminal::LoopAction.Wait { return res; }
+                        return loon_terminal::LoopAction.Wait;
                     }
                     if m.show_vis_picker {
                         let total = tui_vis_picker_count_for(m, m.vis_picker_tab);
@@ -2280,13 +2531,21 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                             }
                         }
                     }
-                    if !m.zen_cassette && !m.show_help && !m.show_vis_picker && m.screen == TuiScreen.QueueSources {
-                        if m.show_dsp_modal { return loon_terminal::LoopAction.Wait; }
+                    if !m.zen_cassette && !m.show_help && !m.show_focus && !m.show_vis_picker && m.screen == TuiScreen.QueueSources {
+                        if m.show_dsp_modal || m.pl_modal_open || m.pl_creating { return loon_terminal::LoopAction.Wait; }
                         if tui_handle_queue_mouse_scroll(m, mx, my, up) { return loon_terminal::LoopAction.Draw; }
                     }
+                    guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME) else {
+                        return loon_terminal::LoopAction.Wait;
+                    }
                     let d = if up { 0.03 } else { -0.03 };
-                    m.snap.volume = clamp(m.snap.volume + d, 0.0, 2.0);
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: d, .. });
+                    m.snap.volume = clamp(m.snap.volume + d, 0.0, if m.snap.ext_active { 1.0 } else { 2.0 });
+                    if m.snap.ext_active {
+                        m.snap.ext_volume = clamp((m.snap.volume * 100.0 + 0.5) as! i64, 0, 100) as! u8;
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolume, arg_f64: m.snap.volume, .. });
+                    } else {
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: d, .. });
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 return loon_terminal::LoopAction.Wait;
@@ -2319,12 +2578,43 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     m.show_help = !m.show_help;
                     return loon_terminal::LoopAction.Draw;
                 }
+                if m.show_help {
+                    if g_ui_hits.hit_id(mx, my) == "help_close" {
+                        m.show_help = false;
+                        return loon_terminal::LoopAction.Draw;
+                    }
+                    return loon_terminal::LoopAction.Wait;
+                }
+                if tui_in_rect(m.tab_sources_rect, mx, my) {
+                    tui_reset_vis_drag(m);
+                    m.mouse_drag = MouseDragTarget.None;
+                    if m.show_sources_drawer {
+                        m.show_sources_drawer = false;
+                        m.sources_cfg_editing = false;
+                    } else {
+                        tui_open_sources_drawer(m, SourcesDrawerFocus.SourcesList);
+                    }
+                    return loon_terminal::LoopAction.Draw;
+                }
+                if m.show_sources_drawer {
+                    return tui_sources_handle_mouse(m, event, mx, my, is_dbl);
+                }
+                if tui_in_rect(m.tab_focus_rect, mx, my) {
+                    tui_reset_vis_drag(m);
+                    m.mouse_drag = MouseDragTarget.None;
+                    m.show_vis_picker = false;
+                    m.show_dsp_modal = false;
+                    m.zen_cassette = false;
+                    m.show_focus = !m.show_focus;
+                    return loon_terminal::LoopAction.Draw;
+                }
                 if tui_in_rect(m.tape_btn_rect, mx, my) {
                     tui_reset_vis_drag(m);
                     m.mouse_drag = MouseDragTarget.None;
                     m.show_vis_picker = false;
                     m.show_dsp_modal = false;
                     m.show_help = false;
+                    m.show_focus = false;
                     m.zen_cassette = !m.zen_cassette;
                     return loon_terminal::LoopAction.Draw;
                 }
@@ -2335,6 +2625,7 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         m.show_vis_picker = false;
                         m.show_dsp_modal = false;
                         m.show_help = false;
+                        m.show_focus = false;
                         m.zen_cassette = false;
                         m.screen = if ti == 0 {
                             TuiScreen.EqAnalysis
@@ -2346,8 +2637,13 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         return loon_terminal::LoopAction.Draw;
                     }
                 }
-                if !m.zen_cassette && !m.show_help && m.screen == TuiScreen.QueueSources && m.show_dsp_modal {
-                    return tui_handle_dsp_modal_mouse(m, mx, my);
+                if !m.zen_cassette && !m.show_focus && m.screen == TuiScreen.QueueSources {
+                    if m.show_dsp_modal {
+                        return tui_handle_dsp_modal_mouse(m, mx, my);
+                    }
+                    if m.pl_modal_open || m.pl_creating {
+                        return tui_handle_pl_modal_mouse(m, mx, my);
+                    }
                 }
                 if tui_in_rect(m.eq_footer_rect, mx, my) {
                     m.snap.eq_bypass = !m.snap.eq_bypass;
@@ -2362,21 +2658,36 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     return loon_terminal::LoopAction.Draw;
                 }
                 if tui_in_rect(m.vol_rect, mx, my) {
+                    guard model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_VOLUME) else {
+                        model_set_status(m, "Volume disabled by active source");
+                        return loon_terminal::LoopAction.Draw;
+                    }
                     m.mouse_drag = MouseDragTarget.FooterVol;
                     let half_x = m.vol_rect.x + m.vol_rect.width / 2;
                     let dv = if mx < half_x { -0.05 } else { 0.05 };
-                    m.snap.volume = clamp(m.snap.volume + dv, 0.0, 2.0);
-                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: dv, .. });
+                    m.snap.volume = clamp(m.snap.volume + dv, 0.0, if m.snap.ext_active { 1.0 } else { 2.0 });
+                    if m.snap.ext_active {
+                        m.snap.ext_volume = clamp((m.snap.volume * 100.0 + 0.5) as! i64, 0, 100) as! u8;
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolume, arg_f64: m.snap.volume, .. });
+                    } else {
+                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVolumeRel, arg_f64: dv, .. });
+                    }
                     return loon_terminal::LoopAction.Draw;
                 }
                 if m.show_vis_picker {
                     return tui_handle_vis_picker_mouse(m, mx, my, is_dbl);
                 }
-                if tui_in_rect(m.seek_rect, mx, my) && m.snap.duration_ms > 0 {
+                if tui_in_rect(m.seek_rect, mx, my) && model_effective_dur_ms(m) > 0 {
                     m.mouse_drag = MouseDragTarget.TimelineSeek;
                     if tui_seek_from_mouse(m, mx) {
                         return loon_terminal::LoopAction.Draw;
                     }
+                }
+                if m.show_focus && !m.zen_cassette && !m.show_help {
+                    let hit_id = g_ui_hits.hit_id(mx, my);
+                    let fact = tui_handle_focus_hit(m, hit_id, mx);
+                    if fact != loon_terminal::LoopAction.Wait { return fact; }
+                    return loon_terminal::LoopAction.Wait;
                 }
                 if !m.zen_cassette && !m.show_help && tui_in_rect(m.meter_mode_rect, mx, my) {
                     m.vu_analog = !m.vu_analog;
@@ -2395,22 +2706,42 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                         for bi in 6 {
                             if rx >= TUI_ZEN_BTN_X0[bi] && rx < TUI_ZEN_BTN_X1[bi] {
                                 if bi == 0 {
-                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
+                                    if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_PREV) {
+                                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Prev, .. });
+                                    } else {
+                                        model_set_status(m, "Prev disabled by active source");
+                                    }
                                 } else if bi == 1 {
-                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
+                                    if model_ext_allows_play_toggle(m) {
+                                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Toggle, .. });
+                                    } else {
+                                        model_set_status(m, "Play/Pause disabled by active source");
+                                    }
                                 } else if bi == 2 {
                                     m.snap.vis_tap_pre_eq = !m.snap.vis_tap_pre_eq;
                                     tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetVisTapPreEq, arg_bool: m.snap.vis_tap_pre_eq, .. });
                                 } else if bi == 3 {
-                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                                    if model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_NEXT) {
+                                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.Next, .. });
+                                    } else {
+                                        model_set_status(m, "Next disabled by active source");
+                                    }
                                 } else if bi == 4 {
-                                    m.snap.recording = !m.snap.recording;
-                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
-                                    model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                                    if model_policy_allows_record(m) {
+                                        m.snap.recording = !m.snap.recording;
+                                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.RecordToggle, .. });
+                                        model_set_status(m, if m.snap.recording { "REC ON" } else { "REC saved WAV" });
+                                    } else {
+                                        model_set_status(m, "Recording disabled by active source policy");
+                                    }
                                 } else {
-                                    if m.offline_mode { m.snap.clip_count += 1; }
-                                    tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
-                                    model_set_status(m, "Saved 15s DVR clip");
+                                    if model_policy_allows_dvr(m) {
+                                        if m.offline_mode { m.snap.clip_count += 1; }
+                                        tui_emit(m, kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SaveClip, arg_i64: 15, .. });
+                                        model_set_status(m, "Saved 15s DVR clip");
+                                    } else {
+                                        model_set_status(m, "DVR clip disabled by active source policy");
+                                    }
                                 }
                                 return loon_terminal::LoopAction.Draw;
                             }
@@ -2418,6 +2749,18 @@ fn tui_handle_event(m: TuiModel&, event: loon_terminal::Event, payload: const u8
                     }
                 }
                 if !m.zen_cassette && !m.show_help && m.screen == TuiScreen.EqAnalysis {
+                    if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_add_btn_rect, mx, my) {
+                        let _ = tui_eq_add_band(m);
+                        return loon_terminal::LoopAction.Draw;
+                    }
+                    if m.show_presets && g_ui_hits.hit_id(mx, my) == "eq_pres_close" {
+                        m.show_presets = false;
+                        return loon_terminal::LoopAction.Draw;
+                    }
+                    if m.show_apo_drawer && g_ui_hits.hit_id(mx, my) == "eq_apo_close" {
+                        m.show_apo_drawer = false;
+                        return loon_terminal::LoopAction.Draw;
+                    }
                     if !m.show_presets && !m.show_apo_drawer && tui_in_rect(m.eq_div_rect, mx, my) {
                         if is_dbl {
                             m.eq_split_pct = 48;

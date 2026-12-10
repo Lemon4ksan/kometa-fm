@@ -27,10 +27,13 @@ import .milk_projectm;
 import .milk_render;
 import .vis_widgets;
 import .client;
+import .cover_worker;
 import .render;
 import .views_eq;
 import .views_vis;
 import .views_queue;
+import .views_focus;
+import .views_sources;
 import .input;
 import .app;
 

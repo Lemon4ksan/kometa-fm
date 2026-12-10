@@ -69,6 +69,9 @@ fn main() {
         exit(1);
     }
 
+    var tok_buf: u8[>..] = [];
+    let _ = kometa_tui::tui_read_daemon_token(dir_ovr[..], tok_buf);
+
     for uri_i in open_uris.len {
         var clean: u8[>..] = [];
         kometa_tui::tui_clean_dropped_uri(open_uris[uri_i], clean);
@@ -82,13 +85,14 @@ fn main() {
                 ..
             };
             kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, clean[..]);
-            let _ = kometa_tui::tui_http_post_cmd(port, cmd);
+            let _ = kometa_tui::tui_http_post_cmd(port, cmd, tok_buf[..]);
         }
     }
 
     var model = kometa_tui::TuiModel { .. };
     kometa_tui::model_init(model);
     model.port = port;
+    let _ = kometa_tui::tui_sync_daemon_token(model, dir_ovr[..]);
     model.show_welcome = kometa_tui::tui_mark_first_open(dir_ovr[..]);
     kometa_tui::tui_theme_ensure_init();
     var ddir: u8[>..] = [];

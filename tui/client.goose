@@ -19,7 +19,9 @@ namespace wcli = wing_client;
 namespace wire = wing_wire;
 
 struct TuiWsArgs {
-    port: u16 = 0,
+    port:      u16     = 0,
+    token:     u8[128] = [0; 128],
+    token_len: u8      = 0,
 }
 
 struct TuiWsStatusMsg {
@@ -43,16 +45,26 @@ struct TuiWsPlaylistsMsg {
     playlists: kometa_ipc::DaemonPlaylistList = kometa_ipc::DaemonPlaylistList { .. },
 }
 
+struct TuiWsPluginUiMsg {
+    ui: kometa_ipc::PluginUiTreeJson = kometa_ipc::PluginUiTreeJson { .. },
+}
+
 struct TuiWsReqMsg {
-    cmd: kometa_ipc::DaemonCmd = kometa_ipc::DaemonCmd { .. },
+    cmd:       kometa_ipc::DaemonCmd = kometa_ipc::DaemonCmd { .. },
+    token:     u8[128]               = [0; 128],
+    token_len: u8                    = 0,
 }
 
 struct TuiWsStopMsg {
     stop: bool = true,
 }
 
-fn tui_ws_send_req(cmd: const kometa_ipc::DaemonCmd&) -> bool {
-    return qput(TuiWsReqMsg { cmd: cmd });
+fn tui_ws_send_req(cmd: const kometa_ipc::DaemonCmd&, token: const u8[:] = "") -> bool {
+    var msg = TuiWsReqMsg { cmd: cmd, .. };
+    if token.len > 0 {
+        kometa_ipc::ipc_set_text8(msg.token[..], msg.token_len, token);
+    }
+    return qput(msg);
 }
 
 fn tui_ws_request_stop() -> bool {
@@ -72,6 +84,7 @@ fn tui_http_request(
     req_body:     const u8[:],
     out_status:   i64&,
     out_body:     u8[>..]&,
+    token:        const u8[:] = "",
 ) -> bool {
     out_status = 0;
     out_body.clear();
@@ -87,6 +100,9 @@ fn tui_http_request(
     let url = str("http://127.0.0.1:", port, route);
     var req = http::new_request(method, url[..]);
     http::set_header(req, "Connection", "close");
+    if token.len > 0 {
+        http::set_header(req, "X-Kometa-Token", token);
+    }
     if content_type.len > 0 {
         http::set_header(req, "Content-Type", content_type);
     }
@@ -117,17 +133,18 @@ fn tui_http_post_ok(
     route:        const u8[:],
     content_type: const u8[:],
     req_body:     const u8[:],
+    token:        const u8[:] = "",
 ) -> bool {
     var status: i64     = 0;
     var body:   u8[>..] = [];
-    return tui_http_request(port, "POST", route, content_type, req_body, status, body) && status == 200;
+    return tui_http_request(port, "POST", route, content_type, req_body, status, body, token) && status == 200;
 }
 
 // Sends `cmd` synchronously via HTTP `POST /api/v1/cmd`.
-fn tui_http_post_cmd(port: u16, cmd: const kometa_ipc::DaemonCmd&) -> bool {
+fn tui_http_post_cmd(port: u16, cmd: const kometa_ipc::DaemonCmd&, token: const u8[:] = "") -> bool {
     var json_cmd: u8[>..] = [];
     guard kometa_ipc::cmd_to_json(cmd, json_cmd) else { return false; }
-    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_CMD, "application/json", json_cmd[..]);
+    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_CMD, "application/json", json_cmd[..], token);
 }
 
 // Fetches saved EQ preset names via HTTP `GET /api/v1/presets`.
@@ -143,9 +160,9 @@ fn tui_http_get_apo(port: u16, out_apo: u8[>..]&) -> bool {
 }
 
 // Uploads raw Equalizer APO `.txt` rules via `POST /api/v1/eq/apo`.
-fn tui_http_post_apo(port: u16, apo_txt: const u8[:]) -> bool {
+fn tui_http_post_apo(port: u16, apo_txt: const u8[:], token: const u8[:] = "") -> bool {
     guard apo_txt.len > 0 && apo_txt.len <= 4096 else { return false; }
-    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_EQ_APO, "text/plain", apo_txt);
+    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_EQ_APO, "text/plain", apo_txt, token);
 }
 
 fn tui_parse_queue_rev_json(raw: const u8[:], out_rev: u64&) -> bool {
@@ -182,7 +199,7 @@ fn tui_http_get_playlists(port: u16, out_list: kometa_ipc::DaemonPlaylistList&) 
 }
 
 // Sends a playlist CRUD request (`load` | `save` | `new` | `delete`) via HTTP `POST /api/v1/playlists`.
-fn tui_http_post_playlist(port: u16, action: const u8[:], name: const u8[:]) -> bool {
+fn tui_http_post_playlist(port: u16, action: const u8[:], name: const u8[:], token: const u8[:] = "") -> bool {
     guard action.len > 0 && name.len > 0 && name.len <= 512 else { return false; }
     var json_body: u8[>..] = [];
     json_body.append("{\"action\":");
@@ -190,7 +207,133 @@ fn tui_http_post_playlist(port: u16, action: const u8[:], name: const u8[:]) -> 
     json_body.append(",\"name\":");
     json::format_string(json_body, name);
     json_body.push('}');
-    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_PLAYLISTS, "application/json", json_body[..]);
+    return tui_http_post_ok(port, kometa_ipc::API_ROUTE_PLAYLISTS, "application/json", json_body[..], token);
+}
+
+fn tui_client_is_safe_source_id(id: const u8[:]) -> bool {
+    guard id.len > 0 && id.len <= 32 else { return false; }
+    for b in id {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-';
+        if !ok { return false; }
+    }
+    return true;
+}
+
+// Reads the `X-Kometa-Token` secret from `<data_dir>/daemon.json`.
+//
+// Example:
+//   // daemon.json: {"pid": 123, "port": 18080, "token": "abcd..."}
+//   tui_read_daemon_token(dir, tok) -> true, tok = "abcd..."
+fn tui_read_daemon_token(override_dir: const u8[:], out_token: u8[>..]&) -> bool {
+    out_token.clear();
+    var ddir: u8[>..] = [];
+    guard kometa_ipc::resolve_data_dir(override_dir, ddir) && ddir.len > 0 else { return false; }
+    var path: u8[>..] = [];
+    kometa_ipc::ipc_path_join(ddir[..], kometa_ipc::LOCKFILE_NAME, path);
+    var raw: u8[>..] = [];
+    guard read_file(path[..], raw) && raw.len > 0 else { return false; }
+
+    var r = json::reader(raw[..]);
+    var scratch:   u8[>..]   = [];
+    var tok_found: u8[..128] = [];
+    json::each_member(r) { key =>
+        if key == "token" {
+            let tok = json::read_string(r, scratch);
+            if tok.len > 0 && tok.len <= 128 {
+                tok_found.clear();
+                tok_found.append(tok);
+            }
+        } else {
+            json::skip(r);
+        }
+    };
+    guard json::finish(r) else {
+        return false;
+    }
+    out_token.append(tok_found[..]);
+    return out_token.len > 0;
+}
+
+// Fetches discovered source plugins via HTTP `GET /api/v1/sources`.
+fn tui_http_get_sources(port: u16, out_body: u8[>..]&) -> bool {
+    return tui_http_get_ok(port, kometa_ipc::API_ROUTE_SOURCES, out_body);
+}
+
+// Fetches hardware output/capture audio devices (`GET /api/v1/devices`, falling back to `/api/v1/audio/devices`).
+fn tui_http_get_devices(port: u16, out_body: u8[>..]&) -> bool {
+    var status: i64 = 0;
+    if tui_http_request(port, "GET", "/api/v1/devices", "", "", status, out_body) && status == 200 {
+        return true;
+    }
+    if status == 404 {
+        return tui_http_get_ok(port, kometa_ipc::API_ROUTE_AUDIO_DEVS, out_body);
+    }
+    return false;
+}
+
+// Populates `m.data_dir` and reads `X-Kometa-Token` from `<data_dir>/daemon.json` into `m.api_token`.
+fn tui_sync_daemon_token(m: TuiModel&, override_dir: const u8[:]) -> bool {
+    var ddir: u8[>..] = [];
+    if kometa_ipc::resolve_data_dir(override_dir, ddir) && ddir.len > 0 {
+        kometa_ipc::ipc_set_text16(m.data_dir[..], m.data_dir_len, ddir[..]);
+    }
+    var tok: u8[>..] = [];
+    guard tui_read_daemon_token(override_dir, tok) else { return false; }
+    kometa_ipc::ipc_set_text8(m.api_token[..], m.api_token_len, tok[..]);
+    return m.api_token_len > 0;
+}
+
+// Saves a source plugin's configuration (`POST /api/v1/sources/<id>/config`, fallback `/api/v1/sources/config`).
+fn tui_http_post_source_config(
+    port:      u16,
+    source_id: const u8[:],
+    json_body: const u8[:],
+    token:     const u8[:],
+) -> bool {
+    guard tui_client_is_safe_source_id(source_id) && json_body.len > 0 else { return false; }
+    let route = str("/api/v1/sources/", source_id, "/config");
+    var status: i64     = 0;
+    var resp:   u8[>..] = [];
+    if tui_http_request(port, "POST", route[..], "application/json", json_body, status, resp, token) && status == 200 {
+        return true;
+    }
+    if status == 404 {
+        return tui_http_post_ok(port, kometa_ipc::API_ROUTE_SOURCES_CFG, "application/json", json_body, token);
+    }
+    return false;
+}
+
+// Sends a source plugin UI/control action (`POST /api/v1/sources/<id>/action`).
+fn tui_http_post_source_action(
+    port:      u16,
+    source_id: const u8[:],
+    json_body: const u8[:],
+    token:     const u8[:],
+) -> bool {
+    guard tui_client_is_safe_source_id(source_id) && json_body.len > 0 else { return false; }
+    let route = str("/api/v1/sources/", source_id, "/action");
+    var status: i64     = 0;
+    var resp:   u8[>..] = [];
+    return tui_http_request(port, "POST", route[..], "application/json", json_body, status, resp, token) && status == 200;
+}
+
+// Stops/deactivates the active external source (`POST /api/v1/sources/stop`, fallback `SourceDeactivate`).
+fn tui_http_post_source_stop(port: u16, source_id: const u8[:], token: const u8[:]) -> bool {
+    var body: u8[>..] = [];
+    body.append("{\"id\":");
+    json::format_string(body, source_id);
+    body.push('}');
+    var status: i64     = 0;
+    var resp:   u8[>..] = [];
+    if tui_http_request(port, "POST", "/api/v1/sources/stop", "application/json", body[..], status, resp, token) && status == 200 {
+        return true;
+    }
+    if status == 404 {
+        var cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SourceDeactivate, .. };
+        if source_id.len > 0 { kometa_ipc::ipc_set_text16(cmd.text, cmd.text_len, source_id); }
+        return tui_http_post_cmd(port, cmd, token);
+    }
+    return false;
 }
 // Marks and reports whether this is the first launch under `<data_dir>`.
 fn tui_mark_first_open(override_dir: const u8[:]) -> bool {
@@ -250,6 +393,7 @@ fn tui_ws_dial(port: u16, conn: rt::WsConn&) -> bool {
     }
     let _ = rt::ws_send_text(conn, "sub:state");
     let _ = rt::ws_send_text(conn, "sub:vis");
+    let _ = rt::ws_send_text(conn, "sub:plugin_ui");
     return true;
 }
 
@@ -261,6 +405,7 @@ fn tui_ws_drain_queues() {
     loop { let _, ok = qpoll<TuiWsVisMsg>(); if !ok { break; } }
     loop { let _, ok = qpoll<TuiWsQueueMsg>(); if !ok { break; } }
     loop { let _, ok = qpoll<TuiWsPlaylistsMsg>(); if !ok { break; } }
+    loop { let _, ok = qpoll<TuiWsPluginUiMsg>(); if !ok { break; } }
 }
 
 fn tui_ws_sync_queue(port: u16, last_q_rev: u64&, snap_rev: u64) {
@@ -296,7 +441,12 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
         loop {
             let req, has_req = qpoll<TuiWsReqMsg>();
             if !has_req { break; }
-            let _ = tui_http_post_cmd(args.port, req.cmd);
+            let tok = if req.token_len > 0 {
+                kometa_ipc::ipc_text(req.token[..], req.token_len)
+            } else {
+                kometa_ipc::ipc_text(args.token[..], args.token_len)
+            };
+            let _ = tui_http_post_cmd(args.port, req.cmd, tok);
         }
         if stop_req { break; }
 
@@ -319,14 +469,22 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
         let rc = rt::ws_recv_frame(conn, op, payload, 25);
         if rc == 1 {
             if op == rfc::WS_OPCODE_TEXT {
-                var snap = kometa_ipc::DaemonStateSnapshot { .. };
-                if kometa_ipc::snapshot_from_json(payload[..], snap) {
-                    let _ = qput(TuiWsStateMsg { snap: snap });
-                    if snap.queue_rev != last_q_rev {
-                        tui_ws_sync_queue(args.port, last_q_rev, snap.queue_rev);
+                if kometa_ipc::plugin_ws_msg_type(payload[..]) == kometa_ipc::PluginWsMsgKind.PluginUi {
+                    var ui_msg = kometa_ipc::PluginUiTreeJson { .. };
+                    var ui_tree = kometa_ipc::UiTree { .. };
+                    if kometa_ipc::plugin_ui_to_msg(payload[..], ui_msg, ui_tree) {
+                        let _ = qput(TuiWsPluginUiMsg { ui: ui_msg });
                     }
-                    if snap.playlist_rev != last_pl_rev {
-                        tui_ws_sync_playlists(args.port, last_pl_rev, snap.playlist_rev);
+                } else {
+                    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+                    if kometa_ipc::snapshot_from_json(payload[..], snap) {
+                        let _ = qput(TuiWsStateMsg { snap: snap });
+                        if snap.queue_rev != last_q_rev {
+                            tui_ws_sync_queue(args.port, last_q_rev, snap.queue_rev);
+                        }
+                        if snap.playlist_rev != last_pl_rev {
+                            tui_ws_sync_playlists(args.port, last_pl_rev, snap.playlist_rev);
+                        }
                     }
                 }
             } else if op == rfc::WS_OPCODE_BINARY {

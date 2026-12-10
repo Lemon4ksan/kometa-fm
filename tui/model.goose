@@ -7,16 +7,20 @@
 namespace kometa_tui;
 
 import std;
+import os;
 import json;
 import loon from "../vendor/loon";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 
-const TUI_EQ_CURVE_POINTS:    i64 = 128;
-const TUI_GONIO_TRAIL_FRAMES: i64 = 8;
-const TUI_GONIO_FRAME_PTS:    i64 = 32;
-const TUI_ZEN_BAR_W_CORE:     i32 = 47;
-const TUI_ZEN_BAR_W:          i32 = 64;
+const TUI_EQ_CURVE_POINTS:     i64 = 128;
+const TUI_GONIO_TRAIL_FRAMES:  i64 = 8;
+const TUI_GONIO_FRAME_PTS:     i64 = 32;
+const TUI_ZEN_BAR_W_CORE:      i32 = 47;
+const TUI_ZEN_BAR_W:           i32 = 64;
+const TUI_SOURCES_CAP:         i64 = 16;
+const TUI_AUDIO_DEVS_CAP:      i64 = 16;
+const TUI_SOURCE_SETTINGS_CAP: i64 = 16;
 
 // Shared button coordinates for Tab 1 Preset Strip (`[Flat] [Warm] [Vocal] [Bass] [Radio] │ [Byp:--] [Auto:--] │ [m:Param]`).
 const TUI_EQ_PILL_X0: i32[8] = [0, 7, 14, 22, 29, 39, 48, 60];
@@ -47,6 +51,13 @@ enum QueueSubFocus {
     DspGen,
 }
 
+enum SourcesDrawerFocus {
+    SourcesList,
+    DevicesList,
+    SettingsPane,
+    PluginUiPane,
+}
+
 enum NumEditTarget {
     None,
     ParamFreq,
@@ -65,6 +76,8 @@ enum MouseDragTarget {
     FooterVol,
     QueueDivider,
     QueueRightDivider,
+    FocusSeek,
+    FocusVol,
 }
 
 // Standalone flat queue entry and 128-slot cache (kept outside `TuiModel` to avoid bloating it by ~50 KB).
@@ -85,147 +98,273 @@ struct TuiFullQueueCache {
     items:  TuiQueueEntry[128] = [TuiQueueEntry { .. }; 128],
 }
 
+// Flat POD audio endpoint metadata decoded from `/api/v1/devices`.
+struct TuiAudioDeviceItem {
+    id:         u8[128] = [0; 128],
+    id_len:     u8      = 0,
+    name:       u8[96]  = [0; 96],
+    name_len:   u8      = 0,
+    is_default: bool    = false,
+}
+
+// Flat POD output and capture device lists decoded from `/api/v1/devices`.
+struct TuiAudioDevicesCatalog {
+    rev:              u64                    = 0,
+    loaded:           bool                   = false,
+    backend_idx:      u8                     = 0,
+    backend_name:     u8[32]                 = [0; 32],
+    backend_name_len: u8                     = 0,
+    active_out_id:    u8[128]                = [0; 128],
+    active_out_len:   u8                     = 0,
+    active_cap_id:    u8[128]                = [0; 128],
+    active_cap_len:   u8                     = 0,
+    out_count:        i64                    = 0,
+    out_devs:         TuiAudioDeviceItem[16] = [TuiAudioDeviceItem { .. }; 16],
+    cap_count:        i64                    = 0,
+    cap_devs:         TuiAudioDeviceItem[16] = [TuiAudioDeviceItem { .. }; 16],
+}
+
+// Flat POD editable value for one field in a plugin's `settings_schema`.
+struct TuiSourceSettingVal {
+    key:             u8[32]                        = [0; 32],
+    key_len:         u8                            = 0,
+    label:           u8[48]                        = [0; 48],
+    label_len:       u8                            = 0,
+    kind:            kometa_ipc::PluginSettingType = kometa_ipc::PluginSettingType.String,
+    required:        bool                          = false,
+    value:           u8[256]                       = [0; 256],
+    value_len:       u16                           = 0,
+    caret:           i64                           = 0,
+    has_saved:       bool                          = false,
+    dirty:           bool                          = false,
+    bool_val:        bool                          = false,
+    selected_idx:    i64                           = 0,
+    placeholder:     u8[96]                        = [0; 96],
+    placeholder_len: u8                            = 0,
+    options:         u8[48][16]                    = [[0; 48]; 16],
+    option_lens:     u8[16]                        = [0; 16],
+    option_count:    u8                            = 0,
+}
+
+// Flat POD summary entry for an installed source plugin (`/api/v1/sources`).
+struct TuiSourceItem {
+    id:               u8[32]                   = [0; 32],
+    id_len:           u8                       = 0,
+    name:             u8[48]                   = [0; 48],
+    name_len:         u8                       = 0,
+    version:          u8[24]                   = [0; 24],
+    version_len:      u8                       = 0,
+    status:           u8[24]                   = [0; 24],
+    status_len:       u8                       = 0,
+    diag:             u8[96]                   = [0; 96],
+    diag_len:         u8                       = 0,
+    attrib_label:     u8[32]                   = [0; 32],
+    attrib_label_len: u8                       = 0,
+    attrib_url:       u8[128]                  = [0; 128],
+    attrib_url_len:   u8                       = 0,
+    caps_mask:        u32                      = 0,
+    policy:           kometa_ipc::SourcePolicy = kometa_ipc::SourcePolicy { .. },
+    active:           bool                     = false,
+    ready:            bool                     = false,
+}
+
+// Zero-heap source plugin catalog and active-selection settings form stored in `TuiModel`.
+struct TuiSourcesCatalog {
+    rev:            u64                     = 0,
+    loaded:         bool                    = false,
+    active_id:      u8[32]                  = [0; 32],
+    active_id_len:  u8                      = 0,
+    count:          i64                     = 0,
+    items:          TuiSourceItem[16]       = [TuiSourceItem { .. }; 16],
+    raw_json:       u8[16384]               = [0; 16384],
+    raw_len:        u16                     = 0,
+    form_source_id: u8[32]                  = [0; 32],
+    form_id_len:    u8                      = 0,
+    setting_count:  i64                     = 0,
+    settings:       TuiSourceSettingVal[16] = [TuiSourceSettingVal { .. }; 16],
+}
+
 struct TuiModel {
-    screen:              TuiScreen                       = TuiScreen.EqAnalysis,
-    eq_focus:            EqSubFocus                      = EqSubFocus.BandEdit,
-    q_focus:             QueueSubFocus                   = QueueSubFocus.QueueList,
-    show_presets:        bool                            = false,
-    show_apo_drawer:     bool                            = false,
-    selected_band:       i64                             = 0,
-    fader_scroll:        i64                             = 0,
-    selected_gen:        i64                             = 0,
-    show_phase:          bool                            = false,
-    zen_cassette:        bool                            = false,
-    show_help:           bool                            = false,
-    show_welcome:        bool                            = false,
-    vu_analog:           bool                            = false,
-    show_spec_eq:        bool                            = false,
-    reel_phase:          f64                             = 0.0,
-    clip_hold_l:         u8                              = 0,
-    clip_hold_r:         u8                              = 0,
-    lim_hold:            u8                              = 0,
-    last_area_w:         i32                             = 80,
-    last_area_h:         i32                             = 24,
-    eq_plot_rect:        loon::Rect                      = loon::Rect { .. },
-    eq_mode_rect:        loon::Rect                      = loon::Rect { .. },
-    eq_preamp_rect:      loon::Rect                      = loon::Rect { .. },
-    eq_body_rect:        loon::Rect                      = loon::Rect { .. },
-    eq_preset_bar_rect:  loon::Rect                      = loon::Rect { .. },
-    eq_view_rect:        loon::Rect                      = loon::Rect { .. },
-    eq_div_rect:         loon::Rect                      = loon::Rect { .. },
-    eq_split_pct:        i64                             = 48,
-    eq_top_rows:         i32                             = 0,
-    eq_drag_start_y:     i32                             = 0,
-    eq_drag_start_h:     i32                             = 0,
-    eq_fader_y0:         i32                             = 0,
-    eq_fader_h:          i32                             = 0,
-    eq_fader_span:       f64                             = 12.0,
-    seek_rect:           loon::Rect                      = loon::Rect { .. },
-    tab_rects:           loon::Rect[3]                   = [loon::Rect { .. }; 3],
-    tape_btn_rect:       loon::Rect                      = loon::Rect { .. },
-    help_btn_rect:       loon::Rect                      = loon::Rect { .. },
-    vol_rect:            loon::Rect                      = loon::Rect { .. },
-    rate_rect:           loon::Rect                      = loon::Rect { .. },
-    eq_footer_rect:      loon::Rect                      = loon::Rect { .. },
-    mouse_drag:          MouseDragTarget                 = MouseDragTarget.None,
-    meter_mode_rect:     loon::Rect                      = loon::Rect { .. },
-    zen_btns_rect:       loon::Rect                      = loon::Rect { .. },
-    q_list_rect:         loon::Rect                      = loon::Rect { .. },
-    q_view_rect:         loon::Rect                      = loon::Rect { .. },
-    q_div_rect:          loon::Rect                      = loon::Rect { .. },
-    q_right_rect:        loon::Rect                      = loon::Rect { .. },
-    q_rdiv_rect:         loon::Rect                      = loon::Rect { .. },
-    q_pl_rect:           loon::Rect                      = loon::Rect { .. },
-    q_pl_list_rect:      loon::Rect                      = loon::Rect { .. },
-    q_pl_new_rect:       loon::Rect                      = loon::Rect { .. },
-    q_pl_save_rect:      loon::Rect                      = loon::Rect { .. },
-    q_pl_del_rect:       loon::Rect                      = loon::Rect { .. },
-    q_rep_rect:          loon::Rect                      = loon::Rect { .. },
-    q_shuf_rect:         loon::Rect                      = loon::Rect { .. },
-    q_dsp_btn_rect:      loon::Rect                      = loon::Rect { .. },
-    q_browser_rect:      loon::Rect                      = loon::Rect { .. },
-    q_path_rect:         loon::Rect                      = loon::Rect { .. },
-    q_drives_btn_rect:   loon::Rect                      = loon::Rect { .. },
-    q_music_btn_rect:    loon::Rect                      = loon::Rect { .. },
-    q_home_btn_rect:     loon::Rect                      = loon::Rect { .. },
-    q_all_btn_rect:      loon::Rect                      = loon::Rect { .. },
-    q_dsp_modal_rect:    loon::Rect                      = loon::Rect { .. },
-    q_dsp_close_rect:    loon::Rect                      = loon::Rect { .. },
-    q_dsp_ctrl_rects:    loon::Rect[12]                  = [loon::Rect { .. }; 12],
-    picker_rect:         loon::Rect                      = loon::Rect { .. },
-    url_rect:            loon::Rect                      = loon::Rect { .. },
-    dsp_rect:            loon::Rect                      = loon::Rect { .. },
-    q_scroll:            i64                             = 0,
-    browser_scroll:      i64                             = 0,
-    pl_sel:              i64                             = 0,
-    q_split_pct:         i32                             = 54,
-    q_right_split_pct:   i32                             = 42,
-    q_drag_start_x:      i32                             = 0,
-    q_drag_start_y:      i32                             = 0,
-    q_drag_start_pct:    i32                             = 0,
-    show_dsp_modal:      bool                            = false,
-    browser_filter_all:  bool                            = false,
-    browser_path_edit:   bool                            = false,
-    browser_path_len:    u16                             = 0,
-    browser_path_buf:    u8[256]                         = [0; 256],
-    browser_dir:         u8[256]                         = [0; 256],
-    browser_dir_len:     u16                             = 0,
-    pl_creating:         bool                            = false,
-    pl_input:            u8[48]                          = [0; 48],
-    pl_input_len:        u8                              = 0,
-    sel_marquee_gen:     u64                             = 0,
-    browser_marquee_gen: u64                             = 0,
-    num_edit:            NumEditTarget                   = NumEditTarget.None,
-    num_band:            i64                             = 0,
-    num_pristine:        bool                            = false,
-    num_rect:            loon::Rect                      = loon::Rect { .. },
-    last_click_tick:     u64                             = 0,
-    last_click_x:        i32                             = -1,
-    last_click_y:        i32                             = -1,
-    eq_y_span:           f64                             = 12.0,
-    gonio_hist_x:        i8[256]                         = [0; 256],
-    gonio_hist_y:        i8[256]                         = [0; 256],
-    gonio_hist_len:      u8[8]                           = [0; 8],
-    gonio_hist_head:     i64                             = 0,
-    lufs_hist:           i16[128]                        = [-1200; 128],
-    corr_hist:           i8[128]                         = [0; 128],
-    wf_min:              i8[128]                         = [0; 128],
-    wf_max:              i8[128]                         = [0; 128],
-    wf_band_rgb:         u32[128]                        = [0; 128],
-    vis_hist_head:       i64                             = 0,
-    vis_hist_len:        i64                             = 0,
-    active_theme:        i64                             = 0,
-    show_vis_picker:     bool                            = false,
-    vis_picker_tab:      u8                              = 0,
-    vis_picker_sel:      i64                             = 0,
-    vis_picker_rect:     loon::Rect                      = loon::Rect { .. },
-    eq_table:            loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
-    q_table:             loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
-    preset_list:         loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
-    port:                u16                             = 0,
-    connected:           bool                            = false,
-    offline_mode:        bool                            = false,
-    rec_cmds:            kometa_ipc::DaemonCmd[16]       = [kometa_ipc::DaemonCmd { .. }; 16],
-    rec_count:           i64                             = 0,
-    snap:                kometa_ipc::DaemonStateSnapshot = kometa_ipc::DaemonStateSnapshot { .. },
-    vis:                 kometa_ipc::DaemonVisPacket     = kometa_ipc::DaemonVisPacket { .. },
-    presets:             kometa_ipc::DaemonPresetList    = kometa_ipc::DaemonPresetList { .. },
-    playlists:           kometa_ipc::DaemonPlaylistList  = kometa_ipc::DaemonPlaylistList { .. },
-    local_eq:            kometa_dsp::EqualizerRack       = kometa_dsp::EqualizerRack { .. },
-    log_freqs:           f32[128]                        = [0.0; 128],
-    mag_db:              f32[128]                        = [0.0; 128],
-    phase_rad:           f32[128]                        = [0.0; 128],
-    peak_gain_db:        f64                             = 0.0,
-    status_msg:          u8[128]                         = [0; 128],
-    status_len:          u8                              = 0,
-    status_ttl:          u8                              = 0,
-    tick_count:          u64                             = 0,
-    vis_tick:            u64                             = 0,
-    ui_tick:             u64                             = 0,
-    title_marquee_gen:   u64                             = 0,
-    vis_layout:          VisLayoutState                  = VisLayoutState { .. },
-    vis_cfg_path:        u8[256]                         = [0; 256],
-    vis_cfg_len:         u16                             = 0,
+    screen:                TuiScreen                       = TuiScreen.EqAnalysis,
+    eq_focus:              EqSubFocus                      = EqSubFocus.BandEdit,
+    q_focus:               QueueSubFocus                   = QueueSubFocus.QueueList,
+    show_presets:          bool                            = false,
+    show_apo_drawer:       bool                            = false,
+    selected_band:         i64                             = 0,
+    fader_scroll:          i64                             = 0,
+    selected_gen:          i64                             = 0,
+    show_phase:            bool                            = false,
+    zen_cassette:          bool                            = false,
+    show_help:             bool                            = false,
+    show_welcome:          bool                            = false,
+    vu_analog:             bool                            = false,
+    show_spec_eq:          bool                            = false,
+    reel_phase:            f64                             = 0.0,
+    clip_hold_l:           u8                              = 0,
+    clip_hold_r:           u8                              = 0,
+    lim_hold:              u8                              = 0,
+    last_area_w:           i32                             = 80,
+    last_area_h:           i32                             = 24,
+    eq_plot_rect:          loon::Rect                      = loon::Rect { .. },
+    eq_mode_rect:          loon::Rect                      = loon::Rect { .. },
+    eq_preamp_rect:        loon::Rect                      = loon::Rect { .. },
+    eq_body_rect:          loon::Rect                      = loon::Rect { .. },
+    eq_preset_bar_rect:    loon::Rect                      = loon::Rect { .. },
+    eq_view_rect:          loon::Rect                      = loon::Rect { .. },
+    eq_div_rect:           loon::Rect                      = loon::Rect { .. },
+    eq_split_pct:          i64                             = 48,
+    eq_top_rows:           i32                             = 0,
+    eq_drag_start_y:       i32                             = 0,
+    eq_drag_start_h:       i32                             = 0,
+    eq_fader_y0:           i32                             = 0,
+    eq_fader_h:            i32                             = 0,
+    eq_fader_span:         f64                             = 12.0,
+    seek_rect:             loon::Rect                      = loon::Rect { .. },
+    tab_rects:             loon::Rect[3]                   = [loon::Rect { .. }; 3],
+    tab_focus_rect:        loon::Rect                      = loon::Rect { .. },
+    tab_sources_rect:      loon::Rect                      = loon::Rect { .. },
+    tape_btn_rect:         loon::Rect                      = loon::Rect { .. },
+    help_btn_rect:         loon::Rect                      = loon::Rect { .. },
+    vol_rect:              loon::Rect                      = loon::Rect { .. },
+    rate_rect:             loon::Rect                      = loon::Rect { .. },
+    eq_footer_rect:        loon::Rect                      = loon::Rect { .. },
+    mouse_drag:            MouseDragTarget                 = MouseDragTarget.None,
+    meter_mode_rect:       loon::Rect                      = loon::Rect { .. },
+    zen_btns_rect:         loon::Rect                      = loon::Rect { .. },
+    q_list_rect:           loon::Rect                      = loon::Rect { .. },
+    q_view_rect:           loon::Rect                      = loon::Rect { .. },
+    q_div_rect:            loon::Rect                      = loon::Rect { .. },
+    q_right_rect:          loon::Rect                      = loon::Rect { .. },
+    q_rdiv_rect:           loon::Rect                      = loon::Rect { .. },
+    q_pl_rect:             loon::Rect                      = loon::Rect { .. },
+    q_pl_list_rect:        loon::Rect                      = loon::Rect { .. },
+    q_pl_new_rect:         loon::Rect                      = loon::Rect { .. },
+    q_pl_load_rect:        loon::Rect                      = loon::Rect { .. },
+    q_pl_save_rect:        loon::Rect                      = loon::Rect { .. },
+    q_pl_del_rect:         loon::Rect                      = loon::Rect { .. },
+    q_cover_rect:          loon::Rect                      = loon::Rect { .. },
+    eq_add_btn_rect:       loon::Rect                      = loon::Rect { .. },
+    focus_seek_rect:       loon::Rect                      = loon::Rect { .. },
+    focus_vol_rect:        loon::Rect                      = loon::Rect { .. },
+    focus_back_rect:       loon::Rect                      = loon::Rect { .. },
+    focus_sources_rect:    loon::Rect                      = loon::Rect { .. },
+    focus_device_rect:     loon::Rect                      = loon::Rect { .. },
+    pl_modal_rect:         loon::Rect                      = loon::Rect { .. },
+    q_rep_rect:            loon::Rect                      = loon::Rect { .. },
+    q_shuf_rect:           loon::Rect                      = loon::Rect { .. },
+    q_dsp_btn_rect:        loon::Rect                      = loon::Rect { .. },
+    q_browser_rect:        loon::Rect                      = loon::Rect { .. },
+    q_path_rect:           loon::Rect                      = loon::Rect { .. },
+    q_drives_btn_rect:     loon::Rect                      = loon::Rect { .. },
+    q_music_btn_rect:      loon::Rect                      = loon::Rect { .. },
+    q_home_btn_rect:       loon::Rect                      = loon::Rect { .. },
+    q_all_btn_rect:        loon::Rect                      = loon::Rect { .. },
+    q_dsp_modal_rect:      loon::Rect                      = loon::Rect { .. },
+    q_dsp_close_rect:      loon::Rect                      = loon::Rect { .. },
+    q_dsp_ctrl_rects:      loon::Rect[12]                  = [loon::Rect { .. }; 12],
+    picker_rect:           loon::Rect                      = loon::Rect { .. },
+    url_rect:              loon::Rect                      = loon::Rect { .. },
+    dsp_rect:              loon::Rect                      = loon::Rect { .. },
+    q_scroll:              i64                             = 0,
+    browser_scroll:        i64                             = 0,
+    pl_sel:                i64                             = 0,
+    q_split_pct:           i32                             = 54,
+    q_right_split_pct:     i32                             = 42,
+    q_drag_start_x:        i32                             = 0,
+    q_drag_start_y:        i32                             = 0,
+    q_drag_start_pct:      i32                             = 0,
+    show_dsp_modal:        bool                            = false,
+    browser_filter_all:    bool                            = false,
+    browser_path_edit:     bool                            = false,
+    browser_path_len:      u16                             = 0,
+    browser_path_buf:      u8[256]                         = [0; 256],
+    browser_dir:           u8[256]                         = [0; 256],
+    browser_dir_len:       u16                             = 0,
+    pl_creating:           bool                            = false,
+    pl_modal_open:         bool                            = false,
+    pl_save_current:       bool                            = true,
+    pl_input:              u8[48]                          = [0; 48],
+    pl_input_len:          u8                              = 0,
+    show_focus:            bool                            = false,
+    show_sources_drawer:   bool                            = false,
+    sources_drawer_tab:    u8                              = 0,
+    sources_focus:         SourcesDrawerFocus              = SourcesDrawerFocus.SourcesList,
+    sources_sel:           i64                             = 0,
+    sources_dev_sel:       i64                             = 0,
+    sources_setting_sel:   i64                             = 0,
+    sources_setting_off:   i64                             = 0,
+    sources_cfg_editing:   bool                            = false,
+    sources_cap_sel:       i64                             = 0,
+    sources_modal_rect:    loon::Rect                      = loon::Rect { .. },
+    sources_cat:           TuiSourcesCatalog               = TuiSourcesCatalog { .. },
+    audio_devs:            TuiAudioDevicesCatalog          = TuiAudioDevicesCatalog { .. },
+    plugin_ui:             kometa_ipc::PluginUiTreeJson    = kometa_ipc::PluginUiTreeJson { .. },
+    plugin_ui_state:       UiNodeState                     = UiNodeState { .. },
+    last_config_json:      u8[1024]                        = [0; 1024],
+    last_config_len:       u16                             = 0,
+    last_ui_action_json:   u8[512]                         = [0; 512],
+    last_ui_action_len:    u16                             = 0,
+    api_token:             u8[128]                         = [0; 128],
+    api_token_len:         u8                              = 0,
+    data_dir:              u8[256]                         = [0; 256],
+    data_dir_len:          u16                             = 0,
+    cover_req_url:         u8[512]                         = [0; 512],
+    cover_req_len:         u16                             = 0,
+    cover_pending:         bool                            = false,
+    ext_clock_override_ms: u64                             = 0,
+    sel_marquee_gen:       u64                             = 0,
+    browser_marquee_gen:   u64                             = 0,
+    num_edit:              NumEditTarget                   = NumEditTarget.None,
+    num_band:              i64                             = 0,
+    num_pristine:          bool                            = false,
+    num_rect:              loon::Rect                      = loon::Rect { .. },
+    last_click_tick:       u64                             = 0,
+    last_click_x:          i32                             = -1,
+    last_click_y:          i32                             = -1,
+    eq_y_span:             f64                             = 12.0,
+    gonio_hist_x:          i8[256]                         = [0; 256],
+    gonio_hist_y:          i8[256]                         = [0; 256],
+    gonio_hist_len:        u8[8]                           = [0; 8],
+    gonio_hist_head:       i64                             = 0,
+    lufs_hist:             i16[128]                        = [-1200; 128],
+    corr_hist:             i8[128]                         = [0; 128],
+    wf_min:                i8[128]                         = [0; 128],
+    wf_max:                i8[128]                         = [0; 128],
+    wf_band_rgb:           u32[128]                        = [0; 128],
+    vis_hist_head:         i64                             = 0,
+    vis_hist_len:          i64                             = 0,
+    active_theme:          i64                             = 0,
+    show_vis_picker:       bool                            = false,
+    vis_picker_tab:        u8                              = 0,
+    vis_picker_sel:        i64                             = 0,
+    vis_picker_rect:       loon::Rect                      = loon::Rect { .. },
+    eq_table:              loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
+    q_table:               loon::TableState                = loon::TableState { row: 0, column: 0, offset: 0 },
+    preset_list:           loon::ListState                 = loon::ListState { selected: 0, offset: 0 },
+    port:                  u16                             = 0,
+    connected:             bool                            = false,
+    offline_mode:          bool                            = false,
+    rec_cmds:              kometa_ipc::DaemonCmd[16]       = [kometa_ipc::DaemonCmd { .. }; 16],
+    rec_count:             i64                             = 0,
+    snap:                  kometa_ipc::DaemonStateSnapshot = kometa_ipc::DaemonStateSnapshot { .. },
+    vis:                   kometa_ipc::DaemonVisPacket     = kometa_ipc::DaemonVisPacket { .. },
+    presets:               kometa_ipc::DaemonPresetList    = kometa_ipc::DaemonPresetList { .. },
+    playlists:             kometa_ipc::DaemonPlaylistList  = kometa_ipc::DaemonPlaylistList { .. },
+    local_eq:              kometa_dsp::EqualizerRack       = kometa_dsp::EqualizerRack { .. },
+    log_freqs:             f32[128]                        = [0.0; 128],
+    mag_db:                f32[128]                        = [0.0; 128],
+    phase_rad:             f32[128]                        = [0.0; 128],
+    peak_gain_db:          f64                             = 0.0,
+    status_msg:            u8[128]                         = [0; 128],
+    status_len:            u8                              = 0,
+    status_ttl:            u8                              = 0,
+    tick_count:            u64                             = 0,
+    vis_tick:              u64                             = 0,
+    ui_tick:               u64                             = 0,
+    title_marquee_gen:     u64                             = 0,
+    vis_layout:            VisLayoutState                  = VisLayoutState { .. },
+    vis_cfg_path:          u8[256]                         = [0; 256],
+    vis_cfg_len:           u16                             = 0,
 }
 
 fn tui_u8_to_eq_mode(v: u8) -> kometa_dsp::EqMode {
@@ -371,7 +510,15 @@ fn model_sync_snapshot(m: TuiModel&, s: const kometa_ipc::DaemonStateSnapshot&) 
     }
     let old_uri = kometa_ipc::ipc_text(m.snap.uri, m.snap.uri_len);
     let new_uri = kometa_ipc::ipc_text(s.uri, s.uri_len);
-    if tui_track_display_name(m.snap) != tui_track_display_name(s) || old_uri != new_uri {
+    let old_ext_art = kometa_ipc::ipc_text(m.snap.ext_artist, m.snap.ext_artist_len);
+    let new_ext_art = kometa_ipc::ipc_text(s.ext_artist, s.ext_artist_len);
+    let old_ext_cov = kometa_ipc::ipc_text(m.snap.ext_cover_url, m.snap.ext_cover_url_len);
+    let new_ext_cov = kometa_ipc::ipc_text(s.ext_cover_url, s.ext_cover_url_len);
+    if tui_track_display_name(m.snap) != tui_track_display_name(s)
+        || old_uri != new_uri
+        || old_ext_art != new_ext_art
+        || old_ext_cov != new_ext_cov
+    {
         m.title_marquee_gen = m.ui_tick;
     }
     m.snap = s;
@@ -437,6 +584,71 @@ fn tui_track_display_name(s: const kometa_ipc::DaemonStateSnapshot&) -> const u8
     if s.uri_len > 0 { return tui_strip_dir(kometa_ipc::ipc_text(s.uri, s.uri_len)); }
     if s.gen_active { return "Signal Generator"; }
     return "No cassette inserted";
+}
+
+// Returns current monotonic clock in milliseconds (or `m.ext_clock_override_ms` in headless tests).
+fn model_now_mono_ms(m: const TuiModel&) -> u64 {
+    if m.ext_clock_override_ms > 0 { return m.ext_clock_override_ms; }
+    let ns = clock_ns();
+    return if ns > 0 { (ns / 1000000) as! u64 } else { 0 };
+}
+
+// Returns the active track duration in milliseconds, preferring `ext_dur_ms` when `ext_active`.
+fn model_effective_dur_ms(m: const TuiModel&) -> u64 {
+    let s .= m.snap;
+    if s.ext_active {
+        return if s.ext_dur_ms > 0 { s.ext_dur_ms } else { s.duration_ms };
+    }
+    return s.duration_ms;
+}
+
+// Returns playback position in milliseconds.
+// When `snap.ext_active`, suppresses synthetic `vis.position_ms` fallback and extrapolates
+// `ext_pos_ms + (now - ext_sync_mono_ms) * ext_speed`.
+fn model_effective_pos_ms(m: const TuiModel&, now_mono_ms: u64 = 0) -> u64 {
+    let s .= m.snap;
+    if s.ext_active {
+        var pos = s.ext_pos_ms;
+        if s.playing && !s.paused && s.ext_sync_mono_ms > 0 {
+            let now = if now_mono_ms > 0 { now_mono_ms } else { model_now_mono_ms(m) };
+            if now > s.ext_sync_mono_ms {
+                let dt = now - s.ext_sync_mono_ms;
+                let speed = if s.ext_speed > 0.0 && s.ext_speed <= 4.0 { s.ext_speed as f64 } else { 1.0 };
+                pos += (dt * speed + 0.5) as! u64;
+            }
+        }
+        let dur = model_effective_dur_ms(m);
+        if dur > 0 && pos > dur { pos = dur; }
+        return pos;
+    }
+    return if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+}
+
+fn model_ext_allows_action(m: const TuiModel&, mask_bit: u16) -> bool {
+    if !m.snap.ext_active { return true; }
+    return (m.snap.ext_actions_mask & mask_bit) != 0;
+}
+
+fn model_ext_allows_play_toggle(m: const TuiModel&) -> bool {
+    if !m.snap.ext_active { return true; }
+    let any_play = kometa_ipc::PLUGIN_ACT_PLAY | kometa_ipc::PLUGIN_ACT_PAUSE | kometa_ipc::PLUGIN_ACT_TOGGLE;
+    return (m.snap.ext_actions_mask & any_play) != 0;
+}
+
+fn model_policy_allows_record(m: const TuiModel&) -> bool {
+    return !m.snap.policy_no_record;
+}
+
+fn model_policy_allows_dvr(m: const TuiModel&) -> bool {
+    return !m.snap.policy_no_dvr;
+}
+
+fn model_policy_allows_crossfade(m: const TuiModel&) -> bool {
+    return !m.snap.policy_no_crossfade;
+}
+
+fn model_policy_allows_queue_edit(m: const TuiModel&) -> bool {
+    return !m.snap.ext_active && !m.snap.policy_no_dvr && !m.snap.policy_no_crossfade;
 }
 
 // Updates `m.playlists` from a daemon playlist list snapshot and clamps `m.pl_sel`.

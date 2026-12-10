@@ -172,6 +172,23 @@ thread_fn mock_hub_worker(args: MockServerArgs) {
                         let apo = "Preamp: -1.5 dB\nFilter 1: ON PK Fc 500 Hz Gain 3.0 dB Q 1.2\n";
                         let res = str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ", apo.len, "\r\nConnection: close\r\n\r\n", apo);
                         let _ = net::tcp_send(cfd, res[..]);
+                    } else if find(head[..], "GET /api/v1/sources") >= 0 {
+                        let sjson = "{\"rev\":1,\"active\":\"soloist\",\"sources\":[{\"id\":\"soloist\",\"name\":\"Soloist\",\"status\":\"ready\",\"active\":true,\"settings_schema\":[{\"key\":\"api_key\",\"label\":\"API Key\",\"type\":\"secret\",\"required\":true}],\"saved_settings_masked\":{\"api_key\":\"********\"}}]}";
+                        let res = str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ", sjson.len, "\r\nConnection: close\r\n\r\n", sjson);
+                        let _ = net::tcp_send(cfd, res[..]);
+                    } else if find(head[..], "GET /api/v1/devices") >= 0 {
+                        let djson = "{\"rev\":1,\"backend\":\"WASAPI\",\"active_output_id\":\"out-1\",\"output_devices\":[{\"id\":\"out-1\",\"name\":\"Studio DAC\",\"is_default\":true}],\"capture_devices\":[{\"id\":\"cap-1\",\"name\":\"Mic\",\"is_default\":true}]}";
+                        let res = str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ", djson.len, "\r\nConnection: close\r\n\r\n", djson);
+                        let _ = net::tcp_send(cfd, res[..]);
+                    } else if find(head[..], "POST /api/v1/sources/") >= 0 {
+                        let tok_v, tok_cnt = rt::find_http1_header_counted(head[..], "X-Kometa-Token");
+                        if tok_cnt >= 1 && tok_v == "tok-secret-42" {
+                            let res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                            let _ = net::tcp_send(cfd, res);
+                        } else {
+                            let res = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{\"ok\":false}";
+                            let _ = net::tcp_send(cfd, res);
+                        }
                     } else if find(head[..], "POST /api/v1/eq/apo") >= 0 {
                         let res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
                         let _ = net::tcp_send(cfd, res);
@@ -232,6 +249,8 @@ thread_fn mock_hub_worker(args: MockServerArgs) {
             var sj2: u8[>..] = [];
             let _ = kometa_ipc::snapshot_to_json(snap2, sj2);
             let _ = rt::ws_send_text(ws_conn, sj2[..]);
+            let pui = "{\"type\":\"plugin_ui\",\"id\":\"soloist\",\"revision\":3,\"root\":{\"kind\":\"text\",\"label\":\"Paired\"}}";
+            let _ = rt::ws_send_text(ws_conn, pui);
             push_stage = 2;
         }
         sleep_ms(5);
@@ -332,6 +351,21 @@ fn test_client_ws_and_http() {
     assert(find(kometa_ipc::ipc_text(pl_cap.cmd.text, pl_cap.cmd.text_len), "My \\\"Mix\\\" \\\\ 1") >= 0);
     assert(!kometa_tui::tui_http_post_playlist(ready.port, "save", ""));
 
+    // Sources / Devices HTTP endpoints + X-Kometa-Token header gating
+    var src_raw: u8[>..] = [];
+    assert(kometa_tui::tui_http_get_sources(ready.port, src_raw));
+    var scat = kometa_tui::TuiSourcesCatalog { .. };
+    assert(kometa_tui::tui_sources_decode_json(src_raw[..], scat) && scat.count == 1 && scat.setting_count == 1);
+    assert(scat.settings[0].has_saved && scat.settings[0].value_len == 0);
+    var dev_raw: u8[>..] = [];
+    assert(kometa_tui::tui_http_get_devices(ready.port, dev_raw));
+    var dcat = kometa_tui::TuiAudioDevicesCatalog { .. };
+    assert(kometa_tui::tui_devices_decode_json(dev_raw[..], dcat) && dcat.out_count == 1 && dcat.cap_count == 1);
+    assert(!kometa_tui::tui_http_post_source_config(ready.port, "soloist", "{\"settings\":{}}", "wrong-tok"));
+    assert(kometa_tui::tui_http_post_source_config(ready.port, "soloist", "{\"settings\":{}}", "tok-secret-42"));
+    assert(kometa_tui::tui_http_post_source_action(ready.port, "soloist", "{\"action\":\"pair\"}", "tok-secret-42"));
+    assert(kometa_tui::tui_http_post_source_stop(ready.port, "soloist", "tok-secret-42"));
+
     let tid_ws = thread_spawn(kometa_tui::tui_ws_worker, kometa_tui::TuiWsArgs { port: ready.port });
     var got_s = false;
     var got_v = false;
@@ -339,6 +373,7 @@ fn test_client_ws_and_http() {
     var got_q_rev3 = false;
     var got_pl_init = false;
     var got_pl_rev8 = false;
+    var got_pui = false;
     for _ in 200 {
         let sm, ok_s = qpoll<kometa_tui::TuiWsStateMsg>();
         if ok_s && sm.snap.state_ver == 9 && kometa_ipc::ipc_text(sm.snap.title, sm.snap.title_len) == "Night FM" {
@@ -364,10 +399,14 @@ fn test_client_ws_and_http() {
                 got_pl_rev8 = true;
             }
         }
-        if got_s && got_v && got_q_init && got_q_rev3 && got_pl_init && got_pl_rev8 { break; }
+        let um, ok_u = qpoll<kometa_tui::TuiWsPluginUiMsg>();
+        if ok_u && um.ui.revision == 3 && kometa_ipc::ipc_text(um.ui.id[..], um.ui.id_len) == "soloist" {
+            got_pui = true;
+        }
+        if got_s && got_v && got_q_init && got_q_rev3 && got_pl_init && got_pl_rev8 && got_pui { break; }
         sleep_ms(10);
     }
-    assert(got_s && got_v && got_q_init && got_q_rev3 && got_pl_init && got_pl_rev8);
+    assert(got_s && got_v && got_q_init && got_q_rev3 && got_pl_init && got_pl_rev8 && got_pui);
 
     assert(qput(kometa_tui::TuiWsStopMsg { stop: true }));
     assert(thread_wait(tid_ws));

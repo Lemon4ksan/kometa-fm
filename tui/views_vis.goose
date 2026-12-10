@@ -97,11 +97,12 @@ fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_
         loon::text(frame, label_rect, label_rect.x + label_rect.width - (side_tag.len as i32), label_rect.y, side_tag[..], tag_st);
     }
 
-    let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+    let pos_ms = model_effective_pos_ms(m);
+    let dur_ms = model_effective_dur_ms(m);
     let frac = if s.is_live {
         0.5
-    } else if s.duration_ms > 0 {
-        clamp((pos_ms * 1.0) / (s.duration_ms * 1.0), 0.0, 1.0)
+    } else if dur_ms > 0 {
+        clamp((pos_ms * 1.0) / (dur_ms * 1.0), 0.0, 1.0)
     } else {
         0.0
     };
@@ -139,7 +140,7 @@ fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_
     var lu_s:   u8[>..] = [];
     var rate_s: u8[>..] = [];
     tui_fmt_mmss(pos_ms, pos_s);
-    tui_fmt_mmss(s.duration_ms, dur_s);
+    tui_fmt_mmss(dur_ms, dur_s);
     tui_fmt_meter_db(m.vis.lufs_s_db, -69.5, lu_s);
     tui_fmt_fixed2(s.playback_rate, rate_s);
     var pct_s: u8[>..] = [];
@@ -159,18 +160,37 @@ fn tui_draw_tape_deck(frame: loon::Frame&, area: loon::Rect, m: TuiModel&, full_
         if box.width >= 4 {
             loon::text(frame, box, box.x + box.width - 2, by, "o", tui_dim_style());
         }
-        let b0_st = tui_cream_style();
-        let b1_st = if s.playing && !s.paused { g_ui_styles.badge_play } else { g_ui_styles.sel_row };
-        let b2_st = if s.vis_tap_pre_eq { tui_amber_style() } else { tui_accent_style() };
-        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[0], by, "[<< Prev ]", b0_st);
-        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[1], by, "[Space Play/Pause]", b1_st);
-        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[2], by, "[v Tap]", b2_st);
-        loon::text(frame, box, bx + TUI_ZEN_BTN_X0[3], by, "[>> Next]", b0_st);
+        let can_prev = model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_PREV);
+        let can_play = model_ext_allows_play_toggle(m);
+        let can_next = model_ext_allows_action(m, kometa_ipc::PLUGIN_ACT_NEXT);
+        let can_rec = model_policy_allows_record(m);
+        let can_dvr = model_policy_allows_dvr(m);
+        let _ = ui_draw_interactive_chip(
+            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[0], by, 9, 1 }, "zen_prev", "[<< Prev ]",
+            UiHitRole.Button, g_ui_hits, false, false, !can_prev, "warn", 0, 0,
+        );
+        let play_var = if s.playing && !s.paused { "play" } else { "active" };
+        let _ = ui_draw_interactive_chip(
+            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[1], by, 18, 1 }, "zen_play", "[Space Play/Pause]",
+            UiHitRole.Button, g_ui_hits, !(s.playing && !s.paused), false, !can_play, play_var, 0, 1,
+        );
+        let _ = ui_draw_interactive_chip(
+            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[2], by, 7, 1 }, "zen_tap", "[v Tap]",
+            UiHitRole.Button, g_ui_hits, false, false, false, if s.vis_tap_pre_eq { "warn" } else { "accent" }, 0, 2,
+        );
+        let _ = ui_draw_interactive_chip(
+            frame, loon::Rect { bx + TUI_ZEN_BTN_X0[3], by, 9, 1 }, "zen_next", "[>> Next]",
+            UiHitRole.Button, g_ui_hits, false, false, !can_next, "warn", 0, 3,
+        );
         if bar_w >= TUI_ZEN_BAR_W {
-            let rec_st = if s.recording { tui_clip_style() } else { g_ui_styles.surface_warn };
-            let clip_st = g_ui_styles.surface_accent;
-            loon::text(frame, box, bx + TUI_ZEN_BTN_X0[4], by, if s.recording { "[* REC]" } else { "[o REC]" }, rec_st);
-            loon::text(frame, box, bx + TUI_ZEN_BTN_X0[5], by, "[O Clip]", clip_st);
+            let _ = ui_draw_interactive_chip(
+                frame, loon::Rect { bx + TUI_ZEN_BTN_X0[4], by, 7, 1 }, "zen_rec", if s.recording { "[* REC]" } else { "[o REC]" },
+                UiHitRole.Button, g_ui_hits, false, false, !can_rec, if s.recording { "danger" } else { "warn" }, 0, 4,
+            );
+            let _ = ui_draw_interactive_chip(
+                frame, loon::Rect { bx + TUI_ZEN_BTN_X0[5], by, 8, 1 }, "zen_clip", "[O Clip]",
+                UiHitRole.Button, g_ui_hits, false, false, !can_dvr, "accent", 0, 5,
+            );
         }
     }
 

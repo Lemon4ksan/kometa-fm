@@ -172,7 +172,15 @@ fn tui_draw_eq_curve(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 fn tui_draw_eq_presets(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " EQ Presets (Enter Load | s Save Custom | x Delete | Esc Close) ", tui_cream_style());
+    let lay = ui_window(frame, area, UiWindowOptions {
+        title:      " EQ Presets (Enter Load | s Save Custom | x Delete | Esc Close) ",
+        focused:    true,
+        closable:   true,
+        close_id:   "eq_pres_close",
+        surface_bg: true,
+        ..
+    }, g_ui_hits);
+    let box = lay.inner;
     guard box.height >= 2 && box.width >= 10 else { return; }
     m.eq_body_rect = box;
     var labels: (const u8[:])[..72] = [];
@@ -182,16 +190,33 @@ fn tui_draw_eq_presets(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let nm = kometa_ipc::ipc_text(m.presets.names[i][..], m.presets.lens[i]);
         if nm.len > 0 { let _ = labels.try_push(nm); }
     }
-    loon::list(frame, box, labels[..], m.preset_list, tui_deck_style(), tui_accent_style());
+    g_eq_preset_menu.list.selected = clamp(m.preset_list.selected, 0, max(0, labels.len - 1));
+    ui_menu(frame, box, labels[..], g_eq_preset_menu, g_ui_hits, UiMenuOptions {
+        focused:    true,
+        id_prefix:  "eq_pres",
+        surface_bg: true,
+        ..
+    });
+    m.preset_list.selected = g_eq_preset_menu.list.selected;
+    m.preset_list.offset = g_eq_preset_menu.list.offset;
 }
 
 fn tui_draw_eq_apo_drawer(frame: loon::Frame&, area: loon::Rect) {
-    let box = loon::panel(frame, area, " Equalizer APO Rules (Ctrl+S Apply | Esc Cancel) ", tui_warn_style());
+    let lay = ui_window(frame, area, UiWindowOptions {
+        title:      " Equalizer APO Rules (Ctrl+S Apply | Esc Cancel) ",
+        focused:    true,
+        closable:   true,
+        close_id:   "eq_apo_close",
+        surface_bg: true,
+        ..
+    }, g_ui_hits);
+    let box = lay.inner;
     guard box.height >= 1 && box.width >= 8 else { return; }
     let opts = loon::EditorOptions {
         multiline:   true,
         placeholder: "Preamp: -2.0 dB\nFilter: ON PK Fc 1000 Hz Gain 4.5 dB Q 1.41",
         focused:     true,
+        style:       tui_surface_style(),
         ..
     };
     loon::editor_draw(frame, box, g_apo_editor, opts);
@@ -205,12 +230,18 @@ fn tui_append_pad_left(out: u8[>..]&, s: const u8[:], width: i64) {
 
 fn tui_draw_eq_table(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let box = loon::panel(frame, area, " Parametric Bands (f Type | C Ch | i/x Band | e On | Enter/DblClick Edit) ", tui_dim_style());
+    let box = loon::panel(frame, area, " Parametric Bands (f Type | C Ch | Press 'i'/'+' Add | x Del | e On | Enter/DblClick Edit) ", tui_dim_style());
     guard box.height >= 2 && box.width >= 20 else { return; }
     m.eq_body_rect = loon::Rect { box.x, box.y + 1, box.width, max(0, box.height - 1) };
     let bc = clamp(m.snap.eq_band_count, 0, kometa_dsp::EQ_MAX_BANDS);
     if bc == 0 {
-        loon::text(frame, box, box.x, box.y, "No active bands. Press 'n' to add a Peaking band or 'p' for presets.", tui_dim_style());
+        loon::text(frame, box, box.x, box.y, "No active bands. Press 'i'/'+' to add a Peaking band or 'p' for presets.", tui_dim_style());
+        if box.height >= 3 {
+            m.eq_add_btn_rect = ui_draw_interactive_chip(
+                frame, loon::Rect { box.x, box.y + 1, min(box.width, 9), 1 }, "eq_add", "[+ Add]",
+                UiHitRole.Pill, g_ui_hits, false, false, false, "accent", 0, 0,
+            );
+        }
         return;
     }
 
@@ -374,42 +405,51 @@ fn tui_draw_eq_preset_bar(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     m.eq_preset_bar_rect = area;
     let presets:     const u8[:][5] = ["[Flat]", "[Warm]", "[Vocal]", "[Bass]", "[Radio]"];
     let match_names: const u8[:][5] = ["Flat", "Warm", "Vocal", "BassBoost", "Radio"];
+    let pres_ids:    const u8[:][5] = ["eq_pres:0", "eq_pres:1", "eq_pres:2", "eq_pres:3", "eq_pres:4"];
     let active_pres = if m.snap.eq_preset_len > 0 { kometa_ipc::ipc_text(m.snap.eq_preset, m.snap.eq_preset_len) } else { "" };
     for pi in 5 {
         let px = area.x + TUI_EQ_PILL_X0[pi];
         let pw = TUI_EQ_PILL_X1[pi] - TUI_EQ_PILL_X0[pi];
-        let st = if active_pres == match_names[pi] {
-            g_ui_styles.badge_pause
-        } else {
-            tui_surface_style()
-        };
-        loon::text(frame, loon::Rect { px, area.y, pw, 1 }, px, area.y, presets[pi], st);
+        let is_act = active_pres == match_names[pi];
+        let _ = ui_draw_interactive_chip(
+            frame, loon::Rect { px, area.y, pw, 1 }, pres_ids[pi], presets[pi],
+            UiHitRole.Pill, g_ui_hits, is_act, false, false, "default", 0, pi as! i32,
+        );
     }
 
     loon::text(frame, area, area.x + 37, area.y, "│", g_ui_styles.surface_dim);
     let byp_lbl = if m.snap.eq_bypass { "[Byp:ON]" } else { "[Byp:--]" };
-    let byp_st = if m.snap.eq_bypass {
-        g_ui_styles.badge_xfade
-    } else {
-        tui_surface_style()
-    };
-    loon::text(frame, loon::Rect { area.x + TUI_EQ_PILL_X0[5], area.y, 8, 1 }, area.x + TUI_EQ_PILL_X0[5], area.y, byp_lbl, byp_st);
+    let byp_var = if m.snap.eq_bypass { "xfade" } else { "default" };
+    let _ = ui_draw_interactive_chip(
+        frame, loon::Rect { area.x + TUI_EQ_PILL_X0[5], area.y, 8, 1 }, "eq_bypass", byp_lbl,
+        UiHitRole.Toggle, g_ui_hits, false, false, false, byp_var, 0, 0,
+    );
 
     let auto_lbl = if m.snap.eq_auto_preamp { "[Auto:ON]" } else { "[Auto:--]" };
-    let auto_st = if m.snap.eq_auto_preamp {
-        g_ui_styles.sel_row
-    } else if m.peak_gain_db > 0.5 && !m.snap.eq_bypass {
-        g_ui_styles.surface_warn
-    } else {
-        tui_surface_style()
-    };
-    loon::text(frame, loon::Rect { area.x + TUI_EQ_PILL_X0[6], area.y, 9, 1 }, area.x + TUI_EQ_PILL_X0[6], area.y, auto_lbl, auto_st);
+    let auto_var = if !m.snap.eq_auto_preamp && m.peak_gain_db > 0.5 && !m.snap.eq_bypass { "warn" } else { "default" };
+    let _ = ui_draw_interactive_chip(
+        frame, loon::Rect { area.x + TUI_EQ_PILL_X0[6], area.y, 9, 1 }, "eq_auto", auto_lbl,
+        UiHitRole.Toggle, g_ui_hits, m.snap.eq_auto_preamp, false, false, auto_var, 0, 0,
+    );
 
     if area.width >= 68 {
         loon::text(frame, area, area.x + 58, area.y, "│", g_ui_styles.surface_dim);
         let mode_lbl = tui_eq_mode_pill_label(m.snap.eq_mode, area.width);
         let mp_w = min((mode_lbl.len as i32), area.width - TUI_EQ_PILL_X0[7]);
-        loon::text(frame, loon::Rect { area.x + TUI_EQ_PILL_X0[7], area.y, mp_w, 1 }, area.x + TUI_EQ_PILL_X0[7], area.y, mode_lbl, g_ui_styles.surface_accent);
+        let _ = ui_draw_interactive_chip(
+            frame, loon::Rect { area.x + TUI_EQ_PILL_X0[7], area.y, mp_w, 1 }, "eq_mode", mode_lbl,
+            UiHitRole.Pill, g_ui_hits, false, false, false, "accent", 0, 0,
+        );
+    }
+    if m.snap.eq_mode == 0 && area.width >= 78 && m.snap.eq_band_count < kometa_dsp::EQ_MAX_BANDS {
+        let ax = area.x + 71;
+        let aw = min(7, area.x + area.width - ax);
+        if aw >= 7 {
+            m.eq_add_btn_rect = ui_draw_interactive_chip(
+                frame, loon::Rect { ax, area.y, aw, 1 }, "eq_add", "[+ Add]",
+                UiHitRole.Pill, g_ui_hits, false, false, false, "ok", 0, 0,
+            );
+        }
     }
 }
 

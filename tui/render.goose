@@ -11,17 +11,20 @@ import kometa from "..";
 import kometa_ipc from "../ipc";
 
 // Single UI-thread Loon widget owners (`root struct`s kept out of `TuiModel` and `tui_ws_worker`).
-var g_eq_canvas:     loon::Canvas  = loon::Canvas { .. };
-var g_vis_surface:   loon::Surface = loon::Surface { .. };
-var g_vu_surface:    loon::Surface = loon::Surface { .. };
-var g_cover_surface: loon::Surface = loon::Surface { .. };
-var g_vu_canvas:     loon::Canvas  = loon::Canvas { .. };
-var g_scope_canvas:  loon::Canvas  = loon::Canvas { .. };
-var g_gonio_canvas:  loon::Canvas  = loon::Canvas { .. };
-var g_url_editor:    loon::Editor  = loon::Editor { .. };
-var g_path_editor:   loon::Editor  = loon::Editor { .. };
-var g_apo_editor:    loon::Editor  = loon::Editor { .. };
-var g_num_editor:    loon::Editor  = loon::Editor { .. };
+var g_eq_canvas:      loon::Canvas  = loon::Canvas { .. };
+var g_vis_surface:    loon::Surface = loon::Surface { .. };
+var g_vu_surface:     loon::Surface = loon::Surface { .. };
+var g_cover_surface:  loon::Surface = loon::Surface { .. };
+var g_vu_canvas:      loon::Canvas  = loon::Canvas { .. };
+var g_scope_canvas:   loon::Canvas  = loon::Canvas { .. };
+var g_gonio_canvas:   loon::Canvas  = loon::Canvas { .. };
+var g_url_editor:     loon::Editor  = loon::Editor { .. };
+var g_path_editor:    loon::Editor  = loon::Editor { .. };
+var g_apo_editor:     loon::Editor  = loon::Editor { .. };
+var g_num_editor:     loon::Editor  = loon::Editor { .. };
+var g_pl_editor:      loon::Editor  = loon::Editor { .. };
+var g_ui_hits:        UiHitRegistry = UiHitRegistry { .. };
+var g_eq_preset_menu: UiMenuState   = UiMenuState { .. };
 
 fn tui_widgets_init() {
     g_eq_canvas.width = 0;
@@ -53,6 +56,10 @@ fn tui_widgets_init() {
     g_apo_editor.caret = 0;
     g_num_editor.value.clear();
     g_num_editor.caret = 0;
+    g_pl_editor.value.clear();
+    g_pl_editor.caret = 0;
+    g_ui_hits.clear();
+    g_eq_preset_menu = UiMenuState { .. };
     tui_browser_reset();
     tui_theme_ensure_init();
     vis_plugin_free_all(g_wasm_pool);
@@ -197,10 +204,62 @@ fn tui_db_norm(db: f32) -> f64 {
     return clamp((db + 60.0) / 60.0, 0.0, 1.0);
 }
 
+fn tui_track_effective_title(s: const kometa_ipc::DaemonStateSnapshot&, tag: const kometa::TrackTagInfo&) -> const u8[:] {
+    if s.icy_title_len > 0 { return kometa_ipc::ipc_text(s.icy_title, s.icy_title_len); }
+    if s.ext_active && s.title_len > 0 { return kometa_ipc::ipc_text(s.title, s.title_len); }
+    let t_title = kometa::title_slice(tag);
+    if t_title.len > 0 { return t_title; }
+    return tui_track_display_name(s);
+}
+
+fn tui_track_effective_artist(s: const kometa_ipc::DaemonStateSnapshot&, tag: const kometa::TrackTagInfo&) -> const u8[:] {
+    if s.ext_active && s.ext_artist_len > 0 {
+        return kometa_ipc::ipc_text(s.ext_artist, s.ext_artist_len);
+    }
+    let t_art = kometa::artist_slice(tag);
+    if t_art.len > 0 { return t_art; }
+    if s.is_live { return "Live Radio Stream"; }
+    return "Unknown Artist";
+}
+
+fn tui_track_effective_album_year<B>(s: const kometa_ipc::DaemonStateSnapshot&, tag: const kometa::TrackTagInfo&, out: B&) {
+    out.clear();
+    if s.ext_active && s.ext_album_len > 0 {
+        out.append(kometa_ipc::ipc_text(s.ext_album, s.ext_album_len));
+        let yr = kometa::year_slice(tag);
+        if yr.len > 0 {
+            out.append(" (");
+            out.append(yr);
+            out.push(')');
+        }
+        return;
+    }
+    let _ = cover_format_album_year(tag, out);
+}
+
+fn tui_track_effective_audio_spec<B>(s: const kometa_ipc::DaemonStateSnapshot&, tag: const kometa::TrackTagInfo&, out: B&) {
+    out.clear();
+    if s.ext_active && s.ext_audio_badge_len > 0 {
+        out.append(kometa_ipc::ipc_text(s.ext_audio_badge, s.ext_audio_badge_len));
+        return;
+    }
+    let fmt_s = if s.format_len > 0 { kometa_ipc::ipc_text(s.format_name, s.format_len) } else { "PCM" };
+    cover_format_audio_spec(tag, fmt_s, s.sample_rate, s.channels, s.bit_depth, s.bitrate_kbps, out);
+}
+
 fn tui_format_header_title(s: const kometa_ipc::DaemonStateSnapshot&, out: u8[>..]&) {
     out.clear();
     if s.icy_title_len > 0 {
         out.append(kometa_ipc::ipc_text(s.icy_title, s.icy_title_len));
+        return;
+    }
+    if s.ext_active && s.title_len > 0 {
+        let t = kometa_ipc::ipc_text(s.title, s.title_len);
+        if s.ext_artist_len > 0 {
+            out.append(kometa_ipc::ipc_text(s.ext_artist, s.ext_artist_len));
+            out.append(" - ");
+        }
+        out.append(t);
         return;
     }
     if s.uri_len > 0 {
@@ -222,19 +281,30 @@ fn tui_format_header_title(s: const kometa_ipc::DaemonStateSnapshot&, out: u8[>.
 
 fn tui_header_track_time(m: const TuiModel&, out_time: u8[>..]&, out_fmt: u8[>..]&) {
     let s .= m.snap;
-    let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+    let pos_ms = model_effective_pos_ms(m);
+    let dur_ms = model_effective_dur_ms(m);
     var pos_s: u8[>..] = [];
     var dur_s: u8[>..] = [];
     tui_fmt_mmss(pos_ms, pos_s);
-    tui_fmt_mmss(s.duration_ms, dur_s);
+    tui_fmt_mmss(dur_ms, dur_s);
     out_time.clear();
     out_time.append(str(pos_s[..], "/", dur_s[..]));
 
-    let fmt = if s.format_len > 0 { kometa_ipc::ipc_text(s.format_name, s.format_len) } else { "PCM" };
+    let fmt = if s.ext_active && s.ext_audio_badge_len > 0 {
+        kometa_ipc::ipc_text(s.ext_audio_badge, s.ext_audio_badge_len)
+    } else if s.format_len > 0 {
+        kometa_ipc::ipc_text(s.format_name, s.format_len)
+    } else {
+        "PCM"
+    };
     let conn_tag = if m.offline_mode { " [OFFLINE]" } else if !m.connected || s.reconnecting { " [RECONN]" } else { "" };
     let rec_tag = if s.recording { " [*REC]" } else if s.cued_active { " [B:CUE]" } else { "" };
     out_fmt.clear();
-    out_fmt.append(str(s.sample_rate / 1000, "kHz ", fmt, if s.is_live { " LIVE" } else { "" }, rec_tag, conn_tag));
+    if s.ext_active && s.ext_audio_badge_len > 0 {
+        out_fmt.append(str(fmt, if s.is_live { " LIVE" } else { "" }, rec_tag, conn_tag));
+    } else {
+        out_fmt.append(str(s.sample_rate / 1000, "kHz ", fmt, if s.is_live { " LIVE" } else { "" }, rec_tag, conn_tag));
+    }
 }
 
 fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
@@ -244,12 +314,12 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let s .= m.snap;
     let badge = if !s.playing { "STOP" } else if s.paused { "PAUSE" } else if s.crossfading { "XFADE" } else { "PLAY" };
-    let badge_style = if !s.playing || s.paused {
-        g_ui_styles.badge_pause
+    let badge_var = if !s.playing || s.paused {
+        "pause"
     } else if s.crossfading {
-        g_ui_styles.badge_xfade
+        "xfade"
     } else {
-        g_ui_styles.badge_play
+        "play"
     };
 
     var x_cur = area.x;
@@ -260,8 +330,8 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         loon::text(frame, area, x_cur, area.y, str("(", r0, ")=(", r1, ") "), reel_st);
         x_cur += 8;
     }
-    loon::text(frame, area, x_cur, area.y, str(" ", badge, " "), badge_style);
-    x_cur += (badge.len as i32) + 3;
+    let bw = ui_badge(frame, loon::Rect { x_cur, area.y, max(0, area.width - (x_cur - area.x)), 1 }, badge, badge_var);
+    x_cur += bw + 1;
 
     var time_s: u8[>..] = [];
     var fmt_s:  u8[>..] = [];
@@ -290,13 +360,14 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         x_cur += title_w + 1;
     }
 
-    let pos_ms = if s.playing && m.vis.seq > 0 { m.vis.position_ms } else { s.position_ms };
+    let pos_ms = model_effective_pos_ms(m);
+    let dur_ms = model_effective_dur_ms(m);
     let avail_g = area.x + area.width - right_w - 1 - x_cur;
     if want_gauge && avail_g >= 10 {
         let frac = if s.is_live {
             if s.playing { 1.0 } else { 0.0 }
-        } else if s.duration_ms > 0 {
-            clamp((pos_ms * 1.0) / (s.duration_ms * 1.0), 0.0, 1.0)
+        } else if dur_ms > 0 {
+            clamp((pos_ms * 1.0) / (dur_ms * 1.0), 0.0, 1.0)
         } else {
             0.0
         };
@@ -308,6 +379,8 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         }
         let g_rect = loon::Rect { x_cur, area.y, avail_g, 1 };
         m.seek_rect = g_rect;
+        let can_seek = !s.ext_active || (s.ext_actions_mask & kometa_ipc::PLUGIN_ACT_SEEK) != 0;
+        let _ = g_ui_hits.add(g_rect, "hdr_seek", UiHitRole.Slider, 0, 0, can_seek);
         loon::line_gauge(frame, g_rect, frac, loon::LineGauge {
             style:    tui_surface_style(),
             filled:   g_ui_styles.surface_accent,
@@ -326,7 +399,8 @@ fn tui_draw_header(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
 fn tui_draw_tabs(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let labels: const u8[:][3] = ["[ EQ APO ]", "[ Visualizer ]", "[ Queue & Sources ]"];
+    let labels:  const u8[:][3] = ["[ EQ APO ]", "[ Visualizer ]", "[ Queue & Sources ]"];
+    let tab_ids: const u8[:][3] = ["tab_eq", "tab_vis", "tab_queue"];
     let active_idx: i64 = match m.screen {
         EqAnalysis => 0,
         Visualizer => 1,
@@ -342,15 +416,42 @@ fn tui_draw_tabs(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         let hx = area.x + area.width - help_w - 1;
         let tx = hx - tape_w - 2;
         if tx > area.x + 24 {
-            m.help_btn_rect = loon::Rect { hx, area.y, help_w, 1 };
-            m.tape_btn_rect = loon::Rect { tx, area.y, tape_w, 1 };
-            let help_st = if m.show_help { g_ui_styles.sel_row } else { g_ui_styles.surface_dim };
-            let tape_st = if m.zen_cassette { g_ui_styles.sel_row } else { g_ui_styles.surface_accent };
-            loon::fill(frame, m.tape_btn_rect, tape_st);
-            loon::text(frame, m.tape_btn_rect, tx, area.y, tape_lbl, tape_st);
-            loon::fill(frame, m.help_btn_rect, help_st);
-            loon::text(frame, m.help_btn_rect, hx, area.y, help_lbl, help_st);
-            right_edge = tx - 2;
+            m.help_btn_rect = ui_draw_interactive_chip(
+                frame, loon::Rect { hx, area.y, help_w, 1 }, "tab_help", help_lbl,
+                UiHitRole.Pill, g_ui_hits, m.show_help, false, false, "dim", 0, 0,
+            );
+            m.tape_btn_rect = ui_draw_interactive_chip(
+                frame, loon::Rect { tx, area.y, tape_w, 1 }, "tab_tape", tape_lbl,
+                UiHitRole.Pill, g_ui_hits, m.zen_cassette, false, false, "accent", 0, 0,
+            );
+            right_edge = tx - 1;
+
+            if area.width >= 90 {
+                let src_lbl = "[P] Sources";
+                let src_w = src_lbl.len as i32;
+                let sx = right_edge - src_w - 1;
+                if sx > area.x + 56 {
+                    let src_var = if m.snap.ext_active { "ok" } else { "accent" };
+                    m.tab_sources_rect = ui_draw_interactive_chip(
+                        frame, loon::Rect { sx, area.y, src_w, 1 }, "tab_sources", src_lbl,
+                        UiHitRole.Pill, g_ui_hits, m.show_sources_drawer, false, false, src_var, 0, 0,
+                    );
+                    right_edge = sx;
+                }
+            }
+            if area.width >= 82 {
+                let foc_lbl = "[f] Focus";
+                let foc_w = foc_lbl.len as i32;
+                let fx = right_edge - foc_w - 1;
+                if fx > area.x + 48 {
+                    m.tab_focus_rect = ui_draw_interactive_chip(
+                        frame, loon::Rect { fx, area.y, foc_w, 1 }, "tab_focus", foc_lbl,
+                        UiHitRole.Pill, g_ui_hits, m.show_focus, false, false, "accent", 0, 0,
+                    );
+                    right_edge = fx;
+                }
+            }
+            right_edge -= 1;
         }
     }
 
@@ -361,15 +462,11 @@ fn tui_draw_tabs(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
         if x >= right_edge { break; }
         let draw_w = min(lw, right_edge - x);
         guard draw_w >= 4 else { break; }
-        let tr = loon::Rect { x, area.y, draw_w, 1 };
-        m.tab_rects[i] = tr;
-        let st = if i == active_idx && !m.zen_cassette && !m.show_help {
-            g_ui_styles.sel_row
-        } else {
-            g_ui_styles.surface_dim
-        };
-        loon::fill(frame, tr, st);
-        loon::text(frame, tr, x, area.y, lbl, st);
+        let is_act = i == active_idx && !m.zen_cassette && !m.show_help && !m.show_focus;
+        m.tab_rects[i] = ui_draw_interactive_chip(
+            frame, loon::Rect { x, area.y, draw_w, 1 }, tab_ids[i], lbl,
+            UiHitRole.Pill, g_ui_hits, is_act, false, false, "dim", 0, i as! i32,
+        );
         x += draw_w + 2;
     }
 }
@@ -589,21 +686,15 @@ fn tui_draw_welcome_overlay(frame: loon::Frame&, area: loon::Rect, _m: const Tui
         "  q        Close TUI window only (music keeps playing in background)",
         "  Ctrl+Q   Stop playback and shut down background daemon completely",
         "CONTROLS:",
-        "  1-3 Tab  Switch: 1 EQ APO  |  2 Visualizer  |  3 Queue & Files",
+        "  1-4 Tab  1 EQ APO | 2 Visualizer | 3 Queue & Files | 4/f Focus",
         "  Drop     Drag & drop audio files or URLs anywhere to play immediately",
-        "  Space    Play/Pause  |  -/+ Vol  |  z Tape mode  |  ? Full Keymap",
+        "  Space    Play/Pause | -/= Vol | P Sources & Audio | z Tape | ? Keymap",
         "Press Enter, Esc, or click anywhere to start...",
     ];
     let want_h = min(area.height, (rows.len as i32) + 2);
     let want_w = min(area.width, 76);
-    let modal = loon::Rect {
-        area.x + max(0, (area.width - want_w) / 2),
-        area.y + max(0, (area.height - want_h) / 2),
-        want_w,
-        want_h,
-    };
-    loon::fill(frame, modal, tui_surface_style());
-    let box = loon::panel(frame, modal, " KOMETA MK-II — Quick Guide ", tui_cream_style());
+    let lay = ui_modal(frame, area, " KOMETA MK-II — Quick Guide ", want_w, want_h, g_ui_hits, "", "welcome_close");
+    let box = lay.inner;
     guard box.height >= 2 && box.width >= 20 else { return; }
     let hdr_st = g_ui_styles.surface_accent;
     let foot_st = g_ui_styles.surface_ok;
@@ -621,39 +712,34 @@ fn tui_draw_welcome_overlay(frame: loon::Frame&, area: loon::Rect, _m: const Tui
 
 fn tui_draw_help_overlay(frame: loon::Frame&, area: loon::Rect, _m: const TuiModel&) {
     loon::fill(frame, area, tui_deck_style());
-    let rows: const u8[:][17] = [
-        "GLOBAL:   1-3 Tab | Space Play/Pause | -/+ Vol | </> Rate | n/N Next/Prev",
-        "          z Tape | v EQ Tap | V Bars/VU | T Theme Picker | q Bg | Ctrl+Q Stop | ? Help",
+    let rows: const u8[:][18] = [
+        "GLOBAL:   1-4 Tab/Focus | Space Play/Pause | -/= Vol | </> Rate | n/N Next/Prev",
+        "          f Focus | P Sources & Audio | z Tape | v EQ Tap | V Bars/VU | T Themes",
+        "          q Close TUI (bg) | Ctrl+Q Stop daemon | ? Help",
         "EQ APO:   m Mode (Param/G10/G15/G31) | b Bypass | a AutoPreamp | u/U Preamp | R Flat",
         "          p Presets | A Import APO | E Export APO | h Phase Curve",
         "          Graphic: Left/Right Band, Up/Down Gain | Param: k/j Gain, Left/Right Freq",
-        "          Param: [/] Q | f Filter Type | C Stereo Ch | i Insert Band | e On | x Del",
+        "          Param: [/] Q | f Filter Type | C Stereo Ch | Press 'i'/'+' Add | e On | x Del",
         "VISUALS:  Left/Right Seek +/-5s | e EQ Overlay | w Picker | t Cycle Theme | T Themes",
         "          p/P Preset | |/_ Split | x Close | m Widget | s Swap | S Style | Z Zoom | f Solo",
         "          Tab/Alt+Arrows Focus | [/]/Alt+Shift+Arrows Resize | 0 Reset | M Rail | v/V VU",
         "          (/) PgUp/PgDn Plugin/Milk",
         "QUEUE:    Tab Switch Pane | Up/Down Select | Enter Open/Jump | a Enqueue | B Cue B",
-        "          J/K Reorder | x Del | X Clear | s Shuffle | r Repeat (Off/One/All)",
+        "          c/+ New Playlist | s Save | J/K Reorder | x Del | X Clear | r Repeat | s Shuf",
         "DSP/GEN:  w WSOLA Pitch | c XF Curve | {/} XF ms | l Norm | k Limiter | t Trim",
         "          g Signal Gen On/Off | G Wave (Sine / Sweep / White / Pink)",
         "REC/DVR:  o Live WAV Rec | O Save 15s DVR Clip | B Cue Deck B | W Swap Decks A<->B",
         "DROP:     Drag & Drop files/URLs anywhere -> Open 1st & Enqueue rest (or pass CLI args)",
-        "MOUSE:    Click Panes/Tabs/Meters | Drag Split Dividers | DblClick Reset/Edit | Scroll",
+        "MOUSE:    Click Panes/Tabs/Covers/Meters | Drag Split Dividers | DblClick Edit | Scroll",
     ];
     let want_h = min(area.height, (rows.len as i32) + 2);
     let want_w = min(area.width, 94);
-    let modal = loon::Rect {
-        area.x + max(0, (area.width - want_w) / 2),
-        area.y + max(0, (area.height - want_h) / 2),
-        want_w,
-        want_h,
-    };
-    loon::fill(frame, modal, tui_surface_style());
-    let box = loon::panel(frame, modal, " KOMETA MK-II Keymap (? / Esc Close) ", tui_cream_style());
+    let lay = ui_modal(frame, area, " KOMETA MK-II Keymap (? / Esc Close) ", want_w, want_h, g_ui_hits, "", "help_close");
+    let box = lay.inner;
     guard box.height >= 2 && box.width >= 20 else { return; }
     let hdr_st = g_ui_styles.surface_accent;
     for i in min(rows.len, box.height) {
-        let st = if i == 0 || i == 2 || i == 6 || i == 10 || i == 12 || i == 14 || i == 15 || i == 16 { hdr_st } else { tui_surface_style() };
+        let st = if i == 0 || i == 3 || i == 7 || i == 11 || i == 13 || i == 15 || i == 16 || i == 17 { hdr_st } else { tui_surface_style() };
         loon::text(frame, box, box.x + 1, box.y + (i as i32), rows[i], st);
     }
 }
@@ -699,23 +785,29 @@ fn tui_draw_footer(frame: loon::Frame&, area: loon::Rect, m: TuiModel&) {
 
     let hints = if m.show_help {
         "Esc / ? Close"
+    } else if m.show_sources_drawer {
+        "Tab Switch Pane/Field | Enter Select/Submit | Esc Close"
+    } else if m.pl_modal_open || m.pl_creating {
+        "Enter Confirm | Tab Toggle Mode | Esc Cancel"
     } else if m.show_vis_picker {
         "Tab Switch Tab | Up/Down/j/k Select | Enter Apply | a Pane Ovr | r Reset | Esc Close"
     } else if m.show_welcome {
         "Enter / Esc Start"
+    } else if m.show_focus {
+        "Space Play/Pause | Left/Right Seek | -/= Vol | n/N Track | P Sources | Esc/f Back"
     } else if m.zen_cassette {
-        "←/→ Seek | </> Rate | v Tap | t/T Theme | ? Help"
+        "←/→ Seek | </> Rate | v Tap | t/T Theme | f Focus | ? Help"
     } else {
         match m.screen {
             EqAnalysis => if m.num_edit != NumEditTarget.None {
                 "Enter Apply | Tab Next | Esc Cancel | 0-9 . - k"
             } else if m.snap.eq_mode == 0 {
-                "n Add | b Bypass | a AutoPre | u/U Pre | R Flat | Drag Plot/Div | ? Help"
+                "Press 'i'/'+' Add | b Bypass | a AutoPre | u/U Pre | R Flat | Drag Plot/Div | ? Help"
             } else {
                 "a AutoPre | p Presets | Drag/Wheel Fader | Enter Edit | ? Help"
             },
             Visualizer => "e EQ-ovr | w Pick | t/T Theme | p/m/f Layout | Drag Splits | ? Help",
-            QueueSources => "Enter Open | a Queue | B Cue B | Shift+Up/Dn Move | D DSP Tools | ? Help",
+            QueueSources => "Enter Open | a Queue | c NewPl | f Focus | P Sources | D DSP Tools | ? Help",
         }
     };
     let err_txt = if m.snap.last_error_len > 0 { kometa_ipc::ipc_text(m.snap.last_error, m.snap.last_error_len) } else { "" };
