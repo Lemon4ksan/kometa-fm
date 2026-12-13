@@ -1052,9 +1052,8 @@ struct Sv8BitReader {
 
 checkfree fn refill(r: Sv8BitReader&, src: const u8[:], end_off: i64) {
     let slen = src.len;
-    let limit = min(end_off, slen);
     var pos = r.byte_pos;
-    while r.bit_count <= 56 && pos >= 0 && pos < limit {
+    while r.bit_count <= 56 && pos >= 0 && pos < slen && pos < end_off {
         r.bit_buf |= (src[pos] as u64) << ((56 - r.bit_count) as! u32);
         pos += 1;
         r.bit_count += 8;
