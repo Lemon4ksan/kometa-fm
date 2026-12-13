@@ -349,21 +349,6 @@ fn tui_cover_ensure_loaded(
     return cover_probe_sibling_files(cache, local_path[..], req_w, req_h, sib_buf);
 }
 
-// Returns `true` when `tag` contains any populated track metadata or stream properties.
-fn cover_has_metadata(tag: const kometa::TrackTagInfo&) -> bool {
-    return tag.found
-        || tag.title_len > 0
-        || tag.artist_len > 0
-        || tag.album_len > 0
-        || tag.year_len > 0
-        || tag.track_num > 0
-        || tag.sample_rate_hz > 0
-        || tag.channels > 0
-        || tag.bit_depth > 0
-        || tag.bitrate_kbps > 0
-        || tag.has_cover;
-}
-
 // Formats `"Album (Year)"`, `"Album"`, `"Year"`, or `"--"` into `out`. Returns `true` if non-empty.
 fn cover_format_album_year<B>(tag: const kometa::TrackTagInfo&, out: B&) -> bool {
     out.clear();
@@ -386,28 +371,6 @@ fn cover_format_album_year<B>(tag: const kometa::TrackTagInfo&, out: B&) -> bool
     }
     out.append("--");
     return false;
-}
-
-// Formats `"Artist - Title"` (or available half / `fallback`) into `out`.
-fn cover_format_artist_title<B>(tag: const kometa::TrackTagInfo&, fallback: const u8[:], out: B&) {
-    out.clear();
-    let title = kometa::title_slice(tag);
-    let artist = kometa::artist_slice(tag);
-    if artist.len > 0 && title.len > 0 {
-        out.append(artist);
-        out.append(" - ");
-        out.append(title);
-        return;
-    }
-    if title.len > 0 {
-        out.append(title);
-        return;
-    }
-    if artist.len > 0 {
-        out.append(artist);
-        return;
-    }
-    out.append(fallback);
 }
 
 // Formats `"<Fmt> · <SR>kHz · <Bit>-bit · <Kbps>kbps · <Ch>ch"` using tag info with fallbacks.

@@ -28,7 +28,7 @@ fn print_usage() {
 
 fn parse_u16_str(s: const u8[:]) -> u16, bool {
     guard s.len > 0 else { return 0, false; }
-    var v: u64 = 0;
+    var v: i64 = 0;
     for b in s {
         guard b >= '0' && b <= '9' else { return 0, false; }
         v = v * 10 + (b - '0');

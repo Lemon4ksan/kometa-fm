@@ -871,12 +871,11 @@ fn milk_acquire_slot(pool: MilkSlotPool&, pane_id: i64, milk_idx: i16) -> i64, b
             return i, true;
         }
     }
-    var lru:      i64 = -1;
-    var best_seq: u64 = 0xFFFFFFFFFFFFFFFF;
+    var lru: i64 = -1;
     for i in MILK_MAX_ACTIVE {
         let s .= pool.slots[i];
         if cur_frame > 0 && s.last_frame == cur_frame { continue; }
-        if s.last_used_seq < best_seq { best_seq = s.last_used_seq; lru = i; }
+        if lru < 0 || s.last_used_seq < pool.slots[lru].last_used_seq { lru = i; }
     }
     guard lru >= 0 else { return -1, false; }
     milk_pool_free_slot(pool, lru);

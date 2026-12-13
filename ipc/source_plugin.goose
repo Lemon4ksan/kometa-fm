@@ -1797,15 +1797,16 @@ fn plugin_ui_from_json(raw: const u8[:], out_id: u8[>..]&, out_rev: u64&, out_tr
 // Validates a `"plugin_ui"` JSON frame, populates `out_tree`, and packs `PluginUiTreeJson` for `qput`.
 fn plugin_ui_to_msg(raw: const u8[:], out_msg: PluginUiTreeJson&, out_tree: UiTree&) -> bool {
     out_msg = PluginUiTreeJson { .. };
+    var committed = false;
+    defer if !committed { out_msg = PluginUiTreeJson { .. }; }
     var id_buf: u8[>..] = [];
-    var rev:    u64     = 0;
-    guard plugin_ui_from_json(raw, id_buf, rev, out_tree) else { return false; }
+    guard plugin_ui_from_json(raw, id_buf, out_msg.revision, out_tree) else { return false; }
     var canon: u8[>..] = [];
-    guard plugin_ui_to_json(id_buf[..], rev, out_tree, canon) else { return false; }
+    guard plugin_ui_to_json(id_buf[..], out_msg.revision, out_tree, canon) else { return false; }
     guard canon.len <= out_msg.data.len else { return false; }
     ipc_set_text8(out_msg.id, out_msg.id_len, id_buf[..]);
-    out_msg.revision = rev;
     ipc_set_text16(out_msg.data, out_msg.len, canon[..]);
+    committed = true;
     return true;
 }
 

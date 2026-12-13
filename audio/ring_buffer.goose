@@ -269,16 +269,22 @@ checkfree fn ring_read_stereo_slot(
     return l0 + c + ls, r0 + c + rs;
 }
 
-// Pops one frame from `(st, ring)` folded into sanitized stereo `(l, r)`.
-inline fn ring_state_pop_stereo_one(st: AudioRingState&, ring: const f32[:]) -> f32, f32, bool {
+struct AudioRingSample {
+    l:  f32  = 0.0,
+    r:  f32  = 0.0,
+    ok: bool = false,
+}
+
+// Pops one frame from `(st, ring)` folded into sanitized stereo `AudioRingSample`.
+inline fn ring_state_pop_stereo_one(st: AudioRingState&, ring: const f32[:]) -> AudioRingSample {
     let avail = ring_state_available_read(st);
-    guard avail > 0 else { return 0.0, 0.0, false; }
+    guard avail > 0 else { return AudioRingSample { .. }; }
     let ch:       i64 = st.channels;
     let mask_u64: u64 = st.mask;
     let slot_idx = (st.read_cursor & mask_u64) as! i64;
     let l, r = ring_read_stereo_slot(ring, slot_idx, ch);
     st.read_cursor += 1;
-    return l, r, true;
+    return AudioRingSample { l: l, r: r, ok: true };
 }
 
 // Initializes `rb` for `min_frames` (rounded up to a power of two) and `channels` interleaved channels.

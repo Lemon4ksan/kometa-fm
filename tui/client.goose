@@ -184,9 +184,7 @@ fn tui_http_get_queue(port: u16, out_q: kometa_ipc::DaemonQueueText&) -> bool {
     var body: u8[>..] = [];
     guard tui_http_get_ok(port, kometa_ipc::API_ROUTE_QUEUE, body) else { return false; }
     guard body.len > 0 && body.len <= kometa_ipc::QUEUE_TEXT_CAP else { return false; }
-    var rev: u64 = 0;
-    guard tui_parse_queue_rev_json(body[..], rev) else { return false; }
-    out_q.rev = rev;
+    guard tui_parse_queue_rev_json(body[..], out_q.rev) else { return false; }
     kometa_ipc::ipc_set_text16(out_q.data, out_q.len, body[..]);
     return true;
 }
@@ -424,16 +422,20 @@ fn tui_ws_sync_playlists(port: u16, last_pl_rev: u64&, snap_rev: u64) {
     }
 }
 
+struct TuiWsRevs {
+    q:  u64 = 0,
+    pl: u64 = 0,
+}
+
 // Background WebSocket + command queue actor pumping `state` JSON and binary `VIS1` frames.
 thread_fn tui_ws_worker(args: TuiWsArgs) {
     qlimit<TuiWsVisMsg>(4);
     let _ = net::tcp_init();
     var conn = rt::WsConn { .. };
     var was_open = false;
-    var last_q_rev:  u64     = 0;
-    var last_pl_rev: u64     = 0;
-    var op:          u8      = 0;
-    var payload:     u8[>..] = [];
+    var revs = TuiWsRevs { .. };
+    var op:      u8      = 0;
+    var payload: u8[>..] = [];
 
     loop {
         let _, stop_req = qpoll<TuiWsStopMsg>();
@@ -458,8 +460,8 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
             if tui_ws_dial(args.port, conn) {
                 was_open = true;
                 let _ = qput(TuiWsStatusMsg { connected: true, port: args.port });
-                tui_ws_sync_queue(args.port, last_q_rev, 0);
-                tui_ws_sync_playlists(args.port, last_pl_rev, 0);
+                tui_ws_sync_queue(args.port, revs.q, 0);
+                tui_ws_sync_playlists(args.port, revs.pl, 0);
             } else {
                 sleep_ms(100);
                 continue;
@@ -479,11 +481,11 @@ thread_fn tui_ws_worker(args: TuiWsArgs) {
                     var snap = kometa_ipc::DaemonStateSnapshot { .. };
                     if kometa_ipc::snapshot_from_json(payload[..], snap) {
                         let _ = qput(TuiWsStateMsg { snap: snap });
-                        if snap.queue_rev != last_q_rev {
-                            tui_ws_sync_queue(args.port, last_q_rev, snap.queue_rev);
+                        if snap.queue_rev != revs.q {
+                            tui_ws_sync_queue(args.port, revs.q, snap.queue_rev);
                         }
-                        if snap.playlist_rev != last_pl_rev {
-                            tui_ws_sync_playlists(args.port, last_pl_rev, snap.playlist_rev);
+                        if snap.playlist_rev != revs.pl {
+                            tui_ws_sync_playlists(args.port, revs.pl, snap.playlist_rev);
                         }
                     }
                 }

@@ -37,9 +37,10 @@ fn tui_utf8_display_width(src: const u8[:]) -> i64 {
 
 // Counts grapheme display units in `src` without splitting multi-byte UTF-8 sequences.
 fn tui_utf8_count_runes(src: const u8[:]) -> i64 {
+    let n = src.len;
     var count: i64 = 0;
     var at:    i64 = 0;
-    while at < src.len {
+    while at < n {
         let next_at, _ = tui_utf8_next_grapheme(src, at);
         at = next_at;
         count += 1;
@@ -50,9 +51,10 @@ fn tui_utf8_count_runes(src: const u8[:]) -> i64 {
 // Returns the byte offset of the `step_idx`-th grapheme in `src` (clamped to `[0, src.len]`).
 fn tui_utf8_byte_at_step(src: const u8[:], step_idx: i64) -> i64 {
     guard step_idx > 0 else { return 0; }
+    let n = src.len;
     var step: i64 = 0;
     var at:   i64 = 0;
-    while at < src.len && step < step_idx {
+    while at < n && step < step_idx {
         let next_at, _ = tui_utf8_next_grapheme(src, at);
         at = next_at;
         step += 1;
@@ -65,12 +67,13 @@ fn tui_utf8_byte_at_step(src: const u8[:], step_idx: i64) -> i64 {
 // Example:
 //   tui_utf8_fit_prefix("AB🎵CD", 0, 3) -> (2, 2)  // "AB" (adding '🎵' would exceed 3 cols)
 fn tui_utf8_fit_prefix(src: const u8[:], start_byte: i64, max_cols: i64) -> i64, i64 {
-    guard max_cols > 0 && start_byte >= 0 && start_byte < src.len else {
-        return clamp(start_byte, 0, src.len), 0;
+    let n = src.len;
+    guard max_cols > 0 && start_byte >= 0 && start_byte < n else {
+        return clamp(start_byte, 0, n), 0;
     }
     var at = start_byte;
     var cols: i64 = 0;
-    while at < src.len {
+    while at < n {
         let next_at, w = tui_utf8_next_grapheme(src, at);
         if cols + w > max_cols { break; }
         cols += w;
@@ -81,20 +84,21 @@ fn tui_utf8_fit_prefix(src: const u8[:], start_byte: i64, max_cols: i64) -> i64,
 
 // Computes the smallest grapheme step `k` whose remaining suffix fits within `max_cols` columns.
 fn tui_utf8_max_scroll_steps(src: const u8[:], max_cols: i64) -> i64 {
-    guard max_cols > 0 && src.len > 0 else { return 0; }
+    let n = src.len;
+    guard max_cols > 0 && n > 0 else { return 0; }
     let total_cols = tui_utf8_display_width(src);
     if total_cols <= max_cols { return 0; }
 
     var at:          i64 = 0;
     var step:        i64 = 0;
     var prefix_cols: i64 = 0;
-    while at < src.len {
+    while at < n {
         let next_at, w = tui_utf8_next_grapheme(src, at);
         prefix_cols += w;
         step += 1;
         at = next_at;
         if total_cols - prefix_cols <= max_cols {
-            if at >= src.len && step > 0 { return step - 1; }
+            if at >= n && step > 0 { return step - 1; }
             return step;
         }
     }

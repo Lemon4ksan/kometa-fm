@@ -180,6 +180,15 @@ fn set_repeat(q: PlaylistQueue&, mode: RepeatMode) {
     q.repeat = mode;
 }
 
+struct PlaylistU64Val {
+    v: u64 = 0,
+}
+
+struct PlaylistExtinfAccum {
+    dur_ms: u64 = 0,
+    secs:   u64 = 0,
+}
+
 // Enables or disables deterministic Fisher-Yates shuffle on `q.order`.
 // Preserves the currently active track (pinned to `order[0]` when enabling shuffle).
 fn set_shuffle(q: PlaylistQueue&, enabled: bool, seed: u64) {
@@ -198,7 +207,9 @@ fn set_shuffle(q: PlaylistQueue&, enabled: bool, seed: u64) {
         return;
     }
 
-    var prng:      u64 = if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15 };
+    var prng = PlaylistU64Val {
+        v: if seed != 0 { seed } else { 0x9E37_79B9_7F4A_7C15 },
+    };
     var start_pos: i64 = 0;
     if active_item >= 0 && active_item < q.len {
         q.order[0] = active_item;
@@ -212,7 +223,7 @@ fn set_shuffle(q: PlaylistQueue&, enabled: bool, seed: u64) {
     var i = q.len - 1;
     while i > start_pos {
         let span: u64 = (i - start_pos + 1) as! u64;
-        let pick = start_pos + ((playlist_splitmix64(prng) % span) as! i64);
+        let pick = start_pos + ((playlist_splitmix64(prng.v) % span) as! i64);
         let tmp = q.order[i];
         q.order[i] = q.order[pick];
         q.order[pick] = tmp;
@@ -263,12 +274,10 @@ fn remove_at(q: PlaylistQueue&, item_idx: i64) -> bool {
     let old_cursor = q.cursor;
     let old_active: i64 = if old_cursor >= 0 && old_cursor < q.len { q.order[old_cursor] } else { -1 };
 
-    var i = item_idx;
-    while i + 1 < q.len {
-        q.items[i] = q.items[i + 1];
-        i += 1;
-    }
     let new_len = q.len - 1;
+    for i in item_idx..new_len {
+        q.items[i] = q.items[i + 1];
+    }
     q.items[new_len] = PlaylistItem { .. };
 
     var write_pos: i64 = 0;
@@ -387,19 +396,18 @@ fn playlist_parse_extinf(line: const u8[:]) -> u64, const u8[:] {
         ""
     };
 
-    var dur_ms: u64 = 0;
+    var acc = PlaylistExtinfAccum {};
     if dur_slice.len > 0 && dur_slice[0] != '-' {
-        var secs: u64 = 0;
         var valid_num = false;
         let max_u64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
         for i in dur_slice.len {
             let b = dur_slice[i];
             if b >= '0' && b <= '9' {
                 let d: u64 = b - '0';
-                if secs > (max_u64 - d) / 10 {
-                    secs = max_u64;
+                if acc.secs > (max_u64 - d) / 10 {
+                    acc.secs = max_u64;
                 } else {
-                    secs = secs * 10 + d;
+                    acc.secs = acc.secs * 10 + d;
                 }
                 valid_num = true;
             } else {
@@ -407,10 +415,10 @@ fn playlist_parse_extinf(line: const u8[:]) -> u64, const u8[:] {
             }
         }
         if valid_num {
-            dur_ms = if secs <= max_u64 / 1000 { secs * 1000 } else { max_u64 };
+            acc.dur_ms = if acc.secs <= max_u64 / 1000 { acc.secs * 1000 } else { max_u64 };
         }
     }
-    return dur_ms, title;
+    return acc.dur_ms, title;
 }
 
 fn playlist_resolve_uri(
@@ -456,33 +464,33 @@ fn playlist_parse_m3u(src: const u8[:], base_dir: const u8[:], q: PlaylistQueue&
     let start_cursor = q.cursor;
     var committed = false;
     defer if !committed {
-        var i = start_len;
-        while i < q.len && i < PLAYLIST_MAX_ITEMS {
+        let qn = min(q.len, PLAYLIST_MAX_ITEMS);
+        for i in start_len..qn {
             q.items[i] = PlaylistItem { .. };
             q.order[i] = 0;
-            i += 1;
         }
         q.len = start_len;
         q.cursor = start_cursor;
     }
 
+    let n = src.len;
     var pos: i64 = 0;
-    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
+    if n >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF {
         pos = 3;
     }
 
-    var pending_dur_ms: u64                      = 0;
-    var pending_title:  u8[..PLAYLIST_TITLE_CAP] = [];
-    var resolved:       u8[..PLAYLIST_URI_CAP]   = [];
-    var added:          i64                      = 0;
+    var m3u_dur = PlaylistU64Val {};
+    var pending_title: u8[..PLAYLIST_TITLE_CAP] = [];
+    var resolved:      u8[..PLAYLIST_URI_CAP]   = [];
+    var added:         i64                      = 0;
 
-    while pos < src.len {
+    while pos < n {
         var line_end = pos;
-        while line_end < src.len && src[line_end] != '\n' {
+        while line_end < n && src[line_end] != '\n' {
             line_end += 1;
         }
         let line = playlist_trim_ws(src[pos..line_end]);
-        pos = if line_end < src.len { line_end + 1 } else { src.len };
+        pos = if line_end < n { line_end + 1 } else { n };
 
         if line.len == 0 {
             continue;
@@ -490,7 +498,7 @@ fn playlist_parse_m3u(src: const u8[:], base_dir: const u8[:], q: PlaylistQueue&
         if line[0] == '#' {
             if playlist_starts_with_ci(line, "#extinf:") {
                 let dms, tslice = playlist_parse_extinf(line);
-                pending_dur_ms = dms;
+                m3u_dur.v = dms;
                 pending_title.clear();
                 let tn = playlist_utf8_prefix_len(tslice, PLAYLIST_TITLE_CAP);
                 for i in tn {
@@ -501,8 +509,8 @@ fn playlist_parse_m3u(src: const u8[:], base_dir: const u8[:], q: PlaylistQueue&
         }
 
         guard playlist_resolve_uri(line, base_dir, resolved) else { return 0, false; }
-        guard q.add(resolved[..], pending_title[..], pending_dur_ms) else { return 0, false; }
-        pending_dur_ms = 0;
+        guard q.add(resolved[..], pending_title[..], m3u_dur.v) else { return 0, false; }
+        m3u_dur.v = 0;
         pending_title.clear();
         added += 1;
     }

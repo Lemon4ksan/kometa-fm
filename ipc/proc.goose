@@ -72,12 +72,11 @@ fn file_open(path: const u8[:]) -> MappedFile, bool {
     guard path.len > 0 && path.len < 4096 else {
         return MappedFile { .. }, false;
     }
-    var h:  u64 = 0;
-    var sz: u64 = 0;
-    guard native_ipc_file_open(path, h, sz) == 0 && h != 0 else {
+    var mf = MappedFile { .. };
+    guard native_ipc_file_open(path, mf.handle, mf.size) == 0 && mf.handle != 0 else {
         return MappedFile { .. }, false;
     }
-    return MappedFile { handle: h, size: sz }, true;
+    return mf, true;
 }
 
 // Reads up to `dst.len` bytes at `offset` from an open `MappedFile`.

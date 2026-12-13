@@ -232,23 +232,24 @@ inline fn eel_is_digit(b: u8) -> bool {
 }
 
 fn eel_skip_ws(p: EelParser&) {
-    while p.pos < p.src.len {
+    let n = p.src.len;
+    while p.pos < n {
         let b = p.src[p.pos];
         if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
             p.pos += 1;
             continue;
         }
-        if b == '/' && p.pos + 1 < p.src.len && p.src[p.pos + 1] == '/' {
+        if b == '/' && p.pos + 1 < n && p.src[p.pos + 1] == '/' {
             p.pos += 2;
-            while p.pos < p.src.len && p.src[p.pos] != '\n' { p.pos += 1; }
+            while p.pos < n && p.src[p.pos] != '\n' { p.pos += 1; }
             continue;
         }
-        if b == '/' && p.pos + 1 < p.src.len && p.src[p.pos + 1] == '*' {
+        if b == '/' && p.pos + 1 < n && p.src[p.pos + 1] == '*' {
             p.pos += 2;
-            while p.pos + 1 < p.src.len && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
+            while p.pos + 1 < n && !(p.src[p.pos] == '*' && p.src[p.pos + 1] == '/') {
                 p.pos += 1;
             }
-            p.pos = min(p.src.len, p.pos + 2);
+            p.pos = min(n, p.pos + 2);
             continue;
         }
         break;
@@ -256,17 +257,18 @@ fn eel_skip_ws(p: EelParser&) {
 }
 
 fn eel_lex_number(p: EelParser&) -> bool {
+    let n = p.src.len;
     var v: f64 = 0.0;
     var has_digit = false;
-    while p.pos < p.src.len && eel_is_digit(p.src[p.pos]) {
+    while p.pos < n && eel_is_digit(p.src[p.pos]) {
         v = v * 10.0 + (p.src[p.pos] - '0');
         p.pos += 1;
         has_digit = true;
     }
-    if p.pos < p.src.len && p.src[p.pos] == '.' {
+    if p.pos < n && p.src[p.pos] == '.' {
         p.pos += 1;
         var frac = 0.1;
-        while p.pos < p.src.len && eel_is_digit(p.src[p.pos]) {
+        while p.pos < n && eel_is_digit(p.src[p.pos]) {
             v += (p.src[p.pos] - '0') * frac;
             frac *= 0.1;
             p.pos += 1;
@@ -274,16 +276,16 @@ fn eel_lex_number(p: EelParser&) -> bool {
         }
     }
     guard has_digit else { return false; }
-    if p.pos < p.src.len && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+    if p.pos < n && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
         p.pos += 1;
         var esign: f64 = 1.0;
-        if p.pos < p.src.len && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+        if p.pos < n && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
             if p.src[p.pos] == '-' { esign = -1.0; }
             p.pos += 1;
         }
-        guard p.pos < p.src.len && eel_is_digit(p.src[p.pos]) else { return false; }
+        guard p.pos < n && eel_is_digit(p.src[p.pos]) else { return false; }
         var exp_v: f64 = 0.0;
-        while p.pos < p.src.len && eel_is_digit(p.src[p.pos]) {
+        while p.pos < n && eel_is_digit(p.src[p.pos]) {
             exp_v = exp_v * 10.0 + (p.src[p.pos] - '0');
             p.pos += 1;
         }
@@ -296,16 +298,17 @@ fn eel_lex_number(p: EelParser&) -> bool {
 
 fn eel_next(p: EelParser&) {
     eel_skip_ws(p);
-    if p.pos >= p.src.len { p.tok = EEL_TOK_EOF; return; }
+    let n = p.src.len;
+    if p.pos >= n { p.tok = EEL_TOK_EOF; return; }
     let b = p.src[p.pos];
-    if eel_is_digit(b) || (b == '.' && p.pos + 1 < p.src.len && eel_is_digit(p.src[p.pos + 1])) {
+    if eel_is_digit(b) || (b == '.' && p.pos + 1 < n && eel_is_digit(p.src[p.pos + 1])) {
         if !eel_lex_number(p) { p.tok = EEL_TOK_ERR; }
         return;
     }
-    if b == '$' && p.pos + 1 < p.src.len && eel_is_alpha(p.src[p.pos + 1]) {
+    if b == '$' && p.pos + 1 < n && eel_is_alpha(p.src[p.pos + 1]) {
         p.pos += 1;
         let s = p.pos;
-        while p.pos < p.src.len && (eel_is_alpha(p.src[p.pos]) || eel_is_digit(p.src[p.pos])) { p.pos += 1; }
+        while p.pos < n && (eel_is_alpha(p.src[p.pos]) || eel_is_digit(p.src[p.pos])) { p.pos += 1; }
         let nm = p.src[s..p.pos];
         if eel_eq_ci(nm, "pi") {
             p.num_val = kometa_dsp::DSP_PI;
@@ -323,7 +326,7 @@ fn eel_next(p: EelParser&) {
     }
     if eel_is_alpha(b) {
         p.id_s = p.pos;
-        while p.pos < p.src.len && (eel_is_alpha(p.src[p.pos]) || eel_is_digit(p.src[p.pos])) { p.pos += 1; }
+        while p.pos < n && (eel_is_alpha(p.src[p.pos]) || eel_is_digit(p.src[p.pos])) { p.pos += 1; }
         p.id_e = p.pos;
         p.tok = EEL_TOK_IDENT;
         return;
@@ -704,7 +707,11 @@ inline fn eel_seed_u64(v_in: f64) -> u64 {
     return (c as! i64) as! u64;
 }
 
-fn eel_call1(fn_id: u8, x_in: f64, rng: u64&) -> f64 {
+struct EelRng {
+    state: u64 = 0,
+}
+
+fn eel_call1(fn_id: u8, x_in: f64, rng: EelRng&) -> f64 {
     let x = eel_finite(x_in);
     if fn_id == EEL_FN_SIN { return eel_finite(kometa_dsp::dsp_sin(eel_wrap_tau(x))); }
     if fn_id == EEL_FN_COS { return eel_finite(kometa_dsp::dsp_cos(eel_wrap_tau(x))); }
@@ -740,8 +747,8 @@ fn eel_call1(fn_id: u8, x_in: f64, rng: u64&) -> f64 {
     }
     if fn_id == EEL_FN_RAND {
         guard x > 0.0 else { return 0.0; }
-        rng = rng * 6364136223846793005 + 1442695040888963407;
-        let unit = (((rng >> 16) & 0xFFFFFFFF) as f64) * (1.0 / 4294967296.0);
+        rng.state = rng.state * 6364136223846793005 + 1442695040888963407;
+        let unit = (((rng.state >> 16) & 0xFFFFFFFF) as f64) * (1.0 / 4294967296.0);
         if x >= 1.0 { return eel_floor_val(unit * eel_floor_val(x)); }
         return unit * x;
     }
@@ -798,7 +805,9 @@ fn eel_eval(prog: const EelProgram&, vars: f64[:]) {
     var ip: i64     = 0;
     let ft = if vars.len > EEL_VAR_TIME { vars[EEL_VAR_TIME] } else { 0.0 };
     let ff = if vars.len > EEL_VAR_FRAME { vars[EEL_VAR_FRAME] } else { 0.0 };
-    var rng: u64 = (eel_seed_u64(ff) * 1000003) ^ (eel_seed_u64(ft * 1000.0) * 2654435761) ^ 0x123456789ABCDEF;
+    var rng = EelRng {
+        state: (eel_seed_u64(ff) * 1000003) ^ (eel_seed_u64(ft * 1000.0) * 2654435761) ^ 0x123456789ABCDEF,
+    };
 
     let cnt = min(prog.op_count, EEL_MAX_OPS);
     var steps: i64 = 0;

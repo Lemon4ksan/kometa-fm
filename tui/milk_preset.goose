@@ -205,7 +205,8 @@ fn milk_starts_ci(s: const u8[:], pfx: const u8[:]) -> bool {
 
 fn milk_parse_f64(raw: const u8[:]) -> f64, bool {
     let s = milk_trim_ws(raw);
-    guard s.len > 0 else { return 0.0, false; }
+    let n = s.len;
+    guard n > 0 else { return 0.0, false; }
     var pos:  i64 = 0;
     var sign: f64 = 1.0;
     if s[pos] == '-' {
@@ -216,15 +217,15 @@ fn milk_parse_f64(raw: const u8[:]) -> f64, bool {
     }
     var v: f64 = 0.0;
     var has_d = false;
-    while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+    while pos < n && s[pos] >= '0' && s[pos] <= '9' {
         v = v * 10.0 + (s[pos] - '0');
         pos += 1;
         has_d = true;
     }
-    if pos < s.len && s[pos] == '.' {
+    if pos < n && s[pos] == '.' {
         pos += 1;
         var frac = 0.1;
-        while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+        while pos < n && s[pos] >= '0' && s[pos] <= '9' {
             v += (s[pos] - '0') * frac;
             frac *= 0.1;
             pos += 1;
@@ -232,22 +233,22 @@ fn milk_parse_f64(raw: const u8[:]) -> f64, bool {
         }
     }
     guard has_d else { return 0.0, false; }
-    if pos < s.len && (s[pos] == 'e' || s[pos] == 'E') {
+    if pos < n && (s[pos] == 'e' || s[pos] == 'E') {
         pos += 1;
         var es: f64 = 1.0;
-        if pos < s.len && (s[pos] == '+' || s[pos] == '-') {
+        if pos < n && (s[pos] == '+' || s[pos] == '-') {
             if s[pos] == '-' { es = -1.0; }
             pos += 1;
         }
-        guard pos < s.len && s[pos] >= '0' && s[pos] <= '9' else { return 0.0, false; }
+        guard pos < n && s[pos] >= '0' && s[pos] <= '9' else { return 0.0, false; }
         var ev: f64 = 0.0;
-        while pos < s.len && s[pos] >= '0' && s[pos] <= '9' {
+        while pos < n && s[pos] >= '0' && s[pos] <= '9' {
             ev = ev * 10.0 + (s[pos] - '0');
             pos += 1;
         }
         v *= kometa_dsp::dsp_pow10(clamp(es * ev, -300.0, 300.0));
     }
-    guard pos == s.len else { return 0.0, false; }
+    guard pos == n else { return 0.0, false; }
     let res = sign * v;
     if kometa_dsp::dsp_is_finite(res) { return res, true; }
     return 0.0, false;

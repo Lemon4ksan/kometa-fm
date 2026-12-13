@@ -1245,14 +1245,15 @@ fn ui_parse_f64(s: const u8[:]) -> f64, bool {
     } else if s[0] == '+' {
         i = 1;
     }
-    guard i < s.len else { return 0.0, false; }
+    let n = s.len;
+    guard i < n else { return 0.0, false; }
 
     var int_part:   f64 = 0.0;
     var frac_part:  f64 = 0.0;
     var frac_scale: f64 = 1.0;
     var seen_dot = false;
     var digits: i64 = 0;
-    while i < s.len {
+    while i < n {
         let ch = s[i];
         if ch >= '0' && ch <= '9' {
             let d = (ch - '0') as f64;
@@ -1426,15 +1427,18 @@ fn ui_buf_insert_clean(buf: u8[256]&, len: u16&, caret: i64&, src: const u8[:]) 
     let avail = 256 - cur_len;
     guard avail > 0 else { return false; }
 
-    var clean: u8[..256] = [];
-    var at:    i64       = 0;
-    while at < src.len && clean.len < avail {
+    let n = src.len;
+    var clean:     u8[..256] = [];
+    var at:        i64       = 0;
+    var clean_len: i64       = 0;
+    while at < n && clean_len < avail {
         let next_at, _ = tui_utf8_next_grapheme(src, at);
         let b0 = src[at];
         if b0 >= 32 && b0 != 127 {
             let gl = next_at - at;
-            if gl <= avail - clean.len {
+            if gl <= avail - clean_len {
                 clean.append(src[at..next_at]);
+                clean_len += gl;
             } else {
                 break;
             }
@@ -1659,20 +1663,21 @@ fn ui_draw_text_node(
     text_s: const u8[:],
     style:  loon::Style,
 ) {
-    guard rect.width >= 1 && rect.height >= 1 && text_s.len > 0 else { return; }
+    let n = text_s.len;
+    guard rect.width >= 1 && rect.height >= 1 && n > 0 else { return; }
     var row:   i32       = 0;
     var start: i64       = 0;
     var fit:   u8[..512] = [];
-    while row < rect.height && start <= text_s.len {
+    while row < rect.height && start <= n {
         var end = start;
-        while end < text_s.len && text_s[end] != '\n' { end += 1; }
+        while end < n && text_s[end] != '\n' { end += 1; }
         let line = text_s[start..end];
         if line.len > 0 {
             tui_utf8_truncate_dots(line, rect.width, fit);
             loon::text(frame, rect, rect.x, rect.y + row, fit[..], style);
         }
         row += 1;
-        if end >= text_s.len { break; }
+        if end >= n { break; }
         start = end + 1;
     }
 }
@@ -2133,6 +2138,11 @@ fn ui_render_tree(
     return true;
 }
 
+struct UiTreeHeader {
+    pid: u8[..64] = [],
+    rev: u64      = 0,
+}
+
 // Parses a `"plugin_ui"` envelope or bare `UiNode` JSON payload and renders it into `area`.
 fn ui_render_ui_json(
     frame:         loon::Frame&,
@@ -2145,10 +2155,9 @@ fn ui_render_ui_json(
     on_surface:    bool = true,
 ) -> bool {
     var tree = kometa_ipc::UiTree { .. };
-    var pid: u8[..64] = [];
-    var rev: u64      = 0;
-    guard ui_parse_json_tree(json_src, tree, pid, rev) else { return false; }
-    return ui_render_tree(frame, area, tree, state, hits, cover_cache, cover_surface, on_surface, rev);
+    var hdr = UiTreeHeader {};
+    guard ui_parse_json_tree(json_src, tree, hdr.pid, hdr.rev) else { return false; }
+    return ui_render_tree(frame, area, tree, state, hits, cover_cache, cover_surface, on_surface, hdr.rev);
 }
 
 fn ui_make_action(

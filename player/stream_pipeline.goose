@@ -244,13 +244,14 @@ fn feed_bytes(p: AudioStreamPipeline&, chunk: const u8[:]) -> i64 {
         return take;
     }
 
+    let chunk_len = chunk.len;
     var pos: i64 = 0;
-    while pos < chunk.len {
+    while pos < chunk_len {
         if p.icy.state == IcyState.Error {
             break;
         }
         let space = STREAM_PIPELINE_BUF_CAP - p.raw_buf.len;
-        var feed_end = chunk.len;
+        var feed_end = chunk_len;
         if p.icy.state == IcyState.Audio {
             if space == 0 {
                 break;
@@ -668,8 +669,9 @@ fn pipeline_mp4_advance_completed_frag(p: AudioStreamPipeline&) {
         }
     }
 
-    while !p.mp4_cur.in_moof && p.mp4_cur.moof_scan_pos < p.raw_buf.len {
-        let top, st = mp4_next_box(p.raw_buf[..], p.mp4_cur.moof_scan_pos, p.raw_buf.len, true);
+    let raw_len = p.raw_buf.len;
+    while !p.mp4_cur.in_moof && p.mp4_cur.moof_scan_pos < raw_len {
+        let top, st = mp4_next_box(p.raw_buf[..], p.mp4_cur.moof_scan_pos, raw_len, true);
         if !st.ok() || top.box_type == MP4_BOX_MOOF {
             break;
         }
@@ -801,9 +803,10 @@ fn compact<D>(p: AudioStreamPipeline&, dec: D&) -> i64 {
 }
 
 fn pipeline_mp4_frag_needs_more(src: const u8[:], start_pos: i64) -> bool {
+    let n = src.len;
     var pos = if start_pos >= 0 { start_pos } else { 0 };
-    while pos < src.len {
-        if pos + 8 > src.len {
+    while pos < n {
+        if pos + 8 > n {
             return true;
         }
         let s0: i64 = src[pos];
@@ -812,7 +815,7 @@ fn pipeline_mp4_frag_needs_more(src: const u8[:], start_pos: i64) -> bool {
         let s3: i64 = src[pos + 3];
         var sz: i64 = (s0 << 24) | (s1 << 16) | (s2 << 8) | s3;
         if sz == 1 {
-            if pos + 16 > src.len {
+            if pos + 16 > n {
                 return true;
             }
             let hi = ((src[pos + 8] as i64) << 24) | ((src[pos + 9] as i64) << 16)
@@ -828,18 +831,18 @@ fn pipeline_mp4_frag_needs_more(src: const u8[:], start_pos: i64) -> bool {
         } else if sz < 8 {
             return false;
         }
-        if pos + sz > src.len {
+        if pos + sz > n {
             return true;
         }
         let is_moof = src[pos + 4] == 'm' && src[pos + 5] == 'o' && src[pos + 6] == 'o' && src[pos + 7] == 'f';
         if is_moof {
             let nxt = pos + sz;
-            if nxt + 8 > src.len {
+            if nxt + 8 > n {
                 return true;
             }
             let nsz = ((src[nxt] as i64) << 24) | ((src[nxt + 1] as i64) << 16)
                 | ((src[nxt + 2] as i64) << 8) | src[nxt + 3];
-            if nsz >= 8 && nxt + nsz > src.len {
+            if nsz >= 8 && nxt + nsz > n {
                 return true;
             }
             return false;

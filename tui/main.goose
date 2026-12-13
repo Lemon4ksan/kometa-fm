@@ -15,7 +15,7 @@ import kometa_tui from ".";
 
 fn parse_u16_cli(s: const u8[:]) -> u16, bool {
     guard s.len > 0 else { return 0, false; }
-    var v: u64 = 0;
+    var v: i64 = 0;
     for b in s {
         guard b >= '0' && b <= '9' else { return 0, false; }
         v = v * 10 + (b - '0');
@@ -46,12 +46,13 @@ fn main() {
 
     var open_uris: const u8[:][>..] = [];
     var i:         i64              = 1;
-    while i < raw.len {
-        if raw[i] == "--port" && i + 1 < raw.len {
+    let raw_len = raw.len;
+    while i < raw_len {
+        if raw[i] == "--port" && i + 1 < raw_len {
             i += 1;
             let p, ok = parse_u16_cli(raw[i]);
             if ok { port_ovr = p; }
-        } else if raw[i] == "--dir" && i + 1 < raw.len {
+        } else if raw[i] == "--dir" && i + 1 < raw_len {
             i += 1;
             dir_ovr.clear();
             dir_ovr.append(raw[i]);

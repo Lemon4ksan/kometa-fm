@@ -579,13 +579,11 @@ fn vis_plugin_acquire_slot(pool: WasmSlotPool&, pane_id: i64, plugin_idx: i16) -
             return i, true;
         }
     }
-    var lru:      i64 = -1;
-    var best_seq: u64 = 0xFFFFFFFFFFFFFFFF;
+    var lru: i64 = -1;
     for i in VIS_PLUGIN_MAX_ACTIVE {
         let s .= pool.slots[i];
         if cur_frame > 0 && s.last_frame == cur_frame { continue; }
-        if s.last_used_seq < best_seq {
-            best_seq = s.last_used_seq;
+        if lru < 0 || s.last_used_seq < pool.slots[lru].last_used_seq {
             lru = i;
         }
     }

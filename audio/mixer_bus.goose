@@ -641,8 +641,10 @@ inline fn slot_shift_history(rs: MixerHermiteState&, l: f32, r: f32) {
 fn slot_prime_resampler(slot: MixerSlotState&, ring_buf: const f32[:]) -> bool {
     let rs .= slot.resampler;
     while !rs.primed {
-        let l, r, ok = ring_state_pop_stereo_one(slot.ring, ring_buf);
-        if ok {
+        let smp = ring_state_pop_stereo_one(slot.ring, ring_buf);
+        if smp.ok {
+            let l = smp.l;
+            let r = smp.r;
             if rs.prime_count <= 0 {
                 let prev_l = rs.hist_l[0];
                 let prev_r = rs.hist_r[0];
@@ -708,9 +710,9 @@ fn slot_prime_resampler(slot: MixerSlotState&, ring_buf: const f32[:]) -> bool {
 fn slot_advance_frac(slot: MixerSlotState&, ring_buf: const f32[:]) -> bool {
     let rs .= slot.resampler;
     while rs.frac_pos >= 1.0 {
-        let l, r, ok = ring_state_pop_stereo_one(slot.ring, ring_buf);
-        if ok {
-            slot_shift_history(rs, l, r);
+        let smp = ring_state_pop_stereo_one(slot.ring, ring_buf);
+        if smp.ok {
+            slot_shift_history(rs, smp.l, smp.r);
             if rs.lookahead_real > 0 {
                 slot.played_frames += 1;
             } else {

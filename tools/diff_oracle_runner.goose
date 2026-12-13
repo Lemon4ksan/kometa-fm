@@ -245,11 +245,12 @@ fn run_pipeline_mode(out_path: const u8[:], chunk_bytes: i64, seek_ms: i64, down
     var total_frames: i64 = 0;
     var nan_count:    i64 = 0;
     var seek_ok:      i64 = 1;
+    let in_len = g_in_data.len;
 
     if seek_ms > 0 {
         var pos: i64 = 0;
-        while pos < g_in_data.len {
-            var take = g_in_data.len - pos;
+        while pos < in_len {
+            var take = in_len - pos;
             if take > chunk_bytes {
                 take = chunk_bytes;
             }
@@ -281,21 +282,21 @@ fn run_pipeline_mode(out_path: const u8[:], chunk_bytes: i64, seek_ms: i64, down
         }
     } else {
         var pos: i64 = 0;
-        while pos < g_in_data.len || !g_pipe.is_eos() {
+        while pos < in_len || !g_pipe.is_eos() {
             var fed_now: i64 = 0;
-            if pos < g_in_data.len {
-                var take = g_in_data.len - pos;
+            if pos < in_len {
+                var take = in_len - pos;
                 if take > chunk_bytes {
                     take = chunk_bytes;
                 }
                 fed_now = g_pipe.feed_bytes(g_in_data[pos..pos + take]);
                 pos += fed_now;
-                if pos >= g_in_data.len {
+                if pos >= in_len {
                     g_pipe.mark_eos();
                 }
             }
             let drained = drain_pipeline_pcm(out_path, total_frames, nan_count);
-            if fed_now == 0 && !drained && pos < g_in_data.len {
+            if fed_now == 0 && !drained && pos < in_len {
                 write_stderr("diff_oracle_runner: pipeline backpressure stall\n");
                 abort("pipeline backpressure stall");
             }

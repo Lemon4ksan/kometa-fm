@@ -503,9 +503,10 @@ fn tui_sources_parse_i64(s: const u8[:]) -> i64, bool {
     } else if s[0] == '+' {
         i = 1;
     }
-    guard i < s.len else { return 0, false; }
+    let n = s.len;
+    guard i < n else { return 0, false; }
     var v: i64 = 0;
-    while i < s.len {
+    while i < n {
         let b = s[i];
         guard b >= '0' && b <= '9' else { return 0, false; }
         guard v <= 900000000000000000 else { return 0, false; }
@@ -1107,6 +1108,11 @@ fn tui_sources_cycle_setting_select(m: TuiModel&, si: i64, delta: i64) {
     }
 }
 
+fn tui_sources_parse_plugin_ui(m: const TuiModel&, tree: kometa_ipc::UiTree&) -> bool {
+    var hdr = UiTreeHeader {};
+    return ui_parse_json_tree(kometa_ipc::ipc_text(m.plugin_ui.data[..], m.plugin_ui.len), tree, hdr.pid, hdr.rev);
+}
+
 fn tui_sources_plugin_ui_input_focused(m: const TuiModel&) -> bool {
     guard m.show_sources_drawer && m.sources_focus == SourcesDrawerFocus.PluginUiPane && m.plugin_ui.len > 0 else {
         return false;
@@ -1114,9 +1120,7 @@ fn tui_sources_plugin_ui_input_focused(m: const TuiModel&) -> bool {
     let fid = m.plugin_ui_state.focused_id();
     guard fid.len > 0 else { return false; }
     var tree = kometa_ipc::UiTree { .. };
-    var pid: u8[..64] = [];
-    var rev: u64      = 0;
-    guard ui_parse_json_tree(kometa_ipc::ipc_text(m.plugin_ui.data[..], m.plugin_ui.len), tree, pid, rev) else {
+    guard tui_sources_parse_plugin_ui(m, tree) else {
         return false;
     }
     let idx = ui_find_node_by_id(tree, fid);
@@ -1195,9 +1199,7 @@ fn tui_sources_handle_key(
     }
     if m.sources_focus == SourcesDrawerFocus.PluginUiPane && m.plugin_ui.len > 0 {
         var tree = kometa_ipc::UiTree { .. };
-        var pid: u8[..64] = [];
-        var rev: u64      = 0;
-        if ui_parse_json_tree(kometa_ipc::ipc_text(m.plugin_ui.data[..], m.plugin_ui.len), tree, pid, rev) {
+        if tui_sources_parse_plugin_ui(m, tree) {
             let act, handled = ui_tree_handle_event(tree, m.plugin_ui_state, g_ui_hits, event, payload);
             if act.triggered {
                 if act.action_id_str() == "close" {
@@ -1307,9 +1309,7 @@ fn tui_sources_handle_paste(m: TuiModel&, event: loon_terminal::Event, payload: 
     }
     if m.sources_focus == SourcesDrawerFocus.PluginUiPane && m.plugin_ui.len > 0 {
         var tree = kometa_ipc::UiTree { .. };
-        var pid: u8[..64] = [];
-        var rev: u64      = 0;
-        if ui_parse_json_tree(kometa_ipc::ipc_text(m.plugin_ui.data[..], m.plugin_ui.len), tree, pid, rev) {
+        if tui_sources_parse_plugin_ui(m, tree) {
             let _, handled = ui_tree_handle_event(tree, m.plugin_ui_state, g_ui_hits, event, payload);
             if handled { return loon_terminal::LoopAction.Draw; }
         }
@@ -1412,9 +1412,7 @@ fn tui_sources_handle_mouse(
 
     if m.plugin_ui.len > 0 {
         var tree = kometa_ipc::UiTree { .. };
-        var pid: u8[..64] = [];
-        var rev: u64      = 0;
-        if ui_parse_json_tree(kometa_ipc::ipc_text(m.plugin_ui.data[..], m.plugin_ui.len), tree, pid, rev) {
+        if tui_sources_parse_plugin_ui(m, tree) {
             let act, handled = ui_tree_handle_event(tree, m.plugin_ui_state, g_ui_hits, event, "");
             if handled {
                 m.sources_focus = SourcesDrawerFocus.PluginUiPane;

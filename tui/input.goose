@@ -32,9 +32,10 @@ fn tui_hex_val(b: u8) -> i64 {
 }
 
 fn tui_append_pct_decoded(src: const u8[:], out: u8[>..]&) {
+    let n = src.len;
     var i: i64 = 0;
-    while i < src.len {
-        if src[i] == '%' && i + 2 < src.len {
+    while i < n {
+        if src[i] == '%' && i + 2 < n {
             let hi = tui_hex_val(src[i + 1]);
             let lo = tui_hex_val(src[i + 2]);
             if hi >= 0 && lo >= 0 {
@@ -98,23 +99,24 @@ fn tui_clean_dropped_uri(raw: const u8[:], out: u8[>..]&) {
 }
 
 fn tui_handle_drop_payload(m: TuiModel&, payload: const u8[:]) -> bool {
+    let pay_len = payload.len;
     var count: i64     = 0;
     var i:     i64     = 0;
     var tok:   u8[>..] = [];
-    while i < payload.len {
-        while i < payload.len && tui_is_ws(payload[i]) { i += 1; }
-        if i >= payload.len { break; }
+    while i < pay_len {
+        while i < pay_len && tui_is_ws(payload[i]) { i += 1; }
+        if i >= pay_len { break; }
         var seg_start = i;
         var seg_end = i;
         if payload[i] == '"' || payload[i] == '\'' {
             let q = payload[i];
             i += 1;
             seg_start = i;
-            while i < payload.len && payload[i] != q { i += 1; }
+            while i < pay_len && payload[i] != q { i += 1; }
             seg_end = i;
-            if i < payload.len && payload[i] == q { i += 1; }
+            if i < pay_len && payload[i] == q { i += 1; }
         } else {
-            while i < payload.len && payload[i] != '\r' && payload[i] != '\n' { i += 1; }
+            while i < pay_len && payload[i] != '\r' && payload[i] != '\n' { i += 1; }
             seg_end = i;
         }
         tui_clean_dropped_uri(payload[seg_start..seg_end], tok);

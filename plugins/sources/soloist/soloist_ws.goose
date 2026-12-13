@@ -222,7 +222,7 @@ fn parse_ws_url(
     }
     let port_txt = port_and_path[..slash_idx];
     guard port_txt.len > 0 else { return false; }
-    var port_val: u64 = 0;
+    var port_val: i64 = 0;
     for b in port_txt {
         guard b >= '0' && b <= '9' else { return false; }
         port_val = port_val * 10 + (b - '0');
@@ -762,7 +762,7 @@ fn apply_host_command(st: SoloistPluginState&, raw: const u8[:], batch: SoloistC
     var scratch: u8[>..] = [];
     var type_ok = false;
     var cmd:    u8[>..] = [];
-    var pos_ms: u64     = 0;
+    var pos_ms: i64     = 0;
     var vol:    u8      = 0;
     var enabled = false;
     var mode: u8 = SOLOIST_REPEAT_OFF;
@@ -777,7 +777,7 @@ fn apply_host_command(st: SoloistPluginState&, raw: const u8[:], batch: SoloistC
             cmd.clear();
             cmd.append(json::read_string(r, scratch));
         } else if key == "position_ms" && (json::peek(r) == '-' || (json::peek(r) >= '0' && json::peek(r) <= '9')) {
-            pos_ms = max(0, json::read_int(r)) as! u64;
+            pos_ms = max(0, json::read_int(r));
         } else if key == "volume" && (json::peek(r) == '-' || (json::peek(r) >= '0' && json::peek(r) <= '9')) {
             vol = clamp(json::read_int(r), 0, 100) as! u8;
         } else if key == "enabled" && (json::peek(r) == 't' || json::peek(r) == 'f') {
@@ -812,7 +812,7 @@ fn apply_host_command(st: SoloistPluginState&, raw: const u8[:], batch: SoloistC
     }
     if c == "next" { return soloist_cmd_simple(batch, "skip_next"); }
     if c == "prev" { return soloist_cmd_simple(batch, "skip_prev"); }
-    if c == "seek" { return soloist_cmd_seek(batch, pos_ms); }
+    if c == "seek" { return soloist_cmd_seek(batch, pos_ms as! u64); }
     if c == "set_volume" { return soloist_cmd_volume(batch, vol); }
     if c == "set_shuffle" { return soloist_cmd_bool(batch, "set_shuffle", enabled); }
     if c == "set_repeat" { return soloist_cmd_repeat(batch, mode); }

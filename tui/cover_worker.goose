@@ -52,7 +52,7 @@ fn cover_worker_ends_ci(s: const u8[:], suffix: const u8[:]) -> bool {
 
 fn cover_worker_parse_u16_dec(s: const u8[:]) -> u16, bool {
     guard s.len > 0 && s.len <= 5 else { return 0, false; }
-    var v: u64 = 0;
+    var v: i64 = 0;
     for b in s {
         guard b >= '0' && b <= '9' else { return 0, false; }
         v = v * 10 + (b - '0');
@@ -129,10 +129,11 @@ fn cover_worker_is_numeric_only_or_hex(host: const u8[:]) -> bool {
 // Returns `true` when `raw_host` points to localhost, loopback, link-local, CGNAT,
 // RFC1918 private networks, ULA/link-local IPv6, or numeric IP obfuscations.
 fn cover_host_is_local_or_private(raw_host: const u8[:]) -> bool {
-    var host = raw_host;
-    while host.len > 0 && host[host.len - 1] == '.' {
-        host = host[..(host.len - 1)];
+    var hl = raw_host.len;
+    while hl > 0 && raw_host[hl - 1] == '.' {
+        hl -= 1;
     }
+    var host = raw_host[..hl];
     if host.len == 0 { return true; }
     if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
         host = host[1..(host.len - 1)];

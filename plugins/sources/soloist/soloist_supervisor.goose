@@ -178,11 +178,12 @@ fn join_path(base: const u8[:], leaf: const u8[:], out: u8[>..]&) {
 }
 
 fn trim_ascii_ws(s: const u8[:]) -> const u8[:] {
+    let n = s.len;
     var start: i64 = 0;
-    while start < s.len && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
+    while start < n && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') {
         start += 1;
     }
-    var end = s.len;
+    var end = n;
     while end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n') {
         end -= 1;
     }
@@ -468,7 +469,7 @@ fn parse_ws_addr_port(
         return false;
     }
 
-    var p: u64 = 0;
+    var p: i64 = 0;
     for b in port_txt {
         guard b >= '0' && b <= '9' else { return false; }
         p = p * 10 + (b - '0');
@@ -595,8 +596,6 @@ fn spawn(sup: SoloistSupervisor&, cfg: const SoloistConfig&, pair_mode: bool = f
     let _ = delete_file(old_port[..]);
 
     let dev_name = if cfg.device_name.len > 0 { cfg.device_name[..] } else { SOLOIST_DEFAULT_DEV_NAME };
-    var h:   u64 = 0;
-    var pid: u64 = 0;
     let ws_arg = if pair_mode { "--pair" } else { "127.0.0.1:0" };
     let rc = native_soloist_spawn(
         canon[..],
@@ -605,17 +604,17 @@ fn spawn(sup: SoloistSupervisor&, cfg: const SoloistConfig&, pair_mode: bool = f
         sup.data_sub_dir[..],
         sup.cache_sub_dir[..],
         ws_arg,
-        h,
-        pid,
+        sup.handle,
+        sup.pid,
     );
-    guard rc == 0 && h != 0 else {
+    guard rc == 0 && sup.handle != 0 else {
+        sup.handle = 0;
+        sup.pid = 0;
         sup.status = SupervisorStatus.Failed;
         bounded_set_trunc(sup.last_error, "failed to spawn Soloist executable");
         return false;
     }
 
-    sup.handle = h;
-    sup.pid = pid;
     sup.status = SupervisorStatus.Starting;
     sup.started_ns = clock_ns();
     return true;

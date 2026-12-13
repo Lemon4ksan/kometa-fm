@@ -83,14 +83,6 @@ fn tui_draw_num_editor(frame: loon::Frame&, rect: loon::Rect, m: const TuiModel&
 fn tui_deck_style() -> loon::Style { tui_theme_ensure_init(); return g_ui_styles.deck; }
 fn tui_surface_style() -> loon::Style { tui_theme_ensure_init(); return g_ui_styles.surface; }
 
-fn tui_bar_fg(hex: u32, is_bold: bool = false) -> loon::Style {
-    tui_theme_ensure_init();
-    if g_ui_theme.chrome.use_terminal_palette {
-        return loon::Style { fg: loon::Color.Default, bg: loon::Color.Default, bold: is_bold, .. };
-    }
-    return loon::Style { fg: loon::rgb(hex), bg: loon::rgb(g_ui_theme.chrome.bg_surface), bold: is_bold, .. };
-}
-
 fn tui_cream_style() -> loon::Style { tui_theme_ensure_init(); return g_ui_styles.border_active; }
 fn tui_amber_style() -> loon::Style { tui_theme_ensure_init(); return g_ui_styles.warn; }
 fn tui_magenta_style() -> loon::Style { tui_theme_ensure_init(); return g_ui_styles.magenta; }
@@ -105,11 +97,6 @@ fn tui_reel_glyph(phase: f64) -> const u8[:] {
     let frames: const u8[:][8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
     let idx = ((phase as! i64) % 8 + 8) % 8;
     return frames[idx];
-}
-
-fn tui_rave_gradient_pixel(norm_y: f64) -> loon::Pixel {
-    tui_theme_ensure_init();
-    return tui_theme_sample(g_ui_theme.palette, norm_y, VisColorMode.Amplitude);
 }
 
 fn tui_fmt_mmss(ms: u64, out: u8[>..]&) {

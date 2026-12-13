@@ -71,11 +71,6 @@ fn tui_queue_start_idx(m: const TuiModel&) -> i64 {
     return m.snap.queue_window_start;
 }
 
-fn tui_queue_cur_idx(m: const TuiModel&) -> i64 {
-    if g_full_queue.count > 0 && g_full_queue.cursor >= 0 { return g_full_queue.cursor; }
-    return m.snap.queue_idx;
-}
-
 fn tui_queue_entry_at(m: const TuiModel&, r: i64) -> TuiQueueEntry {
     if g_full_queue.count > 0 {
         let idx = clamp(r, 0, clamp(g_full_queue.count, 1, 128) - 1);
