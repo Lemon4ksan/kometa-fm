@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import time
@@ -39,14 +40,101 @@ class CaseSpec:
     channel_perm: tuple[int, ...] | None = None
 
 
-def parse_goose_byte_const(test_file: Path, const_name: str) -> bytes:
+def parse_goose_int_const(test_file: Path, const_name: str) -> list[int]:
     text = test_file.read_text(encoding="utf-8")
     pattern = rf"const\s+{re.escape(const_name)}\s*:[^=]+=\s*\[(.*?)\];"
     m = re.search(pattern, text, re.DOTALL)
     if not m:
         raise RuntimeError(f"Could not find {const_name} in {test_file}")
-    vals = [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))]
-    return bytes(vals)
+    return [int(tok, 0) for tok in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))]
+
+
+def parse_goose_byte_const(test_file: Path, const_name: str) -> bytes:
+    return bytes(parse_goose_int_const(test_file, const_name))
+
+
+def ebml_vint(val: int) -> bytes:
+    if val < 0x7F:
+        return bytes([0x80 | val])
+    if val < 0x3FFF:
+        return struct.pack(">H", 0x4000 | val)
+    if val < 0x1FFFFF:
+        b = struct.pack(">I", val)[1:]
+        return bytes([0x20 | b[0], b[1], b[2]])
+    return struct.pack(">I", 0x10000000 | val)
+
+
+def ebml_elem(eid: int, data: bytes) -> bytes:
+    if eid <= 0xFF:
+        hdr = bytes([eid])
+    elif eid <= 0xFFFF:
+        hdr = struct.pack(">H", eid)
+    elif eid <= 0xFFFFFF:
+        hdr = struct.pack(">I", eid)[1:]
+    else:
+        hdr = struct.pack(">I", eid)
+    return hdr + ebml_vint(len(data)) + data
+
+
+def ebml_uint(eid: int, val: int) -> bytes:
+    if val <= 0xFF:
+        b = bytes([val])
+    elif val <= 0xFFFF:
+        b = struct.pack(">H", val)
+    elif val <= 0xFFFFFFFF:
+        b = struct.pack(">I", val)
+    else:
+        b = struct.pack(">Q", val)
+    return ebml_elem(eid, b)
+
+
+def build_minimal_mkv(
+    codec_id: str,
+    sample_rate: float,
+    channels: int,
+    frames: list[bytes],
+    dur_ms: int,
+    codec_private: bytes = b"",
+    strip_prefix: bytes = b"",
+) -> bytes:
+    """Builds a minimal single-track Matroska file for oracle conformance checks."""
+    ebml_hdr = ebml_elem(
+        0x1A45DFA3,
+        b"".join([
+            ebml_uint(0x4286, 1),
+            ebml_uint(0x42F7, 1),
+            ebml_uint(0x42F2, 4),
+            ebml_uint(0x42F3, 8),
+            ebml_elem(0x4282, b"matroska"),
+            ebml_uint(0x4287, 4),
+            ebml_uint(0x4285, 2),
+        ]),
+    )
+    info = ebml_elem(0x1549A966, ebml_uint(0x2AD7B1, 1_000_000))
+    aud = ebml_elem(0xE1, ebml_elem(0xB5, struct.pack(">d", sample_rate)) + ebml_uint(0x9F, channels))
+    te_parts = [
+        ebml_uint(0xD7, 1),
+        ebml_uint(0x83, 2),
+        ebml_elem(0x86, codec_id.encode("ascii")),
+        aud,
+    ]
+    if codec_private:
+        te_parts.append(ebml_elem(0x63A2, codec_private))
+    if strip_prefix:
+        cc = ebml_elem(0x5034, ebml_uint(0x4254, 3) + ebml_elem(0x4255, strip_prefix))
+        ce = ebml_elem(
+            0x6240,
+            ebml_uint(0x5031, 0) + ebml_uint(0x5032, 1) + ebml_uint(0x5033, 0) + cc,
+        )
+        te_parts.append(ebml_elem(0x6D80, ce))
+    tracks = ebml_elem(0x1654AE6B, ebml_elem(0xAE, b"".join(te_parts)))
+    cl_parts = [ebml_uint(0xE7, 0)]
+    for idx, fr in enumerate(frames):
+        payload = fr[len(strip_prefix) :] if strip_prefix and fr.startswith(strip_prefix) else fr
+        blk = b"\x81" + struct.pack(">h", idx * dur_ms) + b"\x80" + payload
+        cl_parts.append(ebml_elem(0xA3, blk))
+    cluster = ebml_elem(0x1F43B675, b"".join(cl_parts))
+    return ebml_hdr + ebml_elem(0x18538067, info + tracks + cluster)
 
 
 def generate_pcm_stereo_or_mono(path: Path, sample_rate: int, channels: int, duration_sec: float) -> None:
@@ -152,24 +240,35 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
     raw48 = ORACLE_DIR / "src_48000_st.f32"
     raw48_mo = ORACLE_DIR / "src_48000_mo.f32"
     raw48_51 = ORACLE_DIR / "src_48000_51.f32"
+    raw22 = ORACLE_DIR / "src_22050_st.f32"
+    raw11 = ORACLE_DIR / "src_11025_st.f32"
 
     generate_pcm_stereo_or_mono(raw44, 44100, 2, DURATION_SEC)
     generate_pcm_stereo_or_mono(raw48, 48000, 2, DURATION_SEC)
     generate_pcm_stereo_or_mono(raw48_mo, 48000, 1, DURATION_SEC)
     generate_pcm_51(raw48_51, 48000, DURATION_SEC)
+    generate_pcm_stereo_or_mono(raw22, 22050, 2, DURATION_SEC)
+    generate_pcm_stereo_or_mono(raw11, 11025, 2, DURATION_SEC)
 
     raw_defs: list[tuple[str, str, list[str], str, str, int, int, int, tuple[int, ...] | None]] = [
         # (name, filename, ffmpeg_args, mode, kind, chunk_bytes, seek_ms, ac, ff_slice)
         ("wav_i16", "wav_i16.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le"], "decoder", "lossless", 257, 0, 0, None),
         ("wav_f32", "wav_f32.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_f32le"], "decoder", "lossless", 257, 0, 0, None),
+        ("wav_ms_adpcm", "wav_ms_adpcm.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ms"], "decoder", "lossless", 257, 0, 0, None),
+        ("wav_ima_adpcm", "wav_ima_adpcm.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ima_wav"], "decoder", "lossless", 257, 0, 0, None),
+        ("wav_ulaw", "wav_ulaw.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_mulaw"], "decoder", "lossless", 257, 0, 0, None),
+        ("wav_alaw", "wav_alaw.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_alaw"], "decoder", "lossless", 257, 0, 0, None),
         ("flac_stereo", "flac_st.flac", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "flac", "-sample_fmt", "s16"], "decoder", "lossless", 257, 0, 0, None),
         ("flac_51", "flac_51.flac", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "flac", "-sample_fmt", "s16"], "decoder", "lossless", 257, 0, 0, None),
         ("mp3_cbr_128k", "mp3_cbr.mp3", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "0"], "decoder", "lossy", 257, 0, 0, None),
         ("mp3_vbr_q4", "mp3_vbr.mp3", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libmp3lame", "-q:a", "4", "-id3v2_version", "0"], "decoder", "lossy", 257, 0, 0, None),
+        ("mp3_mpeg2", "mp3_mpeg2.mp3", ["-f", "f32le", "-ar", "22050", "-ac", "2", "-i", str(raw22), "-c:a", "libmp3lame", "-b:a", "64k", "-id3v2_version", "0"], "decoder", "lossy", 257, 0, 0, None),
+        ("mp3_mpeg25", "mp3_mpeg25.mp3", ["-f", "f32le", "-ar", "11025", "-ac", "2", "-i", str(raw11), "-c:a", "libmp3lame", "-b:a", "32k", "-id3v2_version", "0"], "decoder", "lossy", 257, 0, 0, None),
         ("ogg_flac", "ogg_flac.oga", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "flac", "-sample_fmt", "s16", "-f", "ogg"], "decoder", "lossless", 257, 0, 0, None),
         ("ogg_vorbis_stereo", "ogg_vorbis_st.ogg", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libvorbis", "-q:a", "5"], "decoder", "lossy", 257, 0, 0, None),
         ("ogg_vorbis_51", "ogg_vorbis_51.ogg", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "libvorbis", "-q:a", "5"], "decoder", "lossy", 257, 0, 0, None),
         ("ogg_opus_celt", "ogg_opus_celt.opus", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "libopus", "-b:a", "128k", "-application", "audio"], "decoder", "lossy", 257, 0, 0, None),
+        ("ogg_opus_hybrid_36k", "ogg_opus_hybrid_36k.opus", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "libopus", "-application", "voip", "-b:a", "36k"], "decoder", "lossy", 257, 0, 0, None),
         ("ogg_opus_silk", "ogg_opus_silk.opus", ["-f", "f32le", "-ar", "48000", "-ac", "1", "-i", str(raw48_mo), "-c:a", "libopus", "-b:a", "12k", "-application", "voip"], "decoder", "silk", 257, 0, 0, None),
         ("ogg_opus_silk_24k", "ogg_opus_silk_24k.opus", ["-f", "f32le", "-ar", "48000", "-ac", "1", "-i", str(raw48_mo), "-c:a", "libopus", "-b:a", "24k", "-application", "voip"], "decoder", "silk", 257, 0, 0, None),
         ("ogg_opus_51", "ogg_opus_51.opus", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "libopus", "-b:a", "256k"], "decoder", "lossy", 257, 0, 0, None),
@@ -185,12 +284,18 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         ("webm_opus", "webm_opus.webm", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "libopus", "-b:a", "128k", "-f", "webm"], "pipeline", "lossy", 257, 0, 0, None),
         ("webm_vorbis", "webm_vorbis.webm", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libvorbis", "-q:a", "5", "-f", "webm"], "pipeline", "lossy", 257, 0, 0, None),
         ("webm_flac", "webm_flac.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "flac", "-sample_fmt", "s16", "-f", "matroska"], "pipeline", "lossless", 257, 0, 0, None),
-        # AIFF / AIFC PCM
+        ("mkv_aac", "mkv_aac.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "aac", "-b:a", "128k", "-f", "matroska"], "pipeline", "lossy", 257, 0, 0, None),
+        ("mkv_mp3", "mkv_mp3.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libmp3lame", "-b:a", "128k", "-f", "matroska"], "pipeline", "lossy", 257, 0, 0, None),
+        ("mkv_pcm_s16le", "mkv_pcm.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "matroska"], "pipeline", "lossless", 257, 0, 0, None),
+        ("mkv_opus", "mkv_opus.mkv", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "libopus", "-b:a", "128k", "-f", "matroska"], "pipeline", "lossy", 257, 0, 0, None),
+        ("mkv_ms_adpcm", "mkv_ms_adpcm.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ms", "-f", "matroska"], "pipeline", "lossless", 257, 0, 0, None),
+        # AIFF / AIFC PCM & ADPCM
         ("aiff_s16be", "aiff_s16be.aiff", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
         ("aiff_s24be", "aiff_s24be.aiff", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s24be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
         ("aiff_51", "aiff_51.aiff", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "pcm_s16be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
         ("aifc_f32be", "aifc_f32be.aifc", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_f32be", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
         ("aifc_sowt", "aifc_sowt.aifc", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
+        ("aifc_ima4", "aifc_ima4.aifc", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ima_qt", "-f", "aiff"], "decoder", "lossless", 257, 0, 0, None),
     ]
 
     encs = ffmpeg_encoders()
@@ -199,18 +304,21 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
             ("mp4_alac_16", "mp4_alac_16.m4a", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "alac", "-sample_fmt", "s16p", "-movflags", "+faststart"], "pipeline", "lossless", 257, 0, 0, None),
             ("mp4_alac_24", "mp4_alac_24.m4a", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "alac", "-sample_fmt", "s32p", "-movflags", "+faststart"], "pipeline", "lossless", 257, 0, 0, None),
             ("mp4_alac_51", "mp4_alac_51.m4a", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "alac", "-sample_fmt", "s16p", "-movflags", "+faststart"], "pipeline", "lossless", 257, 0, 0, None),
+            ("mkv_alac", "mkv_alac.mkv", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "alac", "-sample_fmt", "s16p", "-f", "matroska"], "pipeline", "lossless", 257, 0, 0, None),
         ])
     if re.search(r"\bac3\b", encs):
         raw_defs.extend([
             ("ac3_st48", "ac3_st48.ac3", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "ac3", "-b:a", "192k", "-f", "ac3"], "decoder", "lossy", 257, 0, 0, None),
             ("ac3_51", "ac3_51.ac3", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "ac3", "-b:a", "448k", "-f", "ac3"], "decoder", "lossy", 257, 0, 0, None),
             ("mp4_ac3", "mp4_ac3.mp4", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "ac3", "-b:a", "192k", "-movflags", "+faststart"], "pipeline", "lossy", 257, 0, 0, None),
+            ("mkv_ac3", "mkv_ac3.mkv", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "ac3", "-b:a", "192k", "-f", "matroska"], "pipeline", "lossy", 257, 0, 0, None),
         ])
     if re.search(r"\beac3\b", encs):
         raw_defs.extend([
             ("eac3_st48", "eac3_st48.eac3", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "eac3", "-b:a", "192k", "-f", "eac3"], "decoder", "lossy", 257, 0, 0, None),
             ("eac3_51", "eac3_51.eac3", ["-f", "f32le", "-ar", "48000", "-ac", "6", "-i", str(raw48_51), "-c:a", "eac3", "-b:a", "448k", "-f", "eac3"], "decoder", "lossy", 257, 0, 0, None),
             ("mp4_eac3", "mp4_eac3.mp4", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "eac3", "-b:a", "192k", "-movflags", "+faststart"], "pipeline", "lossy", 257, 0, 0, None),
+            ("mkv_eac3", "mkv_eac3.mkv", ["-f", "f32le", "-ar", "48000", "-ac", "2", "-i", str(raw48), "-c:a", "eac3", "-b:a", "192k", "-f", "matroska"], "pipeline", "lossy", 257, 0, 0, None),
         ])
     if re.search(r"\bwavpack\b", encs):
         raw_defs.extend([
@@ -230,6 +338,8 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         ("asf_mp3", "asf_mp3.asf", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "libmp3lame", "-b:a", "128k", "-f", "asf"], "pipeline", "lossy", 257, 0, 0, None),
         ("asf_pcm_s16le", "asf_pcm.asf", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "asf"], "pipeline", "lossless", 257, 0, 0, None),
         ("mov_pcm_s16le", "mov_pcm.mov", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le", "-f", "mov"], "pipeline", "lossless", 257, 0, 0, None),
+        ("mov_ima4", "mov_ima4.mov", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ima_qt", "-f", "mov"], "pipeline", "lossless", 257, 0, 0, None),
+        ("mov_ms_adpcm", "mov_ms_adpcm.mov", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ms", "-f", "mov"], "pipeline", "lossless", 257, 0, 0, None),
     ])
 
     cases: list[CaseSpec] = []
@@ -266,9 +376,56 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
             sbr_51.write_bytes(parse_goose_byte_const(aac_test_path, "SBR_51_ADTS"))
             cases.append(CaseSpec("sbr_51_adts", sbr_51, "decoder", "sbr"))
 
+        ps_raw = parse_goose_byte_const(aac_test_path, "PS_10B_RAW")
+        ps_lens = parse_goose_int_const(aac_test_path, "PS_10B_LENS")
+        ps_frames: list[bytes] = []
+        ps_off = 0
+        for flen in ps_lens:
+            ps_frames.append(ps_raw[ps_off : ps_off + flen])
+            ps_off += flen
+        ps_mkv = ORACLE_DIR / "ps_10b.mkv"
+        ps_mkv.write_bytes(
+            build_minimal_mkv(
+                "A_AAC",
+                24000.0,
+                1,
+                ps_frames,
+                42,
+                codec_private=bytes([0xEB, 0x09, 0x88, 0x00]),
+            )
+        )
+        cases.append(CaseSpec("ps_10b_mkv", ps_mkv, "pipeline", "sbr"))
+
+    vorbis_f0_path = ROOT / "tests" / "codec_vorbis_floor0_test.goose"
+    if vorbis_f0_path.exists():
+        # `FLOOR0_8192_STEREO_OGG` needs libvorbis (ffmpeg built-in vorbis fails on 8192).
+        f0_mono = ORACLE_DIR / "vorbis_floor0_mono.ogg"
+        f0_mono.write_bytes(parse_goose_byte_const(vorbis_f0_path, "FLOOR0_MONO_OGG"))
+        cases.append(CaseSpec("vorbis_floor0", f0_mono, "decoder", "lossy"))
+
+    if "ac3_st48" in paths_by_name:
+        ac3_raw = paths_by_name["ac3_st48"].read_bytes()
+        if len(ac3_raw) % 768 != 0:
+            raise RuntimeError(f"Unexpected ac3_st48 byte length: {len(ac3_raw)}")
+        ac3_frames = [ac3_raw[i : i + 768] for i in range(0, len(ac3_raw), 768)]
+        stripped_p = ORACLE_DIR / "mkv_ac3_stripped.mkv"
+        stripped_p.write_bytes(
+            build_minimal_mkv(
+                "A_AC3",
+                48000.0,
+                2,
+                ac3_frames,
+                32,
+                strip_prefix=b"\x0b\x77",
+            )
+        )
+        cases.append(CaseSpec("mkv_ac3_stripped", stripped_p, "pipeline", "lossy"))
+
     # Mid-stream seek conformance cases (1000 ms target)
     seek_targets = [
         ("seek_wav_i16", "wav_i16", "decoder"),
+        ("seek_wav_ms_adpcm", "wav_ms_adpcm", "decoder"),
+        ("seek_wav_ima_adpcm", "wav_ima_adpcm", "decoder"),
         ("seek_aiff_s16be", "aiff_s16be", "decoder"),
         ("seek_flac_st", "flac_stereo", "decoder"),
         ("seek_mp3_cbr", "mp3_cbr_128k", "decoder"),
@@ -281,6 +438,8 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         seek_targets.append(("seek_mp4_alac", "mp4_alac_16", "pipeline"))
     if "ac3_st48" in paths_by_name:
         seek_targets.append(("seek_ac3_st48", "ac3_st48", "decoder"))
+    if "mkv_ac3" in paths_by_name:
+        seek_targets.append(("seek_mkv_ac3", "mkv_ac3", "pipeline"))
     if "eac3_st48" in paths_by_name:
         seek_targets.append(("seek_eac3_st48", "eac3_st48", "decoder"))
     if "wavpack_s16" in paths_by_name:
@@ -297,6 +456,28 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         cases.append(CaseSpec("downmix_mp4_alac_51", paths_by_name["mp4_alac_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
     if "ac3_51" in paths_by_name:
         cases.append(CaseSpec("downmix_ac3_51", paths_by_name["ac3_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
+        mkv_ac3_51_p = ORACLE_DIR / "mkv_ac3_51.mkv"
+        if not mkv_ac3_51_p.exists():
+            run_ffmpeg(
+                [
+                    "-f",
+                    "f32le",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "6",
+                    "-i",
+                    str(raw48_51),
+                    "-c:a",
+                    "ac3",
+                    "-b:a",
+                    "448k",
+                    "-f",
+                    "matroska",
+                    str(mkv_ac3_51_p),
+                ]
+            )
+        cases.append(CaseSpec("downmix_mkv_ac3_51", mkv_ac3_51_p, "pipeline_downmix", "downmix", ffmpeg_ac=2))
     if "eac3_51" in paths_by_name:
         cases.append(CaseSpec("downmix_eac3_51", paths_by_name["eac3_51"], "pipeline_downmix", "downmix", ffmpeg_ac=2))
     if "wavpack_51" in paths_by_name:
@@ -425,7 +606,16 @@ def eval_case(runner_bin: Path, spec: CaseSpec, tmp_dir: Path) -> tuple[bool, di
         win_hi = min(len(ff_pcm), target_frame + len(k_pcm) + 8192)
         skip_head = (
             0
-            if spec.name in ("seek_wav_i16", "seek_aiff_s16be", "seek_flac_st", "seek_wavpack_s16", "seek_mp4_alac")
+            if spec.name
+            in (
+                "seek_wav_i16",
+                "seek_wav_ms_adpcm",
+                "seek_wav_ima_adpcm",
+                "seek_aiff_s16be",
+                "seek_flac_st",
+                "seek_wavpack_s16",
+                "seek_mp4_alac",
+            )
             else min(2048, len(k_pcm) // 4)
         )
         lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm[win_lo:win_hi], k_pcm, max_lag=12000, skip_head=skip_head)

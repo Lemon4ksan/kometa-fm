@@ -129,9 +129,15 @@ root struct DeckSource {
     audio_data_start: i64 = 0,
     audio_data_end:   i64 = 0,
 
-    wav_hdr:      kometa_codec::WavHeader = kometa_codec::WavHeader { .. },
-    wav_have_fmt: bool                    = false,
-    wav_scan_pos: i64                     = 0,
+    wav_hdr:               kometa_codec::WavHeader = kometa_codec::WavHeader { .. },
+    wav_have_fmt:          bool                    = false,
+    wav_is_rf64:           bool                    = false,
+    wav_have_ds64:         bool                    = false,
+    wav_ds64_data_size:    u64                     = 0,
+    wav_ds64_sample_count: u64                     = 0,
+    wav_have_fact:         bool                    = false,
+    wav_fact_samples:      u32                     = 0,
+    wav_scan_pos:          i64                     = 0,
 
     flac_scan_pos:   i64  = 0,
     flac_block_type: u8   = 0,
@@ -169,6 +175,10 @@ root struct DeckSource {
 
     webm_info:         WebmContainerInfo = WebmContainerInfo { .. },
     webm_cur:          WebmClusterCursor = WebmClusterCursor { .. },
+    webm_cur_sample:   WebmSample        = WebmSample { .. },
+    webm_has_sample:   bool              = false,
+    webm_pkt_off:      i64               = 0,
+    webm_wma_flush:    bool              = false,
     webm_cues_in_meta: WebmSpan          = WebmSpan { .. },
     webm_cues_from:    i64               = 0,
     webm_cues_elem_sz: i64               = 0,
@@ -227,6 +237,12 @@ fn deck_read_le_u32(src: const u8[:], off: i64) -> u32 {
     let b2: u32 = src[off + 2];
     let b3: u32 = src[off + 3];
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn deck_read_le_u64(src: const u8[:], off: i64) -> u64 {
+    let lo: u64 = deck_read_le_u32(src, off);
+    let hi: u64 = deck_read_le_u32(src, off + 4);
+    return lo | (hi << 32);
 }
 
 inline fn deck_set_need(ds: DeckSource&, offset: i64, min_b: i64, max_b: i64) -> DeckSourceStatus {
@@ -293,6 +309,12 @@ fn reset(ds: DeckSource&, file_size: i64, downmix_stereo: bool = false) {
 
     ds.wav_hdr = kometa_codec::WavHeader { .. };
     ds.wav_have_fmt = false;
+    ds.wav_is_rf64 = false;
+    ds.wav_have_ds64 = false;
+    ds.wav_ds64_data_size = 0;
+    ds.wav_ds64_sample_count = 0;
+    ds.wav_have_fact = false;
+    ds.wav_fact_samples = 0;
     ds.wav_scan_pos = 0;
 
     ds.flac_scan_pos = 0;
@@ -331,6 +353,10 @@ fn reset(ds: DeckSource&, file_size: i64, downmix_stereo: bool = false) {
 
     ds.webm_info = WebmContainerInfo { .. };
     ds.webm_cur = WebmClusterCursor { .. };
+    ds.webm_cur_sample = WebmSample { .. };
+    ds.webm_has_sample = false;
+    ds.webm_pkt_off = 0;
+    ds.webm_wma_flush = false;
     ds.webm_cues_in_meta = WebmSpan { .. };
     ds.webm_cues_from = 0;
     ds.webm_cues_elem_sz = 0;
@@ -440,6 +466,19 @@ fn deck_append_io_window(ds: DeckSource&, file_offset: i64, data: const u8[:]) -
     return true;
 }
 
+fn deck_wav_need_chunk(ds: DeckSource&, need_bytes: i64) -> DeckSourceStatus {
+    if ds.io_cursor > 0 {
+        deck_shift_io_prefix(ds, ds.io_cursor);
+    }
+    ds.wav_scan_pos = ds.io_win_start;
+    let win_end = ds.io_win_start + ds.io_buf.len;
+    let rem_need = need_bytes - ds.io_buf.len;
+    if rem_need <= 0 || win_end + rem_need > ds.file_size {
+        return deck_mark_failed(ds);
+    }
+    return deck_set_need(ds, win_end, rem_need, min(max(DECK_SOURCE_PROBE_WIN, rem_need), ds.file_size - win_end));
+}
+
 fn deck_probe_wav_chunk<D>(ds: DeckSource&, dec: D&) -> DeckSourceStatus {
     loop {
         if ds.io_cursor + 8 > ds.io_buf.len {
@@ -455,49 +494,80 @@ fn deck_probe_wav_chunk<D>(ds: DeckSource&, dec: D&) -> DeckSourceStatus {
             return deck_set_need(ds, win_end, rem_need, min(DECK_SOURCE_PROBE_WIN, ds.file_size - win_end));
         }
 
-        let buf = ds.io_buf[ds.io_cursor..];
-        let tag0 = buf[0]; let tag1 = buf[1]; let tag2 = buf[2]; let tag3 = buf[3];
-        let chunk_sz: i64 = deck_read_le_u32(buf, 4);
+        let c_off = ds.io_cursor;
+        let buf_len = ds.io_buf.len - c_off;
+        let tag0 = ds.io_buf[c_off];
+        let tag1 = ds.io_buf[c_off + 1];
+        let tag2 = ds.io_buf[c_off + 2];
+        let tag3 = ds.io_buf[c_off + 3];
+        let chunk_sz: i64 = deck_read_le_u32(ds.io_buf[..], c_off + 4);
         let pad_byte: i64 = chunk_sz & 1;
 
-        if tag0 == 'f' && tag1 == 'm' && tag2 == 't' && tag3 == ' ' {
-            if 8 + chunk_sz > buf.len {
-                if ds.io_win_start + ds.io_cursor + 8 + chunk_sz > ds.file_size {
-                    return deck_mark_failed(ds);
-                }
-                let next_pos = ds.io_win_start + ds.io_cursor;
-                ds.io_buf.clear();
-                ds.io_cursor = 0;
-                ds.wav_scan_pos = next_pos;
-                return deck_set_need(ds, next_pos, 8 + chunk_sz, max(DECK_SOURCE_PROBE_WIN, 8 + chunk_sz));
+        if tag0 == 'd' && tag1 == 's' && tag2 == '6' && tag3 == '4' {
+            guard ds.wav_is_rf64 && !ds.wav_have_ds64 && chunk_sz >= 28 && chunk_sz != 0xFFFF_FFFF else {
+                return deck_mark_failed(ds);
             }
-            // Reuse `wav_parse_header` semantics on minimal synthetic [RIFF..WAVE + fmt + data(0)] view?
-            // Build tiny [RIFF..WAVE + fmt_chunk + empty data] in 128-byte buffer cleanly!
-            guard chunk_sz <= 64 else { return deck_mark_failed(ds); }
-            var tmp: u8[..128] = [];
+            if 36 > buf_len {
+                return deck_wav_need_chunk(ds, 36);
+            }
+            ds.wav_ds64_data_size = deck_read_le_u64(ds.io_buf[..], c_off + 16);
+            ds.wav_ds64_sample_count = deck_read_le_u64(ds.io_buf[..], c_off + 24);
+            ds.wav_have_ds64 = true;
+        } else if tag0 == 'f' && tag1 == 'a' && tag2 == 'c' && tag3 == 't' {
+            guard chunk_sz >= 4 else { return deck_mark_failed(ds); }
+            if 12 > buf_len {
+                return deck_wav_need_chunk(ds, 12);
+            }
+            ds.wav_fact_samples = deck_read_le_u32(ds.io_buf[..], c_off + 8);
+            ds.wav_have_fact = true;
+        } else if tag0 == 'f' && tag1 == 'm' && tag2 == 't' && tag3 == ' ' {
+            guard chunk_sz <= 512 else { return deck_mark_failed(ds); }
+            if 8 + chunk_sz > buf_len {
+                return deck_wav_need_chunk(ds, 8 + chunk_sz);
+            }
+            // Reuse `wav_parse_header` on minimal synthetic [RIFF..WAVE + fmt_chunk + empty data].
+            var tmp: u8[..544] = [];
             tmp.append("RIFF");
             tmp.push(0); tmp.push(0); tmp.push(0); tmp.push(0);
             tmp.append("WAVE");
-            tmp.append(buf[..8 + chunk_sz]);
+            tmp.append(ds.io_buf[c_off..c_off + 8 + chunk_sz]);
             tmp.append("data");
             tmp.push(0); tmp.push(0); tmp.push(0); tmp.push(0);
             let hdr, herr = kometa_codec::wav_parse_header(tmp[..]);
             guard herr.ok() else { return deck_mark_failed(ds); }
             ds.wav_hdr = hdr;
+            ds.wav_hdr.is_rf64 = ds.wav_is_rf64;
             ds.wav_have_fmt = true;
             ds.io_cursor += 8 + chunk_sz + pad_byte;
             continue;
-        }
-
-        if tag0 == 'd' && tag1 == 'a' && tag2 == 't' && tag3 == 'a' {
+        } else if tag0 == 'd' && tag1 == 'a' && tag2 == 't' && tag3 == 'a' {
             guard ds.wav_have_fmt else { return deck_mark_failed(ds); }
+            if ds.wav_is_rf64 {
+                guard ds.wav_have_ds64 else { return deck_mark_failed(ds); }
+            }
             let data_off = ds.io_win_start + ds.io_cursor + 8;
             let max_avail = if data_off <= ds.file_size { ds.file_size - data_off } else { 0 };
-            let eff_sz: i64 = if chunk_sz > 0 && chunk_sz <= max_avail { chunk_sz } else { max_avail };
+            let max_avail_u64: u64 = max_avail as! u64;
+            let decl_sz_u64: u64 = if ds.wav_is_rf64 && chunk_sz == 0xFFFF_FFFF {
+                ds.wav_ds64_data_size
+            } else {
+                chunk_sz as! u64
+            };
+            let eff_sz_u64: u64 = if decl_sz_u64 > 0 && decl_sz_u64 <= max_avail_u64 { decl_sz_u64 } else { max_avail_u64 };
+            let eff_sz:     i64 = eff_sz_u64 as! i64;
+            ds.wav_hdr.is_rf64 = ds.wav_is_rf64;
+            ds.wav_hdr.have_fact = ds.wav_have_fact;
             ds.wav_hdr.data_offset = data_off;
-            ds.wav_hdr.data_size = eff_sz as! u64;
+            ds.wav_hdr.data_size = eff_sz_u64;
             let ba: u64 = ds.wav_hdr.block_align;
-            ds.wav_hdr.info.total_frames = if ba > 0 { (eff_sz as! u64) / ba } else { 0 };
+            if ba > 0 {
+                let tf, tf_err = kometa_codec::wav_compute_total_frames(
+                    ds.wav_hdr, eff_sz_u64, ds.wav_have_ds64, ds.wav_ds64_sample_count, ds.wav_fact_samples,
+                );
+                ds.wav_hdr.info.total_frames = if tf_err.ok() { tf } else { 0 };
+            } else {
+                ds.wav_hdr.info.total_frames = 0;
+            }
 
             // Keep any PCM bytes already loaded after "data" inside `io_buf`!
             let shift = ds.io_cursor + 8;
@@ -768,6 +838,17 @@ fn deck_finish_mp4_init<D>(ds: DeckSource&, dec: D&) -> DeckSourceStatus {
             err = dec.init_raw_pcm(enc, info.audio.sample_rate, info.audio.channels, info.audio.pcm.bits_per_sample);
         },
         Mp3 => { err = dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels); },
+        Adpcm => {
+            let enc = pipeline_mp4_adpcm_encoding(info.audio.adpcm.encoding);
+            err = dec.init_raw_adpcm(
+                enc,
+                info.audio.sample_rate,
+                info.audio.channels,
+                info.audio.adpcm.block_align,
+                info.audio.adpcm.samples_per_block,
+                info.audio.adpcm.extra_bytes(),
+            );
+        },
         Unknown => { return deck_fail_mp4(ds, Mp4RejectReason.UnsupportedCodec); },
     }
     if !err.ok() {
@@ -835,6 +916,7 @@ fn deck_finish_mp4_init<D>(ds: DeckSource&, dec: D&) -> DeckSourceStatus {
         Pcm => kometa_codec::AudioFormat.Pcm,
         Mp3 => kometa_codec::AudioFormat.Mp3,
         Aac => kometa_codec::AudioFormat.AacAdts,
+        Adpcm => dec.format,
         Unknown => kometa_codec::AudioFormat.Unknown,
     };
     let out_bps: u8 = if dec.stream_info.bits_per_sample > 0 { dec.stream_info.bits_per_sample } else { 32 };
@@ -1160,6 +1242,10 @@ fn deck_finish_webm_init<D>(ds: DeckSource&, dec: D&) -> DeckSourceStatus {
     ds.io_buf.clear();
     ds.io_win_start = first_cl;
     ds.io_cursor = 0;
+    ds.webm_cur_sample = WebmSample { .. };
+    ds.webm_has_sample = false;
+    ds.webm_pkt_off = 0;
+    ds.webm_wma_flush = false;
 
     ds.webm_cur = WebmClusterCursor {
         track_number:         ds.webm_info.audio.track_number,
@@ -1236,20 +1322,7 @@ fn deck_init_webm_from_meta<D>(ds: DeckSource&, dec: D&) -> DeckSourceStatus {
     if ds.downmix_stereo {
         dec.set_downmix_stereo(true);
     }
-    var init_err = kometa_codec::CodecError.UnsupportedFormat;
-    match info.audio.codec {
-        Opus => { init_err = dec.init_raw_opus(info.audio.codec_private_bytes(ds.meta_buf[..])); },
-        Vorbis => {
-            let cp = info.audio.codec_private_bytes(ds.meta_buf[..]);
-            let p0, ok0 = vorbis_header_packet(cp, 0);
-            let p1, ok1 = vorbis_header_packet(cp, 1);
-            let p2, ok2 = vorbis_header_packet(cp, 2);
-            guard ok0 && ok1 && ok2 else { return deck_mark_failed(ds); }
-            init_err = dec.init_raw_vorbis(p0, p1, p2);
-        },
-        Flac => { init_err = dec.init_raw_flac(info.audio.flac_streaminfo_bytes(ds.meta_buf[..])); },
-        Unknown => { return deck_mark_failed(ds); },
-    }
+    let init_err = pipeline_init_webm_decoder(dec, info, ds.meta_buf[..]);
     guard init_err.ok() else { return deck_mark_failed(ds); }
 
     ds.webm_info = info;
@@ -1835,8 +1908,11 @@ fn deck_probe_head_step<D>(ds: DeckSource&, dec: D&, file_offset: i64, data: con
         if head_n > 0 {
             head.append(ds.meta_buf[..head_n]);
         }
-        if ds.id3_skip_off == 0 && head.len >= 12 && head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F'
+        if ds.id3_skip_off == 0 && head.len >= 12
+            && ((head[0] == 'R' && head[1] == 'I' && head[2] == 'F' && head[3] == 'F')
+                || (head[0] == 'R' && head[1] == 'F' && head[2] == '6' && head[3] == '4'))
             && head[8] == 'W' && head[9] == 'A' && head[10] == 'V' && head[11] == 'E' {
+            ds.wav_is_rf64 = head[2] == '6' && head[3] == '4';
             ds.io_buf.clear();
             let copy_n = min(DECK_SOURCE_IO_CAP, ds.meta_buf.len);
             ds.io_buf.append(ds.meta_buf[..copy_n]);
@@ -2027,39 +2103,73 @@ fn deck_err_res(ds: DeckSource&) -> kometa_codec::DecodeResult, DeckSourceStatus
     return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream }, DeckSourceStatus.Error;
 }
 
+fn deck_drain_ima4_tail<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult, DeckSourceStatus {
+    if dec.format == kometa_codec::AudioFormat.Aiff && dec.aiff_ref().ima4_pkt_pos < dec.aiff_ref().ima4_pkt_len {
+        var fres = if dec.raw_mode {
+            dec.decode_raw_packet(ds.io_buf[0..0], out_pcm)
+        } else {
+            let drain_end = min(dec.src_pos, ds.io_buf.len);
+            if dec.src_pos > drain_end {
+                dec.src_pos = drain_end;
+            }
+            dec.decode_chunk(ds.io_buf[..drain_end], out_pcm)
+        };
+        if fres.err == kometa_codec::CodecError.OutputBufferTooSmall {
+            return fres, DeckSourceStatus.Ready;
+        }
+        guard fres.err.ok() else { return fres, deck_mark_failed(ds); }
+        deck_trim_pcm_skip(dec, out_pcm, fres);
+        ds.current_frame += fres.frames_written as! u64;
+        if fres.frames_written > 0 {
+            return fres, DeckSourceStatus.PcmFrame;
+        }
+    }
+    return deck_mark_eos(ds);
+}
+
 fn deck_step_pcm_stream<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:], ba: i64) -> kometa_codec::DecodeResult, DeckSourceStatus {
     guard ba > 0 else { return deck_err_res(ds); }
-    let cur_file_pos = ds.io_win_start + dec.src_pos;
-    if cur_file_pos >= ds.audio_data_end {
-        return deck_mark_eos(ds);
-    }
-
-    let valid_end_in_file = min(ds.io_win_start + ds.io_buf.len, ds.audio_data_end);
-    let rem_in_buf = valid_end_in_file - cur_file_pos;
-    if rem_in_buf < ba {
-        if valid_end_in_file >= ds.audio_data_end {
-            return deck_mark_eos(ds);
+    loop {
+        let cur_file_pos = ds.io_win_start + dec.src_pos;
+        if cur_file_pos >= ds.audio_data_end {
+            return deck_drain_ima4_tail(ds, dec, out_pcm);
         }
-        if dec.src_pos > 0 {
-            deck_shift_io_prefix(ds, dec.src_pos);
-            dec.src_pos = 0;
-        }
-        let max_b = min(DECK_SOURCE_IO_CAP - ds.io_buf.len, ds.audio_data_end - (ds.io_win_start + ds.io_buf.len));
-        let st = deck_set_need(ds, ds.io_win_start + ds.io_buf.len, 1, max_b);
-        return kometa_codec::DecodeResult { .. }, st;
-    }
 
-    let slice_end = valid_end_in_file - ds.io_win_start;
-    let res = dec.decode_chunk(ds.io_buf[..slice_end], out_pcm);
-    if res.err == kometa_codec::CodecError.OutputBufferTooSmall {
-        return res, DeckSourceStatus.Ready;
+        let valid_end_in_file = min(ds.io_win_start + ds.io_buf.len, ds.audio_data_end);
+        let rem_in_buf = valid_end_in_file - cur_file_pos;
+        let wav_adpcm_eof = valid_end_in_file >= ds.audio_data_end
+            && dec.format == kometa_codec::AudioFormat.Wav
+            && (ds.wav_hdr.encoding == kometa_codec::WavSampleEncoding.MsAdpcm || ds.wav_hdr.encoding == kometa_codec::WavSampleEncoding.ImaAdpcm)
+            && rem_in_buf >= (if ds.wav_hdr.encoding == kometa_codec::WavSampleEncoding.MsAdpcm { 7 * (ds.wav_hdr.info.channels as i64) } else { 4 * (ds.wav_hdr.info.channels as i64) });
+        if rem_in_buf < ba && !wav_adpcm_eof {
+            if valid_end_in_file >= ds.audio_data_end {
+                return deck_drain_ima4_tail(ds, dec, out_pcm);
+            }
+            if dec.src_pos > 0 {
+                deck_shift_io_prefix(ds, dec.src_pos);
+                dec.src_pos = 0;
+            }
+            let max_b = min(DECK_SOURCE_IO_CAP - ds.io_buf.len, ds.audio_data_end - (ds.io_win_start + ds.io_buf.len));
+            let st = deck_set_need(ds, ds.io_win_start + ds.io_buf.len, 1, max_b);
+            return kometa_codec::DecodeResult { .. }, st;
+        }
+
+        let slice_end = valid_end_in_file - ds.io_win_start;
+        var res = dec.decode_chunk(ds.io_buf[..slice_end], out_pcm);
+        if res.err == kometa_codec::CodecError.OutputBufferTooSmall {
+            return res, DeckSourceStatus.Ready;
+        }
+        guard res.err.ok() else { return res, deck_mark_failed(ds); }
+        if res.frames_written == 0 && res.bytes_consumed == 0 {
+            return deck_drain_ima4_tail(ds, dec, out_pcm);
+        }
+        deck_trim_pcm_skip(dec, out_pcm, res);
+        ds.current_frame += res.frames_written as! u64;
+        if res.frames_written == 0 {
+            continue;
+        }
+        return res, DeckSourceStatus.PcmFrame;
     }
-    guard res.err.ok() else { return res, deck_mark_failed(ds); }
-    if res.frames_written == 0 && res.bytes_consumed == 0 {
-        return deck_mark_eos(ds);
-    }
-    ds.current_frame += res.frames_written as! u64;
-    return res, DeckSourceStatus.PcmFrame;
 }
 
 fn deck_step_dsd<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult, DeckSourceStatus {
@@ -2372,7 +2482,7 @@ fn deck_step_mp4_fragment<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> komet
         if !ds.mp4_has_sample && ds.io_buf.len == 0 {
             let win_end = ds.io_win_start;
             if win_end >= ds.file_size {
-                return deck_mark_eos(ds);
+                return deck_drain_ima4_tail(ds, dec, out_pcm);
             }
             let st = deck_set_need(ds, win_end, 1, min(DECK_SOURCE_IO_CAP, ds.file_size - win_end));
             return kometa_codec::DecodeResult { .. }, st;
@@ -2417,7 +2527,7 @@ fn deck_step_mp4_fragment<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> komet
                     let nst = deck_set_need(ds, win_end, 1, min(DECK_SOURCE_IO_CAP - ds.io_buf.len, ds.file_size - win_end));
                     return kometa_codec::DecodeResult { .. }, nst;
                 }
-                return deck_mark_eos(ds);
+                return deck_drain_ima4_tail(ds, dec, out_pcm);
             }
             guard st.ok() else { return deck_err_res(ds); }
         }
@@ -2439,7 +2549,7 @@ fn deck_step_mp4_fragment<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> komet
             return res, DeckSourceStatus.Ready;
         }
         guard res.err.ok() else { return res, deck_mark_failed(ds); }
-        if dec.format == kometa_codec::AudioFormat.Pcm && res.bytes_consumed > 0 && res.bytes_consumed < pkt.len {
+        if pipeline_is_raw_block_stream(dec.format) && res.bytes_consumed < pkt.len && (res.bytes_consumed > 0 || res.frames_written > 0) {
             ds.mp4_cur_sample = sample;
             ds.mp4_has_sample = true;
             ds.mp4_pkt_off += res.bytes_consumed;
@@ -2466,7 +2576,7 @@ fn deck_step_mp4<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::
         return deck_step_mp4_fragment(ds, dec, out_pcm);
     }
     let out_ch = max(1, dec.stream_info.channels as i64);
-    let is_pcm = dec.format == kometa_codec::AudioFormat.Pcm;
+    let is_pcm = pipeline_is_raw_block_stream(dec.format);
     let pcm_cap = min(out_pcm.len / out_ch, 1024);
     var acc_frames: i64 = 0;
     var acc_bytes:  i64 = 0;
@@ -2481,7 +2591,7 @@ fn deck_step_mp4<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::
                     ds.mp4_cur = saved_cur;
                     return kometa_codec::DecodeResult { bytes_consumed: acc_bytes, frames_written: acc_frames, err: kometa_codec::CodecError.None }, DeckSourceStatus.PcmFrame;
                 }
-                return deck_mark_eos(ds);
+                return deck_drain_ima4_tail(ds, dec, out_pcm);
             }
             guard st.ok() else {
                 if acc_frames > 0 {
@@ -2548,7 +2658,7 @@ fn deck_step_mp4<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::
             }
             return res, deck_mark_failed(ds);
         }
-        if is_pcm && res.bytes_consumed > 0 && res.bytes_consumed < pkt.len {
+        if is_pcm && res.bytes_consumed < pkt.len && (res.bytes_consumed > 0 || res.frames_written > 0) {
             ds.mp4_cur_sample = sample;
             ds.mp4_has_sample = true;
             ds.mp4_pkt_off += res.bytes_consumed;
@@ -2606,73 +2716,103 @@ fn deck_webm_open_window_at(ds: DeckSource&, file_off: i64) {
     };
 }
 
-fn deck_step_webm<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult, DeckSourceStatus {
-    loop {
-        if ds.io_buf.len == 0 {
-            if ds.io_win_start >= ds.file_size {
-                return deck_mark_eos(ds);
-            }
-            let nst = deck_set_need(ds, ds.io_win_start, 1, min(DECK_SOURCE_IO_CAP, ds.file_size - ds.io_win_start));
-            return kometa_codec::DecodeResult { .. }, nst;
+fn deck_webm_flush_eof<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult, DeckSourceStatus {
+    if dec.format == kometa_codec::AudioFormat.Wma && ds.webm_wma_flush {
+        ds.webm_wma_flush = false;
+        var fres = dec.decode_raw_packet(ds.io_buf[0..0], out_pcm);
+        if fres.err == kometa_codec::CodecError.OutputBufferTooSmall {
+            ds.webm_wma_flush = true;
+            return fres, DeckSourceStatus.Ready;
         }
+        guard fres.err.ok() else { return fres, deck_mark_failed(ds); }
+        deck_trim_pcm_skip(dec, out_pcm, fres);
+        ds.current_frame += fres.frames_written as! u64;
+        if fres.frames_written > 0 {
+            return fres, DeckSourceStatus.PcmFrame;
+        }
+    }
+    return deck_drain_ima4_tail(ds, dec, out_pcm);
+}
 
+fn deck_step_webm<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult, DeckSourceStatus {
+    let is_block_stream = pipeline_is_raw_block_stream(dec.format);
+    loop {
         let saved_cur = ds.webm_cur;
-        let sample, st = ds.webm_cur.next_incremental(ds.io_buf[..]);
-        if st == WebmStatus.End {
-            return deck_mark_eos(ds);
-        }
-        if st == WebmStatus.NeedMore {
-            let win_end = ds.io_win_start + ds.io_buf.len;
-            if win_end >= ds.file_size {
-                return deck_mark_eos(ds);
-            }
-            if !ds.webm_cur.in_cluster && !ds.webm_cur.in_block {
-                let seg_lim = if ds.webm_cur.segment_unknown_size || ds.webm_cur.segment_end < 0 {
-                    ds.file_size - ds.io_win_start
-                } else {
-                    ds.webm_cur.segment_end
-                };
-                let peek_lim = min(seg_lim, ds.io_buf.len);
-                let top, decl_end, st_p = webm_peek_element_header(ds.io_buf[..], ds.webm_cur.scan_pos, peek_lim, 4, 8);
-                if st_p.ok() && top.id != WEBM_ID_CLUSTER && !top.is_unknown_size && decl_end > DECK_SOURCE_IO_CAP {
-                    let jump_off = ds.io_win_start + decl_end;
-                    if jump_off >= ds.file_size {
-                        return deck_mark_eos(ds);
-                    }
-                    deck_webm_open_window_at(ds, jump_off);
-                    let nst = deck_set_need(ds, jump_off, 1, min(DECK_SOURCE_IO_CAP, ds.file_size - jump_off));
-                    return kometa_codec::DecodeResult { .. }, nst;
+        var sample = ds.webm_cur_sample;
+        if !ds.webm_has_sample {
+            if ds.io_buf.len == 0 {
+                if ds.io_win_start >= ds.file_size {
+                    return deck_webm_flush_eof(ds, dec, out_pcm);
                 }
-                if ds.webm_cur.scan_pos > 0 {
+                let nst = deck_set_need(ds, ds.io_win_start, 1, min(DECK_SOURCE_IO_CAP, ds.file_size - ds.io_win_start));
+                return kometa_codec::DecodeResult { .. }, nst;
+            }
+
+            var st = WebmStatus.Ok;
+            sample, st = ds.webm_cur.next_incremental(ds.io_buf[..]);
+            if st == WebmStatus.End {
+                return deck_webm_flush_eof(ds, dec, out_pcm);
+            }
+            if st == WebmStatus.NeedMore {
+                let win_end = ds.io_win_start + ds.io_buf.len;
+                if win_end >= ds.file_size {
+                    return deck_webm_flush_eof(ds, dec, out_pcm);
+                }
+                if !ds.webm_cur.in_cluster && !ds.webm_cur.in_block {
+                    let seg_lim = if ds.webm_cur.segment_unknown_size || ds.webm_cur.segment_end < 0 {
+                        ds.file_size - ds.io_win_start
+                    } else {
+                        ds.webm_cur.segment_end
+                    };
+                    let peek_lim = min(seg_lim, ds.io_buf.len);
+                    let top, decl_end, st_p = webm_peek_element_header(ds.io_buf[..], ds.webm_cur.scan_pos, peek_lim, 4, 8);
+                    if st_p.ok() && top.id != WEBM_ID_CLUSTER && !top.is_unknown_size && decl_end > DECK_SOURCE_IO_CAP {
+                        let jump_off = ds.io_win_start + decl_end;
+                        if jump_off >= ds.file_size {
+                            return deck_webm_flush_eof(ds, dec, out_pcm);
+                        }
+                        deck_webm_open_window_at(ds, jump_off);
+                        let nst = deck_set_need(ds, jump_off, 1, min(DECK_SOURCE_IO_CAP, ds.file_size - jump_off));
+                        return kometa_codec::DecodeResult { .. }, nst;
+                    }
+                    if ds.webm_cur.scan_pos > 0 {
+                        deck_webm_shift_window(ds, ds.webm_cur.scan_pos);
+                    }
+                } else if !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 0 {
                     deck_webm_shift_window(ds, ds.webm_cur.scan_pos);
                 }
-            } else if !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 0 {
-                deck_webm_shift_window(ds, ds.webm_cur.scan_pos);
+                guard ds.io_buf.len < DECK_SOURCE_IO_CAP else { return deck_err_res(ds); }
+                let next_off = ds.io_win_start + ds.io_buf.len;
+                let nst = deck_set_need(ds, next_off, 1, min(DECK_SOURCE_IO_CAP - ds.io_buf.len, ds.file_size - next_off));
+                return kometa_codec::DecodeResult { .. }, nst;
             }
-            guard ds.io_buf.len < DECK_SOURCE_IO_CAP else { return deck_err_res(ds); }
-            let next_off = ds.io_win_start + ds.io_buf.len;
-            let nst = deck_set_need(ds, next_off, 1, min(DECK_SOURCE_IO_CAP - ds.io_buf.len, ds.file_size - next_off));
-            return kometa_codec::DecodeResult { .. }, nst;
-        }
-        guard st.ok() else { return deck_err_res(ds); }
-
-        if ds.pending_seek && sample.duration_ns > 0 && sample.time_ns + sample.duration_ns <= ds.webm_target_ns {
-            if !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 16384 {
-                deck_webm_shift_window(ds, ds.webm_cur.scan_pos);
-            }
-            continue;
+            guard st.ok() else { return deck_err_res(ds); }
         }
 
-        let pkt = sample.slice(ds.io_buf[..]);
-        var res = dec.decode_raw_packet(pkt, out_pcm);
+        let is_cont = ds.webm_has_sample;
+        var pkt = sample.slice(ds.io_buf[..]);
+        if is_cont && ds.webm_pkt_off > 0 {
+            pkt = pkt[ds.webm_pkt_off..];
+        }
+        let apply_strip = ds.webm_pkt_off == 0 && ds.webm_info.audio.has_header_stripping();
+        let strip_off: i64 = if apply_strip { ds.webm_info.audio.header_strip_len } else { 0 };
+        let input_len = pkt.len + strip_off;
+        var res = pipeline_webm_decode_sample(ds.webm_info.audio, dec, pkt, out_pcm, apply_strip);
         if res.err == kometa_codec::CodecError.OutputBufferTooSmall {
-            ds.webm_cur = saved_cur;
+            if !is_cont {
+                ds.webm_cur = saved_cur;
+            }
             return res, DeckSourceStatus.Ready;
         }
         guard res.err.ok() else { return res, deck_mark_failed(ds); }
+        if dec.format == kometa_codec::AudioFormat.Wma {
+            ds.webm_wma_flush = true;
+        }
 
-        if sample.discard_padding_ns > 0 && res.frames_written > 0 && dec.stream_info.sample_rate > 0 {
-            let sr_u64: u64 = dec.stream_info.sample_rate;
+        let wma_more = dec.format == kometa_codec::AudioFormat.Wma && res.bytes_consumed == 0 && res.frames_written > 0;
+        let sr_u64: u64 = dec.stream_info.sample_rate;
+        let pre_discard_frames = res.frames_written;
+        if !wma_more && sample.discard_padding_ns > 0 && res.frames_written > 0 && sr_u64 > 0 && (!is_block_stream || res.bytes_consumed >= input_len) {
             let pad_ns: u64 = sample.discard_padding_ns as! u64;
             let drop_i: i64 = ((pad_ns * sr_u64) / 1_000_000_000) as! i64;
             if drop_i > 0 {
@@ -2680,27 +2820,46 @@ fn deck_step_webm<D>(ds: DeckSource&, dec: D&, out_pcm: f32[:]) -> kometa_codec:
             }
         }
 
+        var partial = wma_more;
+        if wma_more {
+            ds.webm_cur_sample = sample;
+            ds.webm_has_sample = true;
+        } else if is_block_stream && res.bytes_consumed < input_len && (res.bytes_consumed > 0 || res.frames_written > 0) {
+            partial = true;
+            ds.webm_cur_sample = sample;
+            ds.webm_has_sample = true;
+            let pkt_adv = if res.bytes_consumed > strip_off { res.bytes_consumed - strip_off } else { 0 };
+            ds.webm_pkt_off += pkt_adv;
+        } else {
+            ds.webm_has_sample = false;
+            ds.webm_pkt_off = 0;
+        }
+
         if ds.pending_seek {
-            let sr_w = ds.track_info.sample_rate;
             var blk_dur_ns = sample.duration_ns;
-            if blk_dur_ns == 0 && res.frames_written > 0 && sr_w > 0 {
-                blk_dur_ns = ((res.frames_written as! u64) * 1_000_000_000) / sr_w;
+            if partial || blk_dur_ns == 0 {
+                if pre_discard_frames > 0 && sr_u64 > 0 {
+                    blk_dur_ns = ((pre_discard_frames as! u64) * 1_000_000_000) / sr_u64;
+                }
+            }
+            if partial && sr_u64 > 0 && res.frames_written > 0 {
+                ds.webm_cur_sample.time_ns += blk_dur_ns;
             }
             if sample.time_ns + blk_dur_ns <= ds.webm_target_ns {
-                if !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 16384 {
+                if !partial && !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 16384 {
                     deck_webm_shift_window(ds, ds.webm_cur.scan_pos);
                 }
                 continue;
             }
-            if sample.time_ns < ds.webm_target_ns && sr_w > 0 {
+            if sample.time_ns < ds.webm_target_ns && sr_u64 > 0 && res.frames_written > 0 {
                 let skip_ns = ds.webm_target_ns - sample.time_ns;
-                dec.seek_skip_frames = ((skip_ns * sr_w) / 1_000_000_000) as! i64;
-                deck_trim_pcm_skip(dec, out_pcm, res);
+                let skip_f: i64 = ((skip_ns * sr_u64) / 1_000_000_000) as! i64;
+                pipeline_trim_front_frames(dec, out_pcm, res, skip_f);
             }
             ds.pending_seek = false;
         }
 
-        if !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 16384 {
+        if !partial && !ds.webm_cur.in_block && ds.webm_cur.scan_pos > 16384 {
             deck_webm_shift_window(ds, ds.webm_cur.scan_pos);
         }
         ds.current_frame += res.frames_written as! u64;
@@ -3629,14 +3788,13 @@ fn seek_to_frame<D>(ds: DeckSource&, dec: D&, target_frame: u64) -> DeckSourceSt
 
     match ds.backend {
         Wav => {
-            let ba: u64 = ds.wav_hdr.block_align;
-            guard ba > 0 else { return deck_mark_failed(ds); }
-            let byte_off_u64 = target * ba;
-            let file_off = min(ds.audio_data_end, ds.audio_data_start + (byte_off_u64 as! i64));
+            let landed, byte_off, err = dec.wav_ref().seek_to_frame(target);
+            guard err.ok() else { return deck_mark_failed(ds); }
+            let file_off = min(ds.audio_data_end, ds.audio_data_start + byte_off);
             dec.wav_ref().bytes_read = (file_off - ds.audio_data_start) as! u64;
             dec.src_pos = 0;
             dec.seek_skip_frames = 0;
-            ds.current_frame = target;
+            ds.current_frame = landed;
             ds.io_buf.clear();
             ds.io_win_start = file_off;
             ds.io_cursor = 0;
@@ -3654,8 +3812,8 @@ fn seek_to_frame<D>(ds: DeckSource&, dec: D&, target_frame: u64) -> DeckSourceSt
             let file_off = min(ds.audio_data_end, ds.audio_data_start + byte_off);
             dec.aiff_ref().bytes_read = (file_off - ds.audio_data_start) as! u64;
             dec.src_pos = 0;
-            dec.seek_skip_frames = 0;
-            ds.current_frame = landed;
+            dec.seek_skip_frames = if target > landed { (target - landed) as! i64 } else { 0 };
+            ds.current_frame = target;
             ds.io_buf.clear();
             ds.io_win_start = file_off;
             ds.io_cursor = 0;
@@ -3861,21 +4019,33 @@ fn seek_to_frame<D>(ds: DeckSource&, dec: D&, target_frame: u64) -> DeckSourceSt
             guard sr > 0 else { return deck_mark_failed(ds); }
             let target_ns = (target * 1_000_000_000) / sr;
             let scale_ns = if ds.webm_info.timecode_scale_ns > 0 { ds.webm_info.timecode_scale_ns } else { WEBM_DEFAULT_TC_NS };
-            let target_ticks = target_ns / scale_ns;
+            let preroll_ns: u64 = if ds.webm_info.audio.codec == WebmAudioCodec.Opus {
+                ds.webm_info.audio.seek_pre_roll_ns
+            } else {
+                0
+            };
+            let seek_ns: u64 = if target_ns > preroll_ns { target_ns - preroll_ns } else { 0 };
+            let seek_ticks = seek_ns / scale_ns;
 
             var jump_off = ds.audio_data_start;
             if ds.webm_cues_in_meta.len() > 0 {
                 let cues_slice = ds.webm_cues_in_meta.slice(ds.meta_buf[..]);
                 let coff, ok_c = webm_find_cue_cluster_offset_in_file(
-                    cues_slice, ds.webm_info.audio.track_number, ds.webm_info.segment_data_start, target_ticks, ds.file_size,
+                    cues_slice, ds.webm_info.audio.track_number, ds.webm_info.segment_data_start, seek_ticks, ds.file_size,
                 );
                 if ok_c {
                     jump_off = coff;
                 }
             }
             let _ = dec.flush_raw_state();
-            if dec.format == kometa_codec::AudioFormat.OggOpus && target == 0 {
-                dec.opus_ref().skip_remaining = dec.opus_ref().head.pre_skip;
+            dec.seek_skip_frames = 0;
+            ds.webm_cur_sample = WebmSample { .. };
+            ds.webm_has_sample = false;
+            ds.webm_pkt_off = 0;
+            ds.webm_wma_flush = false;
+            if ds.webm_info.audio.codec == WebmAudioCodec.Opus && seek_ns == 0 {
+                let delay_s = pipeline_webm_opus_delay_samples(ds.webm_info.audio);
+                dec.opus_ref().skip_remaining = if delay_s > 0 { delay_s } else { dec.opus_ref().head.pre_skip };
             }
             deck_webm_open_window_at(ds, jump_off);
             ds.pending_seek = target > 0;

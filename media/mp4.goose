@@ -23,76 +23,79 @@ const MP4_MAX_U64:                  u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const MP4_USEC_PER_SEC:             u64 = 1_000_000;
 
 // FourCC box type constants (big-endian u32).
-const MP4_BOX_FTYP:    u32 = 0x66747970; // "ftyp"
-const MP4_BOX_STYP:    u32 = 0x73747970; // "styp"
-const MP4_BOX_MOOV:    u32 = 0x6D6F6F76; // "moov"
-const MP4_BOX_MVHD:    u32 = 0x6D766864; // "mvhd"
-const MP4_BOX_TRAK:    u32 = 0x7472616B; // "trak"
-const MP4_BOX_TKHD:    u32 = 0x746B6864; // "tkhd"
-const MP4_BOX_MDIA:    u32 = 0x6D646961; // "mdia"
-const MP4_BOX_MDHD:    u32 = 0x6D646864; // "mdhd"
-const MP4_BOX_HDLR:    u32 = 0x68646C72; // "hdlr"
-const MP4_BOX_MINF:    u32 = 0x6D696E66; // "minf"
-const MP4_BOX_STBL:    u32 = 0x7374626C; // "stbl"
-const MP4_BOX_STSD:    u32 = 0x73747364; // "stsd"
-const MP4_BOX_MP4A:    u32 = 0x6D703461; // "mp4a"
-const MP4_BOX_OPUS:    u32 = 0x4F707573; // "Opus"
-const MP4_BOX_DOPS:    u32 = 0x644F7073; // "dOps"
-const MP4_BOX_FLAC:    u32 = 0x664C6143; // "fLaC"
-const MP4_BOX_DFLA:    u32 = 0x64664C61; // "dfLa"
-const MP4_BOX_DOT_MP3: u32 = 0x2E6D7033; // ".mp3"
-const MP4_BOX_ALAC:    u32 = 0x616C6163; // "alac"
-const MP4_BOX_AC3:     u32 = 0x61632D33; // "ac-3"
-const MP4_BOX_DAC3:    u32 = 0x64616333; // "dac3"
-const MP4_BOX_EC3:     u32 = 0x65632D33; // "ec-3"
-const MP4_BOX_DEC3:    u32 = 0x64656333; // "dec3"
-const MP4_BOX_LPCM:    u32 = 0x6C70636D; // "lpcm"
-const MP4_BOX_IPCM:    u32 = 0x6970636D; // "ipcm"
-const MP4_BOX_PCMC:    u32 = 0x70636D43; // "pcmC"
-const MP4_BOX_SOWT:    u32 = 0x736F7774; // "sowt"
-const MP4_BOX_TWOS:    u32 = 0x74776F73; // "twos"
-const MP4_BOX_FL32:    u32 = 0x666C3332; // "fl32"
-const MP4_BOX_FL64:    u32 = 0x666C3634; // "fl64"
-const MP4_BOX_RAW:     u32 = 0x72617720; // "raw "
-const MP4_BOX_IN24:    u32 = 0x696E3234; // "in24"
-const MP4_BOX_IN32:    u32 = 0x696E3332; // "in32"
-const MP4_BOX_ULAW:    u32 = 0x756C6177; // "ulaw"
-const MP4_BOX_ALAW:    u32 = 0x616C6177; // "alaw"
-const MP4_BOX_ENDA:    u32 = 0x656E6461; // "enda"
-const MP4_BOX_FRMA:    u32 = 0x66726D61; // "frma"
-const MP4_BOX_ENCA:    u32 = 0x656E6361; // "enca"
-const MP4_BOX_DRMS:    u32 = 0x64726D73; // "drms"
-const MP4_BOX_SINF:    u32 = 0x73696E66; // "sinf"
-const MP4_BOX_SCHM:    u32 = 0x7363686D; // "schm"
-const MP4_BOX_BTRT:    u32 = 0x62747274; // "btrt"
-const MP4_BOX_WAVE:    u32 = 0x77617665; // "wave"
-const MP4_BOX_ESDS:    u32 = 0x65736473; // "esds"
-const MP4_BOX_SMHD:    u32 = 0x736D6864; // "smhd"
-const MP4_BOX_DINF:    u32 = 0x64696E66; // "dinf"
-const MP4_BOX_EDTS:    u32 = 0x65647473; // "edts"
-const MP4_BOX_STTS:    u32 = 0x73747473; // "stts"
-const MP4_BOX_STSC:    u32 = 0x73747363; // "stsc"
-const MP4_BOX_STSZ:    u32 = 0x7374737A; // "stsz"
-const MP4_BOX_STZ2:    u32 = 0x73747A32; // "stz2"
-const MP4_BOX_STCO:    u32 = 0x7374636F; // "stco"
-const MP4_BOX_CO64:    u32 = 0x636F3634; // "co64"
-const MP4_BOX_MVEX:    u32 = 0x6D766578; // "mvex"
-const MP4_BOX_TREX:    u32 = 0x74726578; // "trex"
-const MP4_BOX_MOOF:    u32 = 0x6D6F6F66; // "moof"
-const MP4_BOX_MFHD:    u32 = 0x6D666864; // "mfhd"
-const MP4_BOX_TRAF:    u32 = 0x74726166; // "traf"
-const MP4_BOX_TFHD:    u32 = 0x74666864; // "tfhd"
-const MP4_BOX_TFDT:    u32 = 0x74666474; // "tfdt"
-const MP4_BOX_TRUN:    u32 = 0x7472756E; // "trun"
-const MP4_BOX_MDAT:    u32 = 0x6D646174; // "mdat"
-const MP4_BOX_FREE:    u32 = 0x66726565; // "free"
-const MP4_BOX_SKIP:    u32 = 0x736B6970; // "skip"
-const MP4_BOX_UDTA:    u32 = 0x75647461; // "udta"
-const MP4_BOX_META:    u32 = 0x6D657461; // "meta"
-const MP4_BOX_ILST:    u32 = 0x696C7374; // "ilst"
-const MP4_BOX_COVR:    u32 = 0x636F7672; // "covr"
-const MP4_BOX_SIDX:    u32 = 0x73696478; // "sidx"
-const MP4_BOX_UUID:    u32 = 0x75756964; // "uuid"
+const MP4_BOX_FTYP:         u32 = 0x66747970; // "ftyp"
+const MP4_BOX_STYP:         u32 = 0x73747970; // "styp"
+const MP4_BOX_MOOV:         u32 = 0x6D6F6F76; // "moov"
+const MP4_BOX_MVHD:         u32 = 0x6D766864; // "mvhd"
+const MP4_BOX_TRAK:         u32 = 0x7472616B; // "trak"
+const MP4_BOX_TKHD:         u32 = 0x746B6864; // "tkhd"
+const MP4_BOX_MDIA:         u32 = 0x6D646961; // "mdia"
+const MP4_BOX_MDHD:         u32 = 0x6D646864; // "mdhd"
+const MP4_BOX_HDLR:         u32 = 0x68646C72; // "hdlr"
+const MP4_BOX_MINF:         u32 = 0x6D696E66; // "minf"
+const MP4_BOX_STBL:         u32 = 0x7374626C; // "stbl"
+const MP4_BOX_STSD:         u32 = 0x73747364; // "stsd"
+const MP4_BOX_MP4A:         u32 = 0x6D703461; // "mp4a"
+const MP4_BOX_OPUS:         u32 = 0x4F707573; // "Opus"
+const MP4_BOX_DOPS:         u32 = 0x644F7073; // "dOps"
+const MP4_BOX_FLAC:         u32 = 0x664C6143; // "fLaC"
+const MP4_BOX_DFLA:         u32 = 0x64664C61; // "dfLa"
+const MP4_BOX_DOT_MP3:      u32 = 0x2E6D7033; // ".mp3"
+const MP4_BOX_ALAC:         u32 = 0x616C6163; // "alac"
+const MP4_BOX_AC3:          u32 = 0x61632D33; // "ac-3"
+const MP4_BOX_DAC3:         u32 = 0x64616333; // "dac3"
+const MP4_BOX_EC3:          u32 = 0x65632D33; // "ec-3"
+const MP4_BOX_DEC3:         u32 = 0x64656333; // "dec3"
+const MP4_BOX_LPCM:         u32 = 0x6C70636D; // "lpcm"
+const MP4_BOX_IPCM:         u32 = 0x6970636D; // "ipcm"
+const MP4_BOX_PCMC:         u32 = 0x70636D43; // "pcmC"
+const MP4_BOX_SOWT:         u32 = 0x736F7774; // "sowt"
+const MP4_BOX_TWOS:         u32 = 0x74776F73; // "twos"
+const MP4_BOX_FL32:         u32 = 0x666C3332; // "fl32"
+const MP4_BOX_FL64:         u32 = 0x666C3634; // "fl64"
+const MP4_BOX_RAW:          u32 = 0x72617720; // "raw "
+const MP4_BOX_IN24:         u32 = 0x696E3234; // "in24"
+const MP4_BOX_IN32:         u32 = 0x696E3332; // "in32"
+const MP4_BOX_ULAW:         u32 = 0x756C6177; // "ulaw"
+const MP4_BOX_ALAW:         u32 = 0x616C6177; // "alaw"
+const MP4_BOX_IMA4:         u32 = 0x696D6134; // "ima4"
+const MP4_BOX_MS_ADPCM:     u32 = 0x6D730002; // "ms\x00\x02"
+const MP4_BOX_MS_IMA_ADPCM: u32 = 0x6D730011; // "ms\x00\x11"
+const MP4_BOX_ENDA:         u32 = 0x656E6461; // "enda"
+const MP4_BOX_FRMA:         u32 = 0x66726D61; // "frma"
+const MP4_BOX_ENCA:         u32 = 0x656E6361; // "enca"
+const MP4_BOX_DRMS:         u32 = 0x64726D73; // "drms"
+const MP4_BOX_SINF:         u32 = 0x73696E66; // "sinf"
+const MP4_BOX_SCHM:         u32 = 0x7363686D; // "schm"
+const MP4_BOX_BTRT:         u32 = 0x62747274; // "btrt"
+const MP4_BOX_WAVE:         u32 = 0x77617665; // "wave"
+const MP4_BOX_ESDS:         u32 = 0x65736473; // "esds"
+const MP4_BOX_SMHD:         u32 = 0x736D6864; // "smhd"
+const MP4_BOX_DINF:         u32 = 0x64696E66; // "dinf"
+const MP4_BOX_EDTS:         u32 = 0x65647473; // "edts"
+const MP4_BOX_STTS:         u32 = 0x73747473; // "stts"
+const MP4_BOX_STSC:         u32 = 0x73747363; // "stsc"
+const MP4_BOX_STSZ:         u32 = 0x7374737A; // "stsz"
+const MP4_BOX_STZ2:         u32 = 0x73747A32; // "stz2"
+const MP4_BOX_STCO:         u32 = 0x7374636F; // "stco"
+const MP4_BOX_CO64:         u32 = 0x636F3634; // "co64"
+const MP4_BOX_MVEX:         u32 = 0x6D766578; // "mvex"
+const MP4_BOX_TREX:         u32 = 0x74726578; // "trex"
+const MP4_BOX_MOOF:         u32 = 0x6D6F6F66; // "moof"
+const MP4_BOX_MFHD:         u32 = 0x6D666864; // "mfhd"
+const MP4_BOX_TRAF:         u32 = 0x74726166; // "traf"
+const MP4_BOX_TFHD:         u32 = 0x74666864; // "tfhd"
+const MP4_BOX_TFDT:         u32 = 0x74666474; // "tfdt"
+const MP4_BOX_TRUN:         u32 = 0x7472756E; // "trun"
+const MP4_BOX_MDAT:         u32 = 0x6D646174; // "mdat"
+const MP4_BOX_FREE:         u32 = 0x66726565; // "free"
+const MP4_BOX_SKIP:         u32 = 0x736B6970; // "skip"
+const MP4_BOX_UDTA:         u32 = 0x75647461; // "udta"
+const MP4_BOX_META:         u32 = 0x6D657461; // "meta"
+const MP4_BOX_ILST:         u32 = 0x696C7374; // "ilst"
+const MP4_BOX_COVR:         u32 = 0x636F7672; // "covr"
+const MP4_BOX_SIDX:         u32 = 0x73696478; // "sidx"
+const MP4_BOX_UUID:         u32 = 0x75756964; // "uuid"
 
 // Handler and common major/compatible brand constants.
 const MP4_HANDLER_SOUN: u32 = 0x736F756E; // "soun"
@@ -214,6 +217,15 @@ enum Mp4AudioCodec {
     Ac3,
     Eac3,
     Pcm,
+    Adpcm,
+}
+
+// Sub-format encoding for ISO BMFF / QuickTime ADPCM audio sample entries.
+enum Mp4AdpcmEncoding {
+    Unknown,
+    ImaQt,
+    MsAdpcm,
+    ImaWav,
 }
 
 // Explicit rejection / failure reason for unplayable or oversized MP4 containers.
@@ -385,7 +397,18 @@ struct Mp4PcmConfig {
     valid:           bool           = false,
 }
 
-// Audio track metadata, codec configs (`asc`/`dops`/`flac`/`alac`/`ac3`/`pcm`), `stbl` spans, and optional `mvex/trex` defaults.
+// Parsed QuickTime / ISO BMFF ADPCM metadata (`ima4`, `"ms\x00\x02"`, `"ms\x00\x11"`).
+struct Mp4AdpcmConfig {
+    encoding:          Mp4AdpcmEncoding = Mp4AdpcmEncoding.Unknown,
+    sample_rate:       u32              = 0,
+    channels:          u8               = 0,
+    block_align:       u16              = 0,
+    samples_per_block: u16              = 0,
+    extra_data:        u8[..128]        = [],
+    valid:             bool             = false,
+}
+
+// Audio track metadata, codec configs (`asc`/`dops`/`flac`/`alac`/`ac3`/`pcm`/`adpcm`), `stbl` spans, and optional `mvex/trex` defaults.
 struct Mp4AudioTrack {
     track_id:               u32                    = 0,
     timescale:              u32                    = 0,
@@ -403,6 +426,7 @@ struct Mp4AudioTrack {
     alac:                   Mp4AlacConfig          = Mp4AlacConfig { .. },
     ac3:                    Mp4Ac3Config           = Mp4Ac3Config { .. },
     pcm:                    Mp4PcmConfig           = Mp4PcmConfig { .. },
+    adpcm:                  Mp4AdpcmConfig         = Mp4AdpcmConfig { .. },
     stts_entries:           Mp4Span                = Mp4Span { .. },
     stts_count:             u32                    = 0,
     stsc_entries:           Mp4Span                = Mp4Span { .. },
@@ -485,6 +509,8 @@ struct Mp4SampleCursor {
     stco_is_64:       bool          = false,
     chunk_idx:        u32           = 0,
     cur_byte_offset:  i64           = 0,
+    qt_pkt_samples:   u32           = 0,
+    qt_pkt_bytes:     i64           = 0,
     moof_scan_pos:    i64           = 0,
     cur_moof_start:   i64           = 0,
     cur_moof_end:     i64           = 0,
@@ -654,6 +680,16 @@ fn is_pcm(track: const Mp4AudioTrack&) -> bool {
     return track.found && !track.is_encrypted && track.codec == Mp4AudioCodec.Pcm && track.pcm.valid;
 }
 
+// Returns true when `track` is a clear QuickTime/MS ADPCM track (`ima4`, `ms\x00\x02`, `ms\x00\x11`).
+fn is_adpcm(track: const Mp4AudioTrack&) -> bool {
+    return track.found && !track.is_encrypted && track.codec == Mp4AudioCodec.Adpcm && track.adpcm.valid;
+}
+
+// Returns the raw WAVEFORMATEX extra codec bytes stored inside a QuickTime MS-ADPCM/IMA-ADPCM atom.
+inline fn extra_bytes(cfg: const Mp4AdpcmConfig&) -> const u8[:] {
+    return cfg.extra_data[..];
+}
+
 // Returns a zero-copy slice of `sample`'s encoded audio payload inside `src`.
 inline fn slice(sample: Mp4Sample, src: const u8[:]) -> const u8[:] {
     return sample.data.slice(src);
@@ -680,6 +716,26 @@ checkfree fn mp4_fourcc(tag: const u8[:]) -> u32 {
     let b2: u32 = tag[2];
     let b3: u32 = tag[3];
     return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+checkfree fn mp4_read_le_u16(buf: const u8[:], off: i64) -> u16 {
+    guard off >= 0 && off <= buf.len - 2 else {
+        return 0;
+    }
+    let b0: u16 = buf[off];
+    let b1: u16 = buf[off + 1];
+    return b0 | (b1 << 8);
+}
+
+checkfree fn mp4_read_le_u32(buf: const u8[:], off: i64) -> u32 {
+    guard off >= 0 && off <= buf.len - 4 else {
+        return 0;
+    }
+    let b0: u32 = buf[off];
+    let b1: u32 = buf[off + 1];
+    let b2: u32 = buf[off + 2];
+    let b3: u32 = buf[off + 3];
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
 checkfree fn mp4_read_be_u16(buf: const u8[:], off: i64) -> u16 {
@@ -1350,6 +1406,12 @@ fn mp4_scan_wave_for_esds(src: const u8[:], start: i64, end: i64, track: Mp4Audi
             guard mp4_parse_enda_box(src, child, track) else {
                 return false;
             }
+        } else if child.box_type == MP4_BOX_MS_ADPCM || child.box_type == MP4_BOX_MS_IMA_ADPCM {
+            if !track.is_encrypted {
+                guard mp4_parse_wave_ms_adpcm_box(src, child, child.box_type, track) else {
+                    return false;
+                }
+            }
         } else if child.box_type == MP4_BOX_SINF || child.box_type == MP4_BOX_SCHM {
             track.is_encrypted = true;
             track.codec = Mp4AudioCodec.Unknown;
@@ -1700,6 +1762,123 @@ fn mp4_is_pcm_sample_entry(box_type: u32) -> bool {
         || box_type == MP4_BOX_ALAW;
 }
 
+fn mp4_is_adpcm_sample_entry(box_type: u32) -> bool {
+    return box_type == MP4_BOX_IMA4
+        || box_type == MP4_BOX_MS_ADPCM
+        || box_type == MP4_BOX_MS_IMA_ADPCM;
+}
+
+fn mp4_init_adpcm_entry(
+    entry_type:      u32,
+    samples_per_pkt: u32,
+    bytes_per_pkt:   u32,
+    bytes_per_frame: u32,
+    track:           Mp4AudioTrack&,
+) -> bool {
+    guard track.channels > 0 && track.channels <= 8 && track.sample_rate > 0 else {
+        return false;
+    }
+    if entry_type == MP4_BOX_IMA4 {
+        let ba: u16 = ((track.channels as i64) * 34) as! u16;
+        track.adpcm = Mp4AdpcmConfig {
+            encoding:          Mp4AdpcmEncoding.ImaQt,
+            sample_rate:       track.sample_rate,
+            channels:          track.channels,
+            block_align:       ba,
+            samples_per_block: 64,
+            extra_data:        [],
+            valid:             true,
+        };
+        track.codec = Mp4AudioCodec.Adpcm;
+        return true;
+    }
+    let enc = if entry_type == MP4_BOX_MS_ADPCM {
+        Mp4AdpcmEncoding.MsAdpcm
+    } else if entry_type == MP4_BOX_MS_IMA_ADPCM {
+        Mp4AdpcmEncoding.ImaWav
+    } else {
+        Mp4AdpcmEncoding.Unknown
+    };
+    guard enc != Mp4AdpcmEncoding.Unknown else { return false; }
+
+    var ba_u32 = bytes_per_frame;
+    if ba_u32 == 0 && bytes_per_pkt > 0 {
+        ba_u32 = bytes_per_pkt * track.channels;
+    }
+    let has_v1 = ba_u32 > 0 && ba_u32 <= 0xFFFF && samples_per_pkt <= 0xFFFF;
+    track.adpcm = Mp4AdpcmConfig {
+        encoding:          enc,
+        sample_rate:       track.sample_rate,
+        channels:          track.channels,
+        block_align:       if has_v1 { ba_u32 as! u16 } else { 0 },
+        samples_per_block: if samples_per_pkt <= 0xFFFF { samples_per_pkt as! u16 } else { 0 },
+        extra_data:        [],
+        valid:             has_v1,
+    };
+    track.codec = Mp4AudioCodec.Adpcm;
+    return true;
+}
+
+// Parses a `WAVEFORMATEX` child box inside QuickTime `wave` for `"ms\x00\x02"` / `"ms\x00\x11"`.
+//
+// Example:
+//   // [wFormatTag(2 LE), nChannels(2 LE), nSamplesPerSec(4 LE), ..., nBlockAlign(2 LE), wBits(2 LE), cbSize(2 LE), extra...]
+fn mp4_parse_wave_ms_adpcm_box(src: const u8[:], box: Mp4Box, box_type: u32, track: Mp4AudioTrack&) -> bool {
+    let ps = box.payload_start;
+    let plen = box.end - ps;
+    guard ps >= 0 && box.end <= src.len && plen >= 16 else {
+        return false;
+    }
+    let fmt_tag = mp4_read_le_u16(src, ps);
+    let ch = mp4_read_le_u16(src, ps + 2);
+    let sr = mp4_read_le_u32(src, ps + 4);
+    let block_align = mp4_read_le_u16(src, ps + 12);
+    guard ch >= 1 && ch <= 8 && sr > 0 && block_align > 0 else {
+        return false;
+    }
+
+    var enc = Mp4AdpcmEncoding.Unknown;
+    if fmt_tag == 0x0002 || (fmt_tag == 0 && box_type == MP4_BOX_MS_ADPCM) {
+        enc = Mp4AdpcmEncoding.MsAdpcm;
+    } else if fmt_tag == 0x0011 || (fmt_tag == 0 && box_type == MP4_BOX_MS_IMA_ADPCM) {
+        enc = Mp4AdpcmEncoding.ImaWav;
+    } else {
+        return false;
+    }
+
+    var cb_size: i64 = 0;
+    if plen >= 18 {
+        cb_size = mp4_read_le_u16(src, ps + 16);
+    }
+    guard cb_size >= 0 && plen >= 18 + cb_size && cb_size <= 128 else {
+        return false;
+    }
+
+    var cfg = Mp4AdpcmConfig {
+        encoding:          enc,
+        sample_rate:       sr,
+        channels:          ch as! u8,
+        block_align:       block_align,
+        samples_per_block: track.adpcm.samples_per_block,
+        extra_data:        [],
+        valid:             true,
+    };
+    if cb_size > 0 {
+        cfg.extra_data.append(src[ps + 18..ps + 18 + cb_size]);
+        if cb_size >= 2 {
+            let spb = mp4_read_le_u16(src, ps + 18);
+            if spb > 0 {
+                cfg.samples_per_block = spb;
+            }
+        }
+    }
+    track.channels = ch as! u8;
+    track.sample_rate = sr;
+    track.adpcm = cfg;
+    track.codec = Mp4AudioCodec.Adpcm;
+    return true;
+}
+
 fn mp4_write_le_u16<B>(out: B&, v: u16) {
     out.push((v & 0xFF) as! u8);
     out.push(((v >> 8) & 0xFF) as! u8);
@@ -1885,9 +2064,12 @@ fn mp4_parse_audio_sample_entry(src: const u8[:], entry: Mp4Box, track: Mp4Audio
 
     let version = mp4_read_be_u16(src, p_start + 8);
     var hdr_len = MP4_AUDIO_ENTRY_V0_LEN;
-    var hdr_sample_bits: u16 = 0;
-    var v2_bits:         u32 = 0;
-    var v2_flags:        u32 = 0;
+    var hdr_sample_bits:    u16 = 0;
+    var v1_samples_per_pkt: u32 = 0;
+    var v1_bytes_per_pkt:   u32 = 0;
+    var v1_bytes_per_frame: u32 = 0;
+    var v2_bits:            u32 = 0;
+    var v2_flags:           u32 = 0;
 
     if version == 0 {
         track.channels = mp4_read_be_u16(src, p_start + 16) as! u8;
@@ -1901,6 +2083,9 @@ fn mp4_parse_audio_sample_entry(src: const u8[:], entry: Mp4Box, track: Mp4Audio
         track.channels = mp4_read_be_u16(src, p_start + 16) as! u8;
         hdr_sample_bits = mp4_read_be_u16(src, p_start + 18);
         track.sample_rate = mp4_read_be_u32(src, p_start + 24) >> 16;
+        v1_samples_per_pkt = mp4_read_be_u32(src, p_start + 28);
+        v1_bytes_per_pkt = mp4_read_be_u32(src, p_start + 32);
+        v1_bytes_per_frame = mp4_read_be_u32(src, p_start + 36);
     } else if version == 2 {
         guard p_len >= MP4_AUDIO_ENTRY_V2_LEN else {
             return false;
@@ -1919,6 +2104,10 @@ fn mp4_parse_audio_sample_entry(src: const u8[:], entry: Mp4Box, track: Mp4Audio
         track.codec = Mp4AudioCodec.Unknown;
     } else if mp4_is_pcm_sample_entry(entry.box_type) {
         guard mp4_init_pcm_entry(entry.box_type, hdr_sample_bits, v2_bits, v2_flags, track) else {
+            return false;
+        }
+    } else if mp4_is_adpcm_sample_entry(entry.box_type) {
+        guard mp4_init_adpcm_entry(entry.box_type, v1_samples_per_pkt, v1_bytes_per_pkt, v1_bytes_per_frame, track) else {
             return false;
         }
     }
@@ -2009,6 +2198,9 @@ fn mp4_parse_audio_sample_entry(src: const u8[:], entry: Mp4Box, track: Mp4Audio
     if mp4_is_pcm_sample_entry(entry.box_type) {
         return track.pcm.valid;
     }
+    if mp4_is_adpcm_sample_entry(entry.box_type) {
+        return track.adpcm.valid;
+    }
     if entry.box_type == MP4_BOX_DOT_MP3 {
         track.codec = Mp4AudioCodec.Mp3;
     }
@@ -2042,7 +2234,8 @@ fn mp4_parse_stsd(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool 
                 || entry.box_type == MP4_BOX_EC3
                 || entry.box_type == MP4_BOX_ENCA
                 || entry.box_type == MP4_BOX_DRMS
-                || mp4_is_pcm_sample_entry(entry.box_type) {
+                || mp4_is_pcm_sample_entry(entry.box_type)
+                || mp4_is_adpcm_sample_entry(entry.box_type) {
                 guard mp4_parse_audio_sample_entry(src, entry, track) else {
                     return false;
                 }
@@ -2429,7 +2622,7 @@ fn mp4_track_priority(trk: const Mp4AudioTrack&) -> i64 {
     if trk.codec != Mp4AudioCodec.Unknown {
         score += 2;
     }
-    if trk.asc.valid || trk.dops.valid || trk.flac.valid || trk.alac.valid || trk.ac3.valid || trk.pcm.valid {
+    if trk.asc.valid || trk.dops.valid || trk.flac.valid || trk.alac.valid || trk.ac3.valid || trk.pcm.valid || trk.adpcm.valid {
         score += 4;
     }
     if trk.stsz_sample_count > 0 {
@@ -2561,6 +2754,16 @@ fn mp4_open_samples(src: const u8[:], info: const Mp4ContainerInfo&) -> Mp4Sampl
         guard trk.stsc_count > 0 && trk.stco_count > 0 else {
             return Mp4SampleCursor { .. }, false;
         }
+        var qt_pkt_samples: u32 = 0;
+        var qt_pkt_bytes:   i64 = 0;
+        if trk.codec == Mp4AudioCodec.Adpcm && trk.adpcm.valid
+            && trk.adpcm.encoding != Mp4AdpcmEncoding.ImaQt
+            && trk.stsz_constant_size == 1
+            && trk.adpcm.samples_per_block > 1
+            && trk.adpcm.block_align > 0 {
+            qt_pkt_samples = trk.adpcm.samples_per_block;
+            qt_pkt_bytes = trk.adpcm.block_align;
+        }
         return Mp4SampleCursor {
             kind:            Mp4CursorKind.Table,
             track_id:        trk.track_id,
@@ -2576,6 +2779,8 @@ fn mp4_open_samples(src: const u8[:], info: const Mp4ContainerInfo&) -> Mp4Sampl
             stco_entries:    trk.stco_entries,
             stco_count:      trk.stco_count,
             stco_is_64:      trk.stco_is_64,
+            qt_pkt_samples:  qt_pkt_samples,
+            qt_pkt_bytes:    qt_pkt_bytes,
             ..
         }, true;
     }
@@ -2756,6 +2961,57 @@ checkfree fn mp4_step_table_ext(cur: Mp4SampleCursor&, src: const u8[:], payload
         guard mp4_table_advance_chunk_ext(cur, src, payload_extent) else {
             return Mp4Sample { .. }, Mp4Status.Invalid;
         }
+    }
+    if cur.qt_pkt_samples > 1 && cur.qt_pkt_bytes > 0 && cur.stsz_const_size == 1 {
+        let avail_chunk = cur.stsc_chunk_rem;
+        let avail_tot = cur.stsz_count - cur.sample_idx;
+        let take_u32 = if avail_chunk < avail_tot { min(cur.qt_pkt_samples, avail_chunk) } else { min(cur.qt_pkt_samples, avail_tot) };
+        let avail_bytes = payload_extent - cur.cur_byte_offset;
+        guard take_u32 > 0 && avail_bytes > 0 else {
+            return Mp4Sample { .. }, Mp4Status.Invalid;
+        }
+        var sz: i64 = 0;
+        if take_u32 == cur.qt_pkt_samples {
+            guard cur.qt_pkt_bytes <= avail_bytes else {
+                return Mp4Sample { .. }, Mp4Status.Invalid;
+            }
+            sz = cur.qt_pkt_bytes;
+        } else {
+            sz = min(cur.qt_pkt_bytes, avail_bytes);
+        }
+        var dur_acc: i64 = 0;
+        if cur.stts_rem >= take_u32 {
+            cur.stts_rem -= take_u32;
+            let u_d: i64 = (take_u32 as i64) * cur.stts_delta;
+            dur_acc = u_d;
+        } else {
+            for _ in 0..(take_u32 as! i64) {
+                let d, ok_d = mp4_table_next_duration(cur, src);
+                guard ok_d else {
+                    return Mp4Sample { .. }, Mp4Status.Invalid;
+                }
+                let d_i64: i64 = d;
+                dur_acc = if d_i64 <= 0x7FFF_FFFF_FFFF_FFFF - dur_acc {
+                    dur_acc + d_i64
+                } else {
+                    0x7FFF_FFFF_FFFF_FFFF
+                };
+            }
+        }
+        let sample = Mp4Sample {
+            data:       Mp4Span { start: cur.cur_byte_offset, end: cur.cur_byte_offset + sz },
+            dts:        cur.dts,
+            duration:   if dur_acc <= 0xFFFF_FFFF { dur_acc as! u32 } else { 0xFFFF_FFFF },
+            pts_offset: 0,
+            sample_idx: cur.sample_idx,
+            desc_index: cur.stsc_desc_idx,
+            flags:      0,
+        };
+        cur.cur_byte_offset += sz;
+        cur.stsc_chunk_rem -= take_u32;
+        cur.dts += dur_acc as u64;
+        cur.sample_idx += take_u32;
+        return sample, Mp4Status.Ok;
     }
     let sz, ok_sz = mp4_table_read_size(cur, src);
     guard ok_sz && sz >= 0 && sz <= payload_extent - cur.cur_byte_offset else {
@@ -3200,6 +3456,47 @@ fn mp4_stts_step(cur_dts: u64&, target_ticks: u64, used_cnt: u32, delta: u32) ->
     return 0, false;
 }
 
+fn mp4_seek_set_stts_sample(work: Mp4SampleCursor&, src: const u8[:], target_sample_idx: u32) -> bool {
+    if work.stts_count == 0 {
+        work.dts = 0;
+        work.stts_idx = 0;
+        work.stts_rem = 0;
+        work.stts_delta = 0;
+        return true;
+    }
+    let saved_dts = work.dts;
+    var ok_seek = false;
+    defer if !ok_seek { work.dts = saved_dts; }
+    work.dts = 0;
+    let stts_cnt_i64: i64 = work.stts_count;
+    var s_idx: u32 = 0;
+    for i in 0..stts_cnt_i64 {
+        let off = work.stts_entries.start + i * 8;
+        guard off >= 0 && off <= work.stts_entries.end - 8 && off <= src.len - 8 else {
+            return false;
+        }
+        let cnt = mp4_read_be_u32(src, off);
+        let delta = mp4_read_be_u32(src, off + 4);
+        if cnt == 0 {
+            continue;
+        }
+        if target_sample_idx - s_idx < cnt {
+            let off_run = target_sample_idx - s_idx;
+            let u64_off: u64 = off_run;
+            work.dts += u64_off * delta;
+            work.stts_idx = (i as! u32) + 1;
+            work.stts_rem = cnt - off_run;
+            work.stts_delta = delta;
+            ok_seek = true;
+            return true;
+        }
+        let u64_cnt: u64 = cnt;
+        work.dts += u64_cnt * delta;
+        s_idx += cnt;
+    }
+    return false;
+}
+
 fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64, payload_extent: i64) -> bool {
     if work.stsz_count == 0 {
         work.done = true;
@@ -3342,6 +3639,25 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
 
         let chunk_start_sample = target_sample_idx - sample_in_chunk;
         let sic_i64: i64 = sample_in_chunk;
+        if work.qt_pkt_samples > 1 && work.qt_pkt_bytes > 0 && work.stsz_const_size == 1 {
+            let blk_idx = sample_in_chunk / work.qt_pkt_samples;
+            let aligned_sic = blk_idx * work.qt_pkt_samples;
+            let blk_off_bytes = blk_idx * work.qt_pkt_bytes;
+            guard blk_off_bytes <= payload_extent - work.cur_byte_offset else {
+                return false;
+            }
+            work.cur_byte_offset += blk_off_bytes;
+            let aligned_sample = chunk_start_sample + aligned_sic;
+            if aligned_sample != target_sample_idx {
+                guard mp4_seek_set_stts_sample(work, src, aligned_sample) else {
+                    return false;
+                }
+            }
+            work.sample_idx = aligned_sample;
+            work.stsc_chunk_rem = samples_pc - aligned_sic;
+            located_chunk = true;
+            break;
+        }
         if work.stsz_const_size != 0 {
             let csz: i64 = work.stsz_const_size;
             guard sic_i64 <= (payload_extent - work.cur_byte_offset) / csz else {

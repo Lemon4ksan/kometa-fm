@@ -15,12 +15,14 @@ import media.id3v2;
 import media.m3u8;
 import media.mp4;
 import media.webm;
+import codec.adpcm;
 import codec.aiff;
 import codec.types;
 import codec.decoder;
 
 const STREAM_PIPELINE_BUF_CAP:     i64 = 524288; // 512 KiB sliding window (`0 data stacks`)
 const STREAM_PIPELINE_COMPACT_MIN: i64 = 16384;  // Batch prefix shift threshold to minimize memmove
+const STREAM_WEBM_RECON_CAP:       i64 = 16384;  // Stack scratch capacity for WebM ContentCompAlgo=3 header reconstruction
 const STREAM_META_TEXT_CAP:        i64 = 512;
 const STREAM_HLS_URI_CAP:          i64 = 512;
 
@@ -111,6 +113,12 @@ root struct AudioStreamPipeline {
     mp4_pkt_off:        i64                  = 0,
     webm_info:          WebmContainerInfo    = WebmContainerInfo { .. },
     webm_cur:           WebmClusterCursor    = WebmClusterCursor { .. },
+    webm_cur_sample:    WebmSample           = WebmSample { .. },
+    webm_has_sample:    bool                 = false,
+    webm_pkt_off:       i64                  = 0,
+    webm_pending_seek:  bool                 = false,
+    webm_target_ns:     u64                  = 0,
+    webm_wma_flush:     bool                 = false,
     asf_info:           AsfContainerInfo     = AsfContainerInfo { .. },
     asf_cur:            AsfPacketCursor      = AsfPacketCursor { .. },
     asf_pkt:            AsfPayload           = AsfPayload { .. },
@@ -161,6 +169,12 @@ fn reset(p: AudioStreamPipeline&, cfg: StreamPipelineConfig = StreamPipelineConf
     p.mp4_pkt_off = 0;
     p.webm_info = WebmContainerInfo { .. };
     p.webm_cur = WebmClusterCursor { .. };
+    p.webm_cur_sample = WebmSample { .. };
+    p.webm_has_sample = false;
+    p.webm_pkt_off = 0;
+    p.webm_pending_seek = false;
+    p.webm_target_ns = 0;
+    p.webm_wma_flush = false;
     p.asf_info = AsfContainerInfo { .. };
     pipeline_reset_asf_cursor(p.asf_cur);
     p.asf_pkt = AsfPayload { .. };
@@ -404,6 +418,239 @@ fn pipeline_mp4_pcm_encoding(pcm: const Mp4PcmConfig&) -> kometa_codec::PcmSampl
     }
 }
 
+fn pipeline_mp4_adpcm_encoding(enc: Mp4AdpcmEncoding) -> kometa_codec::AdpcmEncoding {
+    match enc {
+        ImaQt => { return kometa_codec::AdpcmEncoding.ImaQt; },
+        MsAdpcm => { return kometa_codec::AdpcmEncoding.MsAdpcm; },
+        ImaWav => { return kometa_codec::AdpcmEncoding.ImaWav; },
+        Unknown => { return kometa_codec::AdpcmEncoding.None; },
+    }
+}
+
+fn pipeline_webm_pcm_encoding(track: const WebmAudioTrack&) -> kometa_codec::PcmSampleEncoding {
+    if track.is_float {
+        if track.bit_depth == 32 {
+            return if track.is_big_endian {
+                kometa_codec::PcmSampleEncoding.Float32Be
+            } else {
+                kometa_codec::PcmSampleEncoding.Float32Le
+            };
+        }
+        if track.bit_depth == 64 {
+            return if track.is_big_endian {
+                kometa_codec::PcmSampleEncoding.Float64Be
+            } else {
+                kometa_codec::PcmSampleEncoding.Float64Le
+            };
+        }
+        return kometa_codec::PcmSampleEncoding.Unknown;
+    }
+    if track.bit_depth == 8 {
+        return kometa_codec::PcmSampleEncoding.PcmU8;
+    }
+    if track.bit_depth == 16 {
+        return if track.is_big_endian {
+            kometa_codec::PcmSampleEncoding.PcmI16Be
+        } else {
+            kometa_codec::PcmSampleEncoding.PcmI16Le
+        };
+    }
+    if track.bit_depth == 24 {
+        return if track.is_big_endian {
+            kometa_codec::PcmSampleEncoding.PcmI24Be
+        } else {
+            kometa_codec::PcmSampleEncoding.PcmI24Le
+        };
+    }
+    if track.bit_depth == 32 {
+        return if track.is_big_endian {
+            kometa_codec::PcmSampleEncoding.PcmI32Be
+        } else {
+            kometa_codec::PcmSampleEncoding.PcmI32Le
+        };
+    }
+    return kometa_codec::PcmSampleEncoding.Unknown;
+}
+
+inline fn pipeline_webm_opus_delay_samples(track: const WebmAudioTrack&) -> i64 {
+    if track.codec_delay_ns == 0 {
+        return 0;
+    }
+    let samples_u64 = (track.codec_delay_ns * 48000 + 500_000_000) / 1_000_000_000;
+    return if samples_u64 > 65535 { 65535 } else { samples_u64 as! i64 };
+}
+
+fn pipeline_init_webm_opus<D>(dec: D&, track: const WebmAudioTrack&, priv_bytes: const u8[:]) -> kometa_codec::CodecError {
+    let delay_samples = pipeline_webm_opus_delay_samples(track);
+    var err = kometa_codec::CodecError.InvalidHeader;
+    if priv_bytes.len >= 19 {
+        err = dec.init_raw_opus(priv_bytes);
+    } else if priv_bytes.len == 0 {
+        var synth: u8[19] = [0; 19];
+        let hdr_str: const u8[:] = "OpusHead";
+        for i in hdr_str.len {
+            synth[i] = hdr_str[i];
+        }
+        let ch: u8 = if track.channels >= 1 && track.channels <= 2 { track.channels } else if track.channels == 0 { 2 } else { 0 };
+        guard ch > 0 else { return kometa_codec::CodecError.UnsupportedChannelLayout; }
+        let pre: u16 = delay_samples as! u16;
+        let sr:  u32 = if track.sample_rate > 0 { track.sample_rate } else { 48000 };
+        synth[8] = 1;
+        synth[9] = ch;
+        synth[10] = (pre & 0xFF) as! u8;
+        synth[11] = ((pre >> 8) & 0xFF) as! u8;
+        synth[12] = (sr & 0xFF) as! u8;
+        synth[13] = ((sr >> 8) & 0xFF) as! u8;
+        synth[14] = ((sr >> 16) & 0xFF) as! u8;
+        synth[15] = ((sr >> 24) & 0xFF) as! u8;
+        synth[16] = 0;
+        synth[17] = 0;
+        synth[18] = 0;
+        err = dec.init_raw_opus(synth[..]);
+    }
+    if err.ok() && track.codec_delay_ns > 0 {
+        dec.opus_ref().skip_remaining = delay_samples;
+    }
+    return err;
+}
+
+fn pipeline_init_webm_decoder<D>(
+    dec:  D&,
+    info: const WebmContainerInfo&,
+    src:  const u8[:],
+) -> kometa_codec::CodecError {
+    match info.audio.codec {
+        Opus => {
+            return pipeline_init_webm_opus(dec, info.audio, info.audio.codec_private_bytes(src));
+        },
+        Vorbis => {
+            let cp = info.audio.codec_private_bytes(src);
+            let p0, ok0 = vorbis_header_packet(cp, 0);
+            let p1, ok1 = vorbis_header_packet(cp, 1);
+            let p2, ok2 = vorbis_header_packet(cp, 2);
+            guard ok0 && ok1 && ok2 else {
+                return kometa_codec::CodecError.InvalidHeader;
+            }
+            return dec.init_raw_vorbis(p0, p1, p2);
+        },
+        Flac => {
+            return dec.init_raw_flac(info.audio.flac_streaminfo_bytes(src));
+        },
+        Ac3 => {
+            return dec.init_raw_ac3(false, info.audio.sample_rate, info.audio.channels);
+        },
+        Eac3 => {
+            return dec.init_raw_ac3(true, info.audio.sample_rate, info.audio.channels);
+        },
+        Aac => {
+            return dec.init_raw_aac(info.audio.aac_asc_bytes());
+        },
+        Mp3 => {
+            return dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels);
+        },
+        Mp2 => {
+            return kometa_codec::CodecError.UnsupportedFormat;
+        },
+        Alac => {
+            return dec.init_raw_alac(info.audio.alac_cookie_bytes(src));
+        },
+        Pcm => {
+            let enc = pipeline_webm_pcm_encoding(info.audio);
+            return dec.init_raw_pcm(enc, info.audio.sample_rate, info.audio.channels, info.audio.bit_depth);
+        },
+        MsAcm => {
+            let wf = info.audio.ms_acm;
+            guard wf.valid && wf.channels > 0 && wf.channels <= 8 else {
+                return kometa_codec::CodecError.InvalidHeader;
+            }
+            let ch_u8 = wf.channels as! u8;
+            let extra = info.audio.ms_acm_extra_bytes(src);
+            if wf.format_tag == 0x0001 || wf.format_tag == 0x0003 || wf.format_tag == 0x0006 || wf.format_tag == 0x0007 {
+                let enc = pipeline_asf_pcm_encoding(wf.format_tag, wf.bits_per_sample);
+                return dec.init_raw_pcm(enc, wf.sample_rate, ch_u8, wf.bits_per_sample as! u8);
+            }
+            if wf.format_tag == 0x0002 {
+                return dec.init_raw_adpcm(
+                    kometa_codec::AdpcmEncoding.MsAdpcm,
+                    wf.sample_rate,
+                    ch_u8,
+                    wf.block_align,
+                    0,
+                    extra,
+                );
+            }
+            if wf.format_tag == 0x0011 {
+                return dec.init_raw_adpcm(
+                    kometa_codec::AdpcmEncoding.ImaWav,
+                    wf.sample_rate,
+                    ch_u8,
+                    wf.block_align,
+                    0,
+                    extra,
+                );
+            }
+            if wf.format_tag == 0x0055 {
+                return dec.init_raw_mp3(wf.sample_rate, ch_u8);
+            }
+            if wf.format_tag >= 0x0160 && wf.format_tag <= 0x0163 {
+                return dec.init_raw_wma(
+                    wf.format_tag,
+                    wf.channels,
+                    wf.sample_rate,
+                    wf.avg_bytes_per_sec,
+                    wf.block_align,
+                    wf.bits_per_sample,
+                    extra,
+                );
+            }
+            return kometa_codec::CodecError.UnsupportedFormat;
+        },
+        Unknown => {
+            return kometa_codec::CodecError.UnsupportedFormat;
+        },
+    }
+}
+
+inline fn pipeline_is_raw_block_stream(fmt: kometa_codec::AudioFormat) -> bool {
+    return fmt == kometa_codec::AudioFormat.Pcm
+        || fmt == kometa_codec::AudioFormat.Wav
+        || fmt == kometa_codec::AudioFormat.Aiff;
+}
+
+fn pipeline_webm_decode_sample<D>(
+    track:       const WebmAudioTrack&,
+    dec:         D&,
+    pkt:         const u8[:],
+    out_pcm:     f32[:],
+    apply_strip: bool,
+) -> kometa_codec::DecodeResult {
+    if apply_strip {
+        var recon_buf: u8[STREAM_WEBM_RECON_CAP] = [0; STREAM_WEBM_RECON_CAP];
+        let recon, ok = webm_track_reconstruct_frame(track, pkt, recon_buf[..]);
+        guard ok else {
+            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+        }
+        return dec.decode_raw_packet(recon, out_pcm);
+    }
+    return dec.decode_raw_packet(pkt, out_pcm);
+}
+
+fn pipeline_trim_front_frames<D>(dec: const D&, out_pcm: f32[:], res: kometa_codec::DecodeResult&, drop_frames: i64) {
+    let ch: i64 = max(1, dec.stream_info.channels as i64);
+    let orig = res.frames_written;
+    guard drop_frames > 0 && orig > 0 else { return; }
+    let drop = if drop_frames < orig { drop_frames } else { orig };
+    let keep = orig - drop;
+    if keep > 0 {
+        let drop_s = drop * ch;
+        let keep_s = keep * ch;
+        for i in keep_s {
+            out_pcm[i] = out_pcm[drop_s + i];
+        }
+    }
+    res.frames_written = keep;
+}
+
 fn pipeline_asf_pcm_encoding(format_tag: u16, bits_per_sample: u16) -> kometa_codec::PcmSampleEncoding {
     if format_tag == 0x0001 {
         if bits_per_sample == 8 { return kometa_codec::PcmSampleEncoding.PcmU8; }
@@ -483,6 +730,17 @@ fn pipeline_init_mp4<D>(p: AudioStreamPipeline&, dec: D&) -> kometa_codec::Codec
         Mp3 => {
             init_err = dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels);
         },
+        Adpcm => {
+            let enc = pipeline_mp4_adpcm_encoding(info.audio.adpcm.encoding);
+            init_err = dec.init_raw_adpcm(
+                enc,
+                info.audio.sample_rate,
+                info.audio.channels,
+                info.audio.adpcm.block_align,
+                info.audio.adpcm.samples_per_block,
+                info.audio.adpcm.extra_bytes(),
+            );
+        },
         Unknown => {
             return kometa_codec::CodecError.UnsupportedFormat;
         },
@@ -537,28 +795,7 @@ fn pipeline_init_webm<D>(p: AudioStreamPipeline&, dec: D&) -> kometa_codec::Code
         dec.set_downmix_stereo(true);
     }
 
-    var init_err = kometa_codec::CodecError.UnsupportedFormat;
-    match info.audio.codec {
-        Opus => {
-            init_err = dec.init_raw_opus(info.audio.codec_private_bytes(src));
-        },
-        Vorbis => {
-            let cp = info.audio.codec_private_bytes(src);
-            let p0, ok0 = vorbis_header_packet(cp, 0);
-            let p1, ok1 = vorbis_header_packet(cp, 1);
-            let p2, ok2 = vorbis_header_packet(cp, 2);
-            guard ok0 && ok1 && ok2 else {
-                return kometa_codec::CodecError.InvalidHeader;
-            }
-            init_err = dec.init_raw_vorbis(p0, p1, p2);
-        },
-        Flac => {
-            init_err = dec.init_raw_flac(info.audio.flac_streaminfo_bytes(src));
-        },
-        Unknown => {
-            return kometa_codec::CodecError.UnsupportedFormat;
-        },
-    }
+    var init_err = pipeline_init_webm_decoder(dec, info, src);
     if !init_err.ok() {
         return init_err;
     }
@@ -568,6 +805,12 @@ fn pipeline_init_webm<D>(p: AudioStreamPipeline&, dec: D&) -> kometa_codec::Code
 
     p.webm_info = info;
     p.webm_cur = cur;
+    p.webm_cur_sample = WebmSample { .. };
+    p.webm_has_sample = false;
+    p.webm_pkt_off = 0;
+    p.webm_pending_seek = false;
+    p.webm_target_ns = 0;
+    p.webm_wma_flush = false;
     p.container = StreamContainerKind.Webm;
     p.decoder_ready = true;
     return kometa_codec::CodecError.None;
@@ -788,6 +1031,7 @@ fn compact<D>(p: AudioStreamPipeline&, dec: D&) -> i64 {
             return before - p.raw_buf.len;
         },
         Webm => {
+            if p.webm_has_sample { return 0; }
             let before = p.raw_buf.len;
             pipeline_compact_webm(p, true);
             return before - p.raw_buf.len;
@@ -854,7 +1098,7 @@ fn pipeline_mp4_frag_needs_more(src: const u8[:], start_pos: i64) -> bool {
 
 fn pipeline_step_mp4<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
     let out_ch = max(1, dec.stream_info.channels as i64);
-    let is_pcm = dec.format == kometa_codec::AudioFormat.Pcm;
+    let is_pcm = pipeline_is_raw_block_stream(dec.format);
     let pcm_cap = min(out_pcm.len / out_ch, 1024);
     var acc_frames: i64 = 0;
     var acc_bytes:  i64 = 0;
@@ -897,6 +1141,21 @@ fn pipeline_step_mp4<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> ko
                     pipeline_compact_mp4_fragment(p, true);
                     return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
                 }
+                if dec.format == kometa_codec::AudioFormat.Aiff && dec.aiff_ref().ima4_pkt_pos < dec.aiff_ref().ima4_pkt_len {
+                    let rem_out = out_pcm[(acc_frames * out_ch)..];
+                    let res = dec.decode_raw_packet("", rem_out);
+                    if res.err.ok() && res.frames_written > 0 {
+                        acc_frames += res.frames_written;
+                        return kometa_codec::DecodeResult {
+                            bytes_consumed: acc_bytes,
+                            frames_written: acc_frames,
+                            err:            kometa_codec::CodecError.None,
+                        };
+                    }
+                    if !res.err.ok() && acc_frames == 0 {
+                        return res;
+                    }
+                }
                 return kometa_codec::DecodeResult {
                     bytes_consumed: 0,
                     frames_written: 0,
@@ -930,7 +1189,7 @@ fn pipeline_step_mp4<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> ko
             }
             return res;
         }
-        if is_pcm && res.bytes_consumed > 0 && res.bytes_consumed < pkt.len {
+        if is_pcm && res.bytes_consumed < pkt.len && (res.bytes_consumed > 0 || res.frames_written > 0) {
             p.mp4_cur_sample = sample;
             p.mp4_has_sample = true;
             p.mp4_pkt_off += res.bytes_consumed;
@@ -1049,43 +1308,79 @@ fn pipeline_step_asf<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> ko
 }
 
 fn pipeline_step_webm<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> kometa_codec::DecodeResult {
+    let is_block_stream = pipeline_is_raw_block_stream(dec.format);
     loop {
         let saved_cur = p.webm_cur;
-        let sample, st = p.webm_cur.next(p.raw_buf[..]);
-        if st == WebmStatus.NeedMore {
-            if p.eos {
-                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
-            }
-            pipeline_compact_webm(p, true);
-            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
-        }
-        if st == WebmStatus.End {
-            if !p.eos {
-                p.webm_cur.done = false;
+        var sample = p.webm_cur_sample;
+        if !p.webm_has_sample {
+            var st = WebmStatus.Ok;
+            sample, st = p.webm_cur.next(p.raw_buf[..]);
+            if st == WebmStatus.NeedMore {
+                if p.eos {
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+                }
                 pipeline_compact_webm(p, true);
                 return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
             }
-            return kometa_codec::DecodeResult {
-                bytes_consumed: 0,
-                frames_written: 0,
-                err:            kometa_codec::CodecError.None,
-            };
-        }
-        if !st.ok() {
-            return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+            if st == WebmStatus.End {
+                if !p.eos {
+                    p.webm_cur.done = false;
+                    pipeline_compact_webm(p, true);
+                    return kometa_codec::DecodeResult { err: kometa_codec::CodecError.NeedMoreInput };
+                }
+                if dec.format == kometa_codec::AudioFormat.Wma && p.webm_wma_flush {
+                    let empty_s = p.raw_buf[0..0];
+                    let fres = dec.decode_raw_packet(empty_s, out_pcm);
+                    if !fres.err.ok() || fres.frames_written == 0 {
+                        p.webm_wma_flush = false;
+                    }
+                    if !fres.err.ok() || fres.frames_written > 0 {
+                        return fres;
+                    }
+                }
+                if dec.format == kometa_codec::AudioFormat.Aiff && dec.aiff_ref().ima4_pkt_pos < dec.aiff_ref().ima4_pkt_len {
+                    let empty_s = p.raw_buf[0..0];
+                    let fres = dec.decode_raw_packet(empty_s, out_pcm);
+                    return fres;
+                }
+                return kometa_codec::DecodeResult {
+                    bytes_consumed: 0,
+                    frames_written: 0,
+                    err:            kometa_codec::CodecError.None,
+                };
+            }
+            if !st.ok() {
+                return kometa_codec::DecodeResult { err: kometa_codec::CodecError.CorruptedBitstream };
+            }
         }
 
-        let pkt = sample.slice(p.raw_buf[..]);
-        var res = dec.decode_raw_packet(pkt, out_pcm);
+        let is_cont = p.webm_has_sample;
+        var pkt = sample.slice(p.raw_buf[..]);
+        if is_cont && p.webm_pkt_off > 0 {
+            pkt = pkt[p.webm_pkt_off..];
+        }
+        let apply_strip = p.webm_pkt_off == 0 && p.webm_info.audio.has_header_stripping();
+        let strip_off: i64 = if apply_strip { p.webm_info.audio.header_strip_len } else { 0 };
+        let input_len = pkt.len + strip_off;
+        var res = pipeline_webm_decode_sample(p.webm_info.audio, dec, pkt, out_pcm, apply_strip);
         if !res.err.ok() {
-            if res.err == kometa_codec::CodecError.OutputBufferTooSmall {
+            if !is_cont && res.err == kometa_codec::CodecError.OutputBufferTooSmall {
                 p.webm_cur = saved_cur;
             }
             return res;
         }
+        if dec.format == kometa_codec::AudioFormat.Wma {
+            p.webm_wma_flush = true;
+        }
+        if dec.format == kometa_codec::AudioFormat.Wma && res.bytes_consumed == 0 && res.frames_written > 0 {
+            p.webm_cur_sample = sample;
+            p.webm_has_sample = true;
+            return res;
+        }
 
-        if sample.discard_padding_ns > 0 && res.frames_written > 0 && dec.stream_info.sample_rate > 0 {
-            let sr_u64:   u64 = dec.stream_info.sample_rate;
+        let sr_u64: u64 = dec.stream_info.sample_rate;
+        let pre_discard_frames = res.frames_written;
+        if sample.discard_padding_ns > 0 && res.frames_written > 0 && sr_u64 > 0 && (!is_block_stream || res.bytes_consumed >= input_len) {
             let pad_ns:   u64 = sample.discard_padding_ns as! u64;
             let drop_u64: u64 = (pad_ns * sr_u64) / 1_000_000_000;
             let drop_i:   i64 = drop_u64 as! i64;
@@ -1094,8 +1389,52 @@ fn pipeline_step_webm<D>(p: AudioStreamPipeline&, dec: D&, out_pcm: f32[:]) -> k
             }
         }
 
-        pipeline_compact_webm(p, false);
-        if res.frames_written > 0 || p.eos {
+        var partial = false;
+        if is_block_stream && res.bytes_consumed < input_len && (res.bytes_consumed > 0 || res.frames_written > 0) {
+            partial = true;
+            p.webm_cur_sample = sample;
+            p.webm_has_sample = true;
+            let pkt_adv = if res.bytes_consumed > strip_off { res.bytes_consumed - strip_off } else { 0 };
+            p.webm_pkt_off += pkt_adv;
+        } else {
+            p.webm_has_sample = false;
+            p.webm_pkt_off = 0;
+        }
+
+        if p.webm_pending_seek {
+            var blk_dur_ns = sample.duration_ns;
+            if partial || blk_dur_ns == 0 {
+                if pre_discard_frames > 0 && sr_u64 > 0 {
+                    blk_dur_ns = ((pre_discard_frames as! u64) * 1_000_000_000) / sr_u64;
+                }
+            }
+            if partial && sr_u64 > 0 && res.frames_written > 0 {
+                p.webm_cur_sample.time_ns += blk_dur_ns;
+            }
+            if sample.time_ns + blk_dur_ns <= p.webm_target_ns {
+                if !partial {
+                    pipeline_compact_webm(p, false);
+                }
+                continue;
+            }
+            if sample.time_ns < p.webm_target_ns && sr_u64 > 0 && res.frames_written > 0 {
+                let skip_ns = p.webm_target_ns - sample.time_ns;
+                let skip_f: i64 = ((skip_ns * sr_u64) / 1_000_000_000) as! i64;
+                pipeline_trim_front_frames(dec, out_pcm, res, skip_f);
+            }
+            p.webm_pending_seek = false;
+            if res.frames_written == 0 {
+                if !partial {
+                    pipeline_compact_webm(p, false);
+                }
+                continue;
+            }
+        }
+
+        if !partial {
+            pipeline_compact_webm(p, false);
+        }
+        if res.frames_written > 0 {
             return res;
         }
     }
@@ -1225,10 +1564,27 @@ fn seek_to_ms<D>(p: AudioStreamPipeline&, dec: D&, target_ms: u64) -> kometa_cod
             } else {
                 0xFFFF_FFFF_FFFF_FFFF
             };
-            guard webm_seek_time_ns(p.webm_cur, p.raw_buf[..], p.webm_info, target_ns) else {
+            let preroll_ns: u64 = if p.webm_info.audio.codec == WebmAudioCodec.Opus {
+                p.webm_info.audio.seek_pre_roll_ns
+            } else {
+                0
+            };
+            let seek_ns: u64 = if target_ns > preroll_ns { target_ns - preroll_ns } else { 0 };
+            guard webm_seek_time_ns(p.webm_cur, p.raw_buf[..], p.webm_info, seek_ns) else {
                 return kometa_codec::CodecError.NeedMoreInput;
             }
+            p.webm_cur_sample = WebmSample { .. };
+            p.webm_has_sample = false;
+            p.webm_pkt_off = 0;
+            p.webm_wma_flush = false;
             let _ = dec.flush_raw_state();
+            dec.seek_skip_frames = 0;
+            if p.webm_info.audio.codec == WebmAudioCodec.Opus && seek_ns == 0 {
+                let delay_s = pipeline_webm_opus_delay_samples(p.webm_info.audio);
+                dec.opus_ref().skip_remaining = if delay_s > 0 { delay_s } else { dec.opus_ref().head.pre_skip };
+            }
+            p.webm_pending_seek = target_ns > 0;
+            p.webm_target_ns = target_ns;
             return kometa_codec::CodecError.None;
         },
         Asf => {

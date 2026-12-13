@@ -129,6 +129,15 @@ fn opus_parse_toc(toc: u8) -> OpusTocInfo {
     return info;
 }
 
+inline fn opus_q8_gain_linear(gain_raw: i16) -> f32 {
+    if gain_raw == 0 {
+        return 1.0;
+    }
+    // 10^(gain_q8 / (256 * 20)) = 2^(log2(10) * gain_q8 / 5120).
+    let log2_gain: f32 = (gain_raw * 3.321928094887362) / 5120.0;
+    return opus_exp2_f32(log2_gain);
+}
+
 // Validates and installs an RFC 7845 `OpusHead` packet without modifying `dec.ogg`.
 fn opus_install_head(dec: OggOpusDecoder&, p1: const u8[:]) -> CodecError {
     guard p1.len >= 19 else { return CodecError.InvalidHeader; }
@@ -184,9 +193,42 @@ fn opus_install_head(dec: OggOpusDecoder&, p1: const u8[:]) -> CodecError {
     dec.streams_used = head.stream_count;
     opus_reset_streams(dec);
     dec.skip_remaining = pre_skip;
-    // 10^(gain_q8 / (256 * 20)) = 2^(log2(10) * gain_q8 / 5120).
-    let log2_gain: f32 = (gain_raw * 3.321928094887362) / 5120.0;
-    dec.gain_linear = if gain_raw == 0 { 1.0 } else { opus_exp2_f32(log2_gain) };
+    dec.gain_linear = opus_q8_gain_linear(gain_raw);
+    return CodecError.None;
+}
+
+// Initializes `OggOpusDecoder` directly from raw WebRTC/RTP/container parameters
+// without requiring a 19-byte RFC 7845 `OpusHead` header (`channels`: 1 or 2).
+//
+// Example:
+//   let err = dec.init_raw_params(2, 48000, 312, 0);
+fn init_raw_params(
+    dec:               OggOpusDecoder&,
+    channels:          u8,
+    input_sample_rate: u32 = 48000,
+    pre_skip:          u16 = 0,
+    output_gain_q8:    i16 = 0,
+) -> CodecError {
+    guard channels == 1 || channels == 2 else {
+        return CodecError.UnsupportedChannelLayout;
+    }
+    dec.reset();
+    dec.head = OpusHead {
+        version:           1,
+        channels:          channels,
+        pre_skip:          pre_skip,
+        input_sample_rate: input_sample_rate,
+        output_gain_q8:    output_gain_q8,
+        mapping_family:    0,
+        stream_count:      1,
+        coupled_count:     if channels == 2 { 1 } else { 0 },
+        channel_map:       [0, 1, 2, 3, 4, 5],
+    };
+    dec.streams_used = 1;
+    opus_reset_streams(dec);
+    dec.skip_remaining = pre_skip;
+    dec.gain_linear = opus_q8_gain_linear(output_gain_q8);
+    dec.headers_parsed = true;
     return CodecError.None;
 }
 
@@ -380,12 +422,18 @@ fn opus_decode_single_frame(
         }
     }
 
+    let red_end: i64 = if toc.mode == 0 {
+        if toc.fs_khz == 8 { 13 } else { 17 }
+    } else {
+        toc.celt_end
+    };
+
     var red_ok = false;
     if redundancy != 0 && celt_to_silk != 0 {
         var red_ec = OpusRangeDec {};
         let red_slice = frame[main_len..main_len + redundancy_bytes];
         red_ec.ec_init(red_slice);
-        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm);
+        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, red_end, red_pcm);
         red_ok = rerr.ok();
     }
 
@@ -410,7 +458,7 @@ fn opus_decode_single_frame(
         var red_ec = OpusRangeDec {};
         let red_slice = frame[main_len..main_len + redundancy_bytes];
         red_ec.ec_init(red_slice);
-        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm);
+        let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, red_end, red_pcm);
         if rerr.ok() {
             let tail = (toc.frame_size - 120) * out_ch;
             let pre = 120 * out_ch;

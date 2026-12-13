@@ -7,6 +7,7 @@ namespace kometa_codec;
 
 import std;
 import .types;
+import .adpcm;
 import .wav;
 import .aiff;
 import .dsd;
@@ -160,7 +161,8 @@ fn codec_probe_stream_format(rem: const u8[:], had_id3: bool, full_src: const u8
     }
 
     if rem.len >= 4 {
-        if rem[0] == 'R' && rem[1] == 'I' && rem[2] == 'F' && rem[3] == 'F' {
+        if (rem[0] == 'R' && rem[1] == 'I' && rem[2] == 'F' && rem[3] == 'F')
+            || (rem[0] == 'R' && rem[1] == 'F' && rem[2] == '6' && rem[3] == '4') {
             guard rem.len >= 12 else { return AudioFormat.Unknown, CodecError.NeedMoreInput; }
             if rem[8] == 'W' && rem[9] == 'A' && rem[10] == 'V' && rem[11] == 'E' {
                 return AudioFormat.Wav, CodecError.None;
@@ -222,6 +224,7 @@ fn codec_probe_stream_format(rem: const u8[:], had_id3: bool, full_src: const u8
     } else {
         if had_id3
             || codec_matches_prefix(rem, "RIFF")
+            || codec_matches_prefix(rem, "RF64")
             || codec_matches_prefix(rem, "FORM")
             || codec_matches_prefix(rem, "fLaC")
             || codec_matches_prefix(rem, "OggS")
@@ -1005,10 +1008,13 @@ fn codec_dec_flush_raw_state<D>(dec: D&) -> bool {
     dec.seek_skip_frames = 0;
     dec.current_frame = 0;
     match dec.format {
-        Wav => { return true; },
+        Wav => {
+            dec.wav_ref().flush();
+            return true;
+        },
         Pcm => { return true; },
         Aiff => {
-            dec.aiff_ref().bytes_read = 0;
+            dec.aiff_ref().flush();
             return true;
         },
         Dsd => {
@@ -1087,6 +1093,14 @@ fn flush_raw_state(dec: AudioDecoder&) -> bool {
     return codec_dec_flush_raw_state(dec);
 }
 
+inline fn audio_finish_raw_opus_init<D>(dec: D&) {
+    dec.format = AudioFormat.OggOpus;
+    dec.raw_mode = true;
+    dec.stream_info = dec.opus_ref().to_audio_info();
+    audio_sync_stream_channels(dec, dec.stream_info.channels);
+    dec.ready = true;
+}
+
 // Generic `init_raw_opus` shared across `AudioDecoder` and lazy daemon decoders.
 fn codec_dec_init_raw_opus<D>(dec: D&, head_bytes: const u8[:]) -> CodecError {
     let keep_dm = dec.downmix_stereo;
@@ -1101,11 +1115,7 @@ fn codec_dec_init_raw_opus<D>(dec: D&, head_bytes: const u8[:]) -> CodecError {
         return err;
     }
 
-    dec.format = AudioFormat.OggOpus;
-    dec.raw_mode = true;
-    dec.stream_info = op.to_audio_info();
-    audio_sync_stream_channels(dec, dec.stream_info.channels);
-    dec.ready = true;
+    audio_finish_raw_opus_init(dec);
     return CodecError.None;
 }
 
@@ -1116,6 +1126,45 @@ fn codec_dec_init_raw_opus<D>(dec: D&, head_bytes: const u8[:]) -> CodecError {
 //   let err = dec.init_raw_opus(opus_head_bytes);
 fn init_raw_opus(dec: AudioDecoder&, head_bytes: const u8[:]) -> CodecError {
     return codec_dec_init_raw_opus(dec, head_bytes);
+}
+
+// Generic `init_raw_opus_params` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_opus_params<D>(
+    dec:               D&,
+    channels:          u8,
+    input_sample_rate: u32 = 48000,
+    pre_skip:          u16 = 0,
+    output_gain_q8:    i16 = 0,
+) -> CodecError {
+    let keep_dm = dec.downmix_stereo;
+    audio_decoder_clear_stream(dec);
+    audio_sync_downmix_flags(dec, keep_dm);
+
+    let op .= dec.opus_ref();
+    let err = op.init_raw_params(channels, input_sample_rate, pre_skip, output_gain_q8);
+    if !err.ok() {
+        audio_decoder_clear_stream(dec);
+        audio_sync_downmix_flags(dec, keep_dm);
+        return err;
+    }
+
+    audio_finish_raw_opus_init(dec);
+    return CodecError.None;
+}
+
+// Initializes `dec` in raw WebRTC/RTP packet mode without requiring an RFC 7845 `OpusHead`
+// header (`channels`: 1 or 2). Feed frames via `decode_raw_packet`.
+//
+// Example:
+//   let err = dec.init_raw_opus_params(2, 48000, 0, 0);
+fn init_raw_opus_params(
+    dec:               AudioDecoder&,
+    channels:          u8,
+    input_sample_rate: u32 = 48000,
+    pre_skip:          u16 = 0,
+    output_gain_q8:    i16 = 0,
+) -> CodecError {
+    return codec_dec_init_raw_opus_params(dec, channels, input_sample_rate, pre_skip, output_gain_q8);
 }
 
 // Generic `init_raw_vorbis` shared across `AudioDecoder` and lazy daemon decoders.
@@ -1405,6 +1454,190 @@ fn init_raw_pcm(
     return codec_dec_init_raw_pcm(dec, encoding, sample_rate, channels, bits_per_sample);
 }
 
+// Generic `init_raw_adpcm` shared across `AudioDecoder` and lazy daemon decoders.
+fn codec_dec_init_raw_adpcm<D>(
+    dec:               D&,
+    encoding:          AdpcmEncoding,
+    sample_rate:       u32,
+    channels:          u8,
+    block_align:       u16,
+    samples_per_block: u16         = 0,
+    extra_data:        const u8[:] = "",
+) -> CodecError {
+    guard encoding != AdpcmEncoding.None else { return CodecError.UnsupportedFormat; }
+    guard sample_rate > 0 && sample_rate <= 768000 else { return CodecError.UnsupportedSampleRate; }
+    guard channels >= 1 && channels <= 8 else { return CodecError.UnsupportedChannelLayout; }
+
+    let keep_dm = dec.downmix_stereo;
+    audio_decoder_clear_stream(dec);
+    audio_sync_downmix_flags(dec, keep_dm);
+
+    let ch_i64: i64 = channels;
+    match encoding {
+        MsAdpcm => {
+            guard block_align >= 7 * ch_i64 else { return CodecError.InvalidHeader; }
+            let max_spb = adpcm_ms_block_frames(block_align, ch_i64, 65535);
+            guard max_spb >= 2 else { return CodecError.InvalidHeader; }
+            var coeffs = adpcm_ms_default_coeffs();
+            var parsed_spb: u16 = 0;
+            if extra_data.len >= 4 {
+                let c, pspb, perr = adpcm_ms_parse_fmt_extra(extra_data);
+                guard perr.ok() else { return perr; }
+                coeffs = c;
+                parsed_spb = pspb;
+            } else if extra_data.len != 0 {
+                return CodecError.InvalidHeader;
+            }
+            let eff_spb: u16 = if samples_per_block > 0 {
+                samples_per_block
+            } else if parsed_spb > 0 {
+                parsed_spb
+            } else {
+                max_spb as! u16
+            };
+            guard eff_spb >= 2 && eff_spb <= max_spb else { return CodecError.InvalidHeader; }
+            let w .= dec.wav_ref();
+            w = WavDecoder {
+                header: WavHeader {
+                    info: AudioStreamInfo {
+                        format:          AudioFormat.Wav,
+                        sample_rate:     sample_rate,
+                        channels:        channels,
+                        bits_per_sample: 4,
+                        total_frames:    0xFFFF_FFFF_FFFF_FFFF,
+                    },
+                    encoding:          WavSampleEncoding.MsAdpcm,
+                    block_align:       block_align,
+                    samples_per_block: eff_spb,
+                    adpcm_coeffs:      coeffs,
+                    data_size:         0xFFFF_FFFF_FFFF_FFFF,
+                    ..
+                },
+                initialized: true,
+                ..
+            };
+            dec.format = AudioFormat.Wav;
+            dec.raw_mode = true;
+            dec.stream_info = AudioStreamInfo {
+                format:          AudioFormat.Wav,
+                sample_rate:     sample_rate,
+                channels:        channels,
+                bits_per_sample: 4,
+                total_frames:    0,
+            };
+            audio_sync_stream_channels(dec, channels);
+            dec.ready = true;
+            return CodecError.None;
+        },
+        ImaWav => {
+            guard block_align >= 4 * ch_i64 else { return CodecError.InvalidHeader; }
+            let max_spb = adpcm_ima_wav_block_frames(block_align, ch_i64, 65535);
+            guard max_spb >= 1 else { return CodecError.InvalidHeader; }
+            var parsed_spb: u16 = 0;
+            if extra_data.len >= 2 {
+                parsed_spb = codec_read_le_u16(extra_data, 0);
+            } else if extra_data.len != 0 {
+                return CodecError.InvalidHeader;
+            }
+            let eff_spb: u16 = if samples_per_block > 0 {
+                samples_per_block
+            } else if parsed_spb > 0 {
+                parsed_spb
+            } else {
+                max_spb as! u16
+            };
+            guard eff_spb >= 1 && eff_spb <= max_spb else { return CodecError.InvalidHeader; }
+            let w .= dec.wav_ref();
+            w = WavDecoder {
+                header: WavHeader {
+                    info: AudioStreamInfo {
+                        format:          AudioFormat.Wav,
+                        sample_rate:     sample_rate,
+                        channels:        channels,
+                        bits_per_sample: 4,
+                        total_frames:    0xFFFF_FFFF_FFFF_FFFF,
+                    },
+                    encoding:          WavSampleEncoding.ImaAdpcm,
+                    block_align:       block_align,
+                    samples_per_block: eff_spb,
+                    data_size:         0xFFFF_FFFF_FFFF_FFFF,
+                    ..
+                },
+                initialized: true,
+                ..
+            };
+            dec.format = AudioFormat.Wav;
+            dec.raw_mode = true;
+            dec.stream_info = AudioStreamInfo {
+                format:          AudioFormat.Wav,
+                sample_rate:     sample_rate,
+                channels:        channels,
+                bits_per_sample: 4,
+                total_frames:    0,
+            };
+            audio_sync_stream_channels(dec, channels);
+            dec.ready = true;
+            return CodecError.None;
+        },
+        ImaQt => {
+            let exp_ba = ch_i64 * ADPCM_QT_IMA4_PACKET_BYTES_PER_CH;
+            let ba_i64: i64 = block_align;
+            guard ba_i64 == 0 || ba_i64 == exp_ba else { return CodecError.InvalidHeader; }
+            guard samples_per_block == 0 || samples_per_block == ADPCM_QT_IMA4_SAMPLES_PER_PACKET else {
+                return CodecError.InvalidHeader;
+            }
+            let a .= dec.aiff_ref();
+            a = AiffDecoder {
+                header: AiffHeader {
+                    sample_rate:     sample_rate,
+                    channels:        channels,
+                    bits_per_sample: 4,
+                    block_align:     exp_ba as! u16,
+                    data_size:       0xFFFF_FFFF_FFFF_FFFF,
+                    total_frames:    0xFFFF_FFFF_FFFF_FFFF,
+                    encoding:        PcmSampleEncoding.Unknown,
+                    is_ima4:         true,
+                    ..
+                },
+                initialized: true,
+                ..
+            };
+            dec.format = AudioFormat.Aiff;
+            dec.raw_mode = true;
+            dec.stream_info = AudioStreamInfo {
+                format:          AudioFormat.Aiff,
+                sample_rate:     sample_rate,
+                channels:        channels,
+                bits_per_sample: 4,
+                total_frames:    0,
+            };
+            audio_sync_stream_channels(dec, channels);
+            dec.ready = true;
+            return CodecError.None;
+        },
+        None => {
+            return CodecError.UnsupportedFormat;
+        },
+    }
+}
+
+// Initializes `dec` in raw container-packet mode for WAV MS-ADPCM (`0x0002`), WAV IMA-ADPCM (`0x0011`),
+// or QuickTime IMA4 (`AdpcmEncoding.ImaQt`), preserving `dec.downmix_stereo`. Feed blocks/packets via `decode_raw_packet`.
+//
+// Example:
+//   let err = dec.init_raw_adpcm(kometa_codec::AdpcmEncoding.ImaQt, 44100, 2, 68);
+fn init_raw_adpcm(
+    dec:               AudioDecoder&,
+    encoding:          AdpcmEncoding,
+    sample_rate:       u32,
+    channels:          u8,
+    block_align:       u16,
+    samples_per_block: u16         = 0,
+    extra_data:        const u8[:] = "",
+) -> CodecError {
+    return codec_dec_init_raw_adpcm(dec, encoding, sample_rate, channels, block_align, samples_per_block, extra_data);
+}
+
 inline fn audio_sync_ac3_info<D>(dec: D&) {
     let prev_tot = dec.stream_info.total_frames;
     let ac3 .= dec.ac3_ref();
@@ -1447,6 +1680,41 @@ fn audio_decode_raw_pcm_chunk<D>(
     };
 }
 
+// Decodes raw ADPCM blocks (`0x0002` MS-ADPCM / `0x0011` IMA-ADPCM) from `pkt` via `dec.wav_ref()`.
+fn audio_decode_raw_wav_adpcm<D>(dec: D&, pkt: const u8[:], out_f32: f32[:]) -> DecodeResult {
+    let w .= dec.wav_ref();
+    let is_adpcm = w.header.encoding == WavSampleEncoding.MsAdpcm || w.header.encoding == WavSampleEncoding.ImaAdpcm;
+    guard w.initialized && is_adpcm else { return DecodeResult { err: CodecError.UnsupportedFormat }; }
+    let ch:      i64 = w.header.info.channels;
+    let hdr_min: i64 = if w.header.encoding == WavSampleEncoding.MsAdpcm { 7 * ch } else { 4 * ch };
+    guard pkt.len >= hdr_min else { return DecodeResult { err: CodecError.NeedMoreInput }; }
+    if w.block_frame_off == 0 {
+        w.header.data_size = pkt.len as! u64;
+        w.bytes_read = 0;
+        w.frames_decoded = 0;
+    }
+    return w.decode_chunk(pkt, out_f32);
+}
+
+// Decodes raw QuickTime `ima4` packets from `pkt` via `dec.aiff_ref()` (draining buffered remainder if `pkt` empty).
+fn audio_decode_raw_aiff_ima4<D>(dec: D&, pkt: const u8[:], out_f32: f32[:]) -> DecodeResult {
+    let a .= dec.aiff_ref();
+    guard a.initialized && a.header.is_ima4 else { return DecodeResult { err: CodecError.UnsupportedFormat }; }
+    if a.ima4_pkt_pos >= a.ima4_pkt_len {
+        guard pkt.len >= a.header.block_align else { return DecodeResult { err: CodecError.NeedMoreInput }; }
+        a.header.data_size = pkt.len as! u64;
+        a.bytes_read = 0;
+    } else if pkt.len == 0 {
+        a.header.data_size = 0;
+        a.bytes_read = 0;
+    } else if a.bytes_read >= a.header.data_size {
+        // New packet arrived while draining tail of previous packet; expose new packet cleanly.
+        a.header.data_size = pkt.len as! u64;
+        a.bytes_read = 0;
+    }
+    return a.decode_pcm(pkt, out_f32);
+}
+
 // Helper for decoding one raw packet on >2-ch externally-downmixed streams and downmixing to stereo.
 fn audio_decode_raw_downmixed<D>(dec: D&, pkt: const u8[:], out_stereo: f32[:], raw_ch: i64) -> DecodeResult {
     guard out_stereo.len >= 2 else {
@@ -1459,6 +1727,18 @@ fn audio_decode_raw_downmixed<D>(dec: D&, pkt: const u8[:], out_stereo: f32[:], 
         OggVorbis => { res = dec.vorbis_ref().decode_raw_packet(pkt, raw_pcm[..]); },
         Flac => { res = dec.flac_ref().decode_frame_f32(pkt, raw_pcm[..]); },
         OggFlac => { res = dec.ogg_flac_ref().flac.decode_frame_f32(pkt, raw_pcm[..]); },
+        Wav => {
+            let max_frames = out_stereo.len / 2;
+            let raw_cap_frames = AUDIO_DECODE_CHUNK_MIN_F32 / raw_ch;
+            let take_frames = min(max_frames, raw_cap_frames);
+            res = audio_decode_raw_wav_adpcm(dec, pkt, raw_pcm[..take_frames * raw_ch]);
+        },
+        Aiff => {
+            let max_frames = out_stereo.len / 2;
+            let raw_cap_frames = AUDIO_DECODE_CHUNK_MIN_F32 / raw_ch;
+            let take_frames = min(max_frames, raw_cap_frames);
+            res = audio_decode_raw_aiff_ima4(dec, pkt, raw_pcm[..take_frames * raw_ch]);
+        },
         Pcm => {
             let max_frames = out_stereo.len / 2;
             let raw_cap_frames = AUDIO_DECODE_CHUNK_MIN_F32 / raw_ch;
@@ -1485,7 +1765,9 @@ fn audio_decode_raw_downmixed<D>(dec: D&, pkt: const u8[:], out_stereo: f32[:], 
 // Generic `decode_raw_packet` shared across `AudioDecoder` and lazy daemon decoders.
 fn codec_dec_decode_raw_packet<D>(dec: D&, pkt: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     guard dec.ready else { return DecodeResult { err: CodecError.InvalidHeader }; }
-    if dec.format != AudioFormat.Wma {
+    let allow_empty = dec.format == AudioFormat.Wma
+        || (dec.format == AudioFormat.Aiff && dec.aiff_ref().ima4_pkt_pos < dec.aiff_ref().ima4_pkt_len);
+    if !allow_empty {
         guard pkt.len > 0 else { return DecodeResult { err: CodecError.NeedMoreInput }; }
     }
 
@@ -1546,6 +1828,12 @@ fn codec_dec_decode_raw_packet<D>(dec: D&, pkt: const u8[:], out_interleaved_f32
         },
         Wma => {
             res = dec.wma_ref().decode_packet_f32(pkt, out_interleaved_f32);
+        },
+        Wav => {
+            res = audio_decode_raw_wav_adpcm(dec, pkt, out_interleaved_f32);
+        },
+        Aiff => {
+            res = audio_decode_raw_aiff_ima4(dec, pkt, out_interleaved_f32);
         },
         Pcm => {
             let ch: i64 = dec.raw_channels;
@@ -1612,11 +1900,13 @@ fn codec_dec_seek_to_frame<D>(dec: D&, src: const u8[:], target_frame: u64) -> C
             return CodecError.None;
         },
         Aiff => {
-            let landed, off, err = dec.aiff_ref().seek_to_frame(target_frame);
+            let tot = dec.aiff_ref().header.total_frames;
+            let clamped = if target_frame > tot { tot } else { target_frame };
+            let landed, off, err = dec.aiff_ref().seek_to_frame(clamped);
             if !err.ok() { return err; }
             dec.src_pos = dec.data_start_pos + off;
             dec.current_frame = landed;
-            dec.seek_skip_frames = 0;
+            dec.seek_skip_frames = if clamped > landed { (clamped - landed) as! i64 } else { 0 };
             return CodecError.None;
         },
         Dsd => {
@@ -2226,14 +2516,26 @@ fn codec_dec_decode_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32
     let entry_src_pos = dec.src_pos;
     let entry_seek_skip = dec.seek_skip_frames;
     let entry_cur_frame = dec.current_frame;
+    let entry_wav_bytes_read = if dec.format == AudioFormat.Wav { dec.wav_ref().bytes_read } else { 0 };
+    let entry_wav_frames_decoded = if dec.format == AudioFormat.Wav { dec.wav_ref().frames_decoded } else { 0 };
+    let entry_wav_block_off = if dec.format == AudioFormat.Wav { dec.wav_ref().block_frame_off } else { 0 };
     let entry_aiff_bytes_read = if dec.format == AudioFormat.Aiff { dec.aiff_ref().bytes_read } else { 0 };
+    let entry_aiff_pkt_pos = if dec.format == AudioFormat.Aiff { dec.aiff_ref().ima4_pkt_pos } else { 0 };
+    let entry_aiff_pkt_len = if dec.format == AudioFormat.Aiff { dec.aiff_ref().ima4_pkt_len } else { 0 };
+    let entry_aiff_ima4 = if dec.format == AudioFormat.Aiff { dec.aiff_ref().ima4_state } else { AdpcmImaQtState { .. } };
 
     var total_consumed: i64 = 0;
     loop {
         var res = DecodeResult { .. };
         let use_downmix = dec.downmix_stereo && dec.raw_channels > 2 && dec.format != AudioFormat.AacAdts && dec.format != AudioFormat.Ac3 && dec.format != AudioFormat.Eac3 && dec.format != AudioFormat.Alac && dec.format != AudioFormat.Wma;
         let iter_src_pos = dec.src_pos;
+        let iter_wav_bytes_read = if dec.format == AudioFormat.Wav { dec.wav_ref().bytes_read } else { 0 };
+        let iter_wav_frames_decoded = if dec.format == AudioFormat.Wav { dec.wav_ref().frames_decoded } else { 0 };
+        let iter_wav_block_off = if dec.format == AudioFormat.Wav { dec.wav_ref().block_frame_off } else { 0 };
         let iter_aiff_bytes_read = if dec.format == AudioFormat.Aiff { dec.aiff_ref().bytes_read } else { 0 };
+        let iter_aiff_pkt_pos = if dec.format == AudioFormat.Aiff { dec.aiff_ref().ima4_pkt_pos } else { 0 };
+        let iter_aiff_pkt_len = if dec.format == AudioFormat.Aiff { dec.aiff_ref().ima4_pkt_len } else { 0 };
+        let iter_aiff_ima4 = if dec.format == AudioFormat.Aiff { dec.aiff_ref().ima4_state } else { AdpcmImaQtState { .. } };
 
         var eof_early = false;
         match dec.format {
@@ -2249,10 +2551,19 @@ fn codec_dec_decode_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32
                 if !res.err.ok() {
                     if res.err == CodecError.OutputBufferTooSmall {
                         dec.src_pos = entry_src_pos;
+                        let w .= dec.wav_ref();
+                        w.bytes_read = entry_wav_bytes_read;
+                        w.frames_decoded = entry_wav_frames_decoded;
+                        w.block_frame_off = entry_wav_block_off;
                         dec.seek_skip_frames = entry_seek_skip;
                         dec.current_frame = entry_cur_frame;
                         return DecodeResult { err: CodecError.OutputBufferTooSmall };
                     }
+                    dec.src_pos = iter_src_pos;
+                    let w .= dec.wav_ref();
+                    w.bytes_read = iter_wav_bytes_read;
+                    w.frames_decoded = iter_wav_frames_decoded;
+                    w.block_frame_off = iter_wav_block_off;
                     return DecodeResult { bytes_consumed: total_consumed, err: res.err };
                 }
                 if res.frames_written == 0 && res.bytes_consumed == 0 {
@@ -2271,13 +2582,21 @@ fn codec_dec_decode_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32
                 if !res.err.ok() {
                     if res.err == CodecError.OutputBufferTooSmall {
                         dec.src_pos = entry_src_pos;
-                        dec.aiff_ref().bytes_read = entry_aiff_bytes_read;
+                        let a .= dec.aiff_ref();
+                        a.bytes_read = entry_aiff_bytes_read;
+                        a.ima4_pkt_pos = entry_aiff_pkt_pos;
+                        a.ima4_pkt_len = entry_aiff_pkt_len;
+                        a.ima4_state = entry_aiff_ima4;
                         dec.seek_skip_frames = entry_seek_skip;
                         dec.current_frame = entry_cur_frame;
                         return DecodeResult { err: CodecError.OutputBufferTooSmall };
                     }
                     dec.src_pos = iter_src_pos;
-                    dec.aiff_ref().bytes_read = iter_aiff_bytes_read;
+                    let a .= dec.aiff_ref();
+                    a.bytes_read = iter_aiff_bytes_read;
+                    a.ima4_pkt_pos = iter_aiff_pkt_pos;
+                    a.ima4_pkt_len = iter_aiff_pkt_len;
+                    a.ima4_state = iter_aiff_ima4;
                     return DecodeResult { bytes_consumed: total_consumed, err: res.err };
                 }
                 if res.frames_written == 0 && res.bytes_consumed == 0 {

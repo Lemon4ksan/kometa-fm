@@ -4984,7 +4984,7 @@ fn ps_process_frame(
     let n_hyb:  i64 = if ps.use34 { 32 } else { 10 };
     let ap_cut: i64 = if ps.use34 { 5 } else { 3 };
 
-    if ps.prev_use34 != ps.use34 {
+    if !ps.dsp_init || ps.prev_use34 != ps.use34 {
         ps_reset_decorrelator(ps);
         for i in 65 {
             ps.hyb_hist_re[i] = 0.0;

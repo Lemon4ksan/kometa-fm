@@ -358,6 +358,7 @@ fn set_downmix_stereo(d: DaemonLazyCodec&, enabled: bool) { kometa_codec::codec_
 fn init(d: DaemonLazyCodec&, src: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init(d, src); }
 fn flush_raw_state(d: DaemonLazyCodec&) -> bool { return kometa_codec::codec_dec_flush_raw_state(d); }
 fn init_raw_opus(d: DaemonLazyCodec&, head_bytes: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_opus(d, head_bytes); }
+fn init_raw_opus_params(d: DaemonLazyCodec&, channels: u8, input_sample_rate: u32 = 48000, pre_skip: u16 = 0, output_gain_q8: i16 = 0) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_opus_params(d, channels, input_sample_rate, pre_skip, output_gain_q8); }
 fn init_raw_vorbis(d: DaemonLazyCodec&, p0: const u8[:], p1: const u8[:], p2: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_vorbis(d, p0, p1, p2); }
 fn init_raw_flac(d: DaemonLazyCodec&, streaminfo: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_flac(d, streaminfo); }
 fn init_raw_aac(d: DaemonLazyCodec&, asc: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_aac(d, asc); }
@@ -366,6 +367,7 @@ fn init_raw_alac(d: DaemonLazyCodec&, cookie: const u8[:]) -> kometa_codec::Code
 fn init_raw_ac3(d: DaemonLazyCodec&, is_eac3: bool = false, sample_rate: u32 = 0, channels: u8 = 0) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_ac3(d, is_eac3, sample_rate, channels); }
 fn init_raw_wma(d: DaemonLazyCodec&, format_tag: u16, channels: u16, sample_rate: u32, avg_bytes_per_sec: u32, block_align: u16, bits_per_sample: u16, codec_data: const u8[:]) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_wma(d, format_tag, channels, sample_rate, avg_bytes_per_sec, block_align, bits_per_sample, codec_data); }
 fn init_raw_pcm(d: DaemonLazyCodec&, encoding: kometa_codec::PcmSampleEncoding, sample_rate: u32, channels: u8, bits_per_sample: u8 = 0) -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_pcm(d, encoding, sample_rate, channels, bits_per_sample); }
+fn init_raw_adpcm(d: DaemonLazyCodec&, encoding: kometa_codec::AdpcmEncoding, sample_rate: u32, channels: u8, block_align: u16, samples_per_block: u16 = 0, extra_data: const u8[:] = "") -> kometa_codec::CodecError { return kometa_codec::codec_dec_init_raw_adpcm(d, encoding, sample_rate, channels, block_align, samples_per_block, extra_data); }
 fn decode_raw_packet(d: DaemonLazyCodec&, pkt: const u8[:], out_interleaved_f32: f32[:]) -> kometa_codec::DecodeResult { return kometa_codec::codec_dec_decode_raw_packet(d, pkt, out_interleaved_f32); }
 fn seek_to_frame(d: DaemonLazyCodec&, src: const u8[:], target_frame: u64) -> kometa_codec::CodecError { return kometa_codec::codec_dec_seek_to_frame(d, src, target_frame); }
 fn seek_to_ms(d: DaemonLazyCodec&, src: const u8[:], target_ms: u64) -> kometa_codec::CodecError { return kometa_codec::codec_dec_seek_to_ms(d, src, target_ms); }

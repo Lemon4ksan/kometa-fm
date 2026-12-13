@@ -7,9 +7,13 @@ namespace kometa_codec;
 
 import std;
 
-const VORBIS_PI:      f64 = 3.14159265358979323846;
-const VORBIS_TAU:     f64 = 6.28318530717958647692;
-const VORBIS_HALF_PI: f64 = 1.57079632679489661923;
+const VORBIS_PI:        f64 = 3.14159265358979323846;
+const VORBIS_TAU:       f64 = 6.28318530717958647692;
+const VORBIS_HALF_PI:   f64 = 1.57079632679489661923;
+const VORBIS_LN2:       f64 = 0.69314718055994530942;
+const VORBIS_PI_6:      f64 = 0.52359877559829887308;
+const VORBIS_TAN_PI_12: f64 = 0.26794919243112270647;
+const VORBIS_SQRT3:     f64 = 1.73205080756887729353;
 
 // Exact Xiph Vorbis I Floor 1 inverse dB lookup table (Section 7.2.4, 256 entries).
 const VORBIS_FLOOR1_INVERSE_DB: f32[256] = [
@@ -204,7 +208,7 @@ const VORBIS_WIN_1024: f32[1024] = [
 // Freestanding pure-Goose `sin(x)` via range reduction into `[-pi/2, pi/2]`
 // and degree-15 Horner polynomial (< 6e-12 max error, zero libm).
 fn vorbis_sin_f64(x: f64) -> f64 {
-    if (x - x) != 0.0 {
+    if (x - x) != 0.0 || x > 1.0e12 || x < -1.0e12 {
         return 0.0;
     }
     let turns = (x / VORBIS_TAU) as! i64;
@@ -236,11 +240,121 @@ inline fn vorbis_cos_f64(x: f64) -> f64 {
     return vorbis_sin_f64(x + VORBIS_HALF_PI);
 }
 
-// Populates a Vorbis rising slope window of length `half_n` (32..2048).
+// Freestanding pure-Goose `sqrt(x)` via power-of-4 range reduction and 6 Newton-Raphson iterations (< 1e-15 error, zero libm).
+fn vorbis_sqrt_f64(x: f64) -> f64 {
+    if (x - x) != 0.0 || x <= 0.0 {
+        return 0.0;
+    }
+    var m = x;
+    var scale: f64 = 1.0;
+    while m >= 256.0 {
+        m *= 0.00390625;
+        scale *= 16.0;
+    }
+    while m < 0.00390625 {
+        m *= 256.0;
+        scale *= 0.0625;
+    }
+    while m >= 4.0 {
+        m *= 0.25;
+        scale *= 2.0;
+    }
+    while m < 0.25 {
+        m *= 4.0;
+        scale *= 0.5;
+    }
+    var g: f64 = 0.5 * (m + 1.0);
+    for _ in 6 {
+        g = 0.5 * (g + m / g);
+    }
+    return g * scale;
+}
+
+// Evaluates `atan(z)` on `[0.0, 1.0]` via `pi/12` reduction and a degree-23 polynomial (< 1e-15 error, zero libm).
+fn vorbis_atan_unit(z: f64) -> f64 {
+    var w = z;
+    var offset = 0.0;
+    if z > VORBIS_TAN_PI_12 {
+        w = (VORBIS_SQRT3 * z - 1.0) / (z + VORBIS_SQRT3);
+        offset = VORBIS_PI_6;
+    }
+    let w2 = w * w;
+    var p: f64 = -1.0 / 23.0;
+    p = p * w2 + (1.0 / 21.0);
+    p = p * w2 - (1.0 / 19.0);
+    p = p * w2 + (1.0 / 17.0);
+    p = p * w2 - (1.0 / 15.0);
+    p = p * w2 + (1.0 / 13.0);
+    p = p * w2 - (1.0 / 11.0);
+    p = p * w2 + (1.0 / 9.0);
+    p = p * w2 - (1.0 / 7.0);
+    p = p * w2 + (1.0 / 5.0);
+    p = p * w2 - (1.0 / 3.0);
+    p = p * w2 + 1.0;
+    return offset + w * p;
+}
+
+// Freestanding pure-Goose `atan(x)` returning angle in `[-pi/2, pi/2]` (`0.0` on non-finite input, zero libm).
+fn vorbis_atan_f64(x: f64) -> f64 {
+    if (x - x) != 0.0 || x == 0.0 {
+        return 0.0;
+    }
+    let neg = x < 0.0;
+    let ax = if neg { -x } else { x };
+    let a = if ax <= 1.0 {
+        vorbis_atan_unit(ax)
+    } else {
+        VORBIS_HALF_PI - vorbis_atan_unit(1.0 / ax)
+    };
+    return if neg { -a } else { a };
+}
+
+// Freestanding pure-Goose `exp(x)` via `ln(2)` range reduction and degree-11 Horner Taylor series (< 1e-13 error, zero libm).
+// Clamps positive arguments at `88.0` and underflows `< -105.0` to `0.0` so `f32` floor outputs never become `Inf`/`NaN`.
+fn vorbis_exp_f64(x: f64) -> f64 {
+    if (x - x) != 0.0 || x < -105.0 {
+        return 0.0;
+    }
+    let xc = if x > 88.0 { 88.0 } else { x };
+    let k: i64 = (xc / VORBIS_LN2 + (if xc >= 0.0 { 0.5 } else { -0.5 })) as! i64;
+    let r = xc - k * VORBIS_LN2;
+    var p: f64 = 1.0 / 39916800.0;
+    p = p * r + (1.0 / 3628800.0);
+    p = p * r + (1.0 / 362880.0);
+    p = p * r + (1.0 / 40320.0);
+    p = p * r + (1.0 / 5040.0);
+    p = p * r + (1.0 / 720.0);
+    p = p * r + (1.0 / 120.0);
+    p = p * r + (1.0 / 24.0);
+    p = p * r + (1.0 / 6.0);
+    p = p * r + 0.5;
+    p = p * r + 1.0;
+    var res = p * r + 1.0;
+
+    var rem_k = if k >= 0 { k } else { -k };
+    var base: f64 = if k >= 0 { 2.0 } else { 0.5 };
+    while rem_k > 0 {
+        if (rem_k & 1) != 0 {
+            res *= base;
+        }
+        base *= base;
+        rem_k >>= 1;
+    }
+    return res;
+}
+
+// Xiph Vorbis I Section 7.1.3 psychoacoustic Bark scale conversion `bark(f)`.
+inline fn vorbis_bark_f64(f: f64) -> f64 {
+    return 13.1 * vorbis_atan_f64(0.00074 * f)
+        + 2.24 * vorbis_atan_f64(1.85e-8 * f * f)
+        + 1.0e-4 * f;
+}
+
+// Populates a Vorbis rising slope window of length `half_n` (32..4096).
 // Uses static precomputed tables for the standard half-blocksizes 128 and 1024,
-// and falls back to `vorbis_sin_f64` for any other valid Vorbis blocksize (64..4096).
+// and falls back to `vorbis_sin_f64` for any other valid Vorbis blocksize (64..8192).
 fn vorbis_fill_window(dst: f32[:], half_n: i64) {
-    guard half_n >= 32 && half_n <= 2048 && dst.len >= half_n else { return; }
+    guard half_n >= 32 && half_n <= 4096 && dst.len >= half_n else { return; }
     if half_n == 128 {
         for i in 128 {
             dst[i] = VORBIS_WIN_128[i];
@@ -260,7 +374,7 @@ fn vorbis_fill_window(dst: f32[:], half_n: i64) {
     }
 }
 
-// Precomputes the N/4-point complex FFT IMDCT twiddle and bit-reversal tables for `blocksize` (power of two in `64..4096`).
+// Precomputes the N/4-point complex FFT IMDCT twiddle and bit-reversal tables for `blocksize` (power of two in `64..8192`).
 // `tw_re`/`tw_im` hold `M = blocksize / 4` pre/post-rotation factors; `fft_re`/`fft_im` hold `M` IFFT twiddles;
 // `r4_tw` (`>= 2432`) packs unit-stride per-stage radix-4 twiddles (`w1r, w1i, w2r, w2i, w3r, w3i`);
 // `bitrev` holds the `M`-entry radix-2 bit-reversal permutation.
@@ -273,7 +387,7 @@ fn vorbis_init_imdct_tables(
     r4_tw:     f32[:],
     bitrev:    u16[:],
 ) {
-    guard blocksize >= 64 && blocksize <= 4096 && (blocksize & (blocksize - 1)) == 0 else { return; }
+    guard blocksize >= 64 && blocksize <= 8192 && (blocksize & (blocksize - 1)) == 0 else { return; }
     let m = blocksize >> 2;
     guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return; }
 
@@ -354,7 +468,7 @@ checkfree fn vorbis_imdct(
     work_im:   f32[:],
     out:       f32[:],
 ) {
-    guard blocksize >= 64 && blocksize <= 4096 && (blocksize & (blocksize - 1)) == 0 else { return; }
+    guard blocksize >= 64 && blocksize <= 8192 && (blocksize & (blocksize - 1)) == 0 else { return; }
     let n2 = blocksize >> 1;
     let m = blocksize >> 2;
     let m2 = m >> 1;
@@ -369,7 +483,7 @@ checkfree fn vorbis_imdct(
         guard r >= 0 && r < m else { return; }
         let r2 = r * 2;
         let ri = n2 - 1 - r2;
-        guard ri >= 0 && ri < n2 else { return; }
+        guard r2 >= 0 && r2 < n2 && ri >= 0 && ri < n2 else { return; }
         let xr = spec[r2];
         let xi = -spec[ri];
         let tr = tw_re[r];
@@ -519,31 +633,34 @@ checkfree fn vorbis_imdct(
         half <<= 2;
     }
 
-    // Step 3c: Final Radix-2 stage when `log2(M)` is odd (e.g. `M = 512` for blocksize 2048).
+    // Step 3c: Final Radix-2 stage when `log2(M)` is odd (e.g. `M = 512` for blocksize 2048 or `M = 2048` for 8192).
     if half == m2 {
+        let w_re_hi = work_re[m2..m];
+        let w_im_hi = work_im[m2..m];
+        guard w_re_hi.len >= m2 && w_im_hi.len >= m2 else { return; }
         // k = 0: twiddle is (1, 0).
         let u0r = work_re[0];
         let u0i = work_im[0];
-        let v0r = work_re[m2];
-        let v0i = work_im[m2];
+        let v0r = w_re_hi[0];
+        let v0i = w_im_hi[0];
         work_re[0] = u0r + v0r;
         work_im[0] = u0i + v0i;
-        work_re[m2] = u0r - v0r;
-        work_im[m2] = u0i - v0i;
+        w_re_hi[0] = u0r - v0r;
+        w_im_hi[0] = u0i - v0i;
 
         for k in 1..m2 {
             let wr = fft_re[k];
             let wi = fft_im[k];
             let ur = work_re[k];
             let ui = work_im[k];
-            let vr = work_re[m2 + k];
-            let vi = work_im[m2 + k];
+            let vr = w_re_hi[k];
+            let vi = w_im_hi[k];
             let tr = wr * vr - wi * vi;
             let ti = wr * vi + wi * vr;
             work_re[k] = ur + tr;
             work_im[k] = ui + ti;
-            work_re[m2 + k] = ur - tr;
-            work_im[m2 + k] = ui - ti;
+            w_re_hi[k] = ur - tr;
+            w_im_hi[k] = ui - ti;
         }
     }
 

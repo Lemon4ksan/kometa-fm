@@ -345,8 +345,9 @@ fn ac3_parse_header(src: const u8[:]) -> Ac3Header, CodecError {
         }
     }
 
-    var cmix: u8 = 0;
-    var smix: u8 = 0;
+    // ATSC A/52 Annex E Table E.2 defaults when `mixmdate == 0`: Lo/Ro center = -4.5 dB (5), surround = -6.0 dB (6).
+    var cmix: u8 = 5;
+    var smix: u8 = 6;
     let mixe, okm = br.read_u32(src, 1);
     guard okm else { return Ac3Header { .. }, CodecError.NeedMoreInput; }
     if mixe != 0 {
@@ -770,25 +771,19 @@ inline fn ac3_calc_lowcomp1(a: i16, b0: i16, b1: i16, bnd: i64) -> i16 {
 }
 
 // Downmixes interleaved canonical multi-channel PCM (`in_ch`: 1..8) into interleaved 2ch stereo `out_stereo`.
-// Applies ATSC A/52A `cmixlev` & `surmixlev` Lo/Ro matrix with LFE excluded and optional surround-back (`7.1`) fold.
-//
-// Example:
-//   ac3_downmix_to_stereo(pcm_51, 6, 1536, 0, 0, stereo_out);
-checkfree fn ac3_downmix_to_stereo(
-    in_pcm:    const f32[:],
-    in_ch:     i64,
-    frames:    i64,
-    cmixlev:   u8,
-    surmixlev: u8,
-    acmod:     u8,
-    lfe_on:    bool,
-    out_st:    f32[:],
+// Shared `checkfree` ATSC Lo/Ro stereo downmix kernel with explicit linear center & surround gains.
+checkfree fn ac3_mix_pcm_stereo(
+    in_pcm: const f32[:],
+    in_ch:  i64,
+    frames: i64,
+    c_lvl:  f32,
+    s_lvl:  f32,
+    acmod:  u8,
+    lfe_on: bool,
+    out_st: f32[:],
 ) {
     guard frames > 0 && in_ch >= 1 && in_ch <= AC3_MAX_CHANNELS else { return; }
     guard in_pcm.len >= frames * in_ch && out_st.len >= frames * 2 else { return; }
-
-    let c_lvl: f32 = AC3_CMIX_LEVELS[(cmixlev & 3) as i64];
-    let s_lvl: f32 = AC3_SMIX_LEVELS[(surmixlev & 3) as i64];
 
     var base:  i64 = 0;
     var obase: i64 = 0;
@@ -828,6 +823,47 @@ checkfree fn ac3_downmix_to_stereo(
         base += in_ch;
         obase += 2;
     }
+}
+
+// Applies ATSC A/52A `cmixlev` & `surmixlev` Lo/Ro matrix with LFE excluded and optional surround-back (`7.1`) fold.
+//
+// Example:
+//   ac3_downmix_to_stereo(pcm_51, 6, 1536, 0, 0, 7, true, stereo_out);
+checkfree fn ac3_downmix_to_stereo(
+    in_pcm:    const f32[:],
+    in_ch:     i64,
+    frames:    i64,
+    cmixlev:   u8,
+    surmixlev: u8,
+    acmod:     u8,
+    lfe_on:    bool,
+    out_st:    f32[:],
+) {
+    let c_lvl: f32 = AC3_CMIX_LEVELS[(cmixlev & 3) as i64];
+    let s_lvl: f32 = AC3_SMIX_LEVELS[(surmixlev & 3) as i64];
+    ac3_mix_pcm_stereo(in_pcm, in_ch, frames, c_lvl, s_lvl, acmod, lfe_on, out_st);
+}
+
+// Applies E-AC-3 (ATSC A/52 Annex E) 3-bit `lorocmixlev` & `lorosurmixlev` Lo/Ro matrix.
+//
+// Example:
+//   eac3_downmix_to_stereo(pcm_51, 6, 1536, 5, 6, 7, true, stereo_out);
+checkfree fn eac3_downmix_to_stereo(
+    in_pcm:    const f32[:],
+    in_ch:     i64,
+    frames:    i64,
+    cmixlev:   u8,
+    surmixlev: u8,
+    acmod:     u8,
+    lfe_on:    bool,
+    out_st:    f32[:],
+) {
+    let ci: i64 = if cmixlev < 7 { cmixlev } else { 7 };
+    let si: i64 = if surmixlev < 7 { surmixlev } else { 7 };
+    guard ci >= 0 && ci < EAC3_GAIN_LEVELS.len && si >= 0 && si < EAC3_GAIN_LEVELS.len else { return; }
+    let c_lvl: f32 = EAC3_GAIN_LEVELS[ci];
+    let s_lvl: f32 = EAC3_GAIN_LEVELS[si];
+    ac3_mix_pcm_stereo(in_pcm, in_ch, frames, c_lvl, s_lvl, acmod, lfe_on, out_st);
 }
 
 // In-place radix-2 DIT unscaled IFFT of length `m` (`64` or `128`) assuming bit-reversed input.
@@ -1908,7 +1944,7 @@ fn ac3_decode_frame_body(
     let acmod = hdr.acmod;
     let fscod: i64 = hdr.fscod;
     let sr_shift = hdr.sr_shift;
-    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && out_ch >= 1 && out_ch <= 6 && out_pcm.len >= AC3_MAX_BLOCKS * AC3_BLOCK_SAMPLES * out_ch else {
+    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && out_ch >= 1 && out_ch <= AC3_MAX_CHANNELS && out_pcm.len >= AC3_MAX_BLOCKS * AC3_BLOCK_SAMPLES * out_ch else {
         return CodecError.CorruptedBitstream;
     }
 
@@ -2218,12 +2254,9 @@ fn eac3_decode_frame_body(
     let acmod = hdr.acmod;
     let fscod: i64 = hdr.fscod;
     let sr_shift = hdr.sr_shift;
-    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && out_ch >= 1 && out_ch <= 6 && out_pcm.len >= AC3_MAX_BLOCKS * AC3_BLOCK_SAMPLES * out_ch else {
-        return CodecError.CorruptedBitstream;
-    }
     let num_blks = hdr.num_blocks;
     let ch_end: i64 = nfchans + 1 + (if hdr.lfe_on { 1 } else { 0 });
-    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && num_blks >= 1 && num_blks <= AC3_MAX_BLOCKS && ch_end >= 1 && ch_end <= 7 && out_ch >= 1 && out_ch <= 6 && out_pcm.len >= num_blks * AC3_BLOCK_SAMPLES * out_ch else {
+    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && num_blks >= 1 && num_blks <= AC3_MAX_BLOCKS && ch_end >= 1 && ch_end <= 7 && out_ch >= 1 && out_ch <= AC3_MAX_CHANNELS && out_pcm.len >= num_blks * AC3_BLOCK_SAMPLES * out_ch else {
         return CodecError.CorruptedBitstream;
     }
 
@@ -3006,10 +3039,17 @@ fn ac3_decode_au_internal(dec: Ac3Decoder&, src: const u8[:], out_pcm: f32[:]) -
         }
 
         if dec.downmix_stereo && total_ch > 2 {
-            ac3_downmix_to_stereo(
-                dec.dep_pcm[..scratch_len], total_ch, spf,
-                hdr.cmixlev, hdr.surmixlev, hdr.acmod, hdr.lfe_on, out_pcm[..needed],
-            );
+            if hdr.is_eac3 {
+                eac3_downmix_to_stereo(
+                    dec.dep_pcm[..scratch_len], total_ch, spf,
+                    hdr.cmixlev, hdr.surmixlev, hdr.acmod, hdr.lfe_on, out_pcm[..needed],
+                );
+            } else {
+                ac3_downmix_to_stereo(
+                    dec.dep_pcm[..scratch_len], total_ch, spf,
+                    hdr.cmixlev, hdr.surmixlev, hdr.acmod, hdr.lfe_on, out_pcm[..needed],
+                );
+            }
         } else {
             for i in needed {
                 out_pcm[i] = dec.dep_pcm[i];

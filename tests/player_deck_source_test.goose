@@ -4218,6 +4218,509 @@ fn test_raw_ac3_eac3_id3_and_downmix() {
     assert(fr_e51 == 4608 && rms_e51 > 0.05);
 }
 
+fn deck_push_be64(out: u8[>..]&, v: u64) {
+    push_be_u32(out, (v >> 32) as! u32);
+    push_be_u32(out, (v & 0xFFFF_FFFF) as! u32);
+}
+
+fn deck_push_le64(out: u8[>..]&, v: u64) {
+    push_le_u32(out, (v & 0xFFFF_FFFF) as! u32);
+    push_le_u32(out, (v >> 32) as! u32);
+}
+
+fn deck_mkv_push_id(out: u8[>..]&, id: u32) {
+    if id <= 0xFF {
+        out.push(id as! u8);
+    } else if id <= 0xFFFF {
+        push_be_u16(out, id as! u16);
+    } else if id <= 0xFFFFFF {
+        out.push(((id >> 16) & 0xFF) as! u8);
+        out.push(((id >> 8) & 0xFF) as! u8);
+        out.push((id & 0xFF) as! u8);
+    } else {
+        push_be_u32(out, id);
+    }
+}
+
+fn deck_mkv_push_vint(out: u8[>..]&, v: u64) {
+    if v < 0x7F {
+        out.push((0x80 | v) as! u8);
+    } else if v < 0x3FFF {
+        push_be_u16(out, (0x4000 | v) as! u16);
+    } else {
+        out.push((0x10 | ((v >> 24) & 0x0F)) as! u8);
+        out.push(((v >> 16) & 0xFF) as! u8);
+        out.push(((v >> 8) & 0xFF) as! u8);
+        out.push((v & 0xFF) as! u8);
+    }
+}
+
+fn deck_mkv_begin(out: u8[>..]&, id: u32) -> i64 {
+    deck_mkv_push_id(out, id);
+    let sz_pos = out.len;
+    push_be_u32(out, 0x1000_0000);
+    return sz_pos;
+}
+
+fn deck_mkv_end(out: u8[>..]&, sz_pos: i64) {
+    let plen = out.len - (sz_pos + 4);
+    let raw: u32 = 0x1000_0000 | (plen as! u32);
+    out[sz_pos] = ((raw >> 24) & 0xFF) as! u8;
+    out[sz_pos + 1] = ((raw >> 16) & 0xFF) as! u8;
+    out[sz_pos + 2] = ((raw >> 8) & 0xFF) as! u8;
+    out[sz_pos + 3] = (raw & 0xFF) as! u8;
+}
+
+fn deck_mkv_uint(out: u8[>..]&, id: u32, val: u64) {
+    deck_mkv_push_id(out, id);
+    if val <= 0xFF {
+        deck_mkv_push_vint(out, 1);
+        out.push(val as! u8);
+    } else if val <= 0xFFFF {
+        deck_mkv_push_vint(out, 2);
+        push_be_u16(out, val as! u16);
+    } else if val <= 0xFFFF_FFFF {
+        deck_mkv_push_vint(out, 4);
+        push_be_u32(out, val as! u32);
+    } else {
+        deck_mkv_push_vint(out, 8);
+        deck_push_be64(out, val);
+    }
+}
+
+fn deck_mkv_bytes(out: u8[>..]&, id: u32, data: const u8[:]) {
+    deck_mkv_push_id(out, id);
+    deck_mkv_push_vint(out, data.len as! u64);
+    out.append(data);
+}
+
+fn deck_mkv_build_two_blk(
+    out:         u8[>..]&,
+    codec_id:    const u8[:],
+    sr_bits:     u64,
+    ch:          u64,
+    bps:         u64,
+    delay_ns:    u64,
+    preroll_ns:  u64,
+    def_dur_ns:  u64,
+    priv_bytes:  const u8[:],
+    strip_bytes: const u8[:],
+    b0:          const u8[:],
+    b1:          const u8[:],
+    tc1_ms:      u16,
+) {
+    out.clear();
+    let eb = deck_mkv_begin(out, kometa::WEBM_ID_EBML);
+    deck_mkv_bytes(out, kometa::WEBM_ID_DOC_TYPE, "matroska");
+    deck_mkv_end(out, eb);
+
+    let seg = deck_mkv_begin(out, kometa::WEBM_ID_SEGMENT);
+    let inf = deck_mkv_begin(out, kometa::WEBM_ID_INFO);
+    deck_mkv_uint(out, kometa::WEBM_ID_TIMECODE_SCALE, 1_000_000);
+    deck_mkv_end(out, inf);
+
+    let trks = deck_mkv_begin(out, kometa::WEBM_ID_TRACKS);
+    let te = deck_mkv_begin(out, kometa::WEBM_ID_TRACK_ENTRY);
+    deck_mkv_uint(out, kometa::WEBM_ID_TRACK_NUMBER, 1);
+    deck_mkv_uint(out, kometa::WEBM_ID_TRACK_TYPE, 2);
+    deck_mkv_bytes(out, kometa::WEBM_ID_CODEC_ID, codec_id);
+    if def_dur_ns > 0 { deck_mkv_uint(out, kometa::WEBM_ID_DEFAULT_DURATION, def_dur_ns); }
+    if delay_ns > 0 { deck_mkv_uint(out, kometa::WEBM_ID_CODEC_DELAY, delay_ns); }
+    if preroll_ns > 0 { deck_mkv_uint(out, kometa::WEBM_ID_SEEK_PRE_ROLL, preroll_ns); }
+    if sr_bits != 0 || ch > 0 || bps > 0 {
+        let aud = deck_mkv_begin(out, kometa::WEBM_ID_AUDIO);
+        if sr_bits != 0 { deck_mkv_uint(out, kometa::WEBM_ID_SAMPLING_FREQ, sr_bits); }
+        if ch > 0 { deck_mkv_uint(out, kometa::WEBM_ID_CHANNELS, ch); }
+        if bps > 0 { deck_mkv_uint(out, kometa::WEBM_ID_BIT_DEPTH, bps); }
+        deck_mkv_end(out, aud);
+    }
+    if priv_bytes.len > 0 {
+        deck_mkv_bytes(out, kometa::WEBM_ID_CODEC_PRIVATE, priv_bytes);
+    }
+    if strip_bytes.len > 0 {
+        let ces = deck_mkv_begin(out, kometa::WEBM_ID_CONTENT_ENCODINGS);
+        let ce = deck_mkv_begin(out, kometa::WEBM_ID_CONTENT_ENCODING);
+        deck_mkv_uint(out, kometa::WEBM_ID_CONTENT_ENC_ORDER, 0);
+        deck_mkv_uint(out, kometa::WEBM_ID_CONTENT_ENC_SCOPE, 1);
+        deck_mkv_uint(out, kometa::WEBM_ID_CONTENT_ENC_TYPE, 0);
+        let cc = deck_mkv_begin(out, kometa::WEBM_ID_CONTENT_COMPRESSION);
+        deck_mkv_uint(out, kometa::WEBM_ID_CONTENT_COMP_ALGO, 3);
+        deck_mkv_bytes(out, kometa::WEBM_ID_CONTENT_COMP_CFG, strip_bytes);
+        deck_mkv_end(out, cc);
+        deck_mkv_end(out, ce);
+        deck_mkv_end(out, ces);
+    }
+    deck_mkv_end(out, te);
+    deck_mkv_end(out, trks);
+
+    let cl = deck_mkv_begin(out, kometa::WEBM_ID_CLUSTER);
+    deck_mkv_uint(out, kometa::WEBM_ID_TIMECODE, 0);
+    var sb0: u8[>..] = [];
+    sb0.push(0x81);
+    push_be_u16(sb0, 0);
+    sb0.push(0x80);
+    sb0.append(b0);
+    deck_mkv_bytes(out, kometa::WEBM_ID_SIMPLE_BLOCK, sb0);
+    if b1.len > 0 {
+        var sb1: u8[>..] = [];
+        sb1.push(0x81);
+        push_be_u16(sb1, tc1_ms);
+        sb1.push(0x80);
+        sb1.append(b1);
+        deck_mkv_bytes(out, kometa::WEBM_ID_SIMPLE_BLOCK, sb1);
+    }
+    deck_mkv_end(out, cl);
+    deck_mkv_end(out, seg);
+}
+
+fn deck_build_mp4_adpcm(
+    dst:          u8[:],
+    entry_tag:    const u8[:],
+    sr_hz:        u32,
+    ch:           u16,
+    v1_spp:       u32,
+    v1_bpp:       u32,
+    v1_bpf:       u32,
+    wave_wf_tag:  u16,
+    wave_extra:   const u8[:],
+    stsz_const:   u32,
+    stsz_count:   u32,
+    stts_delta:   u32,
+    mdat_payload: const u8[:],
+) -> i64 {
+    var pos: i64 = 0;
+    let total_dur: u32 = stsz_count * stts_delta;
+
+    let ft = mp4_begin(dst, pos, "ftyp");
+    for c in "qt  " { dst[pos] = c; pos += 1; }
+    mp4_push_be_u32(dst, pos, 0);
+    for c in "qt  " { dst[pos] = c; pos += 1; }
+    mp4_end(dst, pos, ft);
+
+    let mv = mp4_begin(dst, pos, "moov");
+    let mh = mp4_begin(dst, pos, "mvhd");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, 0);
+    mp4_push_be_u32(dst, pos, 0);
+    mp4_push_be_u32(dst, pos, sr_hz);
+    mp4_push_be_u32(dst, pos, total_dur);
+    mp4_push_be_u32(dst, pos, 0x00010000);
+    mp4_push_be_u16(dst, pos, 0x0100);
+    for _ in 70 { dst[pos] = 0; pos += 1; }
+    mp4_push_be_u32(dst, pos, 2);
+    mp4_end(dst, pos, mh);
+
+    let tk = mp4_begin(dst, pos, "trak");
+    let th = mp4_begin(dst, pos, "tkhd");
+    dst[pos] = 0; dst[pos + 1] = 0; dst[pos + 2] = 0; dst[pos + 3] = 7; pos += 4;
+    for _ in 8 { dst[pos] = 0; pos += 1; }
+    mp4_push_be_u32(dst, pos, 1);
+    mp4_push_be_u32(dst, pos, 0);
+    mp4_push_be_u32(dst, pos, total_dur);
+    for _ in 60 { dst[pos] = 0; pos += 1; }
+    mp4_end(dst, pos, th);
+
+    let md = mp4_begin(dst, pos, "mdia");
+    let mhd = mp4_begin(dst, pos, "mdhd");
+    mp4_fullbox(dst, pos);
+    for _ in 8 { dst[pos] = 0; pos += 1; }
+    mp4_push_be_u32(dst, pos, sr_hz);
+    mp4_push_be_u32(dst, pos, total_dur);
+    mp4_push_be_u16(dst, pos, 0x55C4);
+    mp4_push_be_u16(dst, pos, 0);
+    mp4_end(dst, pos, mhd);
+
+    let hd = mp4_begin(dst, pos, "hdlr");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, 0);
+    for c in "soun" { dst[pos] = c; pos += 1; }
+    for _ in 13 { dst[pos] = 0; pos += 1; }
+    mp4_end(dst, pos, hd);
+
+    let mf = mp4_begin(dst, pos, "minf");
+    let sb = mp4_begin(dst, pos, "stbl");
+    let sd = mp4_begin(dst, pos, "stsd");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, 1);
+    let ent = mp4_begin(dst, pos, entry_tag);
+    for _ in 6 { dst[pos] = 0; pos += 1; }
+    mp4_push_be_u16(dst, pos, 1);
+    mp4_push_be_u16(dst, pos, 1); // version = 1
+    for _ in 6 { dst[pos] = 0; pos += 1; }
+    mp4_push_be_u16(dst, pos, ch);
+    mp4_push_be_u16(dst, pos, 16);
+    mp4_push_be_u32(dst, pos, 0);
+    mp4_push_be_u32(dst, pos, sr_hz << 16);
+    mp4_push_be_u32(dst, pos, v1_spp);
+    mp4_push_be_u32(dst, pos, v1_bpp);
+    mp4_push_be_u32(dst, pos, v1_bpf);
+    mp4_push_be_u32(dst, pos, 2);
+    if wave_wf_tag != 0 {
+        let wv = mp4_begin(dst, pos, "wave");
+        let fr = mp4_begin(dst, pos, "frma");
+        for c in entry_tag { dst[pos] = c; pos += 1; }
+        mp4_end(dst, pos, fr);
+        let wf = mp4_begin(dst, pos, entry_tag);
+        var wfv: u8[>..] = [];
+        push_le_u16(wfv, wave_wf_tag);
+        push_le_u16(wfv, ch);
+        push_le_u32(wfv, sr_hz);
+        push_le_u32(wfv, (sr_hz * v1_bpf) / (max(1, v1_spp as i64) as! u32));
+        push_le_u16(wfv, v1_bpf as! u16);
+        push_le_u16(wfv, 4);
+        push_le_u16(wfv, wave_extra.len as! u16);
+        wfv.append(wave_extra);
+        for b in wfv[..] { dst[pos] = b; pos += 1; }
+        mp4_end(dst, pos, wf);
+        mp4_push_be_u32(dst, pos, 8);
+        mp4_push_be_u32(dst, pos, 0);
+        mp4_end(dst, pos, wv);
+    }
+    mp4_end(dst, pos, ent);
+    mp4_end(dst, pos, sd);
+
+    let tt = mp4_begin(dst, pos, "stts");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, 1);
+    mp4_push_be_u32(dst, pos, stsz_count);
+    mp4_push_be_u32(dst, pos, stts_delta);
+    mp4_end(dst, pos, tt);
+
+    let sc = mp4_begin(dst, pos, "stsc");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, 1);
+    mp4_push_be_u32(dst, pos, 1);
+    mp4_push_be_u32(dst, pos, stsz_count);
+    mp4_push_be_u32(dst, pos, 1);
+    mp4_end(dst, pos, sc);
+
+    let sz = mp4_begin(dst, pos, "stsz");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, stsz_const);
+    mp4_push_be_u32(dst, pos, stsz_count);
+    mp4_end(dst, pos, sz);
+
+    let co = mp4_begin(dst, pos, "stco");
+    mp4_fullbox(dst, pos);
+    mp4_push_be_u32(dst, pos, 1);
+    let co_patch = pos;
+    mp4_push_be_u32(dst, pos, 0);
+    mp4_end(dst, pos, co);
+
+    mp4_end(dst, pos, sb);
+    mp4_end(dst, pos, mf);
+    mp4_end(dst, pos, md);
+    mp4_end(dst, pos, tk);
+    mp4_end(dst, pos, mv);
+
+    let dt = mp4_begin(dst, pos, "mdat");
+    patch_be_u32_arr(dst, co_patch, pos as! u32);
+    for b in mdat_payload { dst[pos] = b; pos += 1; }
+    mp4_end(dst, pos, dt);
+    return pos;
+}
+
+fn test_mkv_stage2_and_adpcm_deck() {
+    var ds = kometa::DeckSource { .. };
+    var dec = kometa_codec::AudioDecoder { .. };
+    var mkv: u8[>..] = [];
+
+    // 1. MKV A_AC3 + ContentCompAlgo=3 header stripping
+    let ac3_strip: u8[2] = [0x0B, 0x77];
+    deck_mkv_build_two_blk(
+        mkv, "A_AC3", 0x40E7_7000_0000_0000, 2, 0, 0, 0, 32_000_000, "", ac3_strip[..],
+        AC3_ST48[2..768], AC3_ST48[770..1536], 32,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 256, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().format == kometa_codec::AudioFormat.Ac3);
+    let fr_ac3, r_ac3 = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 256, g_pcm.len, 2);
+    assert(fr_ac3 == 3072 && r_ac3 > 0.05);
+
+    // 2. MKV A_EAC3, A_AAC/MPEG4/LC (no priv), A_MPEG/L3, A_ALAC, A_PCM/INT/LIT
+    deck_mkv_build_two_blk(
+        mkv, "A_EAC3", 0x40E7_7000_0000_0000, 2, 0, 0, 0, 32_000_000, "", "",
+        EAC3_ST48_LOW[..384], EAC3_ST48_LOW[384..768], 32,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 256, kometa::DeckSourceStatus.NeedRead);
+    let fr_ec3, r_ec3 = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 256, g_pcm.len, 2);
+    assert(ds.info().format == kometa_codec::AudioFormat.Eac3 && fr_ec3 == 3072 && r_ec3 > 0.05);
+
+    deck_mkv_build_two_blk(
+        mkv, "A_AAC/MPEG4/LC", 0x40E5_8880_0000_0000, 2, 0, 0, 0, 23_219_955, "", "",
+        VEC_ADTS_AAC_FRAME[7..], VEC_ADTS_AAC_FRAME[7..], 23,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 256, kometa::DeckSourceStatus.NeedRead);
+    let fr_aac, r_aac = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 256, g_pcm.len, 2);
+    assert(ds.info().format == kometa_codec::AudioFormat.AacAdts && fr_aac == 2048 && r_aac > 0.01);
+
+    deck_mkv_build_two_blk(
+        mkv, "A_MPEG/L3", 0x40E5_8880_0000_0000, 2, 0, 0, 0, 26_122_449, "", "",
+        VEC_MP3_ONE_FRAME[..], VEC_MP3_ONE_FRAME[..], 26,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 256, kometa::DeckSourceStatus.NeedRead);
+    let fr_mp3, _ = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 256, g_pcm.len, 2);
+    assert(ds.info().format == kometa_codec::AudioFormat.Mp3 && fr_mp3 == 2304);
+
+    var alac_priv: u8[28] = [0; 28];
+    alac_priv[4..28].copy_from(V16_UNCOMP_COOKIE[..]);
+    deck_mkv_build_two_blk(
+        mkv, "A_ALAC", 0x40E5_8880_0000_0000, 2, 16, 0, 0, 0, alac_priv[..], "",
+        V16_UNCOMP_PKT_0[..], V16_UNCOMP_PKT_0[0..0], 0,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 256, kometa::DeckSourceStatus.NeedRead);
+    let fr_alac, r_alac = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 256, g_pcm.len, 2);
+    assert(ds.info().format == kometa_codec::AudioFormat.Alac && fr_alac == 512 && r_alac > 0.05);
+
+    let pcm_le: u8[8] = [0x00, 0x40, 0x00, 0xC0, 0x00, 0x40, 0x00, 0xC0];
+    deck_mkv_build_two_blk(
+        mkv, "A_PCM/INT/LIT", 0x40E7_7000_0000_0000, 2, 16, 0, 0, 0, "", "",
+        pcm_le[..], pcm_le[..], 1,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 128, kometa::DeckSourceStatus.NeedRead);
+    let fr_pcm, _ = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 128, 2, 2);
+    assert(ds.info().format == kometa_codec::AudioFormat.Pcm && fr_pcm == 4);
+
+    // 3. MKV A_MS/ACM (0x0002 MS-ADPCM) + header stripping + partial block splitting
+    var wf: u8[>..] = [];
+    push_le_u16(wf, 0x0002);
+    push_le_u16(wf, 1);
+    push_le_u32(wf, 8000);
+    push_le_u32(wf, 12000);
+    push_le_u16(wf, 9);
+    push_le_u16(wf, 4);
+    push_le_u16(wf, 12);
+    push_le_u16(wf, 6);
+    push_le_u16(wf, 2);
+    push_le_u16(wf, 256); push_le_u16(wf, 0);
+    push_le_u16(wf, 512); push_le_u16(wf, 0xFF00);
+    let ms_strip: u8[2] = [0x00, 0x00];
+    let ms_b0:    u8[7] = [0x01, 0xC8, 0x00, 0x64, 0x00, 0x12, 0xF0];
+    deck_mkv_build_two_blk(
+        mkv, "A_MS/ACM", 0x40BF_4000_0000_0000, 1, 4, 0, 0, 750_000, wf[..], ms_strip[..],
+        ms_b0[..], ms_b0[..], 1,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 128, kometa::DeckSourceStatus.NeedRead);
+    let fr_acm, _ = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 128, 3, 1);
+    assert(ds.info().format == kometa_codec::AudioFormat.Wav && fr_acm == 12);
+
+    // 4. MKV headerless A_OPUS + CodecDelay (312) + SeekPreRoll (80ms) + seek_to_ms(25)
+    let op_sil: u8[3] = [0xFC, 0xFF, 0xFE];
+    deck_mkv_build_two_blk(
+        mkv, "A_OPUS", 0x40E7_7000_0000_0000, 2, 0, 6_500_000, 80_000_000, 20_000_000, "", "",
+        op_sil[..], op_sil[..], 20,
+    );
+    ds.reset(mkv.len, false);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 128, kometa::DeckSourceStatus.NeedRead);
+    let fr_op, _ = decode_all_steps_rms(ds, dec, mkv[..], mkv.len, 128, g_pcm.len, 2);
+    assert(ds.info().format == kometa_codec::AudioFormat.OggOpus && fr_op == 1608);
+    let sst_op = ds.seek_to_ms(dec, 25);
+    pump_reads_until_ready(ds, dec, mkv[..], mkv.len, 128, sst_op);
+    let r_op_sk, st_op_sk = step_with_reads(ds, dec, mkv[..], mkv.len, 128, g_pcm[..]);
+    assert(st_op_sk == kometa::DeckSourceStatus.PcmFrame && r_op_sk.frames_written == 720);
+
+    // 5. WAV MS-ADPCM with fact chunk (10 frames) + mid-block seek & RF64 G.711 mu-law
+    var wav_f: u8[>..] = [];
+    wav_f.append("RIFF"); push_le_u32(wav_f, 0); wav_f.append("WAVE");
+    wav_f.append("fmt "); push_le_u32(wav_f, 30);
+    push_le_u16(wav_f, 0x0002); push_le_u16(wav_f, 1); push_le_u32(wav_f, 16000);
+    push_le_u32(wav_f, 24000); push_le_u16(wav_f, 9); push_le_u16(wav_f, 4);
+    push_le_u16(wav_f, 12); push_le_u16(wav_f, 6); push_le_u16(wav_f, 2);
+    push_le_u16(wav_f, 256); push_le_u16(wav_f, 0);
+    push_le_u16(wav_f, 512); push_le_u16(wav_f, 0xFF00);
+    wav_f.append("fact"); push_le_u32(wav_f, 4); push_le_u32(wav_f, 10);
+    wav_f.append("data"); push_le_u32(wav_f, 18);
+    wav_f.append([0, 0x00, 0x01, 0xC8, 0x00, 0x64, 0x00, 0x12, 0xF0]);
+    wav_f.append([1, 0x10, 0x00, 0x9C, 0xFF, 0x38, 0xFF, 0x01, 0x00]);
+    ds.reset(wav_f.len, false);
+    pump_reads_until_ready(ds, dec, wav_f[..], wav_f.len, 64, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().format == kometa_codec::AudioFormat.Wav && ds.info().total_frames == 10);
+    let fr_wav, _ = decode_all_steps_rms(ds, dec, wav_f[..], wav_f.len, 64, 4, 1);
+    assert(fr_wav == 10);
+    let sst_wav = ds.seek_to_frame(dec, 3);
+    pump_reads_until_ready(ds, dec, wav_f[..], wav_f.len, 64, sst_wav);
+    let fr_wav_sk, _ = decode_all_steps_rms(ds, dec, wav_f[..], wav_f.len, 64, 4, 1);
+    assert(fr_wav_sk == 7);
+
+    var rf64: u8[>..] = [];
+    rf64.append("RF64"); push_le_u32(rf64, 0xFFFF_FFFF); rf64.append("WAVE");
+    rf64.append("ds64"); push_le_u32(rf64, 28);
+    deck_push_le64(rf64, 72); deck_push_le64(rf64, 4); deck_push_le64(rf64, 4); push_le_u32(rf64, 0);
+    rf64.append("fmt "); push_le_u32(rf64, 18);
+    push_le_u16(rf64, 0x0007); push_le_u16(rf64, 1); push_le_u32(rf64, 8000);
+    push_le_u32(rf64, 8000); push_le_u16(rf64, 1); push_le_u16(rf64, 8); push_le_u16(rf64, 0);
+    rf64.append("data"); push_le_u32(rf64, 0xFFFF_FFFF);
+    rf64.append([0xFF, 0x7F, 0x00, 0x80]);
+    ds.reset(rf64.len, false);
+    pump_reads_until_ready(ds, dec, rf64[..], rf64.len, 32, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().format == kometa_codec::AudioFormat.Wav && ds.info().total_frames == 4);
+    let fr_rf64, _ = decode_all_steps_rms(ds, dec, rf64[..], rf64.len, 32, 4, 1);
+    assert(fr_rf64 == 4);
+
+    // 6. AIFF-C ima4 (small buffer split + seek_to_frame(40))
+    var aifc: u8[>..] = [];
+    aifc.append("FORM"); push_be_u32(aifc, 120); aifc.append("AIFC");
+    aifc.append("COMM"); push_be_u32(aifc, 24);
+    push_be_u16(aifc, 1); push_be_u32(aifc, 2); push_be_u16(aifc, 16);
+    aifc.append([0x40, 0x0E, 0xAC, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // 44100 f80
+    aifc.append("ima4"); push_be_u16(aifc, 0);
+    aifc.append("SSND"); push_be_u32(aifc, 76); push_be_u32(aifc, 0); push_be_u32(aifc, 0);
+    var qt_dat: u8[68] = [0; 68];
+    qt_dat[0] = 0x00; qt_dat[1] = 0x10; qt_dat[2] = 0x11; qt_dat[3] = 0x22;
+    qt_dat[34] = 0x01; qt_dat[35] = 0x10; qt_dat[36] = 0x33; qt_dat[37] = 0x44;
+    aifc.append(qt_dat[..]);
+    ds.reset(aifc.len, false);
+    pump_reads_until_ready(ds, dec, aifc[..], aifc.len, 64, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().format == kometa_codec::AudioFormat.Aiff && ds.info().total_frames == 128);
+    let fr_aifc, _ = decode_all_steps_rms(ds, dec, aifc[..], aifc.len, 64, 32, 1);
+    assert(fr_aifc == 128);
+    let sst_aifc = ds.seek_to_frame(dec, 40);
+    pump_reads_until_ready(ds, dec, aifc[..], aifc.len, 64, sst_aifc);
+    let fr_aifc_sk, _ = decode_all_steps_rms(ds, dec, aifc[..], aifc.len, 64, 32, 1);
+    assert(fr_aifc_sk == 88);
+
+    // 7. MP4 ima4 (small buffer + tail drain) & ms\x00\x02 (stsz=1 + seek_to_frame(6))
+    let ima4_len = deck_build_mp4_adpcm(
+        g_file[..], "ima4", 44100, 1, 64, 34, 34, 0, qt_dat[0..0], 34, 2, 64, qt_dat[..],
+    );
+    ds.reset(ima4_len, false);
+    pump_reads_until_ready(ds, dec, g_file[..], ima4_len, 128, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().format == kometa_codec::AudioFormat.Aiff && ds.info().total_frames == 128);
+    let fr_mp4_i4, _ = decode_all_steps_rms(ds, dec, g_file[..], ima4_len, 128, 32, 1);
+    assert(fr_mp4_i4 == 128);
+    let sst_mp4_i4 = ds.seek_to_frame(dec, 70);
+    pump_reads_until_ready(ds, dec, g_file[..], ima4_len, 128, sst_mp4_i4);
+    let fr_mp4_i4_sk, _ = decode_all_steps_rms(ds, dec, g_file[..], ima4_len, 128, 32, 1);
+    assert(fr_mp4_i4_sk == 58);
+
+    let ms_extra: u8[12] = [6, 0, 2, 0, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0xFF];
+    let ms_mdat: u8[18] = [
+        0, 0x00, 0x01, 0xC8, 0x00, 0x64, 0x00, 0x12, 0xF0,
+        1, 0x10, 0x00, 0x9C, 0xFF, 0x38, 0xFF, 0x01, 0x00,
+    ];
+    let mp4_ms_len = deck_build_mp4_adpcm(
+        g_file[..], "ms\x00\x02", 8000, 1, 6, 9, 9, 0x0002, ms_extra[..], 1, 12, 1, ms_mdat[..],
+    );
+    ds.reset(mp4_ms_len, false);
+    pump_reads_until_ready(ds, dec, g_file[..], mp4_ms_len, 128, kometa::DeckSourceStatus.NeedRead);
+    assert(ds.info().format == kometa_codec::AudioFormat.Wav && ds.info().total_frames == 12);
+    let fr_mp4_ms, _ = decode_all_steps_rms(ds, dec, g_file[..], mp4_ms_len, 128, 4, 1);
+    assert(fr_mp4_ms == 12);
+    let sst_mp4_ms = ds.seek_to_frame(dec, 6);
+    pump_reads_until_ready(ds, dec, g_file[..], mp4_ms_len, 128, sst_mp4_ms);
+    let r_ms_sk, st_ms_sk = step_with_reads(ds, dec, g_file[..], mp4_ms_len, 128, g_pcm[..4]);
+    assert(st_ms_sk == kometa::DeckSourceStatus.PcmFrame && r_ms_sk.frames_written == 4);
+    assert(g_pcm[0] < -0.005 && g_pcm[0] > -0.007);
+    let fr_mp4_ms_sk, _ = decode_all_steps_rms(ds, dec, g_file[..], mp4_ms_len, 128, 4, 1);
+    assert(fr_mp4_ms_sk == 2);
+}
+
 fn main() {
     test_wav_chunked_and_seek();
     test_flac_padding_and_bisect();
@@ -4238,5 +4741,6 @@ fn main() {
     test_wavpack_ape_and_downmix();
     test_mpc_sv7_sv8_and_id3v2();
     test_raw_ac3_eac3_id3_and_downmix();
+    test_mkv_stage2_and_adpcm_deck();
     print("player deck_source tests ok\n");
 }

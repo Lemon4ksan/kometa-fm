@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Pure-Goose Xiph Vorbis I decoder (1..6 ch, blocksizes 64..4096, Floor 1, Residue 0/1/2).
+// Pure-Goose Xiph Vorbis I decoder (1..6 ch, blocksizes 64..8192, Floor 0/1, Residue 0/1/2).
 // Zero heap allocations, zero libm, freestanding `wasm32`-clean, UFCS method API.
 namespace kometa_codec;
 
@@ -11,14 +11,18 @@ import .ogg_packet;
 import .vorbis_tables;
 import .vorbis_codebook;
 
-const VORBIS_MAX_CHANNELS:   i64 = 6;
-const VORBIS_MAX_BLOCKSIZE:  i64 = 4096;
-const VORBIS_MAX_HALF_BLOCK: i64 = 2048;
-const VORBIS_MAX_FLOORS:     i64 = 64;
-const VORBIS_MAX_RESIDUES:   i64 = 64;
-const VORBIS_MAX_MAPPINGS:   i64 = 64;
-const VORBIS_MAX_MODES:      i64 = 64;
-const VORBIS_MAX_FLOOR_PTS:  i64 = 65;
+const VORBIS_MAX_CHANNELS:      i64 = 6;
+const VORBIS_MAX_BLOCKSIZE:     i64 = 8192;
+const VORBIS_MAX_HALF_BLOCK:    i64 = 4096;
+const VORBIS_MAX_QUARTER_BLOCK: i64 = 2048;
+const VORBIS_MAX_FLOORS:        i64 = 64;
+const VORBIS_MAX_RESIDUES:      i64 = 64;
+const VORBIS_MAX_MAPPINGS:      i64 = 64;
+const VORBIS_MAX_MODES:         i64 = 64;
+const VORBIS_MAX_FLOOR_PTS:     i64 = 65;
+const VORBIS_FLOOR0_MAX_ORDER:  i64 = 255;
+const VORBIS_FLOOR0_MAX_BOOKS:  i64 = 16;
+const VORBIS_FLOOR0_DB_SCALE:   f64 = 0.11512925;
 
 const VORBIS_FLOOR1_RANGES: i32[4] = [256, 128, 86, 64];
 
@@ -28,6 +32,17 @@ struct VorbisInfo {
     sample_rate: u32 = 0,
     blocksize_0: i64 = 0,
     blocksize_1: i64 = 0,
+}
+
+// Floor 0 configuration (Xiph Vorbis I Section 7.1).
+struct VorbisFloor0 {
+    order:         i64    = 0,
+    rate:          i64    = 0,
+    bark_map_size: i64    = 0,
+    amp_bits:      i32    = 0,
+    amp_offset:    i32    = 0,
+    num_books:     i64    = 0,
+    book_list:     u8[16] = [0; 16],
 }
 
 // Floor 1 configuration (Xiph Vorbis I Section 7.2).
@@ -54,7 +69,7 @@ struct VorbisResidue {
     end:             i64      = 0,
     partition_size:  i64      = 0,
     classifications: i64      = 0,
-    cls_recip:       u64      = 0, // ceil(2^32 / classifications) for division-free class unpack
+    cls_recip:       u64      = 0, // ceil(2^39 / classifications) for division-free class unpack
     max_pass:        i64      = 0,
     classbook:       i64      = 0,
     cascade:         u8[64]   = [0; 64],
@@ -84,6 +99,8 @@ struct OggVorbisDecoder {
     info:           VorbisInfo        = VorbisInfo { .. },
     books:          VorbisBookPool    = VorbisBookPool { .. },
     floor_count:    i64               = 0,
+    floor_types:    u8[64]            = [0; 64],
+    floors0:        VorbisFloor0[64]  = [VorbisFloor0 { .. }; 64],
     floors:         VorbisFloor1[64]  = [VorbisFloor1 { .. }; 64],
     res_count:      i64               = 0,
     residues:       VorbisResidue[64] = [VorbisResidue { .. }; 64],
@@ -91,26 +108,31 @@ struct OggVorbisDecoder {
     mappings:       VorbisMapping[64] = [VorbisMapping { .. }; 64],
     mode_count:     i64               = 0,
     modes:          VorbisMode[64]    = [VorbisMode { .. }; 64],
-    win0:           f32[2048]         = [0.0; 2048],
-    win1:           f32[2048]         = [0.0; 2048],
-    tw_re0:         f32[1024]         = [0.0; 1024],
-    tw_im0:         f32[1024]         = [0.0; 1024],
-    fft_re0:        f32[1024]         = [0.0; 1024],
-    fft_im0:        f32[1024]         = [0.0; 1024],
+    win0:           f32[4096]         = [0.0; 4096],
+    win1:           f32[4096]         = [0.0; 4096],
+    tw_re0:         f32[2048]         = [0.0; 2048],
+    tw_im0:         f32[2048]         = [0.0; 2048],
+    fft_re0:        f32[2048]         = [0.0; 2048],
+    fft_im0:        f32[2048]         = [0.0; 2048],
     r4_tw0:         f32[2432]         = [0.0; 2432],
-    bitrev0:        u16[1024]         = [0; 1024],
-    tw_re1:         f32[1024]         = [0.0; 1024],
-    tw_im1:         f32[1024]         = [0.0; 1024],
-    fft_re1:        f32[1024]         = [0.0; 1024],
-    fft_im1:        f32[1024]         = [0.0; 1024],
+    bitrev0:        u16[2048]         = [0; 2048],
+    tw_re1:         f32[2048]         = [0.0; 2048],
+    tw_im1:         f32[2048]         = [0.0; 2048],
+    fft_re1:        f32[2048]         = [0.0; 2048],
+    fft_im1:        f32[2048]         = [0.0; 2048],
     r4_tw1:         f32[2432]         = [0.0; 2432],
-    bitrev1:        u16[1024]         = [0; 1024],
-    prev_right:     f32[12288]        = [0.0; 12288], // 6 ch x 2048
-    spec:           f32[12288]        = [0.0; 12288], // 6 ch x 2048
-    work_re:        f32[1024]         = [0.0; 1024],
-    work_im:        f32[1024]         = [0.0; 1024],
-    cur_pcm:        f32[4096]         = [0.0; 4096],
-    res_classes:    u8[12288]         = [0; 12288],
+    bitrev1:        u16[2048]         = [0; 2048],
+    prev_right:     f32[24576]        = [0.0; 24576], // 6 ch x 4096
+    spec:           f32[24576]        = [0.0; 24576], // 6 ch x 4096
+    work_re:        f32[2048]         = [0.0; 2048],
+    work_im:        f32[2048]         = [0.0; 2048],
+    cur_pcm:        f32[8192]         = [0.0; 8192],
+    res_classes:    u8[24576]         = [0; 24576],
+    f0_lsp:         f32[1536]         = [0.0; 1536], // 6 ch x 256
+    f0_map0:        u16[4096]         = [0; 4096],
+    f0_map1:        u16[4096]         = [0; 4096],
+    f0_map0_fl:     i64               = -1,
+    f0_map1_fl:     i64               = -1,
     prev_n:         i64               = 0,
     has_prev:       bool              = false,
     headers_parsed: bool              = false,
@@ -123,10 +145,12 @@ fn vorbis_reset_codec_state(dec: OggVorbisDecoder&) {
     dec.res_count = 0;
     dec.map_count = 0;
     dec.mode_count = 0;
+    dec.f0_map0_fl = -1;
+    dec.f0_map1_fl = -1;
     dec.prev_n = 0;
     dec.has_prev = false;
     dec.headers_parsed = false;
-    for i in 12288 {
+    for i in (VORBIS_MAX_CHANNELS * VORBIS_MAX_HALF_BLOCK) {
         dec.prev_right[i] = 0.0;
     }
 }
@@ -148,8 +172,56 @@ fn to_audio_info(dec: const OggVorbisDecoder&) -> AudioStreamInfo {
     };
 }
 
+// Parses one Floor 0 definition (Xiph Vorbis I Section 7.1.2).
+fn vorbis_parse_floor0(
+    r:    VorbisBitReader&,
+    src:  const u8[:],
+    pool: const VorbisBookPool&,
+    f:    VorbisFloor0&,
+) -> CodecError {
+    let ord_u, ok_o = r.read_bits(src, 8);
+    let rate_u, ok_r = r.read_bits(src, 16);
+    let bms_u, ok_b = r.read_bits(src, 16);
+    let ab_u, ok_ab = r.read_bits(src, 6);
+    let ao_u, ok_ao = r.read_bits(src, 8);
+    let nb_m1, ok_nb = r.read_bits(src, 4);
+    guard ok_o && ok_r && ok_b && ok_ab && ok_ao && ok_nb else {
+        return CodecError.CorruptedBitstream;
+    }
+    guard ord_u >= 1 && ord_u <= VORBIS_FLOOR0_MAX_ORDER else {
+        return CodecError.InvalidHeader;
+    }
+    guard rate_u >= 1 && bms_u >= 1 && ab_u <= 32 else {
+        return CodecError.InvalidHeader;
+    }
+    let nb: i64 = (nb_m1 as i64) + 1;
+    guard nb >= 1 && nb <= VORBIS_FLOOR0_MAX_BOOKS else {
+        return CodecError.InvalidHeader;
+    }
+    f.order = ord_u;
+    f.rate = rate_u;
+    f.bark_map_size = bms_u;
+    f.amp_bits = ab_u as! i32;
+    f.amp_offset = ao_u as! i32;
+    f.num_books = nb;
+    for j in nb {
+        let bk, ok_bk = r.read_bits(src, 8);
+        guard ok_bk else { return CodecError.CorruptedBitstream; }
+        guard bk < pool.count else { return CodecError.InvalidHeader; }
+        let ltype = pool.books[bk].lookup_type;
+        guard ltype >= 1 && ltype <= 2 else { return CodecError.InvalidHeader; }
+        f.book_list[j] = bk as! u8;
+    }
+    return CodecError.None;
+}
+
 // Parses one Floor 1 definition and precomputes `sort_order`, `low_nb`, and `high_nb`.
-fn vorbis_parse_floor1(r: VorbisBitReader&, src: const u8[:], f: VorbisFloor1&) -> CodecError {
+fn vorbis_parse_floor1(
+    r:      VorbisBitReader&,
+    src:    const u8[:],
+    cb_cnt: i64,
+    f:      VorbisFloor1&,
+) -> CodecError {
     let parts_u, ok_p = r.read_bits(src, 5);
     guard ok_p else { return CodecError.CorruptedBitstream; }
     let parts: i64 = parts_u;
@@ -175,6 +247,7 @@ fn vorbis_parse_floor1(r: VorbisBitReader&, src: const u8[:], f: VorbisFloor1&) 
         if subs != 0 {
             let m, ok_m = r.read_bits(src, 8);
             guard ok_m else { return CodecError.CorruptedBitstream; }
+            guard m < cb_cnt else { return CodecError.InvalidHeader; }
             f.class_master[i] = m as! u8;
         } else {
             f.class_master[i] = 0;
@@ -183,7 +256,9 @@ fn vorbis_parse_floor1(r: VorbisBitReader&, src: const u8[:], f: VorbisFloor1&) 
         for j in nsub {
             let sb, ok_sb = r.read_bits(src, 8);
             guard ok_sb else { return CodecError.CorruptedBitstream; }
-            f.subclass_books[i * 8 + j] = (sb as! i16) - 1;
+            let book = (sb as! i16) - 1;
+            guard book < cb_cnt else { return CodecError.InvalidHeader; }
+            f.subclass_books[i * 8 + j] = book;
         }
     }
 
@@ -209,7 +284,7 @@ fn vorbis_parse_floor1(r: VorbisBitReader&, src: const u8[:], f: VorbisFloor1&) 
     }
     f.values = vals;
 
-    // Precompute low_neighbor and high_neighbor per Xiph Section 9.2.4/9.2.5.
+    // Precompute low_neighbor and high_neighbor per Xiph Section 9.2.4/9.2.5 and check uniqueness.
     for i in 2..vals {
         let xi = f.x_list[i];
         var lo_idx: i64 = 0;
@@ -218,6 +293,7 @@ fn vorbis_parse_floor1(r: VorbisBitReader&, src: const u8[:], f: VorbisFloor1&) 
         var hi_x:   i32 = 1000000;
         for j in i {
             let xj = f.x_list[j];
+            guard xj != xi else { return CodecError.InvalidHeader; }
             if xj < xi && xj > lo_x {
                 lo_x = xj;
                 lo_idx = j;
@@ -249,13 +325,20 @@ fn vorbis_parse_floor1(r: VorbisBitReader&, src: const u8[:], f: VorbisFloor1&) 
 }
 
 // Parses one Residue 0/1/2 configuration.
-fn vorbis_parse_residue(r: VorbisBitReader&, src: const u8[:], rtype: u8, res: VorbisResidue&) -> CodecError {
+fn vorbis_parse_residue(
+    r:      VorbisBitReader&,
+    src:    const u8[:],
+    rtype:  u8,
+    cb_cnt: i64,
+    res:    VorbisResidue&,
+) -> CodecError {
     let beg, ok0 = r.read_bits(src, 24);
     let end, ok1 = r.read_bits(src, 24);
     let psz, ok2 = r.read_bits(src, 24);
     let cls, ok3 = r.read_bits(src, 6);
     let cbk, ok4 = r.read_bits(src, 8);
     guard ok0 && ok1 && ok2 && ok3 && ok4 else { return CodecError.CorruptedBitstream; }
+    guard cbk < cb_cnt else { return CodecError.InvalidHeader; }
 
     res.res_type = rtype;
     res.begin = beg;
@@ -264,7 +347,7 @@ fn vorbis_parse_residue(r: VorbisBitReader&, src: const u8[:], rtype: u8, res: V
     res.classifications = (cls as i64) + 1;
     if res.classifications >= 2 {
         let cu: u64 = res.classifications as! u64;
-        res.cls_recip = (((1 as u64) << 32) + cu - 1) / cu;
+        res.cls_recip = (((1 as u64) << 39) + cu - 1) / cu;
     } else {
         res.cls_recip = 0;
     }
@@ -290,6 +373,7 @@ fn vorbis_parse_residue(r: VorbisBitReader&, src: const u8[:], rtype: u8, res: V
             if ((c >> b) & 1) != 0 {
                 let bk, ok_b = r.read_bits(src, 8);
                 guard ok_b else { return CodecError.CorruptedBitstream; }
+                guard bk < cb_cnt else { return CodecError.InvalidHeader; }
                 res.books[i * 8 + b] = bk as! i16;
                 if b + 1 > res.max_pass {
                     res.max_pass = b + 1;
@@ -323,7 +407,7 @@ fn vorbis_parse_setup_packets(
 
     let bs0_exp = p0[28] & 0x0F;
     let bs1_exp = (p0[28] >> 4) & 0x0F;
-    guard bs0_exp >= 6 && bs0_exp <= 12 && bs1_exp >= bs0_exp && bs1_exp <= 12 else {
+    guard bs0_exp >= 6 && bs0_exp <= 13 && bs1_exp >= bs0_exp && bs1_exp <= 13 else {
         return CodecError.UnsupportedBlockSize;
     }
     guard (p0[29] & 1) == 1 else { return CodecError.InvalidHeader; }
@@ -370,19 +454,29 @@ fn vorbis_parse_setup_packets(
         guard ok_v && v == 0 else { return CodecError.InvalidHeader; }
     }
 
-    // Floors (Floor 1).
+    // Floors (Floor 0 and Floor 1).
     let fl_m1, ok_fl = r.read_bits(p2, 6);
     guard ok_fl else { return CodecError.CorruptedBitstream; }
     let fl_cnt: i64 = (fl_m1 as i64) + 1;
     guard fl_cnt <= VORBIS_MAX_FLOORS else { return CodecError.UnsupportedFormat; }
     dec.floor_count = fl_cnt;
+    dec.f0_map0_fl = -1;
+    dec.f0_map1_fl = -1;
     for i in fl_cnt {
         let ftype, ok_ft = r.read_bits(p2, 16);
         guard ok_ft else { return CodecError.CorruptedBitstream; }
-        guard ftype == 1 else { return CodecError.UnsupportedFormat; }
-        let ferr = vorbis_parse_floor1(r, p2, dec.floors[i]);
-        if !ferr.ok() {
-            return ferr;
+        guard ftype <= 1 else { return CodecError.UnsupportedFormat; }
+        dec.floor_types[i] = ftype as! u8;
+        if ftype == 0 {
+            let ferr = vorbis_parse_floor0(r, p2, dec.books, dec.floors0[i]);
+            if !ferr.ok() {
+                return ferr;
+            }
+        } else {
+            let ferr = vorbis_parse_floor1(r, p2, cb_cnt, dec.floors[i]);
+            if !ferr.ok() {
+                return ferr;
+            }
         }
     }
 
@@ -395,7 +489,7 @@ fn vorbis_parse_setup_packets(
     for i in rs_cnt {
         let rtype, ok_rt = r.read_bits(p2, 16);
         guard ok_rt && rtype <= 2 else { return CodecError.UnsupportedFormat; }
-        let rerr = vorbis_parse_residue(r, p2, rtype as! u8, dec.residues[i]);
+        let rerr = vorbis_parse_residue(r, p2, rtype as! u8, cb_cnt, dec.residues[i]);
         if !rerr.ok() {
             return rerr;
         }
@@ -694,6 +788,128 @@ fn vorbis_floor1_decode(
     return true;
 }
 
+// Builds the monotonic Floor 0 bark-scale bin map `bmap[0..n]` (Xiph Vorbis I Section 7.1.3).
+fn vorbis_floor0_build_map(f: const VorbisFloor0&, n: i64, bmap: u16[:]) {
+    guard n >= 1 && n <= bmap.len && f.rate >= 1 && f.bark_map_size >= 1 else { return; }
+    let rate_f: f64 = f.rate;
+    let bms_f:  f64 = f.bark_map_size;
+    let max_bms = f.bark_map_size - 1;
+    let nyq_bark = vorbis_bark_f64(0.5 * rate_f);
+    guard nyq_bark > 0.0 else { return; }
+    let scale = bms_f / nyq_bark;
+    let denom: f64 = 2.0 * n;
+    for i in n {
+        let freq = rate_f * i / denom;
+        let raw = (vorbis_bark_f64(freq) * scale) as! i64;
+        let clamped = if raw < 0 { 0 } else if raw > max_bms { max_bms } else { raw };
+        bmap[i] = clamped as! u16;
+    }
+}
+
+// Floor 0 packet decode (Phase 1, Xiph Vorbis I Section 7.1.3): decodes `amp_out` and `f.order`
+// LSP coefficients into `lsp_out[0..f.order]`. Returns `true` when the floor is active (`amp > 0`).
+fn vorbis_floor0_decode(
+    r:       VorbisBitReader&,
+    src:     const u8[:],
+    pool:    const VorbisBookPool&,
+    f:       const VorbisFloor0&,
+    amp_out: u32&,
+    lsp_out: f32[:],
+) -> bool {
+    amp_out = 0;
+    let amp, ok_amp = r.read_bits(src, f.amp_bits);
+    if !ok_amp || amp == 0 {
+        return false;
+    }
+    let bk_bits = vorbis_ilog(f.num_books as! i32);
+    let bk_idx, ok_bk = r.read_bits(src, bk_bits);
+    if !ok_bk || bk_idx >= f.num_books {
+        return false;
+    }
+    let cb_idx: i64 = f.book_list[bk_idx];
+    let order = f.order;
+    guard cb_idx >= 0 && cb_idx < pool.count && order >= 1 && order <= lsp_out.len else {
+        return false;
+    }
+
+    var last: f32 = 0.0;
+    var i:    i64 = 0;
+    while i < order {
+        let step, ok_vq = vorbis_decode_vq_add_last(r, src, pool, cb_idx, lsp_out[i..order], last);
+        if !ok_vq || step <= 0 {
+            return false;
+        }
+        i += step;
+    }
+    amp_out = amp;
+    return true;
+}
+
+// Floor 0 curve synthesis (Phase 2, Xiph Vorbis I Section 7.1.3): evaluates the bark-scale LSP
+// polynomial floor curve and multiplies it into `out[0..n]` (`checkfree`, zero libm).
+checkfree fn vorbis_floor0_apply(
+    f:    const VorbisFloor0&,
+    bmap: const u16[:],
+    amp:  u32,
+    lsp:  const f32[:],
+    out:  f32[:],
+    n:    i64,
+) {
+    let order = f.order;
+    guard order >= 1 && order <= VORBIS_FLOOR0_MAX_ORDER && order <= lsp.len else { return; }
+    guard f.bark_map_size >= 1 && f.amp_bits >= 1 && f.amp_bits <= 32 else { return; }
+    guard n >= 1 && n <= bmap.len && n <= out.len else { return; }
+
+    var cos_lsp: f64[256] = [0.0; 256];
+    let cos_s = cos_lsp[..];
+    guard cos_s.len >= 256 else { return; }
+    for j in order {
+        cos_s[j] = vorbis_cos_f64(lsp[j]);
+    }
+
+    let max_amp:   f64 = ((1 as u64) << (f.amp_bits as! u64)) - 1;
+    let amp_off:   f64 = f.amp_offset;
+    let amp_scale: f64 = amp * amp_off / max_amp;
+    let inv_bms:   f64 = VORBIS_PI / f.bark_map_size;
+    let is_odd = (order & 1) != 0;
+    let pairs = order >> 1;
+    let last_j = order - 1;
+    guard pairs * 2 <= order && last_j >= 0 && last_j < 256 else { return; }
+
+    var prev_map: i64 = -1;
+    var cur_gain: f32 = 0.0;
+    for i in n {
+        let m: i64 = bmap[i];
+        if m != prev_map {
+            prev_map = m;
+            let cw = vorbis_cos_f64(m * inv_bms);
+            var p: f64 = 0.5;
+            var q: f64 = 0.5;
+            for k in pairs {
+                let j = k * 2;
+                p *= 2.0 * (cos_s[j] - cw);
+                q *= 2.0 * (cos_s[j + 1] - cw);
+            }
+            if is_odd {
+                p *= 2.0 * (cos_s[last_j] - cw);
+                p = p * p;
+                q = q * q * 4.0 * (1.0 - cw * cw);
+            } else {
+                p = p * p * 2.0 * (1.0 + cw);
+                q = q * q * 2.0 * (1.0 - cw);
+            }
+            let pq = p + q;
+            if pq > 1.0e-300 {
+                let db = amp_scale / vorbis_sqrt_f64(pq) - amp_off;
+                cur_gain = vorbis_exp_f64(VORBIS_FLOOR0_DB_SCALE * db) as f32;
+            } else {
+                cur_gain = 0.0;
+            }
+        }
+        out[i] *= cur_gain;
+    }
+}
+
 // Zeroes `dst[0..n]` without per-element bounds checks.
 checkfree fn vorbis_zero_f32(dst: f32[:], n: i64) {
     guard n >= 0 && n <= dst.len else { return; }
@@ -791,8 +1007,8 @@ fn vorbis_decode_r2_multi_part(
 ) -> bool {
     guard bk >= 0 && bk < pool.count && sub_ch >= 1 && sub_ch <= sub_chs.len else { return false; }
     let dim = pool.books[bk].dim;
-    guard dim >= 1 && dim <= 16 else { return false; }
-    var vq_tmp: f32[16] = [0.0; 16];
+    guard dim >= 1 && dim <= 64 else { return false; }
+    var vq_tmp: f32[64] = [0.0; 64];
     var v:      i64     = 0;
     while v < psize {
         if !vorbis_decode_vq(r, src, pool, bk, vq_tmp[..]) {
@@ -818,7 +1034,7 @@ fn vorbis_decode_r2_multi_part(
     return true;
 }
 
-// Decodes Vorbis Residue 0, 1, or 2 into channel spectral buffers inside `spec` (`ch * 2048`).
+// Decodes Vorbis Residue 0, 1, or 2 into channel spectral buffers inside `spec` (`ch * 4096`).
 fn vorbis_decode_residue(
     r:         VorbisBitReader&,
     src:       const u8[:],
@@ -857,7 +1073,7 @@ fn vorbis_decode_residue(
     let c_per_cw = pool.books[classbook].dim;
     guard c_per_cw >= 1 else { return; }
 
-    var vq_tmp: f32[16] = [0.0; 16];
+    var vq_tmp: f32[64] = [0.0; 64];
     let cls_cnt = res.classifications;
     let cls_recip = res.cls_recip;
     for pass in res.max_pass {
@@ -877,9 +1093,10 @@ fn vorbis_decode_residue(
                     while k >= 0 {
                         var c_val: i64 = 0;
                         if cls_cnt >= 2 {
-                            let q = (((temp as! u64) * cls_recip) >> 32) as! i64;
+                            let q = (((temp as! u64) * cls_recip) >> 39) as! i64;
                             c_val = temp - q * cls_cnt;
                             temp = q;
+                            guard c_val >= 0 && c_val < cls_cnt else { return; }
                         }
                         if p_idx + k < parts {
                             classes[ch * parts + p_idx + k] = c_val as! u8;
@@ -901,7 +1118,7 @@ fn vorbis_decode_residue(
                         continue;
                     }
                     let dim = pool.books[bk].dim;
-                    guard dim >= 1 && dim <= 16 else { continue; }
+                    guard dim >= 1 && dim <= 64 else { continue; }
                     let off = r_begin + p_idx * psize;
 
                     if res.res_type == 0 {
@@ -1274,15 +1491,26 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     }
 
     // Phase 1: Floor decode per channel.
-    var floor_y:   i32[390] = [0; 390]; // 6 ch x 65
+    var floor_y:   i32[390] = [0; 390]; // 6 ch x 65 (Floor 1)
+    var f0_amp:    u32[6]   = [0; 6];
+    var floor_nz:  bool[6]  = [false; 6];
     var no_decode: bool[6]  = [false; 6];
     for ch in nch {
         let sm: i64 = mp.mux[ch];
         guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
         guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
-        let fy_off = ch * 65;
-        let nz = vorbis_floor1_decode(r, p, dec.books, dec.floors[fl_idx], floor_y[fy_off..fy_off + 65]);
+        var nz = false;
+        if dec.floor_types[fl_idx] == 0 {
+            let lsp_off = ch * 256;
+            nz = vorbis_floor0_decode(
+                r, p, dec.books, dec.floors0[fl_idx], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256],
+            );
+        } else {
+            let fy_off = ch * 65;
+            nz = vorbis_floor1_decode(r, p, dec.books, dec.floors[fl_idx], floor_y[fy_off..fy_off + 65]);
+        }
+        floor_nz[ch] = nz;
         no_decode[ch] = !nz;
     }
 
@@ -1348,13 +1576,30 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
         guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
         guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
-        if no_decode[ch] {
+        if !floor_nz[ch] {
             vorbis_zero_f32(dec.cur_pcm[..], cur_n);
         } else {
             let sp_off = ch * VORBIS_MAX_HALF_BLOCK;
-            let fy_off = ch * 65;
             let ch_spec = dec.spec[sp_off..sp_off + VORBIS_MAX_HALF_BLOCK];
-            vorbis_floor1_apply(dec.floors[fl_idx], floor_y[fy_off..fy_off + 65], ch_spec, n2);
+            if dec.floor_types[fl_idx] == 0 {
+                let lsp_off = ch * 256;
+                if mode.blockflag == 0 {
+                    if dec.f0_map0_fl != fl_idx {
+                        vorbis_floor0_build_map(dec.floors0[fl_idx], n2, dec.f0_map0[..]);
+                        dec.f0_map0_fl = fl_idx;
+                    }
+                    vorbis_floor0_apply(dec.floors0[fl_idx], dec.f0_map0[..], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256], ch_spec, n2);
+                } else {
+                    if dec.f0_map1_fl != fl_idx {
+                        vorbis_floor0_build_map(dec.floors0[fl_idx], n2, dec.f0_map1[..]);
+                        dec.f0_map1_fl = fl_idx;
+                    }
+                    vorbis_floor0_apply(dec.floors0[fl_idx], dec.f0_map1[..], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256], ch_spec, n2);
+                }
+            } else {
+                let fy_off = ch * 65;
+                vorbis_floor1_apply(dec.floors[fl_idx], floor_y[fy_off..fy_off + 65], ch_spec, n2);
+            }
             if mode.blockflag == 0 {
                 vorbis_imdct(ch_spec, cur_n, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..], dec.work_re[..], dec.work_im[..], dec.cur_pcm[..]);
             } else {

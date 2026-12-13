@@ -8,6 +8,7 @@ import std;
 
 import codec.types;
 import codec.bitreader;
+import codec.adpcm;
 import codec.wav;
 import codec.aiff;
 import codec.dsd;

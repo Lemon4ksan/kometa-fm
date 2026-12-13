@@ -5164,6 +5164,536 @@ fn test_elementary_stage2_pipelines() {
     verify_elem_pipeline(MPC_SV7_MAIN[..], kometa_codec::AudioFormat.Mpc, 2704);
 }
 
+fn pipe_mkv_push_be16(out: u8[>..]&, v: u16) {
+    out.push(((v >> 8) & 0xFF) as! u8);
+    out.push((v & 0xFF) as! u8);
+}
+
+fn pipe_mkv_push_be32(out: u8[>..]&, v: u32) {
+    out.push(((v >> 24) & 0xFF) as! u8);
+    out.push(((v >> 16) & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+    out.push((v & 0xFF) as! u8);
+}
+
+fn pipe_mkv_push_be64(out: u8[>..]&, v: u64) {
+    pipe_mkv_push_be32(out, (v >> 32) as! u32);
+    pipe_mkv_push_be32(out, (v & 0xFFFF_FFFF) as! u32);
+}
+
+fn pipe_mkv_push_id(out: u8[>..]&, id: u32) {
+    if id <= 0xFF {
+        out.push(id as! u8);
+    } else if id <= 0xFFFF {
+        pipe_mkv_push_be16(out, id as! u16);
+    } else if id <= 0xFFFFFF {
+        out.push(((id >> 16) & 0xFF) as! u8);
+        out.push(((id >> 8) & 0xFF) as! u8);
+        out.push((id & 0xFF) as! u8);
+    } else {
+        pipe_mkv_push_be32(out, id);
+    }
+}
+
+fn pipe_mkv_push_vint(out: u8[>..]&, v: u64) {
+    if v < 0x7F {
+        out.push((0x80 | v) as! u8);
+    } else if v < 0x3FFF {
+        pipe_mkv_push_be16(out, (0x4000 | v) as! u16);
+    } else {
+        out.push((0x10 | ((v >> 24) & 0x0F)) as! u8);
+        out.push(((v >> 16) & 0xFF) as! u8);
+        out.push(((v >> 8) & 0xFF) as! u8);
+        out.push((v & 0xFF) as! u8);
+    }
+}
+
+fn pipe_mkv_begin(out: u8[>..]&, id: u32) -> i64 {
+    pipe_mkv_push_id(out, id);
+    let sz_pos = out.len;
+    pipe_mkv_push_be32(out, 0x1000_0000);
+    return sz_pos;
+}
+
+fn pipe_mkv_end(out: u8[>..]&, sz_pos: i64) {
+    let plen = out.len - (sz_pos + 4);
+    let raw: u32 = 0x1000_0000 | (plen as! u32);
+    out[sz_pos] = ((raw >> 24) & 0xFF) as! u8;
+    out[sz_pos + 1] = ((raw >> 16) & 0xFF) as! u8;
+    out[sz_pos + 2] = ((raw >> 8) & 0xFF) as! u8;
+    out[sz_pos + 3] = (raw & 0xFF) as! u8;
+}
+
+fn pipe_mkv_uint(out: u8[>..]&, id: u32, val: u64) {
+    pipe_mkv_push_id(out, id);
+    if val <= 0xFF {
+        pipe_mkv_push_vint(out, 1);
+        out.push(val as! u8);
+    } else if val <= 0xFFFF {
+        pipe_mkv_push_vint(out, 2);
+        pipe_mkv_push_be16(out, val as! u16);
+    } else if val <= 0xFFFF_FFFF {
+        pipe_mkv_push_vint(out, 4);
+        pipe_mkv_push_be32(out, val as! u32);
+    } else {
+        pipe_mkv_push_vint(out, 8);
+        pipe_mkv_push_be64(out, val);
+    }
+}
+
+fn pipe_mkv_bytes(out: u8[>..]&, id: u32, data: const u8[:]) {
+    pipe_mkv_push_id(out, id);
+    pipe_mkv_push_vint(out, data.len as! u64);
+    out.append(data);
+}
+
+fn pipe_mkv_f64_bits(out: u8[>..]&, id: u32, bits: u64) {
+    pipe_mkv_push_id(out, id);
+    pipe_mkv_push_vint(out, 8);
+    pipe_mkv_push_be64(out, bits);
+}
+
+fn pipe_mkv_build_two_blk(
+    out:         u8[>..]&,
+    codec_id:    const u8[:],
+    sr_bits:     u64,
+    ch:          u64,
+    bps:         u64,
+    delay_ns:    u64,
+    preroll_ns:  u64,
+    def_dur_ns:  u64,
+    priv_bytes:  const u8[:],
+    strip_bytes: const u8[:],
+    b0:          const u8[:],
+    b1:          const u8[:],
+    tc1_ms:      u16,
+) {
+    out.clear();
+    let eb = pipe_mkv_begin(out, kometa::WEBM_ID_EBML);
+    pipe_mkv_uint(out, kometa::WEBM_ID_EBML_VERSION, 1);
+    pipe_mkv_uint(out, kometa::WEBM_ID_EBML_READ_VERSION, 1);
+    pipe_mkv_uint(out, kometa::WEBM_ID_EBML_MAX_ID_LEN, 4);
+    pipe_mkv_uint(out, kometa::WEBM_ID_EBML_MAX_SIZE_LEN, 8);
+    pipe_mkv_bytes(out, kometa::WEBM_ID_DOC_TYPE, "matroska");
+    pipe_mkv_uint(out, kometa::WEBM_ID_DOC_TYPE_VERSION, 4);
+    pipe_mkv_uint(out, kometa::WEBM_ID_DOC_TYPE_READ_VERSION, 2);
+    pipe_mkv_end(out, eb);
+
+    let seg = pipe_mkv_begin(out, kometa::WEBM_ID_SEGMENT);
+    let inf = pipe_mkv_begin(out, kometa::WEBM_ID_INFO);
+    pipe_mkv_uint(out, kometa::WEBM_ID_TIMECODE_SCALE, 1_000_000);
+    pipe_mkv_end(out, inf);
+
+    let trks = pipe_mkv_begin(out, kometa::WEBM_ID_TRACKS);
+    let te = pipe_mkv_begin(out, kometa::WEBM_ID_TRACK_ENTRY);
+    pipe_mkv_uint(out, kometa::WEBM_ID_TRACK_NUMBER, 1);
+    pipe_mkv_uint(out, kometa::WEBM_ID_TRACK_TYPE, 2);
+    pipe_mkv_bytes(out, kometa::WEBM_ID_CODEC_ID, codec_id);
+    if def_dur_ns > 0 { pipe_mkv_uint(out, kometa::WEBM_ID_DEFAULT_DURATION, def_dur_ns); }
+    if delay_ns > 0 { pipe_mkv_uint(out, kometa::WEBM_ID_CODEC_DELAY, delay_ns); }
+    if preroll_ns > 0 { pipe_mkv_uint(out, kometa::WEBM_ID_SEEK_PRE_ROLL, preroll_ns); }
+    if sr_bits != 0 || ch > 0 || bps > 0 {
+        let aud = pipe_mkv_begin(out, kometa::WEBM_ID_AUDIO);
+        if sr_bits != 0 { pipe_mkv_f64_bits(out, kometa::WEBM_ID_SAMPLING_FREQ, sr_bits); }
+        if ch > 0 { pipe_mkv_uint(out, kometa::WEBM_ID_CHANNELS, ch); }
+        if bps > 0 { pipe_mkv_uint(out, kometa::WEBM_ID_BIT_DEPTH, bps); }
+        pipe_mkv_end(out, aud);
+    }
+    if priv_bytes.len > 0 {
+        pipe_mkv_bytes(out, kometa::WEBM_ID_CODEC_PRIVATE, priv_bytes);
+    }
+    if strip_bytes.len > 0 {
+        let ces = pipe_mkv_begin(out, kometa::WEBM_ID_CONTENT_ENCODINGS);
+        let ce = pipe_mkv_begin(out, kometa::WEBM_ID_CONTENT_ENCODING);
+        pipe_mkv_uint(out, kometa::WEBM_ID_CONTENT_ENC_ORDER, 0);
+        pipe_mkv_uint(out, kometa::WEBM_ID_CONTENT_ENC_SCOPE, 1);
+        pipe_mkv_uint(out, kometa::WEBM_ID_CONTENT_ENC_TYPE, 0);
+        let cc = pipe_mkv_begin(out, kometa::WEBM_ID_CONTENT_COMPRESSION);
+        pipe_mkv_uint(out, kometa::WEBM_ID_CONTENT_COMP_ALGO, 3);
+        pipe_mkv_bytes(out, kometa::WEBM_ID_CONTENT_COMP_CFG, strip_bytes);
+        pipe_mkv_end(out, cc);
+        pipe_mkv_end(out, ce);
+        pipe_mkv_end(out, ces);
+    }
+    pipe_mkv_end(out, te);
+    pipe_mkv_end(out, trks);
+
+    let cl = pipe_mkv_begin(out, kometa::WEBM_ID_CLUSTER);
+    pipe_mkv_uint(out, kometa::WEBM_ID_TIMECODE, 0);
+    var sb0: u8[>..] = [];
+    sb0.push(0x81);
+    pipe_mkv_push_be16(sb0, 0);
+    sb0.push(0x80);
+    sb0.append(b0);
+    pipe_mkv_bytes(out, kometa::WEBM_ID_SIMPLE_BLOCK, sb0);
+    if b1.len > 0 {
+        var sb1: u8[>..] = [];
+        sb1.push(0x81);
+        pipe_mkv_push_be16(sb1, tc1_ms);
+        sb1.push(0x80);
+        sb1.append(b1);
+        pipe_mkv_bytes(out, kometa::WEBM_ID_SIMPLE_BLOCK, sb1);
+    }
+    pipe_mkv_end(out, cl);
+    pipe_mkv_end(out, seg);
+}
+
+fn pipe_push_le16_vec(out: u8[>..]&, v: u16) {
+    out.push((v & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+}
+
+fn pipe_push_le32_vec(out: u8[>..]&, v: u32) {
+    out.push((v & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+    out.push(((v >> 16) & 0xFF) as! u8);
+    out.push(((v >> 24) & 0xFF) as! u8);
+}
+
+fn pipe_build_mp4_adpcm(
+    out:          u8[:],
+    entry_tag:    const u8[:],
+    sr_hz:        u32,
+    ch:           u16,
+    v1_spp:       u32,
+    v1_bpp:       u32,
+    v1_bpf:       u32,
+    wave_wf_tag:  u16,
+    wave_extra:   const u8[:],
+    stsz_const:   u32,
+    stsz_count:   u32,
+    stts_delta:   u32,
+    mdat_payload: const u8[:],
+) -> i64 {
+    var pos: i64 = 0;
+    let total_dur: u32 = stsz_count * stts_delta;
+
+    let ft = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "ftyp");
+    pipe_push_tag(out, pos, "qt  ");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "qt  ");
+    write_be32_at(out, ft, (pos - ft) as! u32);
+
+    let mv = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "moov");
+    let mh = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "mvhd");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_zeros(out, pos, 8);
+    pipe_push_be32(out, pos, sr_hz);
+    pipe_push_be32(out, pos, total_dur);
+    pipe_push_be32(out, pos, 0x00010000);
+    pipe_push_be16(out, pos, 0x0100);
+    pipe_push_zeros(out, pos, 70);
+    pipe_push_be32(out, pos, 2);
+    write_be32_at(out, mh, (pos - mh) as! u32);
+
+    let tk = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "trak");
+    let th = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "tkhd");
+    pipe_push_be32(out, pos, 7);
+    pipe_push_zeros(out, pos, 8);
+    pipe_push_be32(out, pos, 1);
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, total_dur);
+    pipe_push_zeros(out, pos, 60);
+    write_be32_at(out, th, (pos - th) as! u32);
+
+    let md = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "mdia");
+    let mhd = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "mdhd");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_zeros(out, pos, 8);
+    pipe_push_be32(out, pos, sr_hz);
+    pipe_push_be32(out, pos, total_dur);
+    pipe_push_be32(out, pos, 0x55C40000);
+    write_be32_at(out, mhd, (pos - mhd) as! u32);
+
+    let hd = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "hdlr");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "soun");
+    pipe_push_zeros(out, pos, 13);
+    write_be32_at(out, hd, (pos - hd) as! u32);
+
+    let mf = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "minf");
+    let sb = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "stbl");
+
+    let sd = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "stsd");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, 1);
+    let ent = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, entry_tag);
+    pipe_push_zeros(out, pos, 6);
+    pipe_push_be16(out, pos, 1);
+    pipe_push_be16(out, pos, 1); // version = 1
+    pipe_push_zeros(out, pos, 6);
+    pipe_push_be16(out, pos, ch);
+    pipe_push_be16(out, pos, 16);
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, sr_hz << 16);
+    pipe_push_be32(out, pos, v1_spp);
+    pipe_push_be32(out, pos, v1_bpp);
+    pipe_push_be32(out, pos, v1_bpf);
+    pipe_push_be32(out, pos, 2);
+    if wave_wf_tag != 0 {
+        let wv = pos;
+        pipe_push_be32(out, pos, 0);
+        pipe_push_tag(out, pos, "wave");
+        let fr = pos;
+        pipe_push_be32(out, pos, 0);
+        pipe_push_tag(out, pos, "frma");
+        pipe_push_tag(out, pos, entry_tag);
+        write_be32_at(out, fr, (pos - fr) as! u32);
+        let wf = pos;
+        pipe_push_be32(out, pos, 0);
+        pipe_push_tag(out, pos, entry_tag);
+        var wfv: u8[>..] = [];
+        pipe_push_le16_vec(wfv, wave_wf_tag);
+        pipe_push_le16_vec(wfv, ch);
+        pipe_push_le32_vec(wfv, sr_hz);
+        pipe_push_le32_vec(wfv, (sr_hz * v1_bpf) / (max(1, v1_spp as i64) as! u32));
+        pipe_push_le16_vec(wfv, v1_bpf as! u16);
+        pipe_push_le16_vec(wfv, 4);
+        pipe_push_le16_vec(wfv, wave_extra.len as! u16);
+        wfv.append(wave_extra);
+        pipe_push_tag(out, pos, wfv[..]);
+        write_be32_at(out, wf, (pos - wf) as! u32);
+        pipe_push_be32(out, pos, 8);
+        pipe_push_be32(out, pos, 0);
+        write_be32_at(out, wv, (pos - wv) as! u32);
+    }
+    write_be32_at(out, ent, (pos - ent) as! u32);
+    write_be32_at(out, sd, (pos - sd) as! u32);
+
+    let tt = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "stts");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, 1);
+    pipe_push_be32(out, pos, stsz_count);
+    pipe_push_be32(out, pos, stts_delta);
+    write_be32_at(out, tt, (pos - tt) as! u32);
+
+    let sc = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "stsc");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, 1);
+    pipe_push_be32(out, pos, 1);
+    pipe_push_be32(out, pos, stsz_count);
+    pipe_push_be32(out, pos, 1);
+    write_be32_at(out, sc, (pos - sc) as! u32);
+
+    let sz = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "stsz");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, stsz_const);
+    pipe_push_be32(out, pos, stsz_count);
+    write_be32_at(out, sz, (pos - sz) as! u32);
+
+    let co = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "stco");
+    pipe_push_be32(out, pos, 0);
+    pipe_push_be32(out, pos, 1);
+    let co_patch = pos;
+    pipe_push_be32(out, pos, 0);
+    write_be32_at(out, co, (pos - co) as! u32);
+
+    write_be32_at(out, sb, (pos - sb) as! u32);
+    write_be32_at(out, mf, (pos - mf) as! u32);
+    write_be32_at(out, md, (pos - md) as! u32);
+    write_be32_at(out, tk, (pos - tk) as! u32);
+    write_be32_at(out, mv, (pos - mv) as! u32);
+
+    let dt = pos;
+    pipe_push_be32(out, pos, 0);
+    pipe_push_tag(out, pos, "mdat");
+    write_be32_at(out, co_patch, pos as! u32);
+    pipe_push_tag(out, pos, mdat_payload);
+    write_be32_at(out, dt, (pos - dt) as! u32);
+    return pos;
+}
+
+fn test_mkv_and_adpcm_stage2_pipelines() {
+    var mkv: u8[>..] = [];
+
+    // 1. MKV A_AC3 with ContentCompAlgo=3 header stripping (0x0B 0x77 stripped from blocks)
+    let ac3_strip: u8[2] = [0x0B, 0x77];
+    pipe_mkv_build_two_blk(
+        mkv, "A_AC3", 0x40E7_7000_0000_0000, 2, 0, 0, 0, 32_000_000, "", ac3_strip[..],
+        AC3_ST48[2..768], AC3_ST48[770..1536], 32,
+    );
+    let fr_ac3, _, r_ac3 = stream_container_full(mkv[..], 17, 211);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Ac3 && fr_ac3 == 3072 && r_ac3 > 0.05);
+
+    // 2. MKV A_EAC3
+    pipe_mkv_build_two_blk(
+        mkv, "A_EAC3", 0x40E7_7000_0000_0000, 2, 0, 0, 0, 32_000_000, "", "",
+        EAC3_ST48_LOW[..384], EAC3_ST48_LOW[384..768], 32,
+    );
+    let fr_ec3, _, r_ec3 = stream_container_full(mkv[..], 17, 211);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Eac3 && fr_ec3 == 3072 && r_ec3 > 0.05);
+
+    // 3. MKV A_AAC/MPEG4/LC without CodecPrivate (uses synthesized ASC)
+    let mp4_info, mp4_st = kometa::mp4_parse(VEC_PIPE_MP4_AAC[..]);
+    assert(mp4_st.ok());
+    var mp4_cur, mp4_ok = kometa::mp4_open_samples(VEC_PIPE_MP4_AAC[..], mp4_info);
+    assert(mp4_ok);
+    let aac_s0, aac_st0 = mp4_cur.next(VEC_PIPE_MP4_AAC[..]);
+    let aac_s1, aac_st1 = mp4_cur.next(VEC_PIPE_MP4_AAC[..]);
+    assert(aac_st0.ok() && aac_st1.ok());
+    pipe_mkv_build_two_blk(
+        mkv, "A_AAC/MPEG4/LC", 0x40D7_7000_0000_0000, 2, 0, 0, 0, 42_666_666, "", "",
+        aac_s0.slice(VEC_PIPE_MP4_AAC[..]), aac_s1.slice(VEC_PIPE_MP4_AAC[..]), 43,
+    );
+    let fr_aac, _, r_aac = stream_container_full(mkv[..], 17, 211);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.AacAdts && fr_aac == 2048 && r_aac > 0.001);
+
+    // 4. MKV A_MPEG/L3
+    let m0_off, m0_hdr, m0_ok = kometa_codec::mp3_find_sync(VEC_PIPE_MP3_TINY[..], 0);
+    assert(m0_ok);
+    let m1_off, m1_hdr, m1_ok = kometa_codec::mp3_find_sync(VEC_PIPE_MP3_TINY[..], m0_off + m0_hdr.frame_bytes);
+    assert(m1_ok);
+    pipe_mkv_build_two_blk(
+        mkv, "A_MPEG/L3", 0x40E5_8880_0000_0000, 2, 0, 0, 0, 26_122_449, "", "",
+        VEC_PIPE_MP3_TINY[m0_off..m0_off + m0_hdr.frame_bytes],
+        VEC_PIPE_MP3_TINY[m1_off..m1_off + m1_hdr.frame_bytes],
+        26,
+    );
+    let fr_mp3, _, _ = stream_container_full(mkv[..], 17, 211);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Mp3 && fr_mp3 == 2304);
+
+    // 5. MKV A_ALAC
+    var alac_priv: u8[28] = [0; 28];
+    alac_priv[4..28].copy_from(V16_UNCOMP_COOKIE[..]);
+    pipe_mkv_build_two_blk(
+        mkv, "A_ALAC", 0x40E5_8880_0000_0000, 2, 16, 0, 0, 0, alac_priv[..], "",
+        V16_UNCOMP_PKT_0[..], V16_UNCOMP_PKT_0[0..0], 0,
+    );
+    let fr_alac, _, r_alac = stream_container_full(mkv[..], 17, 257);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Alac && fr_alac == 512 && r_alac > 0.05);
+
+    // 6. MKV A_PCM/INT/LIT + A_PCM/INT/BIG
+    let pcm_le: u8[8] = [0x00, 0x40, 0x00, 0xC0, 0x00, 0x40, 0x00, 0xC0];
+    pipe_mkv_build_two_blk(
+        mkv, "A_PCM/INT/LIT", 0x40E7_7000_0000_0000, 2, 16, 0, 0, 0, "", "",
+        pcm_le[..], pcm_le[..], 1,
+    );
+    let fr_pcm, _, _ = stream_container_full(mkv[..], 13, 64);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Pcm && fr_pcm == 4);
+
+    // 7. MKV A_MS/ACM (0x0002 MS-ADPCM) + ContentCompAlgo=3 header stripping + partial block splitting
+    var wf: u8[>..] = [];
+    pipe_push_le16_vec(wf, 0x0002);
+    pipe_push_le16_vec(wf, 1);
+    pipe_push_le32_vec(wf, 8000);
+    pipe_push_le32_vec(wf, 12000);
+    pipe_push_le16_vec(wf, 9);
+    pipe_push_le16_vec(wf, 4);
+    pipe_push_le16_vec(wf, 12); // cbSize = 12 (spb + nNumCoef=2 + 2 pairs)
+    pipe_push_le16_vec(wf, 6);
+    pipe_push_le16_vec(wf, 2);
+    pipe_push_le16_vec(wf, 256); pipe_push_le16_vec(wf, 0);
+    pipe_push_le16_vec(wf, 512); pipe_push_le16_vec(wf, 0xFF00);
+    let ms_strip: u8[2] = [0x00, 0x00];
+    let ms_b0:    u8[7] = [0x01, 0xC8, 0x00, 0x64, 0x00, 0x12, 0xF0]; // [0x00,0x00] + ms_b0 -> 9B MS-ADPCM blk
+    pipe_mkv_build_two_blk(
+        mkv, "A_MS/ACM", 0x40BF_4000_0000_0000, 1, 4, 0, 0, 750_000, wf[..], ms_strip[..],
+        ms_b0[..], ms_b0[..], 1,
+    );
+    kometa::pipeline_init(g_pipe, kometa::StreamPipelineConfig { .. });
+    g_dec.reset();
+    assert(g_pipe.feed_bytes(mkv[..]) == mkv.len);
+    g_pipe.mark_eos();
+    var ms_got: i64 = 0;
+    loop {
+        let rm = g_pipe.decode_step(g_dec, g_pcm[..3]);
+        assert(rm.err.ok());
+        if rm.frames_written == 0 && rm.bytes_consumed == 0 { break; }
+        ms_got += rm.frames_written;
+    }
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Wav && ms_got == 12);
+
+    // 8. MKV headerless A_OPUS + CodecDelay (6.5 ms = 312 samples) + SeekPreRoll (80 ms)
+    let op_sil: u8[3] = [0xFC, 0xFF, 0xFE];
+    pipe_mkv_build_two_blk(
+        mkv, "A_OPUS", 0x40E7_7000_0000_0000, 2, 0, 6_500_000, 80_000_000, 20_000_000, "", "",
+        op_sil[..], op_sil[..], 20,
+    );
+    let fr_op0, _, _ = stream_container_full(mkv[..], 17, 256);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.OggOpus && fr_op0 == 1608);
+    assert(g_pipe.seek_to_ms(g_dec, 0).ok());
+    assert(g_dec.opus_ref().skip_remaining == 312);
+    assert(g_pipe.seek_to_ms(g_dec, 25).ok());
+    let sk_op = g_pipe.decode_step(g_dec, g_pcm[..]);
+    assert(sk_op.err.ok() && sk_op.frames_written == 720);
+
+    // 9. MP4 QuickTime ima4 (packet split + tail drain + seek_to_ms) & ms\x00\x02 (stsz=1 + seek_to_ms)
+    var mp4_buf: u8[8192] = [0; 8192];
+    var qt_dat:  u8[68]   = [0; 68];
+    qt_dat[0] = 0x00; qt_dat[1] = 0x10; qt_dat[2] = 0x11; qt_dat[3] = 0x22;
+    qt_dat[34] = 0x01; qt_dat[35] = 0x10; qt_dat[36] = 0x33; qt_dat[37] = 0x44;
+    let ima4_len = pipe_build_mp4_adpcm(
+        mp4_buf[..], "ima4", 44100, 1, 64, 34, 34, 0, qt_dat[0..0], 34, 2, 64, qt_dat[..],
+    );
+    kometa::pipeline_init(g_pipe, kometa::StreamPipelineConfig { .. });
+    g_dec.reset();
+    assert(g_pipe.feed_bytes(mp4_buf[..ima4_len]) == ima4_len);
+    g_pipe.mark_eos();
+    var ima4_got: i64 = 0;
+    loop {
+        let ri = g_pipe.decode_step(g_dec, g_pcm[..32]);
+        assert(ri.err.ok());
+        if ri.frames_written == 0 && ri.bytes_consumed == 0 { break; }
+        ima4_got += ri.frames_written;
+    }
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Aiff && ima4_got == 128);
+    assert(g_pipe.seek_to_ms(g_dec, 1).ok());
+    let ski = g_pipe.decode_step(g_dec, g_pcm[..]);
+    assert(ski.err.ok() && ski.frames_written > 0);
+
+    let ms_extra: u8[12] = [
+        6, 0, 2, 0,
+        0x00, 0x01, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0xFF,
+    ];
+    let ms_mdat: u8[18] = [
+        0, 0x00, 0x01, 0xC8, 0x00, 0x64, 0x00, 0x12, 0xF0,
+        1, 0x10, 0x00, 0x9C, 0xFF, 0x38, 0xFF, 0x01, 0x00,
+    ];
+    let mp4_ms_len = pipe_build_mp4_adpcm(
+        mp4_buf[..], "ms\x00\x02", 8000, 1, 6, 9, 9, 0x0002, ms_extra[..], 1, 12, 1, ms_mdat[..],
+    );
+    let fr_mp4_ms, _, _ = stream_container_full(mp4_buf[..mp4_ms_len], 13, 64);
+    assert(g_dec.info().format == kometa_codec::AudioFormat.Wav && fr_mp4_ms == 12);
+    assert(g_pipe.seek_to_ms(g_dec, 1).ok());
+    let sk_ms = g_pipe.decode_step(g_dec, g_pcm[..]);
+    assert(sk_ms.err.ok() && sk_ms.frames_written == 6);
+    assert(g_pcm[0] < -0.005 && g_pcm[0] > -0.007);
+}
+
 fn main() {
     test_icy_live_sliding_and_cp1251();
     test_mp4_fmp4_pipelines();
@@ -5173,5 +5703,6 @@ fn main() {
     test_mp4_stage2_pipelines();
     test_asf_stage2_pipelines();
     test_elementary_stage2_pipelines();
+    test_mkv_and_adpcm_stage2_pipelines();
     print("stream pipeline tests ok\n");
 }

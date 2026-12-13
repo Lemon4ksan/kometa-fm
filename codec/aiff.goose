@@ -8,6 +8,7 @@ namespace kometa_codec;
 import std;
 import binary;
 import .types;
+import .adpcm;
 
 // Supported raw PCM and G.711 sample encodings shared across AIFF/AIFC and MP4 LPCM.
 enum PcmSampleEncoding {
@@ -39,18 +40,22 @@ const AIFF_MAX_CHANNELS:      u16 = 8;
 const AIFF_MIN_SAMPLE_RATE:   u32 = 1;
 const AIFF_MAX_SAMPLE_RATE:   u32 = 768000;
 
-const AIFF_COMP_NONE:    u32 = 0x4E4F4E45; // "NONE"
-const AIFF_COMP_TWOS:    u32 = 0x74776F73; // "twos"
-const AIFF_COMP_SOWT:    u32 = 0x736F7774; // "sowt"
-const AIFF_COMP_RAW:     u32 = 0x72617720; // "raw "
-const AIFF_COMP_FL32:    u32 = 0x666C3332; // "fl32"
-const AIFF_COMP_FL32_UC: u32 = 0x464C3332; // "FL32"
-const AIFF_COMP_FL64:    u32 = 0x666C3634; // "fl64"
-const AIFF_COMP_FL64_UC: u32 = 0x464C3634; // "FL64"
-const AIFF_COMP_ULAW:    u32 = 0x756C6177; // "ulaw"
-const AIFF_COMP_ULAW_UC: u32 = 0x554C4157; // "ULAW"
-const AIFF_COMP_ALAW:    u32 = 0x616C6177; // "alaw"
-const AIFF_COMP_ALAW_UC: u32 = 0x414C4157; // "ALAW"
+const AIFF_COMP_NONE:            u32 = 0x4E4F4E45; // "NONE"
+const AIFF_COMP_TWOS:            u32 = 0x74776F73; // "twos"
+const AIFF_COMP_SOWT:            u32 = 0x736F7774; // "sowt"
+const AIFF_COMP_RAW:             u32 = 0x72617720; // "raw "
+const AIFF_COMP_FL32:            u32 = 0x666C3332; // "fl32"
+const AIFF_COMP_FL32_UC:         u32 = 0x464C3332; // "FL32"
+const AIFF_COMP_FL64:            u32 = 0x666C3634; // "fl64"
+const AIFF_COMP_FL64_UC:         u32 = 0x464C3634; // "FL64"
+const AIFF_COMP_ULAW:            u32 = 0x756C6177; // "ulaw"
+const AIFF_COMP_ULAW_UC:         u32 = 0x554C4157; // "ULAW"
+const AIFF_COMP_ALAW:            u32 = 0x616C6177; // "alaw"
+const AIFF_COMP_ALAW_UC:         u32 = 0x414C4157; // "ALAW"
+const AIFF_COMP_IN24:            u32 = 0x696E3234; // "in24"
+const AIFF_COMP_IN32:            u32 = 0x696E3332; // "in32"
+const AIFF_COMP_IMA4:            u32 = 0x696D6134; // "ima4"
+const AIFF_IMA4_MAX_PKT_SAMPLES: i64 = ADPCM_QT_IMA4_SAMPLES_PER_PACKET * ADPCM_MAX_CHANNELS;
 
 const PCM_INV_I8:      f32 = 1.0 / 128.0;
 const PCM_INV_I16:     f32 = 1.0 / 32768.0;
@@ -181,7 +186,7 @@ checkfree fn pcm_decode_16(src: const u8[:], out: f32[:], count: i64, big_endian
     guard count >= 0 && count <= out.len && count <= src.len / 2 else { return; }
     for i in 0..count {
         let p = i * 2;
-        guard p >= 0 && p + 1 < src.len else { return; }
+        guard p >= 0 && p < src.len && p + 1 < src.len else { return; }
         let b0:  u16 = src[p];
         let b1:  u16 = src[p + 1];
         let raw: u16 = if big_endian { (b0 << 8) | b1 } else { b0 | (b1 << 8) };
@@ -194,7 +199,7 @@ checkfree fn pcm_decode_24(src: const u8[:], out: f32[:], count: i64, big_endian
     guard count >= 0 && count <= out.len && count <= src.len / 3 else { return; }
     for i in 0..count {
         let p = i * 3;
-        guard p >= 0 && p + 2 < src.len else { return; }
+        guard p >= 0 && p < src.len && p + 2 < src.len else { return; }
         let b0:      u32 = src[p];
         let b1:      u32 = src[p + 1];
         let b2:      u32 = src[p + 2];
@@ -206,7 +211,7 @@ checkfree fn pcm_decode_24(src: const u8[:], out: f32[:], count: i64, big_endian
 }
 
 inline fn pcm_read_u32(src: const u8[:], p: i64, big_endian: bool) -> u32 {
-    guard p >= 0 && p + 3 < src.len else { return 0; }
+    guard p >= 0 && p < src.len && p + 3 < src.len else { return 0; }
     let b0: u32 = src[p];
     let b1: u32 = src[p + 1];
     let b2: u32 = src[p + 2];
@@ -236,7 +241,7 @@ checkfree fn pcm_decode_f64(src: const u8[:], out: f32[:], count: i64, big_endia
     guard count >= 0 && count <= out.len && count <= src.len / 8 else { return; }
     for i in 0..count {
         let p = i * 8;
-        guard p >= 0 && p + 7 < src.len else { return; }
+        guard p >= 0 && p < src.len && p + 7 < src.len else { return; }
         let b0: u32 = src[p];
         let b1: u32 = src[p + 1];
         let b2: u32 = src[p + 2];
@@ -311,6 +316,7 @@ fn pcm_decode_samples_f32(
 // Parsed AIFF / AIFF-C stream metadata and sound-data chunk layout.
 struct AiffHeader {
     is_aifc:         bool              = false,
+    is_ima4:         bool              = false,
     fver_timestamp:  u32               = 0,
     compression:     u32               = AIFF_COMP_NONE,
     encoding:        PcmSampleEncoding = PcmSampleEncoding.Unknown,
@@ -327,9 +333,13 @@ struct AiffHeader {
 
 // Streaming AIFF / AIFF-C decoder tracking byte progress through the `"SSND"` payload.
 struct AiffDecoder {
-    header:      AiffHeader = AiffHeader { .. },
-    bytes_read:  u64        = 0,
-    initialized: bool       = false,
+    header:       AiffHeader                     = AiffHeader { .. },
+    bytes_read:   u64                            = 0,
+    initialized:  bool                           = false,
+    ima4_state:   AdpcmImaQtState                = AdpcmImaQtState { .. },
+    ima4_pkt_buf: f32[AIFF_IMA4_MAX_PKT_SAMPLES] = [0.0; AIFF_IMA4_MAX_PKT_SAMPLES],
+    ima4_pkt_pos: u8                             = 0,
+    ima4_pkt_len: u8                             = 0,
 }
 
 inline fn aiff_match_fourcc(src: const u8[:], off: i64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
@@ -412,11 +422,26 @@ fn aiff_resolve_encoding(is_aifc: bool, comp: u32, sample_size: u16) -> PcmSampl
         if sample_size == 8 || sample_size == 16 { return PcmSampleEncoding.G711Alaw, 16, CodecError.None; }
         return PcmSampleEncoding.Unknown, 0, CodecError.UnsupportedBitDepth;
     }
+    if comp == AIFF_COMP_IN24 {
+        if sample_size == 24 { return PcmSampleEncoding.PcmI24Be, 24, CodecError.None; }
+        return PcmSampleEncoding.Unknown, 0, CodecError.UnsupportedBitDepth;
+    }
+    if comp == AIFF_COMP_IN32 {
+        if sample_size == 32 { return PcmSampleEncoding.PcmI32Be, 32, CodecError.None; }
+        return PcmSampleEncoding.Unknown, 0, CodecError.UnsupportedBitDepth;
+    }
     return PcmSampleEncoding.Unknown, 0, CodecError.UnsupportedFormat;
 }
 
 fn aiff_finalize_frames(hdr: AiffHeader&, comm_frames: u64, raw_ssnd_bytes: u64) {
     let ba_u64: u64 = hdr.block_align;
+    if hdr.is_ima4 {
+        let ssnd_pkts: u64 = if ba_u64 > 0 { raw_ssnd_bytes / ba_u64 } else { 0 };
+        let packets:   u64 = if comm_frames > 0 && comm_frames <= ssnd_pkts { comm_frames } else { ssnd_pkts };
+        hdr.data_size = packets * ba_u64;
+        hdr.total_frames = packets * (ADPCM_QT_IMA4_SAMPLES_PER_PACKET as u64);
+        return;
+    }
     if comm_frames > 0 && ba_u64 > 0 && comm_frames <= raw_ssnd_bytes / ba_u64 {
         hdr.data_size = comm_frames * ba_u64;
         hdr.total_frames = comm_frames;
@@ -443,9 +468,24 @@ fn aiff_parse_comm(src: const u8[:], payload_off: i64, chunk_size_u32: u32, hdr:
     }
 
     let comp: u32 = if hdr.is_aifc { codec_read_be_u32(src, payload_off + 18) } else { AIFF_COMP_NONE };
+    if hdr.is_aifc && comp == AIFF_COMP_IMA4 {
+        guard sample_size == 4 || sample_size == 16 else {
+            return 0, CodecError.UnsupportedBitDepth;
+        }
+        hdr.is_ima4 = true;
+        hdr.compression = comp;
+        hdr.encoding = PcmSampleEncoding.Unknown;
+        hdr.sample_rate = sr;
+        hdr.channels = channels as u8;
+        hdr.bits_per_sample = 4;
+        hdr.block_align = (channels * ADPCM_QT_IMA4_PACKET_BYTES_PER_CH) as u16;
+        return num_frames, CodecError.None;
+    }
+
     let enc, eff_bits, enc_err = aiff_resolve_encoding(hdr.is_aifc, comp, sample_size);
     guard enc_err.ok() else { return 0, enc_err; }
 
+    hdr.is_ima4 = false;
     hdr.compression = comp;
     hdr.encoding = enc;
     hdr.sample_rate = sr;
@@ -480,7 +520,7 @@ fn aiff_parse_ssnd(
 
 // Parses an AIFF or AIFF-C header through `"FVER"`, `"COMM"`, and `"SSND"` chunks.
 // Supports both `"AIFF"` and `"AIFC"` (`NONE`, `twos`, `sowt`, `raw `, `fl32`/`FL32`, `fl64`/`FL64`,
-// `ulaw`/`ULAW`, `alaw`/`ALAW`), 1..8 channels, `SSND` offset/blockSize, and odd-chunk padding.
+// `ulaw`/`ULAW`, `alaw`/`ALAW`, `in24`, `in32`, `ima4`), 1..8 channels, `SSND` offset/blockSize, and odd-chunk padding.
 //
 // Example:
 //   let hdr, err = kometa_codec::aiff_parse_header(aiff_bytes);
@@ -579,7 +619,16 @@ fn aiff_init(src: const u8[:]) -> AiffDecoder, CodecError {
         header:      hdr,
         bytes_read:  0,
         initialized: true,
+        ..
     }, CodecError.None;
+}
+
+// Resets streaming read position and QuickTime `ima4` predictor/packet state.
+fn flush(dec: AiffDecoder&) {
+    dec.bytes_read = 0;
+    dec.ima4_state.reset();
+    dec.ima4_pkt_pos = 0;
+    dec.ima4_pkt_len = 0;
 }
 
 // Returns the unified `AudioStreamInfo` contract (leaves `format: AudioFormat.Unknown` for Stage-2).
@@ -593,14 +642,102 @@ fn to_audio_info(dec: const AiffDecoder&) -> AudioStreamInfo {
     };
 }
 
+fn aiff_decode_ima4(dec: AiffDecoder&, pcm_bytes: const u8[:], out_f32: f32[:]) -> DecodeResult {
+    let ch: i64 = dec.header.channels;
+    guard ch >= 1 && ch <= AIFF_MAX_CHANNELS && dec.header.block_align == ch * ADPCM_QT_IMA4_PACKET_BYTES_PER_CH else {
+        return DecodeResult { err: CodecError.InvalidHeader };
+    }
+    let out_cap_frames: i64 = out_f32.len / ch;
+    guard out_cap_frames > 0 else {
+        return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.OutputBufferTooSmall };
+    }
+    if dec.bytes_read >= dec.header.data_size && dec.ima4_pkt_pos >= dec.ima4_pkt_len {
+        return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
+    }
+
+    let pkt_bytes:     i64 = dec.header.block_align;
+    let pkt_bytes_u64: u64 = dec.header.block_align;
+    var frames_written: i64 = 0;
+    var bytes_consumed: i64 = 0;
+    var src_off:        i64 = 0;
+
+    while frames_written < out_cap_frames {
+        if dec.ima4_pkt_pos < dec.ima4_pkt_len {
+            let avail_pkt: i64 = (dec.ima4_pkt_len as i64) - dec.ima4_pkt_pos;
+            let need_frames = out_cap_frames - frames_written;
+            let take = if avail_pkt < need_frames { avail_pkt } else { need_frames };
+            let src_s = dec.ima4_pkt_pos * ch;
+            let dst_s = frames_written * ch;
+            let copy_s = take * ch;
+            for i in 0..copy_s {
+                out_f32[dst_s + i] = dec.ima4_pkt_buf[src_s + i];
+            }
+            dec.ima4_pkt_pos = (dec.ima4_pkt_pos + take) as! u8;
+            if dec.ima4_pkt_pos >= dec.ima4_pkt_len {
+                dec.ima4_pkt_pos = 0;
+                dec.ima4_pkt_len = 0;
+            }
+            frames_written += take;
+            continue;
+        }
+
+        let rem_data_u64: u64 = if dec.header.data_size > dec.bytes_read {
+            dec.header.data_size - dec.bytes_read
+        } else {
+            0
+        };
+        if rem_data_u64 < pkt_bytes_u64 {
+            break;
+        }
+        if pcm_bytes.len - src_off < pkt_bytes {
+            if frames_written > 0 || bytes_consumed > 0 {
+                break;
+            }
+            return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.NeedMoreInput };
+        }
+
+        let rem_out_frames = out_cap_frames - frames_written;
+        let pkt_slice = pcm_bytes[src_off..src_off + pkt_bytes];
+        if rem_out_frames >= ADPCM_QT_IMA4_SAMPLES_PER_PACKET {
+            let nf, perr = adpcm_ima_qt_decode_packet(dec.ima4_state, pkt_slice, ch, out_f32[frames_written * ch..]);
+            guard perr.ok() else {
+                if frames_written > 0 || bytes_consumed > 0 { break; }
+                return DecodeResult { bytes_consumed: 0, frames_written: 0, err: perr };
+            }
+            frames_written += nf;
+        } else {
+            let nf, perr = adpcm_ima_qt_decode_packet(dec.ima4_state, pkt_slice, ch, dec.ima4_pkt_buf[..]);
+            guard perr.ok() else {
+                if frames_written > 0 || bytes_consumed > 0 { break; }
+                return DecodeResult { bytes_consumed: 0, frames_written: 0, err: perr };
+            }
+            dec.ima4_pkt_pos = 0;
+            dec.ima4_pkt_len = nf as! u8;
+        }
+        src_off += pkt_bytes;
+        bytes_consumed += pkt_bytes;
+        dec.bytes_read += pkt_bytes_u64;
+    }
+
+    return DecodeResult {
+        bytes_consumed: bytes_consumed,
+        frames_written: frames_written,
+        err:            CodecError.None,
+    };
+}
+
 // Decodes complete whole frames from `pcm_bytes` into interleaved normalized `f32` samples in `out_f32`.
-// Respects `header.data_size - bytes_read`, avoids consuming partial frames, and sanitizes NaN/Inf floats.
+// Respects `header.data_size - bytes_read`, avoids consuming partial frames, supports AIFF-C `ima4`,
+// and sanitizes NaN/Inf floats.
 //
 // Example:
 //   let res = dec.decode_pcm(aiff_bytes[dec.header.data_offset..], out_buf);
 fn decode_pcm(dec: AiffDecoder&, pcm_bytes: const u8[:], out_f32: f32[:]) -> DecodeResult {
     guard dec.initialized && dec.header.block_align > 0 && dec.header.channels > 0 else {
         return DecodeResult { err: CodecError.InvalidHeader };
+    }
+    if dec.header.is_ima4 {
+        return aiff_decode_ima4(dec, pcm_bytes, out_f32);
     }
     if dec.bytes_read >= dec.header.data_size {
         return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
@@ -649,8 +786,8 @@ fn decode_pcm(dec: AiffDecoder&, pcm_bytes: const u8[:], out_f32: f32[:]) -> Dec
     };
 }
 
-// Seeks to `target_frame` (clamped to `header.total_frames`) in O(1) time.
-// Updates `dec.bytes_read` and returns `(actual_frame, data_byte_offset, err)`.
+// Seeks to `target_frame` (clamped to `header.total_frames`, packet-aligned for `ima4`) in O(1) time.
+// Updates `dec.bytes_read`, resets `ima4` predictor state, and returns `(actual_frame, data_byte_offset, err)`.
 //
 // Example:
 //   let frame, data_off, err = aiff_dec.seek_to_frame(4410);
@@ -658,17 +795,38 @@ fn seek_to_frame(dec: AiffDecoder&, target_frame: u64) -> u64, i64, CodecError {
     guard dec.initialized && dec.header.block_align > 0 else {
         return 0, 0, CodecError.InvalidHeader;
     }
+    dec.ima4_state.reset();
+    dec.ima4_pkt_pos = 0;
+    dec.ima4_pkt_len = 0;
+
     let total = dec.header.total_frames;
-    let actual = if target_frame > total { total } else { target_frame };
-    let align_u64:  u64 = dec.header.block_align;
+    let clamped = if target_frame > total { total } else { target_frame };
+    let align_u64: u64 = dec.header.block_align;
+
+    if dec.header.is_ima4 {
+        let spb:      u64 = ADPCM_QT_IMA4_SAMPLES_PER_PACKET as u64;
+        let pkt_idx:  u64 = clamped / spb;
+        let actual:   u64 = pkt_idx * spb;
+        let max_pkts: u64 = 0x7FFF_FFFF_FFFF_FFFF / align_u64;
+        guard pkt_idx <= max_pkts else {
+            return 0, 0, CodecError.InvalidHeader;
+        }
+        let byte_off_u64: u64 = pkt_idx * align_u64;
+        guard byte_off_u64 <= dec.header.data_size else {
+            return 0, 0, CodecError.InvalidHeader;
+        }
+        dec.bytes_read = byte_off_u64;
+        return actual, byte_off_u64 as! i64, CodecError.None;
+    }
+
     let max_frames: u64 = 0x7FFF_FFFF_FFFF_FFFF / align_u64;
-    guard actual <= max_frames else {
+    guard clamped <= max_frames else {
         return 0, 0, CodecError.InvalidHeader;
     }
-    let byte_off_u64: u64 = actual * align_u64;
+    let byte_off_u64: u64 = clamped * align_u64;
     guard byte_off_u64 <= dec.header.data_size else {
         return 0, 0, CodecError.InvalidHeader;
     }
     dec.bytes_read = byte_off_u64;
-    return actual, byte_off_u64 as! i64, CodecError.None;
+    return clamped, byte_off_u64 as! i64, CodecError.None;
 }

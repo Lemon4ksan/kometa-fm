@@ -1605,7 +1605,29 @@ fn test_mime_probing() {
     assert_mime("audio/mp4; codecs=\"vorbis\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/ogg; codecs=\"speex\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/ogg; codecs=\"vorbis, theora\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
-    assert_mime("audio/wav; codecs=\"2\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
+    assert_mime("audio/wav; codecs=\"2\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"6\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"7\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"17\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"ms-adpcm\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"ima-adpcm\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"ulaw\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/wav; codecs=\"alaw\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/opus", kometa_codec::AudioFormat.OggOpus, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/opus; minptime=10; useinbandfec=1", kometa_codec::AudioFormat.OggOpus, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/opus; codecs=\"opus\"", kometa_codec::AudioFormat.OggOpus, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/aiff; codecs=\"ima4\"", kometa_codec::AudioFormat.Aiff, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/mp4; codecs=\"ima4\"", kometa_codec::AudioFormat.Aiff, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("video/x-matroska; codecs=\"ac-3\"", kometa_codec::AudioFormat.Ac3, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/x-matroska; codecs=\"ec-3\"", kometa_codec::AudioFormat.Eac3, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/matroska; codecs=\"alac\"", kometa_codec::AudioFormat.Alac, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/matroska; codecs=\"mp3\"", kometa_codec::AudioFormat.Mp3, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/matroska; codecs=\"mp4a.40.2\"", kometa_codec::AudioFormat.AacAdts, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/matroska; codecs=\"pcm\"", kometa_codec::AudioFormat.Pcm, kometa_codec::CodecSupport.Probably, "probably");
+    assert_mime("audio/matroska; codecs=\"ms-adpcm\"", kometa_codec::AudioFormat.Wav, kometa_codec::CodecSupport.Probably, "probably");
+
+    assert_mime("audio/wav; codecs=\"99\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
+    assert_mime("audio/opus; codecs=\"vorbis\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/mpeg; codecs=\"mp2\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/flac; codecs=\"opus\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
     assert_mime("audio/ogg; codecs=\"\"", kometa_codec::AudioFormat.Unknown, kometa_codec::CodecSupport.Unsupported, "");
@@ -1960,6 +1982,61 @@ fn test_raw_codecs_stage2(dec: kometa_codec::AudioDecoder&) {
     let ul_bytes: u8[2] = [0xFF, 0x7F];
     let rpu = dec.decode_raw_packet(ul_bytes[..], out[..]);
     expect(rpu.err.ok() && rpu.frames_written == 2, "raw ulaw ok");
+
+    // Raw WebRTC Opus without OpusHead via init_raw_opus_params + bit-exact match vs OpusHead
+    var ogg_op = kometa_codec::OggPacketReader { .. };
+    let op_p0, op_e0 = ogg_op.next_packet(OPUS_SILK_OGG[..]);
+    expect(op_e0.ok() && op_p0.len >= 19 && op_p0.len <= 64, "extract opus head");
+    var head_copy: u8[64] = [0; 64];
+    head_copy[..op_p0.len].copy_from(ogg_op.pkt_buf[..op_p0.len]);
+    let _, op_e1 = ogg_op.next_packet(OPUS_SILK_OGG[..]);
+    let op_p2, op_e2 = ogg_op.next_packet(OPUS_SILK_OGG[..]);
+    expect(op_e1.ok() && op_e2.ok() && op_p2.len > 0, "extract opus pkts");
+    let pkt2_sl = ogg_op.pkt_buf[..op_p2.len];
+    let op_ch = head_copy[9];
+    let op_pre: u16 = head_copy[10] | ((head_copy[11] as u16) << 8);
+    var ref_op = kometa_codec::AudioDecoder { .. };
+    var out_ref_op: f32[16384] = [0.0; 16384];
+    expect(ref_op.init_raw_opus(head_copy[..op_p0.len]).ok(), "raw opus head ref");
+    let r_op_ref = ref_op.decode_raw_packet(pkt2_sl, out_ref_op[..]);
+    expect(dec.init_raw_opus_params(op_ch, 48000, op_pre, 0).ok(), "raw opus params init");
+    expect(dec.info().format == kometa_codec::AudioFormat.OggOpus && dec.info().sample_rate == 48000 && dec.info().channels == op_ch, "raw opus params info");
+    let r_op_par = dec.decode_raw_packet(pkt2_sl, out[..]);
+    expect(r_op_ref.err.ok() && r_op_par.err.ok() && r_op_par.frames_written == r_op_ref.frames_written, "raw opus params frames");
+    for i in (r_op_par.frames_written * op_ch) {
+        expect(out[i] == out_ref_op[i], "raw opus params bitexact");
+    }
+    expect(dec.init_raw_opus_params(2).ok(), "raw opus params defaults");
+    let webrtc_sil: u8[3] = [0xFC, 0xFF, 0xFE];
+    let r_webrtc = dec.decode_raw_packet(webrtc_sil[..], out[..]);
+    expect(r_webrtc.err.ok() && r_webrtc.frames_written == 960, "webrtc raw opus decode");
+    dec.set_downmix_stereo(true);
+    expect(dec.init_raw_opus_params(3) == kometa_codec::CodecError.UnsupportedChannelLayout, "raw opus bad ch");
+    expect(dec.downmix_stereo, "raw opus rollback keeps downmix");
+    dec.set_downmix_stereo(false);
+
+    // Raw ADPCM (MS-ADPCM, WAV IMA-ADPCM, QuickTime IMA4) + flush + rollback
+    let ms_blk: u8[9] = [0, 0x00, 0x01, 0xC8, 0x00, 0x64, 0x00, 0x12, 0xF0];
+    expect(dec.init_raw_adpcm(kometa_codec::AdpcmEncoding.MsAdpcm, 16000, 1, 9, 6).ok(), "raw ms adpcm init");
+    let rms0 = dec.decode_raw_packet(ms_blk[..], out[..3]);
+    let rms1 = dec.decode_raw_packet(ms_blk[..], out[..]);
+    expect(rms0.err.ok() && rms0.frames_written == 3 && rms0.bytes_consumed == 0, "raw ms split 0");
+    expect(rms1.err.ok() && rms1.frames_written == 3 && rms1.bytes_consumed == 9, "raw ms split 1");
+    expect(dec.flush_raw_state(), "raw ms flush");
+
+    let ima_blk: u8[6] = [0x00, 0x00, 0x00, 0x00, 0x21, 0x43];
+    expect(dec.init_raw_adpcm(kometa_codec::AdpcmEncoding.ImaWav, 16000, 1, 6, 5).ok(), "raw ima wav init");
+    let rima = dec.decode_raw_packet(ima_blk[..], out[..]);
+    expect(rima.err.ok() && rima.frames_written == 5 && rima.bytes_consumed == 6, "raw ima wav pkt");
+
+    var qt_pkt: u8[34] = [0; 34];
+    qt_pkt[0] = 0x00; qt_pkt[1] = 0x10; qt_pkt[2] = 0x11; qt_pkt[3] = 0x22;
+    expect(dec.init_raw_adpcm(kometa_codec::AdpcmEncoding.ImaQt, 44100, 1, 34).ok(), "raw ima4 init");
+    let rqt0 = dec.decode_raw_packet(qt_pkt[..], out[..32]);
+    let rqt1 = dec.decode_raw_packet(qt_pkt[0..0], out[..]);
+    expect(rqt0.err.ok() && rqt0.frames_written == 32 && rqt0.bytes_consumed == 34, "raw ima4 split 0");
+    expect(rqt1.err.ok() && rqt1.frames_written == 32 && rqt1.bytes_consumed == 0, "raw ima4 drain");
+    expect(dec.flush_raw_state(), "raw ima4 flush");
 }
 
 fn test_errors_and_reset(dec: kometa_codec::AudioDecoder&) {

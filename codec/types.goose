@@ -35,6 +35,14 @@ enum AudioFormat {
     Wma,
 }
 
+// Raw packet ADPCM bitstream layout passed to `init_raw_adpcm`.
+enum AdpcmEncoding {
+    None,
+    MsAdpcm,
+    ImaWav,
+    ImaQt,
+}
+
 // Explicit fail-closed error status across all decoders (mirrors `CompressError` in `goose-wing`).
 enum CodecError {
     None,
@@ -128,8 +136,10 @@ inline fn codec_has_asf_guid(src: const u8[:]) -> bool {
 }
 
 fn codec_detect_raw_magic(src: const u8[:]) -> AudioFormat {
-    if src.len >= 12 && src[0] == 'R' && src[1] == 'I' && src[2] == 'F' && src[3] == 'F'
-        && src[8] == 'W' && src[9] == 'A' && src[10] == 'V' && src[11] == 'E' {
+    if src.len >= 12 && (
+        (src[0] == 'R' && src[1] == 'I' && src[2] == 'F' && src[3] == 'F')
+        || (src[0] == 'R' && src[1] == 'F' && src[2] == '6' && src[3] == '4')
+    ) && src[8] == 'W' && src[9] == 'A' && src[10] == 'V' && src[11] == 'E' {
         return AudioFormat.Wav;
     }
     if src.len >= 12 && src[0] == 'F' && src[1] == 'O' && src[2] == 'R' && src[3] == 'M'

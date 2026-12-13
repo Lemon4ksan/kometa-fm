@@ -58,9 +58,10 @@ var g_webm_info = kometa::WebmContainerInfo { .. };
 var g_webm_cur = kometa::WebmClusterCursor { .. };
 var g_asf_info = kometa::AsfContainerInfo { .. };
 var g_asf_cur = kometa::AsfPacketCursor { .. };
-var g_pcm:      f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
-var g_text_out: u8[..4096]                                    = [];
-var g_batch:    u8[>..]                                       = [];
+var g_pcm:          f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
+var g_text_out:     u8[..4096]                                    = [];
+var g_webm_pkt_buf: u8[65536]                                     = [0; 65536];
+var g_batch:        u8[>..]                                       = [];
 
 fn fuzz_read_u32(buf: const u8[:], pos: i64&) -> u32, bool {
     guard pos >= 0 && buf.len >= 4 && pos <= buf.len - 4 else {
@@ -168,6 +169,9 @@ fn init_dec_from_mp4_track(track: const kometa::Mp4AudioTrack&, src: const u8[:]
             let enc = mp4_pcm_to_codec_enc(track.pcm);
             err = g_dec.init_raw_pcm(enc, track.sample_rate, track.channels, track.pcm.bits_per_sample);
         },
+        Adpcm => {
+            err = g_dec.init_raw_adpcm(kometa::pipeline_mp4_adpcm_encoding(track.adpcm.encoding), track.sample_rate, track.channels, track.adpcm.block_align, track.adpcm.samples_per_block, track.adpcm.extra_bytes());
+        },
         Unknown => {
             return false;
         },
@@ -237,31 +241,12 @@ fn fuzz_mp4_pipeline(payload: const u8[:]) {
     }
 }
 
-fn init_dec_from_webm_track(track: const kometa::WebmAudioTrack&, src: const u8[:], downmix: bool) -> bool {
+fn init_dec_from_webm_track(info: const kometa::WebmContainerInfo&, src: const u8[:], downmix: bool) -> bool {
     g_dec.reset();
     g_dec.set_downmix_stereo(downmix);
-    guard track.found else { return false; }
+    guard info.audio.found else { return false; }
 
-    var err = kometa_codec::CodecError.UnsupportedFormat;
-    match track.codec {
-        Opus => {
-            err = g_dec.init_raw_opus(track.codec_private_bytes(src));
-        },
-        Vorbis => {
-            let cp = track.codec_private_bytes(src);
-            let p0, ok0 = kometa::vorbis_header_packet(cp, 0);
-            let p1, ok1 = kometa::vorbis_header_packet(cp, 1);
-            let p2, ok2 = kometa::vorbis_header_packet(cp, 2);
-            guard ok0 && ok1 && ok2 else { return false; }
-            err = g_dec.init_raw_vorbis(p0, p1, p2);
-        },
-        Flac => {
-            err = g_dec.init_raw_flac(track.flac_streaminfo_bytes(src));
-        },
-        Unknown => {
-            return false;
-        },
-    }
+    let err = kometa::pipeline_init_webm_decoder(g_dec, info, src);
     return err.ok();
 }
 
@@ -273,7 +258,14 @@ fn step_webm_samples(src: const u8[:], decode_raw: bool, limit: i64) {
         }
         let raw = sample.slice(src);
         if decode_raw && i < 8 {
-            let _ = g_dec.decode_raw_packet(raw, g_pcm[..]);
+            if g_webm_info.audio.has_header_stripping() {
+                let pkt, ok = kometa::webm_track_reconstruct_frame(g_webm_info.audio, raw, g_webm_pkt_buf[..]);
+                if ok {
+                    let _ = g_dec.decode_raw_packet(pkt, g_pcm[..]);
+                }
+            } else {
+                let _ = g_dec.decode_raw_packet(raw, g_pcm[..]);
+            }
         }
     }
 }
@@ -289,7 +281,7 @@ fn fuzz_webm_pipeline(payload: const u8[:]) {
     g_webm_cur = cur;
 
     let downmix = (payload.len & 1) != 0;
-    let dec_ok = init_dec_from_webm_track(g_webm_info.audio, payload, downmix);
+    let dec_ok = init_dec_from_webm_track(g_webm_info, payload, downmix);
     step_webm_samples(payload, dec_ok, MAX_DEMUX_STEPS);
 
     if kometa::webm_seek_time_ns(g_webm_cur, payload, g_webm_info, 25_000_000) {

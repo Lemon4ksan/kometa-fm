@@ -404,6 +404,7 @@ fn run_mp4_pass(data: const u8[:]) -> i64, i64, i64, f64 {
         Ac3 => { return 0, 44100, 2, 0.0; },
         Eac3 => { return 0, 44100, 2, 0.0; },
         Pcm => { return 0, 44100, 2, 0.0; },
+        Adpcm => { return 0, 44100, 2, 0.0; },
         Unknown => { return 0, 44100, 2, 0.0; },
     }
     if !err.ok() {
@@ -477,6 +478,14 @@ fn run_webm_pass(data: const u8[:]) -> i64, i64, i64, f64 {
             err = g_dec.init_raw_vorbis(p0, p1, p2);
         },
         Flac => { err = g_dec.init_raw_flac(info.audio.flac_streaminfo_bytes(data)); },
+        Ac3 => { return 0, 48000, 2, 0.0; },
+        Eac3 => { return 0, 48000, 2, 0.0; },
+        Aac => { return 0, 48000, 2, 0.0; },
+        Mp3 => { return 0, 48000, 2, 0.0; },
+        Mp2 => { return 0, 48000, 2, 0.0; },
+        Alac => { return 0, 48000, 2, 0.0; },
+        Pcm => { return 0, 48000, 2, 0.0; },
+        MsAcm => { return 0, 48000, 2, 0.0; },
         Unknown => { return 0, 48000, 2, 0.0; },
     }
     if !err.ok() {

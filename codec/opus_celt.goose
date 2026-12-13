@@ -1730,9 +1730,10 @@ fn celt_quant_all_bands(
     coded_bands:    i64,
     seed_in:        u32,
 ) -> u32 {
-    let m_blk:    i64 = 1 << (lm as! u32);
-    let b_blk:    i64 = if short_blocks != 0 { m_blk } else { 1 };
-    let norm_len: i64 = (CELT_EBANDS_48K[end] as i64) << (lm as! u32);
+    let m_blk:     i64 = 1 << (lm as! u32);
+    let b_blk:     i64 = if short_blocks != 0 { m_blk } else { 1 };
+    let start_bin: i64 = (CELT_EBANDS_48K[start] as i64) << (lm as! u32);
+    let norm_len:  i64 = (CELT_EBANDS_48K[end] as i64) << (lm as! u32);
     let _ = m_blk;
 
     var lowband_offset: i64 = 0;
@@ -1777,7 +1778,7 @@ fn celt_quant_all_bands(
         var effective_lowband = false;
         if lowband_offset != 0 {
             let cand = e0 - n;
-            if cand >= 0 && cand + n <= norm_len && lowband_offset < i {
+            if cand >= start_bin && cand + n <= norm_len && lowband_offset < i {
                 lb_pos = cand;
                 effective_lowband = true;
             }
@@ -2898,7 +2899,8 @@ fn celt_decode_frame(
     var total_bits_q3 = total_bits << CELT_BITRES;
     var tell_q3 = ec.ec_tell_frac() as! i32;
     for i in start_band..end_band {
-        let width: i32 = ((CELT_EBANDS_48K[i + 1] - CELT_EBANDS_48K[i]) as i32) << lm;
+        let w0:    i32 = CELT_EBANDS_48K[i + 1] - CELT_EBANDS_48K[i];
+        let width: i32 = ((coded_ch as! i32) * w0) << lm;
         let quanta = min(width << CELT_BITRES, max(6 << CELT_BITRES, width));
         var dynalloc_loop_logp = dynalloc_logp;
         var boost: i32 = 0;
@@ -2945,7 +2947,6 @@ fn celt_decode_frame(
     // PVQ spectral decoding (`celt_quant_all_bands` overwrites every bin in `start_band..end_band`,
     // and `celt_denormalise_bands` zeroes outside `start_band..end_band`).
     var collapse_masks: u8[42] = [0; 42];
-    let _ = balance;
     st.rng = celt_quant_all_bands(
         start_band, end_band,
         st.x_buf[0..960], st.x_buf[960..1920],
@@ -2953,7 +2954,7 @@ fn celt_decode_frame(
         st.pvq_iy[..], st.had_tmp[..],
         coded_ch == 2,
         collapse_masks[..], pulses[..], short_blocks, spread, dual_stereo, intensity,
-        tf_res[..], (total_bits << CELT_BITRES) - anti_collapse_rsv, 0, ec, pkt, lm, coded_bands, st.rng,
+        tf_res[..], (total_bits << CELT_BITRES) - anti_collapse_rsv, balance, ec, pkt, lm, coded_bands, st.rng,
     );
 
     var anti_collapse_on: i32 = 0;
