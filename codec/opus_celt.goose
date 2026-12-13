@@ -1329,6 +1329,9 @@ fn celt_quant_band_n1(
     pkt:             const u8[:],
 ) -> u32 {
     let ch_count: i64 = if stereo { 2 } else { 1 };
+    guard x.len >= 1 && (!stereo || y.len >= 1) && (!has_lowband_out || lowband_out.len >= 1) else {
+        return 0;
+    }
     for c in ch_count {
         var sign: u32 = 0;
         if ctx.remaining_bits >= (1 << CELT_BITRES) {
@@ -1371,14 +1374,20 @@ recursive fn celt_quant_partition(
     var fill = fill_in;
     var cm: u32 = 0;
 
-    let row_idx:        i64 = ((lm + 1)) * CELT_NB_EBANDS + ctx.band;
-    let cache_base:     i64 = CELT_CACHE_INDEX50[row_idx];
-    let max_idx:        i64 = CELT_CACHE_BITS50[cache_base];
+    let row_idx: i64 = ((lm + 1)) * CELT_NB_EBANDS + ctx.band;
+    guard row_idx >= 0 && row_idx < CELT_CACHE_INDEX50.len else { return 0; }
+    let cache_base: i64 = CELT_CACHE_INDEX50[row_idx];
+    guard cache_base >= 0 && cache_base < CELT_CACHE_BITS50.len else { return 0; }
+    let max_idx: i64 = CELT_CACHE_BITS50[cache_base];
+    guard cache_base + max_idx >= 0 && cache_base + max_idx < CELT_CACHE_BITS50.len else { return 0; }
     let max_cache_bits: i32 = CELT_CACHE_BITS50[cache_base + max_idx];
 
     if lm != -1 && b > max_cache_bits + 12 && n > 2 {
         n >>= 1;
         lm -= 1;
+        guard lm >= -1 && n > 0 && n * 2 <= x.len && (!has_lowband || n * 2 <= lowband.len) else {
+            return 0;
+        }
         if b_blk == 1 {
             fill = (fill & 1) | (fill << 1);
         }
@@ -1730,11 +1739,29 @@ fn celt_quant_all_bands(
     coded_bands:    i64,
     seed_in:        u32,
 ) -> u32 {
+    guard start >= 0 && start <= end && end <= 21 && lm >= 0 && lm <= 3 else {
+        return seed_in;
+    }
+    guard end <= pulses.len && end <= tf_res.len else {
+        return seed_in;
+    }
+    let need_masks = if has_y { end * 2 } else { end };
+    guard collapse_masks.len >= need_masks else {
+        return seed_in;
+    }
     let m_blk:     i64 = 1 << (lm as! u32);
     let b_blk:     i64 = if short_blocks != 0 { m_blk } else { 1 };
     let start_bin: i64 = (CELT_EBANDS_48K[start] as i64) << (lm as! u32);
     let norm_len:  i64 = (CELT_EBANDS_48K[end] as i64) << (lm as! u32);
     let _ = m_blk;
+    guard start_bin >= 0 && norm_len <= x_buf.len && norm_len <= norm_x.len else {
+        return seed_in;
+    }
+    if has_y {
+        guard norm_len <= y_buf.len && norm_len <= norm_y.len else {
+            return seed_in;
+        }
+    }
 
     var lowband_offset: i64 = 0;
     var update_lowband = true;
@@ -1768,6 +1795,12 @@ fn celt_quant_all_bands(
         let e0: i64 = (CELT_EBANDS_48K[i] as i64) << (lm as! u32);
         let e1: i64 = (CELT_EBANDS_48K[i + 1] as i64) << (lm as! u32);
         let n:  i64 = e1 - e0;
+        guard e0 >= 0 && e0 <= e1 && e1 <= x_buf.len && e1 <= norm_x.len else {
+            break;
+        }
+        guard n <= norm_x.len && (!has_y || (e1 <= y_buf.len && e1 <= norm_y.len && n <= norm_y.len)) else {
+            break;
+        }
 
         if (CELT_EBANDS_48K[i] as i64) - (CELT_EBANDS_48K[i + 1]) != 0 && update_lowband {
             lowband_offset = i;
@@ -1790,19 +1823,19 @@ fn celt_quant_all_bands(
         var fill_y: u32 = 0;
         if effective_lowband {
             let lb_end = lb_pos + n;
-            var k: i64 = start;
-            while k < i {
+            for k in start..i {
                 let k0: i64 = (CELT_EBANDS_48K[k] as i64) << (lm as! u32);
                 let k1: i64 = (CELT_EBANDS_48K[k + 1] as i64) << (lm as! u32);
                 if k1 > lb_pos && k0 < lb_end {
                     if has_y {
+                        guard k * 2 + 1 < collapse_masks.len else { break; }
                         fill_x |= collapse_masks[k * 2];
                         fill_y |= collapse_masks[k * 2 + 1];
                     } else {
+                        guard k < collapse_masks.len else { break; }
                         fill_x |= collapse_masks[k];
                     }
                 }
-                k += 1;
             }
         } else {
             fill_x = 1;
@@ -1817,6 +1850,7 @@ fn celt_quant_all_bands(
         let has_scratch = n <= 256;
 
         if has_y {
+            guard e0 <= norm_x.len && e0 <= norm_y.len else { break; }
             let y_sl = y_buf[e0..e1];
             let lb_y = if effective_lowband { norm_y[lb_pos..lb_pos + n] } else { norm_y[0..n] };
             let out_y = norm_y[e0..e1];
@@ -1835,6 +1869,7 @@ fn celt_quant_all_bands(
                     ctx, y_sl, n, b_half, b_blk, lb_y, effective_lowband, lm,
                     out_y, true, 1.0, scratch[..], has_scratch, fill_y, pvq_iy, had_tmp, ec, pkt,
                 );
+                guard i * 2 + 1 < collapse_masks.len else { break; }
                 collapse_masks[i * 2] = cm0 as! u8;
                 collapse_masks[i * 2 + 1] = cm1 as! u8;
             } else {
@@ -1843,6 +1878,7 @@ fn celt_quant_all_bands(
                     ctx, x_sl, y_sl, n, b, b_blk, lb_x, effective_lowband, lm,
                     out_x, true, scratch[..], has_scratch, fill_st, pvq_iy, had_tmp, ec, pkt,
                 );
+                guard i * 2 + 1 < collapse_masks.len else { break; }
                 collapse_masks[i * 2] = cm as! u8;
                 collapse_masks[i * 2 + 1] = cm as! u8;
             }
@@ -1851,6 +1887,7 @@ fn celt_quant_all_bands(
                 ctx, x_sl, n, b, b_blk, lb_x, effective_lowband, lm,
                 out_x, true, 1.0, scratch[..], has_scratch, fill_x, pvq_iy, had_tmp, ec, pkt,
             );
+            guard i < collapse_masks.len else { break; }
             collapse_masks[i] = cm as! u8;
         }
 

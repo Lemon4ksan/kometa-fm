@@ -108,6 +108,14 @@ fn vis_encode(pkt: const DaemonVisPacket&, out: u8[>..]&) -> bool {
     let n_scope = clamp(pkt.scope_len as i64, 0, VIS_SCOPE_CAP);
     let n_gonio = clamp(pkt.gonio_len as i64, 0, VIS_GONIO_CAP);
     let n_pcm = clamp(pkt.pcm_len as i64, 0, VIS_PCM_CAP);
+    guard n_bands >= 0 && n_bands <= pkt.levels_q.len && n_bands <= pkt.peaks_q.len &&
+          n_bands <= pkt.levels_l_q.len && n_bands <= pkt.levels_r_q.len &&
+          n_bands <= pkt.levels_mid_q.len && n_bands <= pkt.levels_side_q.len &&
+          n_scope >= 0 && n_scope <= pkt.scope_q.len && n_scope <= pkt.scope_r_q.len &&
+          n_gonio >= 0 && n_gonio <= pkt.gonio_x.len && n_gonio <= pkt.gonio_y.len &&
+          n_pcm >= 0 && n_pcm <= pkt.pcm_l_q.len && n_pcm <= pkt.pcm_r_q.len else {
+        return false;
+    }
     binary::write_u8(out, n_bands as! u8);
     binary::write_u8(out, n_scope as! u8);
     binary::write_u8(out, n_gonio as! u8);

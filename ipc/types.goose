@@ -586,6 +586,10 @@ fn ipc_utf8_clamp_len(src: const u8[:], max_bytes: i64) -> i64 {
 fn ipc_set_text8(dst: u8[:], out_len: u8&, src: const u8[:]) {
     let cap = min(dst.len, 255);
     let n = ipc_utf8_clamp_len(src, cap);
+    guard n >= 0 && n <= dst.len && n <= src.len else {
+        out_len = 0;
+        return;
+    }
     for i in n { dst[i] = src[i]; }
     out_len = n as! u8;
 }
@@ -594,12 +598,16 @@ fn ipc_set_text8(dst: u8[:], out_len: u8&, src: const u8[:]) {
 fn ipc_set_text16(dst: u8[:], out_len: u16&, src: const u8[:]) {
     let cap = min(dst.len, 65535);
     let n = ipc_utf8_clamp_len(src, cap);
+    guard n >= 0 && n <= dst.len && n <= src.len else {
+        out_len = 0;
+        return;
+    }
     for i in n { dst[i] = src[i]; }
     out_len = n as! u16;
 }
 
 // Returns the valid slice view of a fixed buffer paired with a byte/u16 length field.
 inline fn ipc_text(buf: const u8[:], len: i64) -> const u8[:] {
-    let n = clamp(len, 0, buf.len);
+    let n = if len <= 0 { 0 } else if len >= buf.len { buf.len } else { len };
     return buf[..n];
 }

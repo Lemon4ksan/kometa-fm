@@ -232,10 +232,12 @@ inline fn deck_ms_to_frames(ms: u64, sr: u32) -> u64 {
 }
 
 fn deck_read_le_u32(src: const u8[:], off: i64) -> u32 {
-    let b0: u32 = src[off];
-    let b1: u32 = src[off + 1];
-    let b2: u32 = src[off + 2];
-    let b3: u32 = src[off + 3];
+    guard src.len >= 4 && off >= 0 && off <= src.len - 4 else { return 0; }
+    let b = src[off..off + 4];
+    let b0: u32 = b[0];
+    let b1: u32 = b[1];
+    let b2: u32 = b[2];
+    let b3: u32 = b[3];
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 

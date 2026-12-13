@@ -1031,8 +1031,10 @@ fn silk_decode_frame(
     var lbrr_flags:   i32[2] = [0; 2];
     var lbrr_present: i32[6] = [0; 6];
     for ch in coded_ch {
+        let base = ch * 3;
+        guard base >= 0 && base + n_silk_frames <= 6 else { return CodecError.CorruptedBitstream; }
         for f in n_silk_frames {
-            vad_flags[ch * 3 + f] = ec.ec_dec_bit_logp(pkt, 1);
+            vad_flags[base + f] = ec.ec_dec_bit_logp(pkt, 1);
         }
         lbrr_flags[ch] = ec.ec_dec_bit_logp(pkt, 1);
     }
@@ -1040,8 +1042,10 @@ fn silk_decode_frame(
     // Decode per-frame LBRR presence masks (RFC 6716 Section 4.2.4).
     for ch in coded_ch {
         if lbrr_flags[ch] != 0 {
+            let base = ch * 3;
+            guard base >= 0 && base + n_silk_frames <= 6 else { return CodecError.CorruptedBitstream; }
             if n_silk_frames == 1 {
-                lbrr_present[ch * 3] = 1;
+                lbrr_present[base] = 1;
             } else {
                 let mask = if n_silk_frames == 2 {
                     ec.ec_dec_icdf(pkt, SILK_LBRR_FLAGS_2_ICDF[..], 8) + 1
@@ -1049,7 +1053,7 @@ fn silk_decode_frame(
                     ec.ec_dec_icdf(pkt, SILK_LBRR_FLAGS_3_ICDF[..], 8) + 1
                 };
                 for f in n_silk_frames {
-                    lbrr_present[ch * 3 + f] = (mask >> f) & 1;
+                    lbrr_present[base + f] = (mask >> f) & 1;
                 }
             }
         }
@@ -1065,6 +1069,7 @@ fn silk_decode_frame(
         var d_ltp:      f32[20]        = [0.0; 20];
         var d_pulses:   i32[320]       = [0; 320];
         for f in n_silk_frames {
+            guard f >= 0 && f + 3 < 6 else { break; }
             let has_m = lbrr_present[f] != 0;
             let has_s = coded_ch == 2 && lbrr_present[3 + f] != 0;
             if coded_ch == 2 && has_m {
@@ -1079,8 +1084,10 @@ fn silk_decode_frame(
                 }
             }
             for ch in coded_ch {
-                if lbrr_present[ch * 3 + f] != 0 {
-                    let prev_has = f > 0 && lbrr_present[ch * 3 + f - 1] != 0;
+                let base = ch * 3;
+                guard base >= 0 && base + f < 6 else { break; }
+                if lbrr_present[base + f] != 0 {
+                    let prev_has = f > 0 && lbrr_present[base + f - 1] != 0;
                     let lbrr_cond = if prev_has {
                         SilkCondCoding.Conditional
                     } else {

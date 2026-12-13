@@ -1300,9 +1300,12 @@ fn decode_frame(dec: Mp3Decoder&, frame_src: const u8[:], out_pcm: f32[:]) -> De
     }
     if si.main_data_begin > dec.reservoir_len {
         let total = dec.reservoir_len + main_len;
-        if total <= MP3_RESERVOIR_CAP {
+        if total <= MP3_RESERVOIR_CAP && total <= dec.reservoir.len {
             let dst = dec.reservoir[dec.reservoir_len..total];
             let src = frame_src[main_off..main_off + main_len];
+            guard dst.len >= main_len && src.len >= main_len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
             for i in main_len {
                 dst[i] = src[i];
             }
@@ -1310,12 +1313,18 @@ fn decode_frame(dec: Mp3Decoder&, frame_src: const u8[:], out_pcm: f32[:]) -> De
         } else {
             let take = min(main_len, MP3_MAX_MAIN_DATA_BEGIN);
             let src_start = main_off + (main_len - take);
+            guard take >= 0 && take <= dec.reservoir.len && src_start >= 0 && src_start + take <= frame_src.len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
             let dst = dec.reservoir[..take];
             let src = frame_src[src_start..src_start + take];
             for i in take {
                 dst[i] = src[i];
             }
             dec.reservoir_len = take;
+        }
+        guard out_samples <= out_pcm.len else {
+            return DecodeResult { err: CodecError.OutputBufferTooSmall };
         }
         for i in out_samples {
             out_pcm[i] = 0.0;

@@ -1737,53 +1737,68 @@ fn aac_decode_spectral_data(
     guard sr_idx >= 0 && sr_idx < 13 && quant.len >= frame_len else {
         return CodecError.CorruptedBitstream;
     }
+    guard ics.num_window_groups >= 0 && ics.num_window_groups <= 8 && ics.max_sfb >= 0 && ics.max_sfb <= 51 else {
+        return CodecError.CorruptedBitstream;
+    }
     aac_zero_i32(quant, frame_len);
     let is_short = ics.window_seq == AAC_WIN_EIGHT_SHORT;
-    let swb_base: i64 = if is_short { sr_idx * 16 } else { sr_idx * 52 };
+    let win_samples: i64 = if is_short { short_len } else { frame_len };
+    let swb_base:    i64 = if is_short { sr_idx * 16 } else { sr_idx * 52 };
+    let swb_tab = if is_short {
+        if is_960 { AAC_SWB_OFFSET_SHORT_120[..] } else { AAC_SWB_OFFSET_SHORT[..] }
+    } else if is_960 {
+        AAC_SWB_OFFSET_LONG_960[..]
+    } else {
+        AAC_SWB_OFFSET_LONG[..]
+    };
 
     var win_base: i64 = 0;
     for g in ics.num_window_groups {
         let g_off = g * 52;
         let glen: i64 = ics.group_len[g];
-        guard win_base + glen <= 8 else { return CodecError.CorruptedBitstream; }
+        guard glen >= 1 && win_base + glen <= 8 else { return CodecError.CorruptedBitstream; }
 
         for sfb in ics.max_sfb {
+            guard g_off + sfb < ics.sfb_cb.len && swb_base + sfb + 1 < swb_tab.len else {
+                return CodecError.CorruptedBitstream;
+            }
             let cb = ics.sfb_cb[g_off + sfb];
             if cb == AAC_HCB_ZERO || cb >= AAC_HCB_NOISE {
                 continue;
             }
             guard cb >= 1 && cb <= 11 else { return CodecError.InvalidHuffmanCode; }
 
-            let s0: i64 = if is_short {
-                if is_960 { AAC_SWB_OFFSET_SHORT_120[swb_base + sfb] } else { AAC_SWB_OFFSET_SHORT[swb_base + sfb] }
-            } else {
-                if is_960 { AAC_SWB_OFFSET_LONG_960[swb_base + sfb] } else { AAC_SWB_OFFSET_LONG[swb_base + sfb] }
-            };
-            let s1: i64 = if is_short {
-                if is_960 { AAC_SWB_OFFSET_SHORT_120[swb_base + sfb + 1] } else { AAC_SWB_OFFSET_SHORT[swb_base + sfb + 1] }
-            } else {
-                if is_960 { AAC_SWB_OFFSET_LONG_960[swb_base + sfb + 1] } else { AAC_SWB_OFFSET_LONG[swb_base + sfb + 1] }
-            };
+            let s0:       i64 = swb_tab[swb_base + sfb];
+            let s1:       i64 = swb_tab[swb_base + sfb + 1];
             let root_off: i64 = AAC_HUFF_ROOT_OFF[cb];
+            guard s0 >= 0 && s0 <= s1 && s1 <= win_samples else {
+                return CodecError.CorruptedBitstream;
+            }
 
             for w in glen {
                 let win_off = (win_base + w) * short_len;
+                guard win_off >= 0 && win_off + win_samples <= quant.len else {
+                    return CodecError.CorruptedBitstream;
+                }
+                let q_win = quant[win_off..win_off + win_samples];
+                guard s1 <= q_win.len else { return CodecError.CorruptedBitstream; }
                 if cb <= 2 {
                     // 4-tuple signed {-1, 0, 1}
-                    var k = s0;
-                    while k + 3 < s1 {
+                    let k_cnt = (s1 - s0) >> 2;
+                    for ki in k_cnt {
+                        let k = s0 + ki * 4;
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
-                        quant[win_off + k] = ((p & 3) as! i32) - 1;
-                        quant[win_off + k + 1] = (((p >> 2) & 3) as! i32) - 1;
-                        quant[win_off + k + 2] = (((p >> 4) & 3) as! i32) - 1;
-                        quant[win_off + k + 3] = (((p >> 6) & 3) as! i32) - 1;
-                        k += 4;
+                        q_win[k] = ((p & 3) as! i32) - 1;
+                        q_win[k + 1] = (((p >> 2) & 3) as! i32) - 1;
+                        q_win[k + 2] = (((p >> 4) & 3) as! i32) - 1;
+                        q_win[k + 3] = (((p >> 6) & 3) as! i32) - 1;
                     }
                 } else if cb <= 4 {
                     // 4-tuple unsigned {0, 1, 2} + sign bits
-                    var k = s0;
-                    while k + 3 < s1 {
+                    let k_cnt = (s1 - s0) >> 2;
+                    for ki in k_cnt {
+                        let k = s0 + ki * 4;
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 3) as! i32;
@@ -1810,26 +1825,26 @@ fn aac_decode_spectral_data(
                             guard oks else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v3 = -v3; }
                         }
-                        quant[win_off + k] = v0;
-                        quant[win_off + k + 1] = v1;
-                        quant[win_off + k + 2] = v2;
-                        quant[win_off + k + 3] = v3;
-                        k += 4;
+                        q_win[k] = v0;
+                        q_win[k + 1] = v1;
+                        q_win[k + 2] = v2;
+                        q_win[k + 3] = v3;
                     }
                 } else if cb <= 6 {
                     // 2-tuple signed {-4..4}
-                    var k = s0;
-                    while k + 1 < s1 {
+                    let k_cnt = (s1 - s0) >> 1;
+                    for ki in k_cnt {
+                        let k = s0 + ki * 2;
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
-                        quant[win_off + k] = ((p & 15) as! i32) - 4;
-                        quant[win_off + k + 1] = (((p >> 4) & 15) as! i32) - 4;
-                        k += 2;
+                        q_win[k] = ((p & 15) as! i32) - 4;
+                        q_win[k + 1] = (((p >> 4) & 15) as! i32) - 4;
                     }
                 } else if cb <= 10 {
                     // 2-tuple unsigned {0..12} + sign bits
-                    var k = s0;
-                    while k + 1 < s1 {
+                    let k_cnt = (s1 - s0) >> 1;
+                    for ki in k_cnt {
+                        let k = s0 + ki * 2;
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 31) as! i32;
@@ -1844,14 +1859,14 @@ fn aac_decode_spectral_data(
                             guard oks else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v1 = -v1; }
                         }
-                        quant[win_off + k] = v0;
-                        quant[win_off + k + 1] = v1;
-                        k += 2;
+                        q_win[k] = v0;
+                        q_win[k + 1] = v1;
                     }
                 } else {
                     // Codebook 11: 2-tuple unsigned {0..16} + sign bits + escape sequences
-                    var k = s0;
-                    while k + 1 < s1 {
+                    let k_cnt = (s1 - s0) >> 1;
+                    for ki in k_cnt {
+                        let k = s0 + ki * 2;
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 31) as! i32;
@@ -1878,9 +1893,8 @@ fn aac_decode_spectral_data(
                             guard esc >= 0 else { return CodecError.InvalidHuffmanCode; }
                             v1 = esc;
                         }
-                        quant[win_off + k] = if s0_neg { -v0 } else { v0 };
-                        quant[win_off + k + 1] = if s1_neg { -v1 } else { v1 };
-                        k += 2;
+                        q_win[k] = if s0_neg { -v0 } else { v0 };
+                        q_win[k + 1] = if s1_neg { -v1 } else { v1 };
                     }
                 }
             }

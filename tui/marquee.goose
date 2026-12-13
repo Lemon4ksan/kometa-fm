@@ -121,11 +121,14 @@ fn tui_utf8_truncate_dots<B>(src: const u8[:], max_cols: i64, out: B&) {
         return;
     }
     if max_cols <= 3 {
-        out.append("..."[..max_cols]);
+        let dots: const u8[:] = "...";
+        if max_cols <= dots.len {
+            out.append(dots[..max_cols]);
+        }
         return;
     }
     let prefix_end, _ = tui_utf8_fit_prefix(src, 0, max_cols - 3);
-    if prefix_end > 0 {
+    if prefix_end > 0 && prefix_end <= src.len {
         out.append(src[..prefix_end]);
     }
     out.append("...");
@@ -179,7 +182,7 @@ fn tui_marquee_window<B>(src: const u8[:], max_cols: i64, tick: u64, reset_gen: 
     let step = tui_marquee_step_for_tick(max_off, tick_delta);
     let start_byte = tui_utf8_byte_at_step(src, step);
     let end_byte, _ = tui_utf8_fit_prefix(src, start_byte, max_cols);
-    if end_byte > start_byte {
+    if start_byte >= 0 && end_byte > start_byte && end_byte <= src.len {
         out.append(src[start_byte..end_byte]);
     }
 }

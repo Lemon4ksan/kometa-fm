@@ -315,11 +315,10 @@ inline fn opus_smpte_slot(out_ch: i64, vorbis_idx: i64) -> i64 {
 }
 
 // Crossfades overlap tail/head (`in1` -> `in2`) with squared `CELT_WINDOW120` per `opus_decoder.c:smooth_fade`.
-fn opus_smooth_fade(in1: const f32[:], in2: const f32[:], out: f32[:], overlap: i64, channels: i64) {
+checkfree fn opus_smooth_fade(in1: const f32[:], in2: const f32[:], out: f32[:], overlap: i64, channels: i64) {
     guard overlap >= 0 && overlap <= 120 && channels >= 1 && channels <= 2 else { return; }
-    let need = overlap * channels;
-    guard in1.len >= need && in2.len >= need && out.len >= need else { return; }
     if channels == 1 {
+        guard in1.len >= overlap && in2.len >= overlap && out.len >= overlap else { return; }
         for i in overlap {
             let w0 = CELT_WINDOW120[i];
             let w = w0 * w0;
@@ -327,6 +326,8 @@ fn opus_smooth_fade(in1: const f32[:], in2: const f32[:], out: f32[:], overlap: 
         }
         return;
     }
+    let need = overlap * 2;
+    guard in1.len >= need && in2.len >= need && out.len >= need else { return; }
     for i in overlap {
         let w0 = CELT_WINDOW120[i];
         let w = w0 * w0;
@@ -429,7 +430,7 @@ fn opus_decode_single_frame(
     };
 
     var red_ok = false;
-    if redundancy != 0 && celt_to_silk != 0 {
+    if redundancy != 0 && celt_to_silk != 0 && main_len >= 0 && main_len + redundancy_bytes <= frame.len {
         var red_ec = OpusRangeDec {};
         let red_slice = frame[main_len..main_len + redundancy_bytes];
         red_ec.ec_init(red_slice);
@@ -440,6 +441,9 @@ fn opus_decode_single_frame(
     if toc.mode == 1 {
         if prev_mode >= 0 && toc.mode != prev_mode && !prev_red {
             celt.reset();
+        }
+        guard main_len >= 0 && main_len <= frame.len else {
+            return CodecError.CorruptedBitstream;
         }
         let main_slice = frame[..main_len];
         let cerr = celt_decode_frame(
@@ -705,16 +709,20 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
             return DecodeResult { err: perr };
         }
         let total_frames = n_frames * ptoc.frame_size;
-        guard out_pcm.len >= total_frames * ch else {
+        guard n_frames >= 0 && n_frames <= 48 && ptoc.frame_size >= 0 && total_frames >= 0 && out_pcm.len >= total_frames * ch else {
             return DecodeResult { err: CodecError.OutputBufferTooSmall };
         }
+        let step_s = ptoc.frame_size * ch;
         for i in n_frames {
             let f_off = frame_offs[i];
             let f_len = frame_lens[i];
-            let dst_off = i * ptoc.frame_size * ch;
+            let dst_off = i * step_s;
+            guard f_off >= 0 && f_len >= 0 && f_off + f_len <= pkt.len && dst_off >= 0 && dst_off + step_s <= out_pcm.len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
             let ferr = opus_decode_single_frame(
                 dec.celt, dec.silk, ch, ptoc, pkt[f_off..f_off + f_len],
-                out_pcm[dst_off..dst_off + ptoc.frame_size * ch], dec.frame_scratch[..],
+                out_pcm[dst_off..dst_off + step_s], dec.frame_scratch[..],
             );
             if !ferr.ok() {
                 return DecodeResult { err: ferr };
@@ -731,7 +739,7 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
     // Mapping family 1: RFC 7845 multistream (up to 6 channels / streams) remapped to SMPTE order.
     let n_streams: i64 = dec.head.stream_count;
     let n_coupled: i64 = dec.head.coupled_count;
-    guard n_streams >= 1 && n_streams <= OPUS_MAX_STREAMS && n_coupled <= n_streams else {
+    guard n_streams >= 1 && n_streams <= OPUS_MAX_STREAMS && n_coupled <= n_streams && ch >= 1 && ch <= OPUS_MAX_CHANNELS else {
         return DecodeResult { err: CodecError.UnsupportedChannelLayout };
     }
 
@@ -743,13 +751,16 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
 
     for s in n_streams {
         let self_delim = (s + 1) < n_streams;
+        guard pkt_pos >= 0 && pkt_pos <= pkt.len else {
+            return DecodeResult { err: CodecError.CorruptedBitstream };
+        }
         let sub = pkt[pkt_pos..pkt.len];
         let stoc, n_frames, used, serr = opus_parse_packet_frames(sub, self_delim, frame_offs[..], frame_lens[..]);
         if !serr.ok() {
             return DecodeResult { err: serr };
         }
         let s_total_frames = n_frames * stoc.frame_size;
-        guard s_total_frames > 0 && s_total_frames <= OPUS_MAX_PCM_FRAMES else {
+        guard n_frames >= 0 && n_frames <= 48 && stoc.frame_size >= 0 && s_total_frames > 0 && s_total_frames <= OPUS_MAX_PCM_FRAMES else {
             return DecodeResult { err: CodecError.CorruptedBitstream };
         }
         if s == 0 {
@@ -760,6 +771,7 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
             for c in ch {
                 if dec.head.channel_map[c] == 255 {
                     let dst_slot = opus_smpte_slot(ch, c);
+                    guard dst_slot >= 0 && dst_slot < ch else { continue; }
                     for f in expected_f {
                         out_pcm[f * ch + dst_slot] = 0.0;
                     }
@@ -771,19 +783,29 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
 
         let s_ch:   i64 = if s < n_coupled { 2 } else { 1 };
         let s_base: i64 = if s < n_coupled { s * 2 } else { n_coupled + s };
+        let s_step = stoc.frame_size * s_ch;
+        guard expected_f * s_ch <= stream_pcm.len else {
+            return DecodeResult { err: CodecError.CorruptedBitstream };
+        }
 
         for i in n_frames {
             let f_off = frame_offs[i];
             let f_len = frame_lens[i];
-            let dst_off = i * stoc.frame_size * s_ch;
+            let dst_off = i * s_step;
+            guard f_off >= 0 && f_len >= 0 && f_off + f_len <= sub.len && dst_off >= 0 && dst_off + s_step <= stream_pcm.len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
             let fslice = sub[f_off..f_off + f_len];
-            let dslice = stream_pcm[dst_off..dst_off + stoc.frame_size * s_ch];
+            let dslice = stream_pcm[dst_off..dst_off + s_step];
             var derr = CodecError.None;
             if s == 0 {
                 derr = opus_decode_single_frame(
                     dec.celt, dec.silk, s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
                 );
             } else {
+                guard s - 1 >= 0 && s - 1 < dec.extra_celt.len && s - 1 < dec.extra_silk.len else {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
                 derr = opus_decode_single_frame(
                     dec.extra_celt[s - 1], dec.extra_silk[s - 1], s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
                 );
@@ -800,6 +822,7 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
                 let in_s = m_i - s_base;
                 if in_s >= 0 && in_s < s_ch {
                     let dst_slot = opus_smpte_slot(ch, c);
+                    guard dst_slot >= 0 && dst_slot < ch else { continue; }
                     for f in expected_f {
                         out_pcm[f * ch + dst_slot] = stream_pcm[f * s_ch + in_s];
                     }
@@ -807,6 +830,9 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
             }
         }
 
+        guard used >= 0 && used <= sub.len else {
+            return DecodeResult { err: CodecError.CorruptedBitstream };
+        }
         pkt_pos += used;
     }
 

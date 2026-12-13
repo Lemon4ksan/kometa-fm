@@ -414,7 +414,7 @@ fn slot_open(bus: MixerBus&, cfg: MixerSlotConfig = MixerSlotConfig { .. }) -> u
 // Closes `handle` and marks its slot storage available for reuse.
 fn slot_close(bus: MixerBus&, handle: u64) -> bool {
     let idx = bus_find_slot_idx(bus, handle);
-    guard idx >= 0 else { return false; }
+    guard idx >= 0 && idx < bus.slots.len else { return false; }
 
     let slot .= bus.slots[idx];
     let off = slot.buf_offset;
@@ -443,7 +443,7 @@ fn slot_is_open(bus: const MixerBus&, handle: u64) -> bool {
 // Excess frames beyond ring space are dropped and counted in `slot_overflow_frames`.
 fn slot_write_f32(bus: MixerBus&, handle: u64, interleaved_pcm: const f32[:]) -> i64 {
     let idx = bus_find_slot_idx(bus, handle);
-    guard idx >= 0 else { return 0; }
+    guard idx >= 0 && idx < bus.slots.len else { return 0; }
     let slot .= bus.slots[idx];
     guard !slot.eos else { return 0; }
 
@@ -461,7 +461,7 @@ fn slot_write_f32(bus: MixerBus&, handle: u64, interleaved_pcm: const f32[:]) ->
 // Returns free capacity (in source frames) currently writable into `handle`.
 fn slot_available_write(bus: const MixerBus&, handle: u64) -> i64 {
     let idx = bus_find_slot_idx(bus, handle);
-    guard idx >= 0 else { return 0; }
+    guard idx >= 0 && idx < bus.slots.len else { return 0; }
     let slot .= bus.slots[idx];
     if slot.eos {
         return 0;
@@ -472,7 +472,7 @@ fn slot_available_write(bus: const MixerBus&, handle: u64) -> i64 {
 // Returns unplayed source frames queued in `handle` (ring + resampler lookahead).
 fn slot_queued_frames(bus: const MixerBus&, handle: u64) -> i64 {
     let idx = bus_find_slot_idx(bus, handle);
-    guard idx >= 0 else { return 0; }
+    guard idx >= 0 && idx < bus.slots.len else { return 0; }
     let slot .= bus.slots[idx];
     return ring_state_available_read(slot.ring) + slot.resampler.lookahead_real;
 }
@@ -480,14 +480,14 @@ fn slot_queued_frames(bus: const MixerBus&, handle: u64) -> i64 {
 // Returns cumulative source frames dropped by ring overflow on `handle`.
 fn slot_overflow_frames(bus: const MixerBus&, handle: u64) -> u64 {
     let idx = bus_find_slot_idx(bus, handle);
-    guard idx >= 0 else { return 0; }
+    guard idx >= 0 && idx < bus.slots.len else { return 0; }
     return bus.slots[idx].ring.overflow_frames;
 }
 
 // Marks end-of-stream on `handle` so trailing frames flush cleanly and `slot_finished` becomes true.
 fn slot_mark_eos(bus: MixerBus&, handle: u64) -> bool {
     let idx = bus_find_slot_idx(bus, handle);
-    guard idx >= 0 else { return false; }
+    guard idx >= 0 && idx < bus.slots.len else { return false; }
     let slot .= bus.slots[idx];
     slot.eos = true;
     if ring_state_available_read(slot.ring) == 0 && slot.resampler.lookahead_real == 0 {
