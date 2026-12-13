@@ -863,6 +863,12 @@ fn silk_decode_frame(
     let nb_subfr:      i64 = if frame_ms == 10 { 2 } else { 4 };
     let native_len:    i64 = fs_khz * (if frame_ms == 10 { 10 } else { 20 });
     let out48_per_fr:  i64 = (if frame_ms == 10 { 10 } else { 20 }) * 48;
+    guard n_silk_frames >= 1 && n_silk_frames <= 3 && native_len > 0 && native_len <= 320 && out48_per_fr > 0 && out48_per_fr <= 960 else {
+        return CodecError.UnsupportedBlockSize;
+    }
+    guard n_silk_frames * out48_per_fr * channels <= out_48k_pcm.len else {
+        return CodecError.OutputBufferTooSmall;
+    }
 
     // 1. Read per-channel VAD flags and LBRR flag (RFC 6716 Section 4.2.3).
     var vad_flags:  i32[6] = [0; 6]; // up to 2 ch x 3 frames
@@ -950,23 +956,46 @@ fn silk_decode_frame(
         // Resample to 48 kHz and write interleaved into `out_48k_pcm`.
         silk_resample_to_48k(st.ch[0], fs_khz, mid_nat[..], native_len, pcm48_l[..], scratch);
         let dst_off = f * out48_per_fr;
+        guard out48_per_fr >= 0 && dst_off >= 0 && dst_off + out48_per_fr <= out_frames else {
+            return CodecError.OutputBufferTooSmall;
+        }
+        guard pcm48_l.len >= out48_per_fr && pcm48_r.len >= out48_per_fr else {
+            return CodecError.OutputBufferTooSmall;
+        }
         if coded_ch == 2 {
             silk_resample_to_48k(st.ch[1], fs_khz, side_nat[..], native_len, pcm48_r[..], scratch);
         }
 
         if channels == 1 {
-            for i in out48_per_fr {
-                out_48k_pcm[dst_off + i] = if coded_ch == 2 { 0.5 * (pcm48_l[i] + pcm48_r[i]) } else { pcm48_l[i] };
-            }
-        } else if coded_ch == 1 {
-            for i in out48_per_fr {
-                out_48k_pcm[(dst_off + i) * 2] = pcm48_l[i];
-                out_48k_pcm[(dst_off + i) * 2 + 1] = pcm48_l[i];
+            guard dst_off + out48_per_fr <= out_48k_pcm.len else { return CodecError.OutputBufferTooSmall; }
+            let out_s = out_48k_pcm[dst_off..dst_off + out48_per_fr];
+            guard out_s.len >= out48_per_fr else { return CodecError.OutputBufferTooSmall; }
+            if coded_ch == 2 {
+                for i in out48_per_fr {
+                    out_s[i] = 0.5 * (pcm48_l[i] + pcm48_r[i]);
+                }
+            } else {
+                for i in out48_per_fr {
+                    out_s[i] = pcm48_l[i];
+                }
             }
         } else {
-            for i in out48_per_fr {
-                out_48k_pcm[(dst_off + i) * 2] = pcm48_l[i];
-                out_48k_pcm[(dst_off + i) * 2 + 1] = pcm48_r[i];
+            let d0 = dst_off * 2;
+            let d1 = (dst_off + out48_per_fr) * 2;
+            guard d0 >= 0 && d1 <= out_48k_pcm.len else { return CodecError.OutputBufferTooSmall; }
+            let out_s = out_48k_pcm[d0..d1];
+            guard out_s.len >= out48_per_fr * 2 else { return CodecError.OutputBufferTooSmall; }
+            if coded_ch == 1 {
+                for i in out48_per_fr {
+                    let s = pcm48_l[i];
+                    out_s[i * 2] = s;
+                    out_s[i * 2 + 1] = s;
+                }
+            } else {
+                for i in out48_per_fr {
+                    out_s[i * 2] = pcm48_l[i];
+                    out_s[i * 2 + 1] = pcm48_r[i];
+                }
             }
         }
     }

@@ -77,6 +77,7 @@ struct DecodeResult {
 
 // Reads a little-endian `u16` at `off` (caller ensures `off + 2 <= src.len`).
 inline fn codec_read_le_u16(src: const u8[:], off: i64) -> u16 {
+    guard off >= 0 && off <= src.len - 2 else { return 0; }
     let b0: u16 = src[off];
     let b1: u16 = src[off + 1];
     return b0 | (b1 << 8);
@@ -84,6 +85,7 @@ inline fn codec_read_le_u16(src: const u8[:], off: i64) -> u16 {
 
 // Reads a little-endian `u32` at `off` (caller ensures `off + 4 <= src.len`).
 inline fn codec_read_le_u32(src: const u8[:], off: i64) -> u32 {
+    guard off >= 0 && off <= src.len - 4 else { return 0; }
     let b0: u32 = src[off];
     let b1: u32 = src[off + 1];
     let b2: u32 = src[off + 2];
@@ -93,6 +95,7 @@ inline fn codec_read_le_u32(src: const u8[:], off: i64) -> u32 {
 
 // Reads a big-endian `u16` at `off` (caller ensures `off + 2 <= src.len`).
 inline fn codec_read_be_u16(src: const u8[:], off: i64) -> u16 {
+    guard off >= 0 && off <= src.len - 2 else { return 0; }
     let b0: u16 = src[off];
     let b1: u16 = src[off + 1];
     return (b0 << 8) | b1;
@@ -100,6 +103,7 @@ inline fn codec_read_be_u16(src: const u8[:], off: i64) -> u16 {
 
 // Reads a big-endian `u32` at `off` (caller ensures `off + 4 <= src.len`).
 inline fn codec_read_be_u32(src: const u8[:], off: i64) -> u32 {
+    guard off >= 0 && off <= src.len - 4 else { return 0; }
     let b0: u32 = src[off];
     let b1: u32 = src[off + 1];
     let b2: u32 = src[off + 2];

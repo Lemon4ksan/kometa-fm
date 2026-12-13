@@ -82,11 +82,6 @@ struct OggCommentCursor {
     valid:        bool = false,
 }
 
-// Updates a running direct MSB-first RFC 3533 Ogg CRC-32 state (`seed` starts at 0).
-checkfree fn ogg_crc32_update(seed: u32, data: const u8[:]) -> u32 {
-    return etch::crc32_ogg_update(seed, data);
-}
-
 // Computes the RFC 3533 direct MSB-first CRC-32 of `data` (poly 0x04C11DB7, init 0, xorout 0).
 checkfree fn ogg_crc32(data: const u8[:]) -> u32 {
     return etch::crc32_ogg(data);

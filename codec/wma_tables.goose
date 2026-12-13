@@ -76,11 +76,6 @@ fn wma_exp_f64(x: f64) -> f64 {
     return sum * scale;
 }
 
-// Freestanding 2^x.
-fn wma_exp2_f64(x: f64) -> f64 {
-    return wma_exp_f64(x * WMA_LN2);
-}
-
 // Freestanding 10^x.
 fn wma_pow10_f64(x: f64) -> f64 {
     return wma_exp_f64(x * WMA_LN10);

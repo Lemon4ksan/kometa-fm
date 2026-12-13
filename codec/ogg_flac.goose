@@ -39,8 +39,9 @@ fn parse_headers(dec: OggFlacDecoder&, src: const u8[:]) -> CodecError {
         return err;
     }
     // Ogg FLAC 1.0 BOS packet: 0x7F "FLAC" (5) + major (1) + minor (1) + header_count (2) + "fLaC" (4) + STREAMINFO (38) = 51 bytes.
-    guard pkt.len >= 51 else { return CodecError.InvalidHeader; }
+    guard pkt.len >= 51 && pkt.len <= dec.ogg.pkt_buf.len else { return CodecError.InvalidHeader; }
     let p = dec.ogg.pkt_buf[..pkt.len];
+    guard p.len >= 51 else { return CodecError.InvalidHeader; }
     guard p[0] == 0x7F && p[1] == 'F' && p[2] == 'L' && p[3] == 'A' && p[4] == 'C' else {
         return CodecError.InvalidMagic;
     }

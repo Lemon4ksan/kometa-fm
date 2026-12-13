@@ -24,13 +24,15 @@ const M3U8_BYTE_AT:    u8 = '@';
 const M3U8_BYTE_ZERO:  u8 = '0';
 const M3U8_BYTE_NINE:  u8 = '9';
 
-const M3U8_MS_PER_SEC:    u64 = 1_000;
-const M3U8_MAX_U32:       u64 = 0xFFFF_FFFF;
-const M3U8_MAX_U64:       u64 = 0xFFFF_FFFF_FFFF_FFFF;
-const M3U8_MAX_U64_DIV10: u64 = 1_844_674_407_370_955_161;
-const M3U8_MAX_U64_MOD10: u64 = 5;
-const M3U8_MAX_I64:       i64 = 9_223_372_036_854_775_807;
-const M3U8_MAX_I64_U64:   u64 = 9_223_372_036_854_775_807;
+const M3U8_MS_PER_SEC:         u64 = 1_000;
+const M3U8_MAX_U32:            u64 = 0xFFFF_FFFF;
+const M3U8_MAX_U64:            u64 = 0xFFFF_FFFF_FFFF_FFFF;
+const M3U8_MAX_U64_DIV10:      u64 = 1_844_674_407_370_955_161;
+const M3U8_MAX_U64_MOD10:      u64 = 5;
+const M3U8_MAX_U64_DIV100_I64: i64 = 184_467_440_737_095_516;
+const M3U8_MAX_DUR_DIV10_I64:  i64 = 1_844_674_407_370_955;
+const M3U8_MAX_I64:            i64 = 9_223_372_036_854_775_807;
+const M3U8_MAX_I64_U64:        u64 = 9_223_372_036_854_775_807;
 
 const M3U8_TAG_EXTM3U:            const u8[:] = "#EXTM3U";
 const M3U8_TAG_VERSION:           const u8[:] = "#EXT-X-VERSION:";
@@ -184,22 +186,32 @@ checkfree fn m3u8_find_byte(s: const u8[:], needle: u8) -> i64 {
 
 // Parses an unsigned base-10 integer with overflow checks.
 checkfree fn m3u8_parse_u64(s: const u8[:]) -> u64, bool {
-    if s.len == 0 {
+    let n = s.len;
+    if n == 0 {
         return 0, false;
     }
-    var acc: u64 = 0;
-    for i in 0..s.len {
+    var acc: i64 = 0;
+    for i in 0..(n - 1) {
         let ch = s[i];
         if ch < M3U8_BYTE_ZERO || ch > M3U8_BYTE_NINE {
             return 0, false;
         }
-        let digit: u64 = ch - M3U8_BYTE_ZERO;
-        if acc > M3U8_MAX_U64_DIV10 || (acc == M3U8_MAX_U64_DIV10 && digit > M3U8_MAX_U64_MOD10) {
+        let digit: i64 = ch - M3U8_BYTE_ZERO;
+        if acc > M3U8_MAX_U64_DIV100_I64 || (acc == M3U8_MAX_U64_DIV100_I64 && digit > 1) {
             return 0, false;
         }
         acc = acc * 10 + digit;
     }
-    return acc, true;
+    let last = s[n - 1];
+    if last < M3U8_BYTE_ZERO || last > M3U8_BYTE_NINE {
+        return 0, false;
+    }
+    let last_d: u64 = last - M3U8_BYTE_ZERO;
+    let acc_u:  u64 = acc as! u64;
+    if acc_u == M3U8_MAX_U64_DIV10 && last_d > M3U8_MAX_U64_MOD10 {
+        return 0, false;
+    }
+    return acc_u * 10 + last_d, true;
 }
 
 // Parses an unsigned base-10 integer that must fit in `u32`.
@@ -226,8 +238,8 @@ checkfree fn m3u8_parse_duration_ms(s: const u8[:]) -> u64, bool {
     if s.len == 0 {
         return 0, false;
     }
-    var whole:       u64 = 0;
-    var frac:        u64 = 0;
+    var whole:       i64 = 0;
+    var frac:        i64 = 0;
     var frac_digits: i64 = 0;
     var seen_dot = false;
     var seen_digit = false;
@@ -245,9 +257,9 @@ checkfree fn m3u8_parse_duration_ms(s: const u8[:]) -> u64, bool {
             return 0, false;
         }
         seen_digit = true;
-        let digit: u64 = ch - M3U8_BYTE_ZERO;
+        let digit: i64 = ch - M3U8_BYTE_ZERO;
         if !seen_dot {
-            if whole > M3U8_MAX_U64_DIV10 || (whole == M3U8_MAX_U64_DIV10 && digit > M3U8_MAX_U64_MOD10) {
+            if whole > M3U8_MAX_DUR_DIV10_I64 || (whole == M3U8_MAX_DUR_DIV10_I64 && digit > 1) {
                 return 0, false;
             }
             whole = whole * 10 + digit;
@@ -264,11 +276,13 @@ checkfree fn m3u8_parse_duration_ms(s: const u8[:]) -> u64, bool {
         frac *= 10;
         frac_digits += 1;
     }
-    let max_whole = (M3U8_MAX_U64 - frac) / M3U8_MS_PER_SEC;
-    if whole > max_whole {
+    let whole_u: u64 = whole as! u64;
+    let frac_u:  u64 = frac as! u64;
+    let max_whole = (M3U8_MAX_U64 - frac_u) / M3U8_MS_PER_SEC;
+    if whole_u > max_whole {
         return 0, false;
     }
-    return whole * M3U8_MS_PER_SEC + frac, true;
+    return whole_u * M3U8_MS_PER_SEC + frac_u, true;
 }
 
 // Trims leading and trailing spaces/tabs from a span inside `src`.

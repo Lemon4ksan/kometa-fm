@@ -1256,29 +1256,44 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     guard nch >= 1 && nch <= VORBIS_MAX_CHANNELS else {
         return DecodeResult { err: CodecError.UnsupportedChannelLayout };
     }
+    guard cur_n > 0 && cur_n <= VORBIS_MAX_BLOCKSIZE else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
     let out_frames: i64 = if dec.has_prev { (dec.prev_n >> 2) + (cur_n >> 2) } else { 0 };
     if out_frames > 0 && out_pcm.len < out_frames * nch {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
 
-    let mp = dec.mappings[mode.mapping];
+    let map_idx: i64 = mode.mapping;
+    guard map_idx < VORBIS_MAX_MAPPINGS else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
+    let mp .= dec.mappings[map_idx];
+    guard mp.submaps >= 1 && mp.submaps <= 16 && mp.coupling_steps >= 0 && mp.coupling_steps <= 16 else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
 
     // Phase 1: Floor decode per channel.
     var floor_y:   i32[390] = [0; 390]; // 6 ch x 65
     var no_decode: bool[6]  = [false; 6];
     for ch in nch {
-        let sm:     i64 = mp.mux[ch];
+        let sm: i64 = mp.mux[ch];
+        guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
+        guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fy_off = ch * 65;
         let nz = vorbis_floor1_decode(r, p, dec.books, dec.floors[fl_idx], floor_y[fy_off..fy_off + 65]);
         no_decode[ch] = !nz;
     }
 
     // Propagate non-zero flag across coupled channel pairs (Xiph Section 4.3.3).
+    guard mp.coupling_steps >= 0 && mp.coupling_steps <= mp.magnitude.len && mp.coupling_steps <= mp.angle.len else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
     for k in mp.coupling_steps {
         let m_ch: i64 = mp.magnitude[k];
         let a_ch: i64 = mp.angle[k];
-        if m_ch < nch && a_ch < nch && (!no_decode[m_ch] || !no_decode[a_ch]) {
+        if m_ch >= 0 && a_ch >= 0 && m_ch < nch && a_ch < nch && m_ch < VORBIS_MAX_CHANNELS && a_ch < VORBIS_MAX_CHANNELS && (!no_decode[m_ch] || !no_decode[a_ch]) {
             no_decode[m_ch] = false;
             no_decode[a_ch] = false;
         }
@@ -1294,7 +1309,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
         var sub_chs:  i64[6]  = [0; 6];
         var sub_ch:   i64     = 0;
         for ch in nch {
-            if mp.mux[ch] == sm {
+            if mp.mux[ch] == sm && sub_ch < VORBIS_MAX_CHANNELS {
                 sub_skip[sub_ch] = no_decode[ch];
                 sub_chs[sub_ch] = ch;
                 sub_ch += 1;
@@ -1302,6 +1317,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
         }
         if sub_ch > 0 {
             let res_idx: i64 = mp.submap_residue[sm];
+            guard res_idx < VORBIS_MAX_RESIDUES else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
             vorbis_decode_residue(
                 r, p, dec.books, dec.residues[res_idx], n2,
                 sub_ch, sub_chs[..], sub_skip[..], dec.res_classes[..], dec.spec[..],
@@ -1314,7 +1330,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     while k >= 0 {
         let m_ch: i64 = mp.magnitude[k];
         let a_ch: i64 = mp.angle[k];
-        if m_ch != a_ch && m_ch < nch && a_ch < nch {
+        if m_ch != a_ch && m_ch < nch && a_ch < nch && m_ch < VORBIS_MAX_CHANNELS && a_ch < VORBIS_MAX_CHANNELS {
             let m_off = m_ch * VORBIS_MAX_HALF_BLOCK;
             let a_off = a_ch * VORBIS_MAX_HALF_BLOCK;
             vorbis_uncouple(
@@ -1328,8 +1344,10 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
 
     // Phase 4: Multiply floor curve, execute O(N log N) IMDCT, apply window, and overlap-add.
     for ch in nch {
-        let sm:     i64 = mp.mux[ch];
+        let sm: i64 = mp.mux[ch];
+        guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
+        guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         if no_decode[ch] {
             vorbis_zero_f32(dec.cur_pcm[..], cur_n);
         } else {

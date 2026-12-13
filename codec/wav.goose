@@ -66,13 +66,13 @@ struct WavDecoder {
 
 // Returns true when `src[off..off+4]` matches the four-character chunk identifier `(c0, c1, c2, c3)`.
 inline fn wav_match_fourcc(src: const u8[:], off: i64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
-    guard off >= 0 && off <= src.len && src.len - off >= 4 else { return false; }
+    guard off >= 0 && off <= src.len - 4 else { return false; }
     return src[off] == c0 && src[off + 1] == c1 && src[off + 2] == c2 && src[off + 3] == c3;
 }
 
 // Returns true when `src[off..off+14]` matches the standard `KSDATAFORMAT_SUBTYPE` GUID tail.
 fn wav_match_guid_tail(src: const u8[:], off: i64) -> bool {
-    guard off >= 0 && off <= src.len && src.len - off >= 14 else { return false; }
+    guard off >= 0 && off <= src.len - 14 else { return false; }
     for i in 0..14 {
         if src[off + i] != WAV_SUBFORMAT_GUID_TAIL[i] {
             return false;

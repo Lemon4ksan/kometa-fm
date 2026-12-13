@@ -1274,6 +1274,9 @@ fn decode_frame(dec: Mp3Decoder&, frame_src: const u8[:], out_pcm: f32[:]) -> De
 
     let nch: i64 = hdr.channels;
     let out_samples = hdr.samples_per_frame * nch;
+    guard nch >= 1 && nch <= 2 && hdr.samples_per_frame >= 0 && out_samples >= 0 else {
+        return DecodeResult { err: CodecError.InvalidHeader };
+    }
     if out_pcm.len < out_samples {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
@@ -1281,7 +1284,7 @@ fn decode_frame(dec: Mp3Decoder&, frame_src: const u8[:], out_pcm: f32[:]) -> De
     let side_off = 4 + (if hdr.has_crc { 2 } else { 0 });
     let main_off = side_off + hdr.side_info_bytes;
     let main_len = hdr.frame_bytes - main_off;
-    guard main_len >= 0 && main_len <= MP3_RESERVOIR_CAP - MP3_MAX_MAIN_DATA_BEGIN else {
+    guard side_off >= 4 && main_off >= side_off && main_len >= 0 && main_off + main_len <= frame_src.len && main_len <= MP3_RESERVOIR_CAP - MP3_MAX_MAIN_DATA_BEGIN else {
         return DecodeResult { err: CodecError.CorruptedBitstream };
     }
 
@@ -1292,18 +1295,25 @@ fn decode_frame(dec: Mp3Decoder&, frame_src: const u8[:], out_pcm: f32[:]) -> De
     }
 
     // If we joined mid-stream and don't have enough reservoir history yet, buffer this frame and emit silence.
+    guard dec.reservoir_len >= 0 && dec.reservoir_len <= MP3_RESERVOIR_CAP else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
     if si.main_data_begin > dec.reservoir_len {
         let total = dec.reservoir_len + main_len;
         if total <= MP3_RESERVOIR_CAP {
+            let dst = dec.reservoir[dec.reservoir_len..total];
+            let src = frame_src[main_off..main_off + main_len];
             for i in main_len {
-                dec.reservoir[dec.reservoir_len + i] = frame_src[main_off + i];
+                dst[i] = src[i];
             }
             mp3_reservoir_keep_tail(dec, total);
         } else {
             let take = min(main_len, MP3_MAX_MAIN_DATA_BEGIN);
             let src_start = main_off + (main_len - take);
+            let dst = dec.reservoir[..take];
+            let src = frame_src[src_start..src_start + take];
             for i in take {
-                dec.reservoir[i] = frame_src[src_start + i];
+                dst[i] = src[i];
             }
             dec.reservoir_len = take;
         }
@@ -1319,14 +1329,19 @@ fn decode_frame(dec: Mp3Decoder&, frame_src: const u8[:], out_pcm: f32[:]) -> De
 
     // Compact reservoir to the exact `main_data_begin` lookback bytes + append current frame's main_data.
     let mdb = si.main_data_begin;
+    guard mdb >= 0 && mdb <= MP3_MAX_MAIN_DATA_BEGIN && dec.reservoir_len >= mdb else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
     let shift = dec.reservoir_len - mdb;
     if shift > 0 {
         for i in mdb {
             dec.reservoir[i] = dec.reservoir[shift + i];
         }
     }
+    let m_dst = dec.reservoir[mdb..mdb + main_len];
+    let m_src = frame_src[main_off..main_off + main_len];
     for i in main_len {
-        dec.reservoir[mdb + i] = frame_src[main_off + i];
+        m_dst[i] = m_src[i];
     }
     let work_len = mdb + main_len;
 

@@ -274,13 +274,24 @@ inline fn opus_smpte_slot(out_ch: i64, vorbis_idx: i64) -> i64 {
 
 // Crossfades overlap tail/head (`in1` -> `in2`) with squared `CELT_WINDOW120` per `opus_decoder.c:smooth_fade`.
 fn opus_smooth_fade(in1: const f32[:], in2: const f32[:], out: f32[:], overlap: i64, channels: i64) {
-    for c in channels {
+    guard overlap >= 0 && overlap <= 120 && channels >= 1 && channels <= 2 else { return; }
+    let need = overlap * channels;
+    guard in1.len >= need && in2.len >= need && out.len >= need else { return; }
+    if channels == 1 {
         for i in overlap {
             let w0 = CELT_WINDOW120[i];
             let w = w0 * w0;
-            let idx = i * channels + c;
-            out[idx] = w * in2[idx] + (1.0 - w) * in1[idx];
+            out[i] = w * in2[i] + (1.0 - w) * in1[i];
         }
+        return;
+    }
+    for i in overlap {
+        let w0 = CELT_WINDOW120[i];
+        let w = w0 * w0;
+        let i0 = i * 2;
+        let i1 = i0 + 1;
+        out[i0] = w * in2[i0] + (1.0 - w) * in1[i0];
+        out[i1] = w * in2[i1] + (1.0 - w) * in1[i1];
     }
 }
 
@@ -394,7 +405,7 @@ fn opus_decode_single_frame(
         }
     }
 
-    if redundancy != 0 && celt_to_silk == 0 && toc.frame_size >= 240 {
+    if redundancy != 0 && celt_to_silk == 0 && toc.frame_size >= 240 && main_len >= 0 && main_len + redundancy_bytes <= frame.len {
         celt.reset();
         var red_ec = OpusRangeDec {};
         let red_slice = frame[main_len..main_len + redundancy_bytes];
@@ -402,14 +413,20 @@ fn opus_decode_single_frame(
         let rerr = celt_decode_frame(celt, red_ec, red_slice, 240, out_ch, toc.coded_ch, 0, toc.celt_end, red_pcm);
         if rerr.ok() {
             let tail = (toc.frame_size - 120) * out_ch;
-            opus_smooth_fade(out_pcm[tail..], red_pcm[120 * out_ch..], out_pcm[tail..], 120, out_ch);
+            let pre = 120 * out_ch;
+            if tail >= 0 && tail <= out_pcm.len && pre >= 0 && pre <= red_pcm.len {
+                opus_smooth_fade(out_pcm[tail..], red_pcm[pre..], out_pcm[tail..], 120, out_ch);
+            }
         }
     }
     if redundancy != 0 && celt_to_silk != 0 && red_ok && toc.frame_size >= 240 && (prev_mode != 0 || prev_red) {
-        for i in (120 * out_ch) {
-            out_pcm[i] = red_pcm[i];
+        let pre = 120 * out_ch;
+        if pre >= 0 && pre <= red_pcm.len && pre <= out_pcm.len {
+            for i in pre {
+                out_pcm[i] = red_pcm[i];
+            }
+            opus_smooth_fade(red_pcm[pre..], out_pcm[pre..], out_pcm[pre..], 120, out_ch);
         }
-        opus_smooth_fade(red_pcm[120 * out_ch..], out_pcm[120 * out_ch..], out_pcm[120 * out_ch..], 120, out_ch);
     }
 
     silk.prev_mode = toc.mode;

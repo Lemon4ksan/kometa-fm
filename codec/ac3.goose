@@ -1906,6 +1906,9 @@ fn ac3_decode_frame_body(
     let acmod = hdr.acmod;
     let fscod: i64 = hdr.fscod;
     let sr_shift = hdr.sr_shift;
+    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && out_ch >= 1 && out_ch <= 6 && out_pcm.len >= AC3_MAX_BLOCKS * AC3_BLOCK_SAMPLES * out_ch else {
+        return CodecError.CorruptedBitstream;
+    }
 
     var blksw:     u8[8]  = [0; 8];
     var dithflag:  u8[8]  = [1; 8];
@@ -2213,8 +2216,14 @@ fn eac3_decode_frame_body(
     let acmod = hdr.acmod;
     let fscod: i64 = hdr.fscod;
     let sr_shift = hdr.sr_shift;
+    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && out_ch >= 1 && out_ch <= 6 && out_pcm.len >= AC3_MAX_BLOCKS * AC3_BLOCK_SAMPLES * out_ch else {
+        return CodecError.CorruptedBitstream;
+    }
     let num_blks = hdr.num_blocks;
     let ch_end: i64 = nfchans + 1 + (if hdr.lfe_on { 1 } else { 0 });
+    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && fscod >= 0 && fscod <= 3 && num_blks >= 1 && num_blks <= AC3_MAX_BLOCKS && ch_end >= 1 && ch_end <= 7 && out_ch >= 1 && out_ch <= 6 && out_pcm.len >= num_blks * AC3_BLOCK_SAMPLES * out_ch else {
+        return CodecError.CorruptedBitstream;
+    }
 
     var ac3_expstr = true;
     var parse_aht = false;
@@ -2749,6 +2758,9 @@ fn eac3_decode_frame_body(
             for ch in 8 { dec.dba_mode[ch] = 2; }
         }
 
+        guard cpl_start >= 0 && cpl_start <= cpl_end && cpl_end <= 256 else {
+            return CodecError.CorruptedBitstream;
+        }
         for ch in ch_begin..ch_end {
             let is_lfe = hdr.lfe_on && ch == nfchans + 1;
             let is_cpl = ch == 0;
@@ -2779,6 +2791,7 @@ fn eac3_decode_frame_body(
         for ch in 1..ch_end {
             let is_lfe = hdr.lfe_on && ch == nfchans + 1;
             let e_m: i64 = if is_lfe { 7 } else { endmant[ch] };
+            guard e_m >= 0 && e_m <= 256 else { return CodecError.CorruptedBitstream; }
             let ch_off = ch * 256;
             if !use_aht[ch] {
                 let merr = ac3_decode_mantissas_ch(dec, br, src, mg, ch, 0, e_m, !is_lfe && dithflag[ch] != 0);
@@ -2788,11 +2801,13 @@ fn eac3_decode_frame_body(
                     let aerr = eac3_decode_aht_ch(dec, br, src, ch, 0, e_m, nfchans, ch_in_cpl[..]);
                     if !aerr.ok() { return aerr; }
                 }
+                let exps = dec.ch_exps[ch_off..ch_off + e_m];
+                let spcs = dec.specs[ch_off..ch_off + e_m];
                 for k in e_m {
-                    let pm = dec.pre_mant[(ch * 256 + k) * 6 + blk];
-                    let exp: i64 = dec.ch_exps[ch_off + k];
+                    let pm = dec.pre_mant[(ch_off + k) * 6 + blk];
+                    let exp: i64 = exps[k];
                     let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
-                    dec.specs[ch_off + k] = (pm * (1.0 / 8388608.0)) * sc;
+                    spcs[k] = (pm * (1.0 / 8388608.0)) * sc;
                 }
             }
             if !is_lfe && cplinu && ch_in_cpl[ch] != 0 && !got_cpl {
@@ -2805,11 +2820,13 @@ fn eac3_decode_frame_body(
                         let aerr = eac3_decode_aht_ch(dec, br, src, 0, cpl_start, cpl_end, nfchans, ch_in_cpl[..]);
                         if !aerr.ok() { return aerr; }
                     }
+                    let exps = dec.ch_exps[0..cpl_end];
+                    let spcs = dec.specs[0..cpl_end];
                     for k in cpl_start..cpl_end {
                         let pm = dec.pre_mant[k * 6 + blk];
-                        let exp: i64 = dec.ch_exps[k];
+                        let exp: i64 = exps[k];
                         let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
-                        dec.specs[k] = (pm * (1.0 / 8388608.0)) * sc;
+                        spcs[k] = (pm * (1.0 / 8388608.0)) * sc;
                     }
                 }
                 ac3_uncouple_block(

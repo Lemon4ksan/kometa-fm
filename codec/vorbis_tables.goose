@@ -626,12 +626,21 @@ checkfree fn vorbis_imdct(
         out0[rev] = ci;
         out1[r2] = -ci;
     }
+    guard m2 >= 0 && m == m2 * 2 && m <= tw_re.len && m <= tw_im.len && m <= work_re.len && m <= work_im.len else {
+        return;
+    }
+    let tw_re_hi = tw_re[m2..m];
+    let tw_im_hi = tw_im[m2..m];
+    let work_re_hi = work_re[m2..m];
+    let work_im_hi = work_im[m2..m];
+    guard tw_re_hi.len >= m2 && tw_im_hi.len >= m2 && work_re_hi.len >= m2 && work_im_hi.len >= m2 else {
+        return;
+    }
     for j in m2 {
-        let r = m2 + j;
-        let tr = tw_re[r];
-        let ti = tw_im[r];
-        let cr = work_re[r] * tr - work_im[r] * ti;
-        let ci = work_re[r] * ti + work_im[r] * tr;
+        let tr = tw_re_hi[j];
+        let ti = tw_im_hi[j];
+        let cr = work_re_hi[j] * tr - work_im_hi[j] * ti;
+        let ci = work_re_hi[j] * ti + work_im_hi[j] * tr;
         let idx = j * 2;
         let rev = m - 1 - idx;
         guard idx < m && rev >= 0 && rev < m else { return; }

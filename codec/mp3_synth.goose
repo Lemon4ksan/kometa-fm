@@ -829,6 +829,7 @@ checkfree fn mp3_synth_polyphase(
         }
 
         // Pre-slice the 16 wrapped 32-sample ring windows once per slot so the inner 32-sample loop is 100% checkfree.
+        guard v_buf.len >= MP3_SYNTH_RING_LEN else { return; }
         let ve0 = v_buf[base..base + 32];
         let e1 = (base + 128) & 992; let ve1 = v_buf[e1..e1 + 32];
         let e2 = (base + 256) & 992; let ve2 = v_buf[e2..e2 + 32];
@@ -844,7 +845,9 @@ checkfree fn mp3_synth_polyphase(
         let o4 = (base + 608) & 992; let vo4 = v_buf[o4..o4 + 32];
         let o5 = (base + 736) & 992; let vo5 = v_buf[o5..o5 + 32];
         let o6 = (base + 864) & 992; let vo6 = v_buf[o6..o6 + 32];
-        let o7 = (base + 992) & 992; let vo7 = v_buf[o7..o7 + 32];
+        let o7 = (base + 992) & 992;
+        guard o7 >= 0 && o7 + 32 <= v_buf.len else { return; }
+        let vo7 = v_buf[o7..o7 + 32];
 
         // 16-tap polyphase window dot product producing 32 PCM samples directly into `out_pcm`.
         let sample_off = ss * 32;

@@ -541,13 +541,17 @@ fn asf_parse_stream_props(src: const u8[:], p_start: i64, p_end: i64, info: AsfC
     return true;
 }
 
+struct AsfExtStreamTimes {
+    nums:  u16[8] = [0; 8],
+    times: u64[8] = [0; 8],
+    cnt:   i64    = 0,
+}
+
 fn asf_parse_header_ext(
-    src:       const u8[:],
-    p_start:   i64,
-    p_end:     i64,
-    ext_nums:  u16[8]&,
-    ext_times: u64[8]&,
-    ext_cnt:   i64&,
+    src:     const u8[:],
+    p_start: i64,
+    p_end:   i64,
+    ext:     AsfExtStreamTimes&,
 ) -> bool {
     guard p_start >= 0 && p_end <= src.len && p_end - p_start >= 22 else {
         return false;
@@ -564,10 +568,10 @@ fn asf_parse_header_ext(
             guard ce - cp >= 64 else { return false; }
             let snum = asf_read_le_u16(src, cp + 48);
             let avg_t = asf_read_le_u64(src, cp + 52);
-            if ext_cnt < ASF_MAX_EXT_STREAMS {
-                ext_nums[ext_cnt] = snum;
-                ext_times[ext_cnt] = avg_t;
-                ext_cnt += 1;
+            if ext.cnt < ASF_MAX_EXT_STREAMS {
+                ext.nums[ext.cnt] = snum;
+                ext.times[ext.cnt] = avg_t;
+                ext.cnt += 1;
             }
         }
         pos = ce;
@@ -578,9 +582,7 @@ fn asf_parse_header_ext(
 fn asf_parse_header_object(src: const u8[:], hdr_end: i64, info: AsfContainerInfo&) -> bool {
     guard hdr_end >= ASF_HEADER_MIN_SIZE && hdr_end <= src.len else { return false; }
     let child_count = asf_read_le_u32(src, 24);
-    var ext_nums:  u16[8] = [0; 8];
-    var ext_times: u64[8] = [0; 8];
-    var ext_cnt:   i64    = 0;
+    var ext = AsfExtStreamTimes { .. };
 
     var pos:    i64 = ASF_HEADER_MIN_SIZE;
     var parsed: u32 = 0;
@@ -593,7 +595,7 @@ fn asf_parse_header_object(src: const u8[:], hdr_end: i64, info: AsfContainerInf
             guard asf_parse_stream_props(src, cp, ce, info) else { return false; }
         } else if asf_match_guid(src, pos, ASF_GUID_HEADER_EXT) {
             info.has_header_ext = true;
-            guard asf_parse_header_ext(src, cp, ce, ext_nums, ext_times, ext_cnt) else { return false; }
+            guard asf_parse_header_ext(src, cp, ce, ext) else { return false; }
         }
         pos = ce;
         parsed += 1;
@@ -601,9 +603,9 @@ fn asf_parse_header_object(src: const u8[:], hdr_end: i64, info: AsfContainerInf
 
     if info.audio.found {
         let snum: u16 = info.audio.stream_number;
-        for i in ext_cnt {
-            if ext_nums[i] == snum {
-                info.audio.avg_time_per_frame_100ns = ext_times[i];
+        for i in ext.cnt {
+            if ext.nums[i] == snum {
+                info.audio.avg_time_per_frame_100ns = ext.times[i];
                 break;
             }
         }
@@ -674,8 +676,9 @@ fn asf_parse(src: const u8[:]) -> AsfContainerInfo, AsfStatus {
         };
     }
 
+    let src_len = src.len;
     var pos = hdr_end;
-    while pos < src.len {
+    while pos < src_len {
         let dp, de, d_unk, dst = asf_peek_object(src, pos, src.len, true);
         if dst == AsfStatus.End { break; }
         if !dst.ok() {
@@ -994,6 +997,12 @@ fn asf_enter_packet(cur: AsfPacketCursor&, src: const u8[:]) -> AsfStatus {
     return AsfStatus.Ok;
 }
 
+checkfree inline fn asf_comp_pts(base_ms: u64, idx: u32, delta_ms: u32) -> u64 {
+    let delta_u64: u64 = delta_ms;
+    let idx_u64:   u64 = idx;
+    return base_ms + idx_u64 * delta_u64;
+}
+
 fn asf_step_payload(cur: AsfPacketCursor&, src: const u8[:]) -> AsfPayload, AsfStatus {
     loop {
         if cur.in_compressed {
@@ -1017,9 +1026,7 @@ fn asf_step_payload(cur: AsfPacketCursor&, src: const u8[:]) -> AsfPayload, AsfS
             if cur.target_stream != 0 && cur.comp_stream != cur.target_stream {
                 continue;
             }
-            let delta_u64: u64 = cur.comp_pts_delta;
-            let idx_u64:   u64 = idx;
-            let pts = cur.comp_pts_ms + idx_u64 * delta_u64;
+            let pts = asf_comp_pts(cur.comp_pts_ms, idx, cur.comp_pts_delta);
             return AsfPayload {
                 data:           AsfSpan { start: sub_start, end: sub_end },
                 from_reasm:     false,
@@ -1101,11 +1108,13 @@ fn asf_step_payload(cur: AsfPacketCursor&, src: const u8[:]) -> AsfPayload, AsfS
         guard repl_len <= p_end - p && p + repl_len <= src.len else {
             return AsfPayload { .. }, AsfStatus.Invalid;
         }
-        var obj_size: u32 = 0;
-        var pts_ms:   u64 = cur.pkt_send_time_ms;
+        var obj_size:   u32  = 0;
+        var raw_pts_ms: u32  = 0;
+        var has_pts:    bool = false;
         if repl_len >= 8 {
             obj_size = asf_read_le_u32(src, p);
-            pts_ms = asf_norm_pts_ms(asf_read_le_u32(src, p + 4), cur.preroll_ms);
+            raw_pts_ms = asf_read_le_u32(src, p + 4);
+            has_pts = true;
         }
         p += repl_len;
 
@@ -1131,6 +1140,7 @@ fn asf_step_payload(cur: AsfPacketCursor&, src: const u8[:]) -> AsfPayload, AsfS
         if obj_size == 0 {
             obj_size = pay_len as! u32;
         }
+        let pts_ms = if has_pts { asf_norm_pts_ms(raw_pts_ms, cur.preroll_ms) } else { cur.pkt_send_time_ms };
 
         let obj_off:       i64 = obj_off_u;
         let obj_sz_i64:    i64 = obj_size;
@@ -1260,6 +1270,23 @@ fn next_incremental(cur: AsfPacketCursor&, src: const u8[:]) -> AsfPayload, AsfS
 
 // ---- Seeking (Simple Index & avg_bytes_per_sec fallback) -------------------
 
+fn asf_advance_var_packets(cur: AsfPacketCursor&, src: const u8[:], max_pkts: i64) -> i64, bool {
+    var entered: i64 = 0;
+    while entered < max_pkts {
+        let st = asf_enter_packet(cur, src);
+        if st == AsfStatus.End {
+            return entered, true;
+        }
+        guard st.ok() else {
+            return entered, false;
+        }
+        cur.in_packet = false;
+        cur.pkt_pos = cur.pkt_end;
+        entered += 1;
+    }
+    return entered, true;
+}
+
 fn asf_seek_packet_index(cur: AsfPacketCursor&, src: const u8[:], info: const AsfContainerInfo&, pkt_idx: u64) -> bool {
     let fixed_sz: i64 = info.file_props.max_packet_size;
     if fixed_sz > 0 && info.file_props.min_packet_size == info.file_props.max_packet_size {
@@ -1285,17 +1312,10 @@ fn asf_seek_packet_index(cur: AsfPacketCursor&, src: const u8[:], info: const As
     cur.in_compressed = false;
     cur.reasm_active = false;
     cur.done = false;
-    while cur.pkt_idx < pkt_idx {
-        let st = asf_enter_packet(cur, src);
-        if st == AsfStatus.End {
-            return true;
-        }
-        guard st.ok() else { return false; }
-        cur.in_packet = false;
-        cur.pkt_pos = cur.pkt_end;
-        cur.pkt_idx += 1;
-    }
-    return true;
+    let max_pkts: i64 = if pkt_idx <= ASF_MAX_I64_U64 { pkt_idx as! i64 } else { ASF_MAX_I64_U64 as! i64 };
+    let entered, ok_scan = asf_advance_var_packets(cur, src, max_pkts);
+    cur.pkt_idx = entered as! u64;
+    return ok_scan;
 }
 
 // Computes a packet-aligned starting byte offset for `target_ms` using `Simple Index`
@@ -1305,9 +1325,8 @@ fn asf_seek_packet_index(cur: AsfPacketCursor&, src: const u8[:], info: const As
 //   let off, pkt_idx, ok = kometa::asf_seek_byte_offset(src, info, 1500);
 fn asf_seek_byte_offset(src: const u8[:], info: const AsfContainerInfo&, target_ms: u64) -> i64, u64, bool {
     guard info.has_data && info.audio.found else { return 0, 0, false; }
-    var target_pkt: u64 = 0;
 
-    if info.simple_index.valid && info.simple_index.entry_count > 0 && info.simple_index.interval_100ns > 0 {
+    let target_pkt: u64 = if info.simple_index.valid && info.simple_index.entry_count > 0 && info.simple_index.interval_100ns > 0 {
         let target_100ns = target_ms * ASF_100NS_PER_MS;
         let idx_u64 = target_100ns / info.simple_index.interval_100ns;
         let max_idx:   u64 = info.simple_index.entry_count - 1;
@@ -1316,21 +1335,28 @@ fn asf_seek_byte_offset(src: const u8[:], info: const AsfContainerInfo&, target_
         guard off >= 0 && off <= info.simple_index.entries_span.end - 6 && off <= src.len - 6 else {
             return 0, 0, false;
         }
-        target_pkt = asf_read_le_u32(src, off);
+        let pkt_u32: u64 = asf_read_le_u32(src, off);
+        pkt_u32
     } else if info.file_props.max_packet_size > 0 && info.audio.avg_bytes_per_sec > 0 {
         let avg_bps: u64 = info.audio.avg_bytes_per_sec;
         let pkt_sz:  u64 = info.file_props.max_packet_size;
         let est_bytes = (target_ms * avg_bps) / 1000;
-        target_pkt = est_bytes / pkt_sz;
-        if info.total_data_packets > 0 && target_pkt >= info.total_data_packets {
-            target_pkt = info.total_data_packets - 1;
+        let est_pkt = est_bytes / pkt_sz;
+        if info.total_data_packets > 0 && est_pkt >= info.total_data_packets {
+            info.total_data_packets - 1
+        } else {
+            est_pkt
         }
     } else if info.duration_ms > 0 && info.total_data_packets > 0 {
-        target_pkt = (target_ms * info.total_data_packets) / info.duration_ms;
-        if target_pkt >= info.total_data_packets {
-            target_pkt = info.total_data_packets - 1;
+        let est_pkt = (target_ms * info.total_data_packets) / info.duration_ms;
+        if est_pkt >= info.total_data_packets {
+            info.total_data_packets - 1
+        } else {
+            est_pkt
         }
-    }
+    } else {
+        0
+    };
 
     let fixed_sz: i64 = info.file_props.max_packet_size;
     if fixed_sz > 0 {
@@ -1340,6 +1366,32 @@ fn asf_seek_byte_offset(src: const u8[:], info: const AsfContainerInfo&, target_
         return off, target_pkt, true;
     }
     return info.data_packets_offset, target_pkt, true;
+}
+
+struct AsfSeekBest {
+    ckpt:   AsfCursorCheckpoint = AsfCursorCheckpoint { .. },
+    pts_ms: u64                 = 0,
+    has:    bool                = false,
+}
+
+fn asf_seek_packet_i64(cur: AsfPacketCursor&, src: const u8[:], info: const AsfContainerInfo&, pkt_idx: i64) -> bool {
+    return pkt_idx >= 0 && asf_seek_packet_index(cur, src, info, pkt_idx as! u64);
+}
+
+fn asf_pts_gt(pts_ms: u64, target_ms: u64) -> bool {
+    return pts_ms > target_ms;
+}
+
+fn asf_seek_step_best(pts_ms: u64, target_ms: u64, best: AsfSeekBest&) -> i64 {
+    if pts_ms <= target_ms {
+        if !best.has || pts_ms >= best.pts_ms {
+            best.pts_ms = pts_ms;
+            best.has = true;
+            return 1;
+        }
+        return 0;
+    }
+    return -1;
 }
 
 // Seeks `cur` to the ASF payload covering `target_ms` using `Simple Index` when present
@@ -1374,57 +1426,52 @@ fn asf_seek_time_ms(cur: AsfPacketCursor&, src: const u8[:], info: const AsfCont
     let _, est_pkt, ok_off = asf_seek_byte_offset(src, info, target_ms);
     guard ok_off else { return false; }
 
-    var start_pkt = est_pkt;
+    var start_pkt: i64 = if est_pkt <= ASF_MAX_I64_U64 { est_pkt as! i64 } else { ASF_MAX_I64_U64 as! i64 };
     // Step back up to 2 packets when fixed-size to bracket exact target_ms against preroll/VBR jitter.
     if info.file_props.min_packet_size == info.file_props.max_packet_size && start_pkt > 0 {
         start_pkt = if start_pkt > 2 { start_pkt - 2 } else { 0 };
     }
 
     loop {
-        guard asf_seek_packet_index(work, src, info, start_pkt) else { return false; }
+        guard asf_seek_packet_i64(work, src, info, start_pkt) else { return false; }
         let ck = asf_save_cursor(work);
         let first_pkt, first_st = asf_step_payload(work, src);
         asf_restore_cursor(work, ck);
-        if first_st == AsfStatus.Ok && first_pkt.pts_ms > target_ms && start_pkt > 0 {
+        if first_st == AsfStatus.Ok && asf_pts_gt(first_pkt.pts_ms, target_ms) && start_pkt > 0 {
             start_pkt = if start_pkt > 4 { start_pkt - 4 } else { 0 };
             continue;
         }
         break;
     }
 
-    var best_ckpt = asf_save_cursor(work);
-    var best_pts: u64 = 0;
-    var has_best = false;
+    var best = AsfSeekBest { ckpt: asf_save_cursor(work), .. };
 
     loop {
         let prev_ckpt = asf_save_cursor(work);
         let pkt, st = asf_step_payload(work, src);
         if st == AsfStatus.End {
-            if has_best {
-                asf_restore_cursor(work, best_ckpt);
+            if best.has {
+                asf_restore_cursor(work, best.ckpt);
             }
             asf_copy_cursor_into(cur, work);
             committed = true;
             return true;
         }
         guard st.ok() else {
-            if st == AsfStatus.NeedMore && has_best {
-                asf_restore_cursor(work, best_ckpt);
+            if st == AsfStatus.NeedMore && best.has {
+                asf_restore_cursor(work, best.ckpt);
                 asf_copy_cursor_into(cur, work);
                 committed = true;
                 return true;
             }
             return false;
         }
-        if pkt.pts_ms <= target_ms {
-            if !has_best || pkt.pts_ms >= best_pts {
-                best_ckpt = prev_ckpt;
-                best_pts = pkt.pts_ms;
-                has_best = true;
-            }
-        } else {
-            if has_best {
-                asf_restore_cursor(work, best_ckpt);
+        let act = asf_seek_step_best(pkt.pts_ms, target_ms, best);
+        if act > 0 {
+            best.ckpt = prev_ckpt;
+        } else if act < 0 {
+            if best.has {
+                asf_restore_cursor(work, best.ckpt);
             } else {
                 asf_restore_cursor(work, prev_ckpt);
             }

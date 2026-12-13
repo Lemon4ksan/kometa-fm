@@ -408,8 +408,9 @@ fn frame_sync_next(buf: const u8[:], start_pos: i64, mode: FrameSyncMode) -> Aud
         return AudioFrameInfo {}, FrameSyncStatus.NeedMore;
     }
 
+    let n = buf.len;
     var pos = start_pos;
-    while pos < buf.len {
+    while pos < n {
         let cand, cand_status = frame_try_parse_candidate(buf, pos, mode);
         if cand_status == FrameSyncStatus.NeedMore {
             return AudioFrameInfo {}, FrameSyncStatus.NeedMore;

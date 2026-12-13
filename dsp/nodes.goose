@@ -936,15 +936,6 @@ fn reset(ws: WaveShaper&) {
     ws.filter.reset();
 }
 
-// Evaluates linear-interpolated Web Audio waveshaper mapping of `x` across `curve` (`len >= 2`).
-// Returns sanitized `x` unmodified when `curve.len < 2`.
-checkfree inline fn waveshaper_eval_curve(curve: const f32[:], x: f32) -> f32 {
-    let clean = nodes_finite_f32(x);
-    guard curve.len >= 2 else { return clean; }
-    let meta = ws_curve_info(curve);
-    return waveshaper_eval_fast(curve, meta, clean) as f32;
-}
-
 checkfree inline fn waveshaper_step_oversampled(
     c1:     const BiquadCoeffs&,
     c2:     const BiquadCoeffs&,

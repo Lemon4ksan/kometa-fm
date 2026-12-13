@@ -464,9 +464,12 @@ inline fn vorbis_decode_scalar_cb(
     if r.bit_count < VORBIS_FAST_LUT_BITS {
         r.refill(src);
     }
-    let peek:    i64 = (r.bit_buf & VORBIS_FAST_LUT_MASK) as! i64;
-    let lut_idx: i64 = (cb.lut_off & 0xFC00) | peek;
-    let entry = pool.fast_lut[lut_idx];
+    let peek:     i64 = (r.bit_buf & VORBIS_FAST_LUT_MASK) as! i64;
+    let lut_base: i64 = cb.lut_off & 0xFC00;
+    guard lut_base >= 0 && lut_base <= VORBIS_FAST_LUT_POOL - VORBIS_FAST_LUT_SIZE && peek >= 0 && peek < VORBIS_FAST_LUT_SIZE else {
+        return -1;
+    }
+    let entry = pool.fast_lut[lut_base + peek];
     if entry >= 0 {
         let clen: i32 = entry >> 24;
         guard r.bit_count >= clen else { return -1; }
@@ -476,8 +479,8 @@ inline fn vorbis_decode_scalar_cb(
     }
 
     guard r.bit_count >= VORBIS_FAST_LUT_BITS else { return -1; }
-    var node: i32 = -(entry + 1);
-    guard node >= 0 else { return -1; }
+    var node: i64 = -(entry + 1);
+    guard node >= 0 && node < VORBIS_MAX_TREE_NODES else { return -1; }
     r.bit_buf >>= (VORBIS_FAST_LUT_BITS as! u64);
     r.bit_count -= VORBIS_FAST_LUT_BITS;
 
@@ -489,11 +492,12 @@ inline fn vorbis_decode_scalar_cb(
         let bit = r.bit_buf & 1;
         r.bit_buf >>= 1;
         r.bit_count -= 1;
-        let next = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
-        if next <= -2 {
-            return -(next + 2);
+        let raw_next = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
+        if raw_next <= -2 {
+            return -(raw_next + 2);
         }
-        guard next >= 0 else { return -1; }
+        let next: i64 = raw_next;
+        guard next >= 0 && next < VORBIS_MAX_TREE_NODES else { return -1; }
         node = next;
     }
     return -1;
@@ -718,23 +722,24 @@ inline fn vorbis_decode_r2_stereo_part(
     spec1: f32[:],
 ) -> bool {
     guard bk >= 0 && bk < pool.count else { return false; }
-    let dim = pool.books[bk].dim;
-    let ltype = pool.books[bk].lookup_type;
-    let mult_off = pool.books[bk].mult_off;
-    let seq_p = pool.books[bk].seq_p;
-    let lv = pool.books[bk].lookup_vals;
-    let recip = pool.books[bk].lv_recip;
-    let used = pool.books[bk].used_count;
+    let book .= pool.books[bk];
+    let dim = book.dim;
+    let ltype = book.lookup_type;
+    let mult_off = book.mult_off;
+    let seq_p = book.seq_p;
+    let lv = book.lookup_vals;
+    let recip = book.lv_recip;
+    let used = book.used_count;
     guard dim >= 1 && ltype >= 1 else { return false; }
 
     var v: i64 = 0;
     if ltype == 1 {
-        guard lv > 0 else { return false; }
+        guard lv > 0 && mult_off >= 0 && mult_off + lv <= VORBIS_MAX_MULTS else { return false; }
         if !seq_p && used != 1 && (off & 1) == 0 && (dim & 1) == 0 && (off + psize) <= n * 2 && spec0.len >= n && spec1.len >= n {
-            return vorbis_decode_r2_stereo_fast(r, src, pool, pool.books[bk], off, psize, n, spec0, spec1);
+            return vorbis_decode_r2_stereo_fast(r, src, pool, book, off, psize, n, spec0, spec1);
         }
         while v < psize {
-            let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+            let sym = vorbis_decode_scalar_cb(r, src, pool, book);
             if sym < 0 {
                 return false;
             }
@@ -743,10 +748,12 @@ inline fn vorbis_decode_r2_stereo_part(
             for _ in dim {
                 var m_idx: i64 = 0;
                 if dim == 1 {
+                    guard rem >= 0 && rem < lv else { return false; }
                     m_idx = rem;
                 } else if lv >= 2 {
                     let q = (((rem as! u64) * recip) >> 32) as! i64;
                     m_idx = rem - q * lv;
+                    guard m_idx >= 0 && m_idx < lv else { return false; }
                     rem = q;
                 }
                 let val = pool.mults_f32[mult_off + m_idx] + last;
@@ -755,7 +762,7 @@ inline fn vorbis_decode_r2_stereo_part(
                 }
                 let flat = off + v;
                 let s_idx = flat >> 1;
-                if s_idx < n {
+                if flat >= 0 && s_idx < n {
                     if (flat & 1) == 0 {
                         spec0[s_idx] += val;
                     } else {
@@ -770,7 +777,7 @@ inline fn vorbis_decode_r2_stereo_part(
 
     // Lookup type 2.
     while v < psize {
-        let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+        let sym = vorbis_decode_scalar_cb(r, src, pool, book);
         if sym < 0 {
             return false;
         }
@@ -809,19 +816,20 @@ fn vorbis_decode_r1_part(
     spec:  f32[:],
 ) -> bool {
     guard bk >= 0 && bk < pool.count else { return false; }
-    let dim = pool.books[bk].dim;
-    let ltype = pool.books[bk].lookup_type;
-    let mult_off = pool.books[bk].mult_off;
-    let seq_p = pool.books[bk].seq_p;
-    let lv = pool.books[bk].lookup_vals;
-    let recip = pool.books[bk].lv_recip;
+    let book .= pool.books[bk];
+    let dim = book.dim;
+    let ltype = book.lookup_type;
+    let mult_off = book.mult_off;
+    let seq_p = book.seq_p;
+    let lv = book.lookup_vals;
+    let recip = book.lv_recip;
     guard dim >= 1 && ltype >= 1 else { return false; }
 
     var v: i64 = 0;
     if ltype == 1 {
-        guard lv > 0 else { return false; }
+        guard lv > 0 && mult_off >= 0 && mult_off + lv <= VORBIS_MAX_MULTS else { return false; }
         while v < psize {
-            let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+            let sym = vorbis_decode_scalar_cb(r, src, pool, book);
             if sym < 0 {
                 return false;
             }
@@ -830,10 +838,12 @@ fn vorbis_decode_r1_part(
             for _ in dim {
                 var m_idx: i64 = 0;
                 if dim == 1 {
+                    guard rem >= 0 && rem < lv else { return false; }
                     m_idx = rem;
                 } else if lv >= 2 {
                     let q = (((rem as! u64) * recip) >> 32) as! i64;
                     m_idx = rem - q * lv;
+                    guard m_idx >= 0 && m_idx < lv else { return false; }
                     rem = q;
                 }
                 let val = pool.mults_f32[mult_off + m_idx] + last;
@@ -841,7 +851,7 @@ fn vorbis_decode_r1_part(
                     last = val;
                 }
                 let idx = off + v;
-                if idx < n {
+                if idx >= 0 && idx < n && idx < spec.len {
                     spec[idx] += val;
                 }
                 v += 1;
@@ -851,7 +861,7 @@ fn vorbis_decode_r1_part(
     }
 
     while v < psize {
-        let sym = vorbis_decode_scalar_cb(r, src, pool, pool.books[bk]);
+        let sym = vorbis_decode_scalar_cb(r, src, pool, book);
         if sym < 0 {
             return false;
         }

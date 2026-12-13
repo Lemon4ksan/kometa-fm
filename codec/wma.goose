@@ -902,6 +902,9 @@ fn wma_v1_total_gain_to_bits(total_gain: i64) -> i32 {
 
 fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32 {
     let ch_cnt: i64 = dec.channels;
+    guard ch_cnt >= 1 && ch_cnt <= WMA_V1_MAX_CHANNELS && dec.nb_block_sizes >= 1 && dec.nb_block_sizes <= WMA_V1_MAX_SIZES else {
+        return -1;
+    }
     if dec.use_variable_block_len {
         var n_log: i32 = 1;
         var vtmp:  i64 = dec.nb_block_sizes - 1;
@@ -931,9 +934,11 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
     }
 
     let bsize: i64 = dec.frame_len_bits - dec.block_len_bits;
-    guard bsize >= 0 && bsize < dec.nb_block_sizes else { return -1; }
+    guard bsize >= 0 && bsize < dec.nb_block_sizes && bsize < WMA_V1_MAX_SIZES else { return -1; }
     dec.block_len = 1 << dec.block_len_bits;
-    guard dec.block_pos + dec.block_len <= dec.frame_len else { return -1; }
+    guard dec.block_len > 0 && dec.block_len <= WMA_V1_MAX_FRAME_LEN && dec.frame_len > 0 && dec.frame_len <= WMA_MAX_FRAME_OUT_LEN && dec.block_pos >= 0 && dec.block_pos + dec.block_len <= dec.frame_len else {
+        return -1;
+    }
 
     dec.ms_stereo = false;
     if ch_cnt == 2 {
@@ -1063,30 +1068,35 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
         }
 
         for c in ch_cnt {
-            if dec.v1_ch[c].channel_coded {
-                let esize: i64 = dec.v1_ch[c].exponents_bsize;
-                guard dec.v1_ch[c].max_exponent > 0.0 else { return -1; }
-                let mult: f64 = (wma_pow10_f64(total_gain * 0.05) / dec.v1_ch[c].max_exponent) * mdct_norm;
+            let ch .= dec.v1_ch[c];
+            if ch.channel_coded {
+                let esize: i64 = ch.exponents_bsize;
+                guard esize >= bsize && ch.max_exponent > 0.0 else { return -1; }
+                let mult: f64 = (wma_pow10_f64(total_gain * 0.05) / ch.max_exponent) * mdct_norm;
                 var ci: i64 = 0;
 
                 if dec.use_noise_coding {
+                    guard dec.coefs_start >= 0 && dec.coefs_start <= dec.block_len && dec.coefs_end[bsize] >= dec.coefs_start && dec.coefs_end[bsize] <= dec.block_len else {
+                        return -1;
+                    }
                     for i in dec.coefs_start {
                         let e_idx: i64 = (i << bsize) >> esize;
-                        dec.v1_ch[c].coefs[ci] = (dec.noise_table[dec.noise_index] * dec.v1_ch[c].exponents[e_idx] * mult) as f32;
+                        ch.coefs[ci] = (dec.noise_table[dec.noise_index] * ch.exponents[e_idx] * mult) as f32;
                         dec.noise_index = (dec.noise_index + 1) & (WMA_NOISE_TAB_SIZE - 1);
                         ci += 1;
                     }
 
                     let n1: i64 = dec.exponent_high_sizes[bsize];
+                    guard n1 >= 0 && n1 <= WMA_HIGH_BAND_MAX_SIZE && dec.high_band_start[bsize] >= dec.coefs_start else { return -1; }
                     var exp_power:      f64[WMA_HIGH_BAND_MAX_SIZE];
                     var exp_pos:        i64 = (dec.high_band_start[bsize] << bsize) >> esize;
                     var last_high_band: i64 = 0;
                     for j in n1 {
                         let nh: i64 = dec.exponent_high_bands[bsize * 25 + j];
-                        if dec.v1_ch[c].high_band_coded[j] != 0 {
+                        if ch.high_band_coded[j] != 0 {
                             var e2: f64 = 0.0;
                             for i in nh {
-                                let v: f64 = dec.v1_ch[c].exponents[exp_pos + ((i << bsize) >> esize)];
+                                let v: f64 = ch.exponents[exp_pos + ((i << bsize) >> esize)];
                                 e2 += v * v;
                             }
                             exp_power[j] = e2 / nh;
@@ -1103,27 +1113,29 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
                         } else {
                             dec.exponent_high_bands[bsize * 25 + j]
                         };
-                        if j >= 0 && dec.v1_ch[c].high_band_coded[j] != 0 {
+                        guard n_seg >= 0 && ci + n_seg <= dec.block_len else { return -1; }
+                        if j >= 0 && ch.high_band_coded[j] != 0 {
                             var mult1: f64 = 0.0;
                             if exp_power[last_high_band] > 0.0 {
                                 mult1 = wma_sqrt_f64(exp_power[j] / exp_power[last_high_band]);
                             }
-                            mult1 *= wma_pow10_f64(dec.v1_ch[c].high_band_values[j] * 0.05);
-                            mult1 /= dec.v1_ch[c].max_exponent * dec.noise_mult;
+                            mult1 *= wma_pow10_f64(ch.high_band_values[j] * 0.05);
+                            mult1 /= ch.max_exponent * dec.noise_mult;
                             mult1 *= mdct_norm;
                             for i in n_seg {
                                 let noise: f64 = dec.noise_table[dec.noise_index];
                                 dec.noise_index = (dec.noise_index + 1) & (WMA_NOISE_TAB_SIZE - 1);
-                                let ev: f64 = dec.v1_ch[c].exponents[main_exp_pos + ((i << bsize) >> esize)];
-                                dec.v1_ch[c].coefs[ci] = (noise * ev * mult1) as f32;
+                                let ev: f64 = ch.exponents[main_exp_pos + ((i << bsize) >> esize)];
+                                ch.coefs[ci] = (noise * ev * mult1) as f32;
                                 ci += 1;
                             }
                         } else {
+                            guard c1_idx + n_seg <= WMA_V1_MAX_FRAME_LEN else { return -1; }
                             for i in n_seg {
                                 let noise: f64 = dec.noise_table[dec.noise_index];
                                 dec.noise_index = (dec.noise_index + 1) & (WMA_NOISE_TAB_SIZE - 1);
-                                let ev: f64 = dec.v1_ch[c].exponents[main_exp_pos + ((i << bsize) >> esize)];
-                                dec.v1_ch[c].coefs[ci] = ((dec.v1_ch[c].coefs1[c1_idx] + noise) * ev * mult) as f32;
+                                let ev: f64 = ch.exponents[main_exp_pos + ((i << bsize) >> esize)];
+                                ch.coefs[ci] = ((ch.coefs1[c1_idx] + noise) * ev * mult) as f32;
                                 c1_idx += 1;
                                 ci += 1;
                             }
@@ -1133,27 +1145,31 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
 
                     let nhigh:    i64 = dec.block_len - dec.coefs_end[bsize];
                     let hi_e_idx: i64 = main_exp_pos - ((1 << bsize) >> esize);
-                    let hi_e:     f64 = if hi_e_idx >= 0 { dec.v1_ch[c].exponents[hi_e_idx] } else { 0.0 };
+                    let hi_e:     f64 = if hi_e_idx >= 0 && hi_e_idx < WMA_V1_MAX_FRAME_LEN { ch.exponents[hi_e_idx] } else { 0.0 };
                     let m_hi:     f64 = mult * hi_e;
+                    guard nhigh >= 0 && ci + nhigh <= dec.block_len else { return -1; }
                     for i in nhigh {
-                        dec.v1_ch[c].coefs[ci] = (dec.noise_table[dec.noise_index] * m_hi) as f32;
+                        ch.coefs[ci] = (dec.noise_table[dec.noise_index] * m_hi) as f32;
                         dec.noise_index = (dec.noise_index + 1) & (WMA_NOISE_TAB_SIZE - 1);
                         ci += 1;
                     }
                 } else {
-                    for i in dec.coefs_start {
-                        dec.v1_ch[c].coefs[ci] = 0.0;
-                        ci += 1;
-                    }
-                    let n_c: i64 = nb_coefs[c];
-                    for i in n_c {
-                        let ev: f64 = dec.v1_ch[c].exponents[(i << bsize) >> esize];
-                        dec.v1_ch[c].coefs[ci] = (dec.v1_ch[c].coefs1[i] * ev * mult) as f32;
-                        ci += 1;
-                    }
+                    let n_c:   i64 = nb_coefs[c];
                     let nhigh: i64 = dec.block_len - dec.coefs_end[bsize];
+                    guard dec.coefs_start >= 0 && n_c >= 0 && nhigh >= 0 && dec.coefs_start + n_c + nhigh <= dec.block_len else {
+                        return -1;
+                    }
+                    for i in dec.coefs_start {
+                        ch.coefs[ci] = 0.0;
+                        ci += 1;
+                    }
+                    for i in n_c {
+                        let ev: f64 = ch.exponents[(i << bsize) >> esize];
+                        ch.coefs[ci] = (ch.coefs1[i] * ev * mult) as f32;
+                        ci += 1;
+                    }
                     for i in nhigh {
-                        dec.v1_ch[c].coefs[ci] = 0.0;
+                        ch.coefs[ci] = 0.0;
                         ci += 1;
                     }
                 }
@@ -1161,17 +1177,20 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
         }
 
         if dec.ms_stereo && dec.v1_ch[1].channel_coded {
+            let blen = dec.block_len;
+            let c0 .= dec.v1_ch[0].coefs[..blen];
+            let c1 .= dec.v1_ch[1].coefs[..blen];
             if !dec.v1_ch[0].channel_coded {
-                for i in dec.block_len {
-                    dec.v1_ch[0].coefs[i] = 0.0;
+                for i in blen {
+                    c0[i] = 0.0;
                 }
                 dec.v1_ch[0].channel_coded = true;
             }
-            for i in dec.block_len {
-                let a: f32 = dec.v1_ch[0].coefs[i];
-                let b: f32 = dec.v1_ch[1].coefs[i];
-                dec.v1_ch[0].coefs[i] = a + b;
-                dec.v1_ch[1].coefs[i] = a - b;
+            for i in blen {
+                let a: f32 = c0[i];
+                let b: f32 = c1[i];
+                c0[i] = a + b;
+                c1[i] = a - b;
             }
         }
     }
@@ -1216,17 +1235,34 @@ fn wma_v1_decode_frame(dec: WmaDecoder&, r: BitReader&, src: const u8[:], out: f
 
     let ch_cnt: i64 = dec.channels;
     let flen:   i64 = dec.frame_len;
-    for i in flen {
-        for c in ch_cnt {
-            let ch_base: i64 = c * WMA_MAX_FRAME_OUT_LEN * 2;
-            out[(sample_off + i) * ch_cnt + c] = dec.frame_out[ch_base + i];
+    guard ch_cnt >= 1 && ch_cnt <= WMA_V1_MAX_CHANNELS && flen > 0 && flen <= WMA_MAX_FRAME_OUT_LEN else {
+        return false;
+    }
+    guard sample_off >= 0 && (sample_off + flen) * ch_cnt <= out.len else {
+        return false;
+    }
+    if ch_cnt == 2 {
+        let l = dec.frame_out[0..flen];
+        let r = dec.frame_out[WMA_MAX_FRAME_OUT_LEN * 2..WMA_MAX_FRAME_OUT_LEN * 2 + flen];
+        let out_s = out[sample_off * 2..(sample_off + flen) * 2];
+        for i in flen {
+            out_s[i * 2] = l[i];
+            out_s[i * 2 + 1] = r[i];
+        }
+    } else {
+        let l = dec.frame_out[0..flen];
+        let out_s = out[sample_off..sample_off + flen];
+        for i in flen {
+            out_s[i] = l[i];
         }
     }
     for c in ch_cnt {
         let ch_base: i64 = c * WMA_MAX_FRAME_OUT_LEN * 2;
+        let cur_s = dec.frame_out[ch_base..ch_base + flen];
+        let nxt_s = dec.frame_out[ch_base + flen..ch_base + flen * 2];
         for i in flen {
-            dec.frame_out[ch_base + i] = dec.frame_out[ch_base + flen + i];
-            dec.frame_out[ch_base + flen + i] = 0.0;
+            cur_s[i] = nxt_s[i];
+            nxt_s[i] = 0.0;
         }
     }
     return true;

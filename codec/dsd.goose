@@ -396,7 +396,7 @@ inline fn dsd_read_be_u64(src: const u8[:], off: i64) -> u64 {
 }
 
 inline fn dsd_match_fourcc(src: const u8[:], off: i64, c0: u8, c1: u8, c2: u8, c3: u8) -> bool {
-    guard off >= 0 && off <= src.len && src.len - off >= 4 else { return false; }
+    guard off >= 0 && off <= src.len - 4 else { return false; }
     return src[off] == c0 && src[off + 1] == c1 && src[off + 2] == c2 && src[off + 3] == c3;
 }
 

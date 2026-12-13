@@ -10,38 +10,9 @@ import binary;
 
 // ---- freestanding math constants & helpers ---------------------------------
 
-const OPUS_PI:      f64 = 3.14159265358979323846;
-const OPUS_TAU:     f64 = 6.28318530717958647692;
-const OPUS_HALF_PI: f64 = 1.57079632679489661923;
-const OPUS_LN2:     f64 = 0.69314718055994530942;
-
-// Returns true when `x` is finite (not NaN and not +/-Inf).
-inline fn opus_is_finite_f64(x: f64) -> bool {
-    return (x - x) == 0.0;
-}
-
 // Returns true when `x` is finite (not NaN and not +/-Inf).
 inline fn opus_is_finite_f32(x: f32) -> bool {
     return (x - x) == 0.0;
-}
-
-// Pure-Goose freestanding `1 / sqrt(x)` in `f32` via IEEE-754 bit initial guess
-// and 2 `f64` Newton-Raphson steps (exact to < 1 ULP of `f32`, zero loops, zero divisions).
-inline fn opus_rsqrt_f32(x: f32) -> f32 {
-    guard opus_is_finite_f32(x) && x > 0.0 else { return 0.0; }
-    var xv = x;
-    var post_scale: f64 = 1.0;
-    let bits0 = binary::bits_of_f32(xv);
-    if bits0 < 0x00800000 {
-        xv *= 16777216.0;
-        post_scale = 4096.0;
-    }
-    let bits = binary::bits_of_f32(xv);
-    let y0: f64 = binary::f32_of_bits(0x5F375A86 - (bits >> 1));
-    let hx: f64 = 0.5 * xv;
-    var y = y0 * (1.5 - hx * y0 * y0);
-    y = y * (1.5 - hx * y * y);
-    return (y * post_scale) as f32;
 }
 
 // Fast `f32`-only `1 / sqrt(x)` for positive finite `x >= 1e-15` (PVQ norms/energy),
@@ -53,12 +24,6 @@ inline fn celt_rsqrt_pos_f32(x: f32) -> f32 {
     y = y * (1.5 - hx * y * y);
     y = y * (1.5 - hx * y * y);
     return y;
-}
-
-// Pure-Goose freestanding `sqrt(x)` in `f32` (`x * rsqrt(x)`, zero loops, zero divisions).
-inline fn opus_sqrt_f32(x: f32) -> f32 {
-    guard opus_is_finite_f32(x) && x > 0.0 else { return 0.0; }
-    return x * opus_rsqrt_f32(x);
 }
 
 // Pure-Goose freestanding `2^x` in `f32` via IEEE-754 exponent construction and degree-7 Horner series
@@ -86,37 +51,6 @@ inline fn opus_exp2_f32(x: f32) -> f32 {
     let frac: f32 = p * y + 1.0;
     let pow2k = binary::f32_of_bits(((k + 127) as! u32) << 23);
     return frac * pow2k;
-}
-
-// Pure-Goose freestanding `sin(x)` in `f32` via range reduction to `[-pi/2, pi/2]` and degree-11 Horner polynomial.
-fn opus_sin_f32(x: f32) -> f32 {
-    guard opus_is_finite_f32(x) else { return 0.0; }
-    let xd:    f64 = x;
-    let turns: i64 = (xd / OPUS_TAU) as! i64;
-    var r: f64 = xd - turns * OPUS_TAU;
-    if r > OPUS_PI {
-        r -= OPUS_TAU;
-    } else if r < -OPUS_PI {
-        r += OPUS_TAU;
-    }
-    if r > OPUS_HALF_PI {
-        r = OPUS_PI - r;
-    } else if r < -OPUS_HALF_PI {
-        r = -OPUS_PI - r;
-    }
-    let r2 = r * r;
-    var p: f64 = -2.505210838544172e-8;
-    p = p * r2 + 2.755731922398589e-6;
-    p = p * r2 - 1.984126984126984e-4;
-    p = p * r2 + 8.333333333333333e-3;
-    p = p * r2 - 1.6666666666666666e-1;
-    p = p * r2 + 1.0;
-    return (r * p) as f32;
-}
-
-// Pure-Goose freestanding `cos(x)` in `f32` computed as `sin(x + pi/2)`.
-inline fn opus_cos_f32(x: f32) -> f32 {
-    return opus_sin_f32((x + OPUS_HALF_PI) as f32);
 }
 
 // ---- rfc 6716 section 4.3 celt band & allocation tables --------------------

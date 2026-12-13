@@ -919,7 +919,8 @@ fn mp4_probe_moov_location(src: const u8[:]) -> Mp4MoovProbe {
     var mdat_off: i64 = -1;
     var mdat_sz:  i64 = 0;
 
-    while pos < src.len {
+    let src_len = src.len;
+    while pos < src_len {
         let box, box_size, is_eof_sized, st = mp4_peek_box_header(src, pos, src.len, true);
         if st == Mp4Status.End {
             break;
@@ -1782,6 +1783,12 @@ fn mp4_parse_dops_box(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> b
     return true;
 }
 
+inline fn mp4_dfla_total_samples(bps_b: u8, lo: u32) -> u64 {
+    let tot_hi: u64 = bps_b & 0x0F;
+    let tot_lo: u64 = lo;
+    return (tot_hi << 32) | tot_lo;
+}
+
 // Parses an ISO BMFF `dfLa` FullBox inside an `fLaC` sample entry, extracting
 // the 34-byte FLAC `STREAMINFO` span and stream parameters.
 fn mp4_parse_dfla_box(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> bool {
@@ -1821,11 +1828,9 @@ fn mp4_parse_dfla_box(src: const u8[:], box: Mp4Box, track: Mp4AudioTrack&) -> b
             let sr = (sr0 << 12) | (sr1 << 4) | (sr2 >> 4);
             let ch_b = src[p + 12];
             let bps_b = src[p + 13];
-            let ch:     u8  = ((ch_b >> 1) & 0x07) + 1;
-            let bps:    u8  = (((ch_b & 0x01) << 4) | (bps_b >> 4)) + 1;
-            let tot_hi: u64 = bps_b & 0x0F;
-            let tot_lo: u64 = mp4_read_be_u32(src, p + 14);
-            let total_samples = (tot_hi << 32) | tot_lo;
+            let ch:  u8 = ((ch_b >> 1) & 0x07) + 1;
+            let bps: u8 = (((ch_b & 0x01) << 4) | (bps_b >> 4)) + 1;
+            let total_samples = mp4_dfla_total_samples(bps_b, mp4_read_be_u32(src, p + 14));
             guard min_bs >= 16 && max_bs >= min_bs && sr > 0 else {
                 return false;
             }
@@ -2485,7 +2490,8 @@ fn mp4_parse(src: const u8[:]) -> Mp4ContainerInfo, Mp4Status {
     var pos: i64 = 0;
     var recognized = false;
 
-    while pos < src.len {
+    let src_len = src.len;
+    while pos < src_len {
         let box, st = mp4_next_box(src, pos, src.len, true);
         if st == Mp4Status.End {
             break;
@@ -2860,7 +2866,7 @@ fn mp4_enter_traf(cur: Mp4SampleCursor&, src: const u8[:], traf_box: Mp4Box) -> 
     var has_tfhd = false;
     var tfhd = Mp4Tfhd { .. };
     var has_tfdt = false;
-    var base_dts: u64 = 0;
+    var tfdt_box = Mp4Box { .. };
 
     var p = traf_box.payload_start;
     while p < traf_box.end {
@@ -2876,11 +2882,11 @@ fn mp4_enter_traf(cur: Mp4SampleCursor&, src: const u8[:], traf_box: Mp4Box) -> 
             tfhd = parsed;
             has_tfhd = true;
         } else if child.box_type == MP4_BOX_TFDT {
-            let dts, ok = mp4_parse_tfdt(src, child);
+            let _, ok = mp4_parse_tfdt(src, child);
             guard ok else {
                 return false, false;
             }
-            base_dts = dts;
+            tfdt_box = child;
             has_tfdt = true;
         }
         p = child.end;
@@ -2903,6 +2909,10 @@ fn mp4_enter_traf(cur: Mp4SampleCursor&, src: const u8[:], traf_box: Mp4Box) -> 
     cur.tfhd_def_size = if tfhd.has_def_size { tfhd.default_size } else { cur.trex_def_size };
     cur.tfhd_def_flags = if tfhd.has_def_flags { tfhd.default_flags } else { cur.trex_def_flags };
     if has_tfdt {
+        let base_dts, ok = mp4_parse_tfdt(src, tfdt_box);
+        guard ok else {
+            return false, false;
+        }
         cur.dts = base_dts;
     }
     cur.cur_traf_end = traf_box.end;
@@ -3170,6 +3180,26 @@ fn mp4_us_to_ticks(target_us: u64, timescale: u32) -> u64 {
     return sec * ts + rem_ticks;
 }
 
+fn mp4_stts_step(cur_dts: u64&, target_ticks: u64, used_cnt: u32, delta: u32) -> u32, bool {
+    let u64_cnt:   u64 = used_cnt;
+    let u64_delta: u64 = delta;
+    if u64_delta == 0 {
+        if target_ticks == cur_dts {
+            return 0, true;
+        }
+        return 0, false;
+    }
+    let diff = target_ticks - cur_dts;
+    let in_run = diff / u64_delta;
+    if in_run < u64_cnt {
+        let off_run = in_run as! u32;
+        cur_dts += in_run * u64_delta;
+        return off_run, true;
+    }
+    cur_dts += u64_cnt * u64_delta;
+    return 0, false;
+}
+
 fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64, payload_extent: i64) -> bool {
     if work.stsz_count == 0 {
         work.done = true;
@@ -3178,7 +3208,7 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
 
     var target_sample_idx: u32 = 0;
     var found = false;
-    var cur_dts: u64 = 0;
+    work.dts = 0;
 
     if work.stts_count == 0 {
         if target_ticks == 0 {
@@ -3203,34 +3233,15 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
             if used_cnt == 0 {
                 break;
             }
-            let u64_cnt:   u64 = used_cnt;
-            let u64_delta: u64 = delta;
-            if u64_delta == 0 {
-                if target_ticks == cur_dts {
-                    target_sample_idx = s_idx;
-                    work.dts = cur_dts;
-                    work.stts_idx = (i as! u32) + 1;
-                    work.stts_rem = cnt;
-                    work.stts_delta = 0;
-                    found = true;
-                    break;
-                }
-                s_idx += used_cnt;
-                continue;
-            }
-            let diff = target_ticks - cur_dts;
-            let in_run = diff / u64_delta;
-            if in_run < u64_cnt {
-                let off_run = in_run as! u32;
+            let off_run, hit = mp4_stts_step(work.dts, target_ticks, used_cnt, delta);
+            if hit {
                 target_sample_idx = s_idx + off_run;
-                work.dts = cur_dts + in_run * u64_delta;
                 work.stts_idx = (i as! u32) + 1;
                 work.stts_rem = cnt - off_run;
                 work.stts_delta = delta;
                 found = true;
                 break;
             }
-            cur_dts += u64_cnt * u64_delta;
             s_idx += used_cnt;
             if s_idx >= work.stsz_count {
                 break;
@@ -3240,12 +3251,11 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
 
     if !found || target_sample_idx >= work.stsz_count {
         work.sample_idx = work.stsz_count;
-        work.dts = cur_dts;
         work.done = true;
         return true;
     }
 
-    var rem_in_stsc: u64 = target_sample_idx;
+    var rem_in_stsc: i64 = target_sample_idx;
     let stsc_cnt_i64: i64 = work.stsc_count;
     var located_chunk = false;
 
@@ -3281,23 +3291,26 @@ fn mp4_seek_table_ticks_ext(work: Mp4SampleCursor&, src: const u8[:], target_tic
         guard first_chunk <= work.stco_count else {
             return false;
         }
-        let max_end_chunk: u64 = (work.stco_count as u64) + 1;
-        let end_chunk: u64 = if has_next_chunk {
-            min(next_first_chunk as u64, max_end_chunk)
+        let stco_i64:      i64 = work.stco_count;
+        let first_i64:     i64 = first_chunk;
+        let next_i64:      i64 = next_first_chunk;
+        let max_end_chunk: i64 = stco_i64 + 1;
+        let end_chunk: i64 = if has_next_chunk {
+            min(next_i64, max_end_chunk)
         } else {
             max_end_chunk
         };
-        let chunks_in_run: u64 = end_chunk - first_chunk;
-        let run_samples:   u64 = chunks_in_run * samples_pc;
+        let chunks_in_run: i64 = end_chunk - first_i64;
+        let spc_i64:       i64 = samples_pc;
+        let rem_chunks:    i64 = rem_in_stsc / spc_i64;
 
-        if rem_in_stsc >= run_samples {
-            rem_in_stsc -= run_samples;
+        if chunks_in_run <= rem_chunks {
+            rem_in_stsc -= chunks_in_run * spc_i64;
             continue;
         }
 
-        let spc_u64: u64 = samples_pc;
-        let chunk_off_in_run = (rem_in_stsc / spc_u64) as! u32;
-        let sample_in_chunk = (rem_in_stsc % spc_u64) as! u32;
+        let chunk_off_in_run = rem_chunks as! u32;
+        let sample_in_chunk = (rem_in_stsc % spc_i64) as! u32;
         work.chunk_idx = first_chunk + chunk_off_in_run;
         work.stsc_idx = i as! u32;
         work.stsc_samples_pc = samples_pc;
@@ -3419,15 +3432,42 @@ fn mp4_seek_frag_skip_const_trun(
     return true, true;
 }
 
+struct Mp4FragSeekBest {
+    dts:     u64  = 0,
+    end_dts: u64  = 0,
+    has:     bool = false,
+}
+
+fn mp4_frag_track_sample(
+    sample_dts:   u64,
+    sample_dur:   u32,
+    target_ticks: u64,
+    best:         Mp4FragSeekBest&,
+) -> i64 {
+    if sample_dts <= target_ticks {
+        if !best.has || sample_dts > best.dts {
+            best.dts = sample_dts;
+            let dur_u64: u64 = sample_dur;
+            best.end_dts = if dur_u64 <= MP4_MAX_U64 - sample_dts {
+                sample_dts + dur_u64
+            } else {
+                MP4_MAX_U64
+            };
+            best.has = true;
+            return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
 fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_ticks: u64) -> bool {
     var best_cur = work;
-    var best_dts:     u64 = 0;
-    var best_end_dts: u64 = 0;
-    var has_best = false;
+    var best = Mp4FragSeekBest { .. };
 
     loop {
         let skipped, ok_skip = mp4_seek_frag_skip_const_trun(
-            work, src, target_ticks, best_cur, best_dts, best_end_dts, has_best,
+            work, src, target_ticks, best_cur, best.dts, best.end_dts, best.has,
         );
         guard ok_skip else {
             return false;
@@ -3438,7 +3478,7 @@ fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_tick
         let prev = work;
         let sample, st = mp4_step_fragment(work, src);
         if st == Mp4Status.End {
-            if has_best && (target_ticks < best_end_dts || best_end_dts == best_dts) {
+            if best.has && (target_ticks < best.end_dts || best.end_dts == best.dts) {
                 work = best_cur;
             } else {
                 work.done = true;
@@ -3448,20 +3488,11 @@ fn mp4_seek_fragment_ticks(work: Mp4SampleCursor&, src: const u8[:], target_tick
         guard st.ok() else {
             return false;
         }
-        if sample.dts <= target_ticks {
-            if !has_best || sample.dts > best_dts {
-                best_cur = prev;
-                best_dts = sample.dts;
-                let dur_u64: u64 = sample.duration;
-                best_end_dts = if dur_u64 <= MP4_MAX_U64 - sample.dts {
-                    sample.dts + dur_u64
-                } else {
-                    MP4_MAX_U64
-                };
-                has_best = true;
-            }
-        } else {
-            work = if has_best && target_ticks < best_end_dts { best_cur } else { prev };
+        let act = mp4_frag_track_sample(sample.dts, sample.duration, target_ticks, best);
+        if act > 0 {
+            best_cur = prev;
+        } else if act < 0 {
+            work = if best.has && target_ticks < best.end_dts { best_cur } else { prev };
             return true;
         }
     }
@@ -3696,6 +3727,14 @@ fn mp4_compact_box_action(depth: i64, box_type: u32) -> i64 {
     return 0;
 }
 
+fn mp4_read_large_box_size(buf: const u8[:], off: i64) -> i64, bool {
+    let size64 = mp4_read_be_u64(buf, off);
+    guard size64 >= (MP4_LARGE_BOX_HEADER_SIZE as! u64) && size64 <= MP4_MAX_I64_U64 else {
+        return 0, false;
+    }
+    return size64 as! i64, true;
+}
+
 // Streams MP4/moov bytes `chunk` into `c`, appending compacted `moov` boxes into `out`.
 // Returns `(consumed_bytes, status)`:
 // - `Mp4Status.NeedMore` when more input bytes are needed (`c.reject_reason == None`)
@@ -3813,11 +3852,11 @@ fn feed<B>(c: Mp4MoovCompactor&, chunk: const u8[:], out: B&) -> i64, Mp4Status 
         var box_size: i64 = 0;
         var box_end:  i64 = 0;
         if c.hdr_need == MP4_LARGE_BOX_HEADER_SIZE {
-            let size64 = mp4_read_be_u64(c.hdr_buf[..], MP4_BOX_HEADER_SIZE);
-            guard size64 >= (MP4_LARGE_BOX_HEADER_SIZE as! u64) && size64 <= MP4_MAX_I64_U64 else {
+            let lsz, ok_sz = mp4_read_large_box_size(c.hdr_buf[..], MP4_BOX_HEADER_SIZE);
+            guard ok_sz else {
                 return pos, mp4_compact_fail(c, Mp4RejectReason.InvalidContainer);
             }
-            box_size = size64 as! i64;
+            box_size = lsz;
             guard box_start <= max_i64 - box_size else {
                 return pos, mp4_compact_fail(c, Mp4RejectReason.InvalidContainer);
             }

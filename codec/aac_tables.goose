@@ -1718,18 +1718,6 @@ inline fn aac_log2_f32(x: f32) -> f32 {
     return (e + ln_m * 1.4426950408889634) as f32;
 }
 
-inline fn aac_pow2_f32(x: f32) -> f32 {
-    guard (x - x) == 0.0 else { return 0.0; }
-    if x <= -125.0 { return 0.0; }
-    if x >= 127.0 { return 1.0e38; }
-    var k = x as i32;
-    if k > x { k -= 1; }
-    let f = (x as f64) - k;
-    let p = 1.0 + f * (0.6931471805599453 + f * (0.24022650695910072 + f * (0.05550410866482158 + f * (0.009618129107628477 + f * (0.0013333558146428443 + f * 0.0001540353039338161)))));
-    let scale: f64 = binary::f32_of_bits(((127 + k) << 23) as u32);
-    return (p * scale) as f32;
-}
-
 // Executes AAC-LC IMDCT of length `blocksize` (`2048` or `256`) with `(2.0 / blocksize)` normalization:
 //   out[i] = (2 / N) * sum_{k=0}^{N/2 - 1} spec[k] * cos((2*pi / N) * (i + 0.5 + N/4) * (k + 0.5))
 // Zero heap allocations; `work_re`/`work_im` must have length >= `blocksize / 4`.

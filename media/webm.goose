@@ -302,12 +302,25 @@ checkfree fn webm_vint_width(b0: u8) -> i64 {
     return 0;
 }
 
-checkfree inline fn webm_be_slice_u64(sub: const u8[:]) -> u64 {
-    var val: u64 = 0;
+checkfree inline fn webm_be_u32_slice(sub: const u8[:]) -> u32 {
+    var v: u32 = 0;
     for b in sub {
-        val = (val << 8) | b;
+        v = (v << 8) | b;
     }
-    return val;
+    return v;
+}
+
+checkfree inline fn webm_be_slice_u64(sub: const u8[:]) -> u64 {
+    let n = sub.len;
+    guard n <= 8 else {
+        return 0;
+    }
+    if n <= 4 {
+        return webm_be_u32_slice(sub);
+    }
+    let hi: u64 = webm_be_u32_slice(sub[..(n - 4)]);
+    let lo: u64 = webm_be_u32_slice(sub[(n - 4)..]);
+    return (hi << 32) | lo;
 }
 
 checkfree fn webm_read_vint_id(
@@ -411,15 +424,18 @@ checkfree fn webm_read_sint(buf: const u8[:], start: i64, end: i64) -> i64, bool
     if n == 0 {
         return 0, true;
     }
-    guard start < buf.len else {
-        return 0, false;
+    let raw = webm_be_slice_u64(buf[start..end]);
+    if n == 8 {
+        return raw as! i64, true;
     }
-    var val: u64 = if (buf[start] & 0x80) != 0 { WEBM_MAX_U64 } else { 0 };
-    let sub = buf[start..end];
-    for b in sub {
-        val = (val << 8) | b;
-    }
-    return val as! i64, true;
+    let bits = n * 8;
+    let sign_bit: u64 = (1 as u64) << ((bits - 1) as u32);
+    let signed_val = if (raw & sign_bit) != 0 {
+        raw | (WEBM_MAX_U64 << (bits as u32))
+    } else {
+        raw
+    };
+    return signed_val as! i64, true;
 }
 
 checkfree fn webm_read_be_u16_signed(buf: const u8[:], off: i64) -> i16 {
@@ -842,30 +858,20 @@ fn webm_parse_ebml_header(src: const u8[:], elem: WebmElement, info: WebmContain
     return true;
 }
 
-fn webm_parse_info(src: const u8[:], elem: WebmElement, info: WebmContainerInfo&, max_id: i64, max_sz: i64) -> bool {
-    var scale_ns:  u64 = WEBM_DEFAULT_TC_NS;
-    var dur_ticks: f64 = 0.0;
-    var has_dur = false;
-
-    var p = elem.payload_start;
-    while p < elem.end {
-        let child, st = webm_next_element(src, p, elem.end, false, max_id, max_sz);
-        guard st.ok() else {
-            return false;
-        }
-        if child.id == WEBM_ID_TIMECODE_SCALE {
-            let v, ok = webm_read_uint(src, child.payload_start, child.end);
-            guard ok && v > 0 else { return false; }
-            scale_ns = v;
-        } else if child.id == WEBM_ID_DURATION {
-            let d, ok = webm_read_float(src, child.payload_start, child.end);
-            guard ok && d >= 0.0 else { return false; }
-            dur_ticks = d;
-            has_dur = true;
-        }
-        p = child.end;
-    }
-
+fn webm_apply_info_timing(
+    src:       const u8[:],
+    scale_sp:  WebmSpan,
+    has_scale: bool,
+    dur_ticks: f64,
+    has_dur:   bool,
+    info:      WebmContainerInfo&,
+) {
+    let scale_ns: u64 = if has_scale {
+        let v, _ = webm_read_uint(src, scale_sp.start, scale_sp.end);
+        v
+    } else {
+        WEBM_DEFAULT_TC_NS
+    };
     info.timecode_scale_ns = scale_ns;
     info.duration_ticks = dur_ticks;
     if has_dur {
@@ -878,6 +884,35 @@ fn webm_parse_info(src: const u8[:], elem: WebmElement, info: WebmContainerInfo&
         }
     }
     info.has_info = true;
+}
+
+fn webm_parse_info(src: const u8[:], elem: WebmElement, info: WebmContainerInfo&, max_id: i64, max_sz: i64) -> bool {
+    var scale_sp = WebmSpan { .. };
+    var has_scale = false;
+    var dur_ticks: f64 = 0.0;
+    var has_dur = false;
+
+    var p = elem.payload_start;
+    while p < elem.end {
+        let child, st = webm_next_element(src, p, elem.end, false, max_id, max_sz);
+        guard st.ok() else {
+            return false;
+        }
+        if child.id == WEBM_ID_TIMECODE_SCALE {
+            let v, ok = webm_read_uint(src, child.payload_start, child.end);
+            guard ok && v > 0 else { return false; }
+            scale_sp = WebmSpan { start: child.payload_start, end: child.end };
+            has_scale = true;
+        } else if child.id == WEBM_ID_DURATION {
+            let d, ok = webm_read_float(src, child.payload_start, child.end);
+            guard ok && d >= 0.0 else { return false; }
+            dur_ticks = d;
+            has_dur = true;
+        }
+        p = child.end;
+    }
+
+    webm_apply_info_timing(src, scale_sp, has_scale, dur_ticks, has_dur, info);
     return true;
 }
 
@@ -1010,7 +1045,7 @@ fn webm_parse_track_entry(
         return WebmAudioTrack { .. }, false, false;
     }
     var track = WebmAudioTrack { .. };
-    var track_type: u64 = 0;
+    var track_type: i64 = 0;
 
     var p = elem.payload_start;
     while p < elem.end {
@@ -1029,7 +1064,7 @@ fn webm_parse_track_entry(
         } else if child.id == WEBM_ID_TRACK_TYPE {
             let tt, ok = webm_read_uint(src, child.payload_start, child.end);
             guard ok else { return WebmAudioTrack { .. }, false, false; }
-            track_type = tt;
+            track_type = if tt == WEBM_TRACK_AUDIO { 2 } else { 0 };
         } else if child.id == WEBM_ID_DEFAULT_DURATION {
             let dd, ok = webm_read_uint(src, child.payload_start, child.end);
             guard ok else { return WebmAudioTrack { .. }, false, false; }
@@ -1064,7 +1099,7 @@ fn webm_parse_track_entry(
         p = child.end;
     }
 
-    if track_type != WEBM_TRACK_AUDIO {
+    if track_type != 2 {
         return WebmAudioTrack { .. }, false, true;
     }
     guard track.track_number > 0 else {
@@ -1123,6 +1158,15 @@ fn webm_probe(src: const u8[:]) -> bool {
     return webm_parse_ebml_header(src, elem, info, max_id, max_sz);
 }
 
+fn webm_is_cues_seek_id(src: const u8[:], start: i64, end: i64) -> bool, bool {
+    let v, ok = webm_read_uint(src, start, end);
+    guard ok else {
+        return false, false;
+    }
+    let cues_id: u64 = WEBM_ID_CUES;
+    return v == cues_id, true;
+}
+
 fn webm_parse_seek_head(
     src:    const u8[:],
     elem:   WebmElement,
@@ -1137,33 +1181,31 @@ fn webm_parse_seek_head(
             return false;
         }
         if child.id == WEBM_ID_SEEK {
-            var seek_id:  u64  = 0;
-            var has_id:   bool = false;
-            var seek_pos: u64  = 0;
-            var has_pos:  bool = false;
+            var is_cues_id: bool = false;
+            var seek_pos:   i64  = 0;
+            var has_pos:    bool = false;
             var sp = child.payload_start;
             while sp < child.end {
                 let sub, st_sub = webm_next_element(src, sp, child.end, false, max_id, max_sz);
                 guard st_sub.ok() else { break; }
                 if sub.id == WEBM_ID_SEEK_ID {
-                    let v, ok = webm_read_uint(src, sub.payload_start, sub.end);
+                    let match_cues, ok = webm_is_cues_seek_id(src, sub.payload_start, sub.end);
                     if ok {
-                        seek_id = v;
-                        has_id = true;
+                        is_cues_id = match_cues;
                     }
                 } else if sub.id == WEBM_ID_SEEK_POS {
                     let v, ok = webm_read_uint(src, sub.payload_start, sub.end);
-                    if ok {
-                        seek_pos = v;
+                    if ok && v <= WEBM_MAX_I64_U64 {
+                        seek_pos = v as! i64;
                         has_pos = true;
                     }
                 }
                 sp = sub.end;
             }
-            if has_id && has_pos && seek_id == WEBM_ID_CUES && info.segment_data_start >= 0 && info.cues_seek_offset < 0 {
-                let max_rel: u64 = WEBM_MAX_I64_U64 - (info.segment_data_start as! u64);
+            if is_cues_id && has_pos && info.segment_data_start >= 0 && info.cues_seek_offset < 0 {
+                let max_rel = (WEBM_MAX_I64_U64 as! i64) - info.segment_data_start;
                 if seek_pos <= max_rel {
-                    info.cues_seek_offset = info.segment_data_start + (seek_pos as! i64);
+                    info.cues_seek_offset = info.segment_data_start + seek_pos;
                 }
             }
         }
@@ -1203,7 +1245,8 @@ fn webm_parse(src: const u8[:]) -> WebmContainerInfo, WebmStatus {
     var seg = WebmElement { .. };
     var seg_decl_end: i64 = -1;
 
-    while pos < src.len {
+    let src_len = src.len;
+    while pos < src_len {
         let top, decl_end, st_top = webm_peek_element_header(src, pos, src.len, max_id, max_sz);
         if st_top == WebmStatus.End {
             break;
@@ -1364,17 +1407,16 @@ inline fn webm_is_segment_child_element(id: u32) -> bool {
 
 fn webm_compute_block_time_ns(cluster_tc: u64, rel_tc: i16, scale_ns: u64) -> u64, bool {
     let rel_i64: i64 = rel_tc;
-    var ticks: u64 = 0;
-    if rel_i64 >= 0 {
+    let ticks: u64 = if rel_i64 >= 0 {
         let add_u64: u64 = rel_i64 as! u64;
-        guard cluster_tc <= WEBM_MAX_U64 - add_u64 else {
+        if cluster_tc > WEBM_MAX_U64 - add_u64 {
             return 0, false;
         }
-        ticks = cluster_tc + add_u64;
+        cluster_tc + add_u64
     } else {
         let neg_u64: u64 = (-rel_i64) as! u64;
-        ticks = if neg_u64 >= cluster_tc { 0 } else { cluster_tc - neg_u64 };
-    }
+        if neg_u64 >= cluster_tc { 0 } else { cluster_tc - neg_u64 }
+    };
     if scale_ns == 0 || ticks == 0 {
         return 0, true;
     }
@@ -1531,13 +1573,14 @@ fn webm_enter_block(
         return false, false;
     }
 
-    var total_dur_ns: u64 = 0;
-    if duration_ticks > 0 {
-        guard cur.timecode_scale_ns == 0 || duration_ticks <= WEBM_MAX_U64 / cur.timecode_scale_ns else {
+    let total_dur_ns: u64 = if duration_ticks > 0 {
+        if cur.timecode_scale_ns != 0 && duration_ticks > WEBM_MAX_U64 / cur.timecode_scale_ns {
             return false, false;
         }
-        total_dur_ns = duration_ticks * cur.timecode_scale_ns;
-    }
+        duration_ticks * cur.timecode_scale_ns
+    } else {
+        0
+    };
     let frame_dur_ns: u64 = if total_dur_ns > 0 {
         total_dur_ns / n_frames
     } else {
@@ -1565,11 +1608,31 @@ fn webm_enter_block(
     return true, true;
 }
 
+fn webm_finish_block_group(
+    cur:        WebmClusterCursor&,
+    src:        const u8[:],
+    blk_start:  i64,
+    blk_end:    i64,
+    dur_sp:     WebmSpan,
+    has_dur:    bool,
+    discard_ns: i64,
+    has_ref:    bool,
+) -> bool, bool {
+    let dur_ticks: u64 = if has_dur {
+        let d, _ = webm_read_uint(src, dur_sp.start, dur_sp.end);
+        d
+    } else {
+        0
+    };
+    return webm_enter_block(cur, src, blk_start, blk_end, false, dur_ticks, discard_ns, !has_ref);
+}
+
 fn webm_enter_block_group(cur: WebmClusterCursor&, src: const u8[:], group: WebmElement) -> bool, bool {
     var has_block = false;
-    var blk_start:  i64 = 0;
-    var blk_end:    i64 = 0;
-    var dur_ticks:  u64 = 0;
+    var blk_start: i64 = 0;
+    var blk_end:   i64 = 0;
+    var dur_sp = WebmSpan { .. };
+    var has_dur = false;
     var discard_ns: i64 = 0;
     var has_ref = false;
 
@@ -1584,9 +1647,10 @@ fn webm_enter_block_group(cur: WebmClusterCursor&, src: const u8[:], group: Webm
             blk_end = child.end;
             has_block = true;
         } else if child.id == WEBM_ID_BLOCK_DURATION {
-            let d, ok = webm_read_uint(src, child.payload_start, child.end);
+            let _, ok = webm_read_uint(src, child.payload_start, child.end);
             guard ok else { return false, false; }
-            dur_ticks = d;
+            dur_sp = WebmSpan { start: child.payload_start, end: child.end };
+            has_dur = true;
         } else if child.id == WEBM_ID_DISCARD_PADDING {
             let dp, ok = webm_read_sint(src, child.payload_start, child.end);
             guard ok else { return false, false; }
@@ -1600,7 +1664,23 @@ fn webm_enter_block_group(cur: WebmClusterCursor&, src: const u8[:], group: Webm
     if !has_block {
         return false, true;
     }
-    return webm_enter_block(cur, src, blk_start, blk_end, false, dur_ticks, discard_ns, !has_ref);
+    return webm_finish_block_group(cur, src, blk_start, blk_end, dur_sp, has_dur, discard_ns, has_ref);
+}
+
+fn webm_xiph_frame_size(src: const u8[:], lp: i64&, hdr_end: i64) -> i64, bool {
+    var fsz: i64 = 0;
+    loop {
+        guard lp < hdr_end else {
+            return 0, false;
+        }
+        let b: i64 = src[lp];
+        lp += 1;
+        fsz += b;
+        if b < 255 {
+            break;
+        }
+    }
+    return fsz, true;
 }
 
 fn webm_emit_block_frame(cur: WebmClusterCursor&, src: const u8[:]) -> WebmSample, WebmStatus {
@@ -1615,18 +1695,10 @@ fn webm_emit_block_frame(cur: WebmClusterCursor&, src: const u8[:]) -> WebmSampl
     if cur.lacing == WebmLacing.Fixed {
         frame_end = cur.frame_data_pos + cur.fixed_frame_size;
     } else if cur.lacing == WebmLacing.Xiph && idx + 1 < cnt {
-        var fsz: i64 = 0;
         var lp = cur.lacing_pos;
-        loop {
-            guard lp < cur.lacing_hdr_end else {
-                return WebmSample { .. }, WebmStatus.Invalid;
-            }
-            let b: i64 = src[lp];
-            lp += 1;
-            fsz += b;
-            if b < 255 {
-                break;
-            }
+        let fsz, ok_x = webm_xiph_frame_size(src, lp, cur.lacing_hdr_end);
+        guard ok_x else {
+            return WebmSample { .. }, WebmStatus.Invalid;
         }
         cur.lacing_pos = lp;
         frame_end = cur.frame_data_pos + fsz;
@@ -1845,6 +1917,23 @@ fn next_incremental(cur: WebmClusterCursor&, src: const u8[:]) -> WebmSample, We
 
 // ---- Cues Index & Time-Based Seeking ---------------------------------------
 
+fn webm_cue_is_le(src: const u8[:], sp: WebmSpan, target_ticks: u64) -> bool {
+    let t, ok = webm_read_uint(src, sp.start, sp.end);
+    return ok && t <= target_ticks;
+}
+
+fn webm_cue_track_ok(src: const u8[:], start: i64, end: i64, track_number: u64) -> bool, bool {
+    let tv, ok = webm_read_uint(src, start, end);
+    guard ok else { return true, false; }
+    return track_number == 0 || tv == 0 || tv == track_number, true;
+}
+
+fn webm_read_pos_i64(src: const u8[:], start: i64, end: i64) -> i64, bool {
+    let pv, ok = webm_read_uint(src, start, end);
+    guard ok && pv <= WEBM_MAX_I64_U64 else { return 0, false; }
+    return pv as! i64, true;
+}
+
 fn webm_scan_cues_range(
     src:                const u8[:],
     cues_start:         i64,
@@ -1868,7 +1957,7 @@ fn webm_scan_cues_range(
             break;
         }
         if cp.id == WEBM_ID_CUE_POINT {
-            var cue_time: u64 = 0;
+            var cue_time_sp = WebmSpan { .. };
             var has_time = false;
             var matched_pos: i64 = -1;
             var cpp = cp.payload_start;
@@ -1876,42 +1965,43 @@ fn webm_scan_cues_range(
                 let sub, st_sub = webm_next_element(src, cpp, cp.end, false, 4, 8);
                 guard st_sub.ok() else { break; }
                 if sub.id == WEBM_ID_CUE_TIME {
-                    let t, ok_t = webm_read_uint(src, sub.payload_start, sub.end);
+                    let _, ok_t = webm_read_uint(src, sub.payload_start, sub.end);
                     if ok_t {
-                        cue_time = t;
+                        cue_time_sp = WebmSpan { start: sub.payload_start, end: sub.end };
                         has_time = true;
                     }
                 } else if sub.id == WEBM_ID_CUE_TRACK_POSITIONS {
-                    var ctrack: u64 = 0;
-                    var cpos:   u64 = 0;
+                    var track_ok: bool = true;
+                    var cpos:     i64  = 0;
                     var has_cpos = false;
                     var tp = sub.payload_start;
                     while tp < sub.end {
                         let leaf, st_l = webm_next_element(src, tp, sub.end, false, 4, 8);
                         guard st_l.ok() else { break; }
                         if leaf.id == WEBM_ID_CUE_TRACK {
-                            let tv, ok_tv = webm_read_uint(src, leaf.payload_start, leaf.end);
-                            if ok_tv { ctrack = tv; }
+                            let tok, ok_tv = webm_cue_track_ok(src, leaf.payload_start, leaf.end, track_number);
+                            if ok_tv {
+                                track_ok = tok;
+                            }
                         } else if leaf.id == WEBM_ID_CUE_CLUSTER_POS {
-                            let pv, ok_pv = webm_read_uint(src, leaf.payload_start, leaf.end);
-                            if ok_pv && pv <= WEBM_MAX_I64_U64 {
+                            let pv, ok_pv = webm_read_pos_i64(src, leaf.payload_start, leaf.end);
+                            if ok_pv {
                                 cpos = pv;
                                 has_cpos = true;
                             }
                         }
                         tp = leaf.end;
                     }
-                    if has_cpos && (track_number == 0 || ctrack == 0 || ctrack == track_number) {
-                        let cpos_i64 = cpos as! i64;
-                        if cpos_i64 <= (WEBM_MAX_I64_U64 as! i64) - segment_data_start {
-                            matched_pos = segment_data_start + cpos_i64;
+                    if has_cpos && track_ok {
+                        if cpos <= (WEBM_MAX_I64_U64 as! i64) - segment_data_start {
+                            matched_pos = segment_data_start + cpos;
                         }
                     }
                 }
                 cpp = sub.end;
             }
             if has_time && matched_pos >= segment_data_start && matched_pos < extent_end {
-                if cue_time <= target_ticks {
+                if webm_cue_is_le(src, cue_time_sp, target_ticks) {
                     best_off = matched_pos;
                     found = true;
                 } else if found {
@@ -1985,6 +2075,24 @@ fn webm_find_cue_cluster_offset_in_file(
     );
 }
 
+struct WebmSeekBest {
+    cur:     WebmClusterCursor = WebmClusterCursor { .. },
+    time_ns: u64               = 0,
+    has:     bool              = false,
+}
+
+fn webm_seek_step_best(sample_ns: u64, target_ns: u64, best: WebmSeekBest&) -> i64 {
+    if sample_ns <= target_ns {
+        if !best.has || sample_ns > best.time_ns {
+            best.time_ns = sample_ns;
+            best.has = true;
+            return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+
 // Seeks `cur` to the WebM audio frame covering `target_ns` (using `Cues` index when
 // present, followed by block-level scanning inside the target `Cluster`).
 // Rolls `cur` back on error.
@@ -2029,17 +2137,15 @@ fn webm_seek_time_ns(
         return true;
     }
 
-    var best_cur = work;
-    var best_time_ns: u64 = 0;
-    var has_best = false;
+    var best = WebmSeekBest { cur: work, .. };
     var prev_cur = work;
 
     loop {
         prev_cur = work;
         let sample, st = webm_step_clusters(work, src);
         if st == WebmStatus.End {
-            if has_best {
-                cur = best_cur;
+            if best.has {
+                cur = best.cur;
             } else {
                 cur = work;
             }
@@ -2047,22 +2153,19 @@ fn webm_seek_time_ns(
             return true;
         }
         guard st.ok() else {
-            if st == WebmStatus.NeedMore && has_best {
-                cur = best_cur;
+            if st == WebmStatus.NeedMore && best.has {
+                cur = best.cur;
                 committed = true;
                 return true;
             }
             return false;
         }
-        if sample.time_ns <= target_ns {
-            if !has_best || sample.time_ns > best_time_ns {
-                best_cur = prev_cur;
-                best_time_ns = sample.time_ns;
-                has_best = true;
-            }
-        } else {
-            if has_best {
-                cur = best_cur;
+        let act = webm_seek_step_best(sample.time_ns, target_ns, best);
+        if act > 0 {
+            best.cur = prev_cur;
+        } else if act < 0 {
+            if best.has {
+                cur = best.cur;
             } else {
                 cur = prev_cur;
             }

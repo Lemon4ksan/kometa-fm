@@ -2978,50 +2978,62 @@ fn celt_decode_frame(
     }
 
     // Denormalise -> IMDCT + overlap-add -> Comb postfilter -> De-emphasis.
+    guard coded_ch >= 1 && coded_ch <= 2 && frame_size > 0 && frame_size <= CELT_MAX_FRAME_SIZE else {
+        return CodecError.InvalidHeader;
+    }
+    guard short_blocks == 0 || (short_blocks > 0 && short_blocks * CELT_SHORT_MDCT_SIZE == frame_size) else {
+        return CodecError.CorruptedBitstream;
+    }
     let pf_active = st.postfilter_gain != 0.0 || pf_gain != 0.0;
     for c in coded_ch {
+        let x_off = c * CELT_MAX_FRAME_SIZE;
+        let e_off = c * CELT_NB_EBANDS;
         celt_denormalise_bands(
-            st.x_buf[c * CELT_MAX_FRAME_SIZE..c * CELT_MAX_FRAME_SIZE + frame_size],
+            st.x_buf[x_off..x_off + frame_size],
             st.freq[..],
-            st.old_band_e[c * CELT_NB_EBANDS..c * CELT_NB_EBANDS + CELT_NB_EBANDS],
+            st.old_band_e[e_off..e_off + CELT_NB_EBANDS],
             start_band, end_band, m_blk, frame_size,
         );
 
         let ov_base = c * CELT_OVERLAP;
         let pf_ch = c * CELT_PF_STRIDE;
         let pf_cur = pf_ch + CELT_POSTFILTER_HIST;
+        let pf_s = st.postfilter_mem[pf_cur..pf_cur + frame_size + CELT_OVERLAP];
+        let ov_s = st.overlap_mem[ov_base..ov_base + CELT_OVERLAP];
         if short_blocks != 0 {
             for i in CELT_OVERLAP {
-                st.postfilter_mem[pf_cur + i] = st.overlap_mem[ov_base + i];
+                pf_s[i] = ov_s[i];
             }
             for i in CELT_OVERLAP..(frame_size + CELT_OVERLAP) {
-                st.postfilter_mem[pf_cur + i] = 0.0;
+                pf_s[i] = 0.0;
             }
             let short_n = CELT_SHORT_MDCT_SIZE;
             var sb_tmp: f32[240] = [0.0; 240];
             for b in short_blocks {
                 celt_mdct_backward(st.freq[..], b, short_blocks, short_n, st.mdct_re[..], st.mdct_im[..], sb_tmp[..], 0);
-                let b_off = pf_cur + b * short_n;
+                let b_off = b * short_n;
+                let pf_b = pf_s[b_off..b_off + short_n + CELT_OVERLAP];
                 for i in (short_n + CELT_OVERLAP) {
-                    st.postfilter_mem[b_off + i] += sb_tmp[i];
+                    pf_b[i] += sb_tmp[i];
                 }
             }
         } else {
             // Long block: write IMDCT output directly into `st.postfilter_mem[pf_cur..]` and add TDAC overlap head in-place.
             celt_mdct_backward(st.freq[..], 0, 1, frame_size, st.mdct_re[..], st.mdct_im[..], st.postfilter_mem[..], pf_cur);
             for i in CELT_OVERLAP {
-                st.postfilter_mem[pf_cur + i] += st.overlap_mem[ov_base + i];
+                pf_s[i] += ov_s[i];
             }
         }
 
         // Save new TDAC overlap tail.
+        let pf_tail = pf_s[frame_size..frame_size + CELT_OVERLAP];
         for i in CELT_OVERLAP {
-            st.overlap_mem[ov_base + i] = st.postfilter_mem[pf_cur + frame_size + i];
+            ov_s[i] = pf_tail[i];
         }
 
+        let pf_sl = st.postfilter_mem[pf_ch..pf_ch + CELT_PF_STRIDE];
         if channels == 2 && coded_ch == 2 {
             if pf_active {
-                let pf_sl = st.postfilter_mem[pf_ch..pf_ch + CELT_PF_STRIDE];
                 celt_comb_filter_inplace(
                     pf_sl, CELT_POSTFILTER_HIST,
                     st.postfilter_period, st.postfilter_period, CELT_OVERLAP,
@@ -3040,7 +3052,7 @@ fn celt_decode_frame(
         } else {
             // In-place IIR comb postfilter + de-emphasis + interleave + history shift (`checkfree`).
             celt_postfilter_deemph_out(
-                st.postfilter_mem[pf_ch..pf_ch + CELT_PF_STRIDE],
+                pf_sl,
                 pf_active,
                 st.postfilter_period, pf_period,
                 st.postfilter_gain, pf_gain,
