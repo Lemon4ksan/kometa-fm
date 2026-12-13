@@ -1336,6 +1336,7 @@ fn ac3_read_mant(br: BitReader&, src: const u8[:], mg: Ac3MantGroups&, bap: u8) 
     if bap == 3 {
         let v, ok = br.read_u32(src, 3);
         guard ok else { return 0.0, CodecError.NeedMoreInput; }
+        guard v < 7 else { return 0.0, CodecError.CorruptedBitstream; }
         return AC3_QNT_7[v as i64], CodecError.None;
     }
     if bap == 4 {
@@ -1354,6 +1355,7 @@ fn ac3_read_mant(br: BitReader&, src: const u8[:], mg: Ac3MantGroups&, bap: u8) 
     if bap == 5 {
         let v, ok = br.read_u32(src, 4);
         guard ok else { return 0.0, CodecError.NeedMoreInput; }
+        guard v < 15 else { return 0.0, CodecError.CorruptedBitstream; }
         return AC3_QNT_15[v as i64], CodecError.None;
     }
     guard bap >= 6 && bap <= 15 else { return 0.0, CodecError.CorruptedBitstream; }

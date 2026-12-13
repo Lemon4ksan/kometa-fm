@@ -11964,6 +11964,17 @@ fn test_ac3_downmix_seek_and_errors() {
     for i in 3072 {
         expect(got_f1[i] == ref_f1[i], "mid-stream retry broke OLA state");
     }
+
+    // 6. Malformed AC-3 quantized mantissa indices (`bap=3` -> 7, `bap=5` -> 15) must fail closed.
+    let bad_mant_src: u8[4] = [0xFF; 4];
+    var bad_br3 = kometa_codec::BitReader {};
+    var bad_mg3 = kometa_codec::Ac3MantGroups {};
+    let _, err_bap3 = kometa_codec::ac3_read_mant(bad_br3, bad_mant_src[..], bad_mg3, 3);
+    expect(err_bap3 == kometa_codec::CodecError.CorruptedBitstream, "ac3 bap=3 v=7 must fail closed");
+    var bad_br5 = kometa_codec::BitReader {};
+    var bad_mg5 = kometa_codec::Ac3MantGroups {};
+    let _, err_bap5 = kometa_codec::ac3_read_mant(bad_br5, bad_mant_src[..], bad_mg5, 5);
+    expect(err_bap5 == kometa_codec::CodecError.CorruptedBitstream, "ac3 bap=5 v=15 must fail closed");
 }
 
 fn verify_wv_int(
