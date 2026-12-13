@@ -79,9 +79,8 @@ fn ws_dial_raw(
 
 fn pump_daemon_steps(eng: kometa_daemon::PlayerEngine&, meta: kometa_ipc::HubMetaMsg&, n: i64, last_ver: u64&) {
     var snap = kometa_ipc::DaemonStateSnapshot { .. };
-    var vis = kometa_ipc::DaemonVisPacket { .. };
     for _ in n {
-        let _ = kometa_daemon::daemon_step_once(eng, meta, 10, last_ver, snap, vis);
+        let _ = kometa_daemon::daemon_step_once(eng, meta, 10, last_ver, snap);
         sleep_ms(4);
     }
 }
@@ -496,8 +495,8 @@ fn test_policy_lockouts_smtc_and_capture_fallback() {
     var t:      u8[>..] = [];
     var a:      u8[>..] = [];
     var al:     u8[>..] = [];
-    var pos_ms: u64     = 0;
-    var dur_ms: u64     = 0;
+    var pos_ms: i64     = 0;
+    var dur_ms: i64     = 0;
     var shuf = false;
     var rep = smtc::SmtcRepeatMode.Off;
     var rate: f64 = 1.0;

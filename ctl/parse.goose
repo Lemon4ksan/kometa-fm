@@ -41,9 +41,10 @@ fn ctl_parse_signed_i64(s: const u8[:]) -> i64, bool, bool {
         is_signed = true;
         idx = 1;
     }
-    guard idx < s.len else { return 0, false, false; }
+    let slen = s.len;
+    guard idx < slen else { return 0, false, false; }
     var acc: i64 = 0;
-    while idx < s.len {
+    while idx < slen {
         let b = s[idx];
         guard b >= '0' && b <= '9' else { return 0, false, false; }
         guard acc < 900000000000000000 else { return 0, false, false; }
@@ -64,13 +65,14 @@ fn ctl_parse_f64(s: const u8[:]) -> f64, bool {
     } else if s[0] == '+' {
         idx = 1;
     }
-    guard idx < s.len else { return 0.0, false; }
+    let slen = s.len;
+    guard idx < slen else { return 0.0, false; }
     var int_part: f64 = 0.0;
     var frac:     f64 = 0.0;
     var div:      f64 = 1.0;
     var seen_dot = false;
     var digits: i64 = 0;
-    while idx < s.len {
+    while idx < slen {
         let b = s[idx];
         if b == '.' {
             guard !seen_dot else { return 0.0, false; }
@@ -104,11 +106,12 @@ fn ctl_parse_bool_arg(s: const u8[:]) -> bool, bool {
 fn parse_ctl_args(argv: const u8[:][:], out: CtlRequest&) -> bool {
     out = CtlRequest { .. };
     var pos: const u8[:][..4] = [];
-    var i:   i64              = 0;
-    while i < argv.len {
+    let argc = argv.len;
+    var i: i64 = 0;
+    while i < argc {
         let a = argv[i];
         if a == "--port" {
-            guard i + 1 < argv.len else { return ctl_fail(out, "missing --port value"); }
+            guard i + 1 < argc else { return ctl_fail(out, "missing --port value"); }
             i += 1;
             let pv, signed_p, ok_p = ctl_parse_signed_i64(argv[i]);
             guard ok_p && !signed_p && pv >= 1 && pv <= 65535 else {
@@ -116,7 +119,7 @@ fn parse_ctl_args(argv: const u8[:][:], out: CtlRequest&) -> bool {
             }
             out.port = pv as! u16;
         } else if a == "--dir" {
-            guard i + 1 < argv.len else { return ctl_fail(out, "missing --dir value"); }
+            guard i + 1 < argc else { return ctl_fail(out, "missing --dir value"); }
             i += 1;
             guard argv[i].len > 0 && argv[i].len <= 260 else {
                 return ctl_fail(out, "invalid --dir path");

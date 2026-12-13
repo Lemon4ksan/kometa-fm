@@ -112,12 +112,10 @@ fn sources_parse_i64_str(s: const u8[:]) -> i64, bool {
     }
     guard idx < s.len else { return 0, false; }
     var acc: i64 = 0;
-    while idx < s.len {
-        let b = s[idx];
+    for b in s[idx..] {
         guard b >= '0' && b <= '9' else { return 0, false; }
         guard acc < 900000000000000000 else { return 0, false; }
         acc = acc * 10 + (b - '0');
-        idx += 1;
     }
     return if neg { -acc } else { acc }, true;
 }
@@ -138,8 +136,7 @@ fn sources_parse_f64_str(s: const u8[:]) -> f64, bool {
     var div:   f64 = 1.0;
     var dot = false;
     var digits: i64 = 0;
-    while idx < s.len {
-        let b = s[idx];
+    for b in s[idx..] {
         if b == '.' {
             guard !dot else { return 0.0, false; }
             dot = true;
@@ -153,7 +150,6 @@ fn sources_parse_f64_str(s: const u8[:]) -> f64, bool {
             }
             digits += 1;
         }
-        idx += 1;
     }
     guard digits > 0 else { return 0.0, false; }
     let v = ipart + frac;
@@ -381,7 +377,7 @@ fn sources_load_saved_config(data_dir: const u8[:], mf: const kometa_ipc::Plugin
     for i in sc {
         sources_setting_init_from_default(mf.settings[i], out.vals[i], out.has_val[i]);
     }
-    var cfg_path: u8[>..] = [];
+    var cfg_path: u8[..512] = [];
     guard storage_plugin_config_path(data_dir, id, cfg_path) else { return; }
     guard file_exists(cfg_path[..]) else { return; }
     var raw: u8[>..] = [];
@@ -396,9 +392,9 @@ fn sources_write_saved_config(
     cfg:      const PluginSavedConfig&,
 ) -> bool {
     let id = kometa_ipc::ipc_text(mf.id, mf.id_len);
-    var pdir: u8[>..] = [];
+    var pdir: u8[..512] = [];
     guard storage_plugin_data_dir(data_dir, id, pdir) else { return false; }
-    var cfg_path: u8[>..] = [];
+    var cfg_path: u8[..512] = [];
     storage_join(pdir[..], "config.json", cfg_path);
 
     var out: u8[>..] = [];
@@ -467,7 +463,7 @@ fn sources_build_host_config_msg(
     let cfg .= g_plugin_cfgs[idx];
     let id = kometa_ipc::ipc_text(mf.id, mf.id_len);
     kometa_ipc::ipc_set_text8(out_msg.id, out_msg.id_len, id);
-    var pdir: u8[>..] = [];
+    var pdir: u8[..512] = [];
     if storage_plugin_data_dir(data_dir, id, pdir) {
         kometa_ipc::ipc_set_text16(out_msg.data_dir, out_msg.data_dir_len, pdir[..]);
     }
@@ -752,21 +748,34 @@ fn sources_redact_log(
     out.append(raw[..lim]);
 
     fn scrub_needle(needle: const u8[:]) {
-        guard needle.len >= 4 else { return; }
-        var pos: i64 = 0;
-        while pos + needle.len <= out.len {
-            if out[pos..(pos + needle.len)] == needle {
-                var repl: u8[>..] = [];
-                repl.append(out[..pos]);
-                repl.append("[REDACTED]");
-                repl.append(out[(pos + needle.len)..]);
-                out.clear();
-                out.append(repl[..]);
-                pos += 10;
+        let nlen = needle.len;
+        guard nlen >= 4 else { return; }
+        var repl: u8[..(EXT_LOG_REDACT_CAP + 256)] = [];
+        var pos:  i64                              = 0;
+        let olen = out.len;
+        var matched = false;
+        loop {
+            if pos + nlen > olen { break; }
+            if out[pos..(pos + nlen)] == needle {
+                matched = true;
+                if repl.len + 10 <= repl.cap {
+                    repl.append("[REDACTED]");
+                }
+                pos += nlen;
             } else {
+                if repl.len < repl.cap {
+                    repl.push(out[pos]);
+                }
                 pos += 1;
             }
         }
+        if !matched { return; }
+        let rem_take = min(olen - pos, repl.cap - repl.len);
+        for k in rem_take {
+            repl.push(out[pos + k]);
+        }
+        out.clear();
+        out.append(repl[..]);
     }
 
     scrub_needle(plugin_token);

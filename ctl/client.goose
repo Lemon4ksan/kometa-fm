@@ -68,7 +68,7 @@ fn ctl_http_request(
 
 fn ctl_read_daemon_json(
     dir:       const u8[:],
-    out_pid:   u64&,
+    out_pid:   i64&,
     out_port:  u16&,
     out_token: u8[>..]&,
 ) -> bool {
@@ -76,7 +76,7 @@ fn ctl_read_daemon_json(
     out_port = 0;
     out_token.clear();
     guard dir.len > 0 else { return false; }
-    var path: u8[>..] = [];
+    var path: u8[..512] = [];
     path.append(dir);
     if path.len > 0 && path[path.len - 1] != '/' && path[path.len - 1] != '\\' {
         path.push('/');
@@ -114,7 +114,7 @@ fn ctl_read_daemon_json(
         out_token.clear();
         return false;
     }
-    out_pid = pid;
+    out_pid = pid_v;
     out_port = port_v as! u16;
     return true;
 }
@@ -125,11 +125,11 @@ fn ctl_resolve_conn(req: const CtlRequest&, out_port: u16&, out_token: u8[>..]&)
     var ddir: u8[>..] = [];
     let ov = kometa_ipc::ipc_text(req.dir_override, req.dir_len);
     let ok_d = kometa_ipc::resolve_data_dir(ov, ddir);
-    var fpid:  u64 = 0;
-    var fport: u16 = 0;
     if req.port > 0 {
         out_port = req.port;
         if ok_d {
+            var fpid:    i64     = 0;
+            var fport:   u16     = 0;
             var tmp_tok: u8[>..] = [];
             if ctl_read_daemon_json(ddir[..], fpid, fport, tmp_tok) && fport == req.port {
                 out_token.append(tmp_tok[..]);
@@ -137,19 +137,14 @@ fn ctl_resolve_conn(req: const CtlRequest&, out_port: u16&, out_token: u8[>..]&)
         }
         return true;
     }
+    var fpid:  i64 = 0;
+    var fport: u16 = 0;
     guard ok_d && ctl_read_daemon_json(ddir[..], fpid, fport, out_token) && fport > 0 else {
         out_token.clear();
         return false;
     }
     out_port = fport;
     return true;
-}
-
-fn ctl_resolve_port(req: const CtlRequest&) -> u16, bool {
-    var port: u16     = 0;
-    var tok:  u8[>..] = [];
-    let ok = ctl_resolve_conn(req, port, tok);
-    return port, ok;
 }
 
 fn ctl_append_mmss(ms: u64, out: u8[>..]&) {

@@ -361,10 +361,10 @@ fn test_lockfile_and_proc_pid() {
     assert(make_dir(test_dir));
     assert(kometa_ipc::lockfile_write(test_dir, pid, 47123));
 
-    var out_pid:  u64 = 0;
+    var out_pid:  i64 = 0;
     var out_port: u16 = 0;
     assert(kometa_ipc::lockfile_read(test_dir, out_pid, out_port));
-    assert(out_pid == pid && out_port == 47123);
+    assert(out_pid == (pid as! i64) && out_port == 47123);
     kometa_ipc::lockfile_remove(test_dir);
     assert(!kometa_ipc::lockfile_read(test_dir, out_pid, out_port));
 }

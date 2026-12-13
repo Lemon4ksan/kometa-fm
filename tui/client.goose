@@ -358,7 +358,7 @@ fn tui_discover_or_spawn(override_dir: const u8[:], port_override: u16, allow_sp
     if port_override > 0 { return port_override, true; }
     var ddir: u8[>..] = [];
     guard kometa_ipc::resolve_data_dir(override_dir, ddir) else { return 0, false; }
-    var pid:  u64 = 0;
+    var pid:  i64 = 0;
     var port: u16 = 0;
     if kometa_ipc::lockfile_read(ddir[..], pid, port) && port > 0 {
         return port, true;

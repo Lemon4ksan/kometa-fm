@@ -111,9 +111,8 @@ fn test_parse_errors() {
 
 fn pump_steps(eng: kometa_daemon::PlayerEngine&, meta: kometa_ipc::HubMetaMsg&, n: i64, last_sent: u64&) {
     var snap = kometa_ipc::DaemonStateSnapshot { .. };
-    var vis = kometa_ipc::DaemonVisPacket { .. };
     for _ in n {
-        let _ = kometa_daemon::daemon_step_once(eng, meta, 16, last_sent, snap, vis);
+        let _ = kometa_daemon::daemon_step_once(eng, meta, 16, last_sent, snap);
         sleep_ms(5);
     }
 }

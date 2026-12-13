@@ -210,7 +210,7 @@ fn lockfile_write(dir: const u8[:], pid: u64, port: u16) -> bool {
 }
 
 // Reads `daemon.json` from `dir` without failing on stale PID checks.
-fn lockfile_read_raw(dir: const u8[:], out_pid: u64&, out_port: u16&) -> bool {
+fn lockfile_read_raw(dir: const u8[:], out_pid: i64&, out_port: u16&) -> bool {
     out_pid = 0;
     out_port = 0;
     guard dir.len > 0 else { return false; }
@@ -233,15 +233,15 @@ fn lockfile_read_raw(dir: const u8[:], out_pid: u64&, out_port: u16&) -> bool {
     };
     guard r.finish() else { return false; }
     guard pid_v > 0 && port_v > 0 && port_v <= 65535 else { return false; }
-    out_pid = pid_v as! u64;
+    out_pid = pid_v;
     out_port = port_v as! u16;
     return true;
 }
 
 // Reads `daemon.json` and verifies that `out_pid` is currently alive.
-fn lockfile_read(dir: const u8[:], out_pid: u64&, out_port: u16&) -> bool {
+fn lockfile_read(dir: const u8[:], out_pid: i64&, out_port: u16&) -> bool {
     guard lockfile_read_raw(dir, out_pid, out_port) else { return false; }
-    guard proc_is_alive(out_pid) else {
+    guard proc_is_alive(out_pid as! u64) else {
         out_pid = 0;
         out_port = 0;
         return false;
@@ -310,7 +310,7 @@ fn random_bytes_os(dst: u8[:]) -> bool {
 }
 
 // Appends `2 * num_bytes` lowercase CSPRNG hex characters into `out` (default 32 bytes -> 64 hex chars).
-fn random_token_hex(out: u8[>..]&, num_bytes: i64 = 32) -> bool {
+fn random_token_hex<B>(out: B&, num_bytes: i64 = 32) -> bool {
     out.clear();
     guard num_bytes > 0 && num_bytes <= 256 else { return false; }
     var raw: u8[256] = [0; 256];
@@ -413,6 +413,13 @@ fn proc_read_log(handle: u64, out: u8[>..]&) -> i64 {
         out.append(buf[..n]);
     }
     return n;
+}
+
+// Non-blocking drain of unread stdout/stderr log bytes from `handle`, discarding bytes.
+fn proc_drain_log(handle: u64) -> i64 {
+    guard handle != 0 else { return -1; }
+    var buf: u8[4096] = [0; 4096];
+    return native_proc_read_log(handle, buf[..]);
 }
 
 // Non-blocking exit check; returns `true` if exited (setting `out_code`) or handle invalid (`out_code = -1`).

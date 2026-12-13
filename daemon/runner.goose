@@ -99,6 +99,12 @@ fn daemon_drain_plugin_ipc(eng: PlayerEngine&) {
     }
 }
 
+fn daemon_publish_vis(eng: const PlayerEngine&) {
+    var vis_tmp = kometa_ipc::DaemonVisPacket { .. };
+    eng.export_vis(vis_tmp);
+    let _ = qput(vis_tmp);
+}
+
 // Executes one main-thread coordinator tick: drains commands/APO uploads, steps audio DSP,
 // and publishes snapshots & VIS1 frames to `hub_worker`. Returns `true` when Quit is requested.
 fn daemon_step_once(
@@ -107,7 +113,6 @@ fn daemon_step_once(
     dt_ms:    i64,
     last_ver: u64&,
     snap_tmp: kometa_ipc::DaemonStateSnapshot&,
-    vis_tmp:  kometa_ipc::DaemonVisPacket&,
 ) -> bool {
     var quit_req = false;
     var sidecar_dirty = false;
@@ -178,33 +183,32 @@ fn daemon_step_once(
         eng.pub_audio_devs_rev = eng.audio_devs_rev;
     }
     if meta.vis_subscribers > 0 {
-        eng.export_vis(vis_tmp);
-        let _ = qput(vis_tmp);
+        daemon_publish_vis(eng);
     }
     return quit_req;
 }
 
-// Runs the complete `kometa-d` background daemon (engine + hub + SMTC + lockfile lifecycle) until Quit or signal.
-fn daemon_run(
+var g_daemon_eng: PlayerEngine = PlayerEngine { .. };
+
+fn daemon_run_with_engine(
+    eng:      PlayerEngine&,
     data_dir: const u8[:],
     port:     u16,
-    backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
+    backend:  kometa_audio::AudioBackend,
 ) -> bool {
     let _ = net::install_shutdown_signals();
     if backend != kometa_audio::AudioBackend.Null {
         let _ = kometa_ipc::proc_boost_audio_priority();
     }
-    var api_tok:  u8[>..] = [];
-    var plug_tok: u8[>..] = [];
+    var api_tok:  u8[..128] = [];
+    var plug_tok: u8[..128] = [];
     guard kometa_ipc::random_token_hex(api_tok, 32) else { return false; }
     guard kometa_ipc::random_token_hex(plug_tok, 32) else { return false; }
 
-    var eng = PlayerEngine { .. };
     guard eng.init(data_dir, backend) else { return false; }
     kometa_ipc::ipc_set_text8(eng.plugin_token, eng.plugin_token_len, plug_tok[..]);
 
     var snap = kometa_ipc::DaemonStateSnapshot { .. };
-    var vis = kometa_ipc::DaemonVisPacket { .. };
     eng.export_snapshot(snap);
     let _ = qput(snap);
     daemon_publish_sidecars(eng);
@@ -240,7 +244,7 @@ fn daemon_run(
         let dt_ms = clamp((now_ns - last_ns) / 1_000_000, 4, 50);
         last_ns = now_ns;
         smtc_poll_into_engine(smtc_ctx, eng);
-        if daemon_step_once(eng, meta, dt_ms, last_ver, snap, vis) {
+        if daemon_step_once(eng, meta, dt_ms, last_ver, snap) {
             break;
         }
         smtc_sync_push(smtc_ctx, smtc_trk, eng);
@@ -253,4 +257,13 @@ fn daemon_run(
     kometa_ipc::lockfile_remove(data_dir);
     eng.shutdown();
     return true;
+}
+
+// Runs the complete `kometa-d` background daemon (engine + hub + SMTC + lockfile lifecycle) until Quit or signal.
+fn daemon_run(
+    data_dir: const u8[:],
+    port:     u16,
+    backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
+) -> bool {
+    return daemon_run_with_engine(g_daemon_eng, data_dir, port, backend);
 }

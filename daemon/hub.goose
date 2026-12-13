@@ -19,10 +19,21 @@ namespace rfc = wing_rfc;
 namespace rt = wing_realtime;
 namespace wire = wing_wire;
 
-const HUB_MAX_CONNS:   i64         = 16;
-const HUB_RX_CAP:      i64         = 24576;
-const HUB_CFG_WAIT_MS: i64         = 2500;
-const HUB_LOOP_HOST:   const u8[:] = "127.0.0.1";
+const HUB_MAX_CONNS:    i64         = 16;
+const HUB_RX_CAP:       i64         = 24576;
+const HUB_CFG_WAIT_MS:  i64         = 2500;
+const HUB_LOOP_HOST:    const u8[:] = "127.0.0.1";
+const HUB_SC_STATE:     i64         = 0;
+const HUB_SC_QUEUE:     i64         = 1;
+const HUB_SC_SOURCES:   i64         = 2;
+const HUB_SC_DEVICES:   i64         = 3;
+const HUB_SC_PLUGIN_UI: i64         = 4;
+const HUB_SC_PRESETS:   i64         = 5;
+const HUB_SC_APO:       i64         = 6;
+const HUB_SC_PLAYLISTS: i64         = 7;
+const HUB_SC_OFFS:      i64[8]      = [0, 65536, 114688, 131072, 147456, 163840, 172032, 176128];
+const HUB_SC_CAPS:      i64[8]      = [65536, 49152, 16384, 16384, 16384, 8192, 4096, 4096];
+const HUB_SC_TOTAL:     i64         = 180224;
 
 // Configuration passed to `thread_spawn(hub_worker, args)`.
 struct HubArgs {
@@ -57,9 +68,10 @@ struct HubConn {
 }
 
 fn hub_send_all(fd: i64, data: const u8[:]) -> bool {
+    let dlen = data.len;
     var off:     i64 = 0;
     var retries: i64 = 0;
-    while off < data.len {
+    while off < dlen {
         let sent = net::tcp_send(fd, data[off..]);
         if sent > 0 {
             off += sent;
@@ -82,10 +94,11 @@ fn hub_send_http(
     body:         const u8[:],
     close_conn:   bool = true,
 ) -> bool {
+    guard content_type.len <= 256 && body.len <= 64512 else { return false; }
     var hdrs = http::HeaderMap { .. };
     http::set_header(hdrs, "Content-Type", content_type);
     http::set_header(hdrs, "Connection", if close_conn { "close" } else { "keep-alive" });
-    var resp: u8[>..] = [];
+    var resp: u8[..65536] = [];
     guard wire::encode_h1_response(status, "", "", hdrs, body, false, resp) else { return false; }
     return hub_send_all(fd, resp[..]);
 }
@@ -491,22 +504,33 @@ fn hub_parse_http_req(raw: const u8[:]) -> HubHttpReq, i32 {
     return out, 1;
 }
 
-fn hub_extract_json_str(raw: const u8[:], want_key: const u8[:], out: u8[>..]&) -> bool {
+inline fn hub_set_bounded<B>(dst: B&, src: const u8[:]) -> bool {
+    guard src.len <= dst.cap else { return false; }
+    dst.clear();
+    dst.append(src);
+    return true;
+}
+
+fn hub_extract_json_str<B>(raw: const u8[:], want_key: const u8[:], out: B&) -> bool {
     out.clear();
     guard raw.len > 0 else { return false; }
     var r = json::reader(raw);
     var scratch: u8[>..] = [];
     var found = false;
+    var fit = true;
     json::each_member(r) { key =>
         if key == want_key && json::peek(r) == '"' {
-            out.clear();
-            out.append(json::read_string(r, scratch));
-            found = true;
+            let val = json::read_string(r, scratch);
+            if hub_set_bounded(out, val) {
+                found = true;
+            } else {
+                fit = false;
+            }
         } else {
             json::skip(r);
         }
     };
-    return json::finish(r) && found;
+    return json::finish(r) && found && fit;
 }
 
 fn hub_extract_source_subpath(path: const u8[:], suffix: const u8[:]) -> const u8[:], bool {
@@ -528,37 +552,33 @@ fn hub_parse_source_action_post(
     out_cmd = kometa_ipc::DaemonCmd { .. };
     guard body.len > 0 && body.len <= 512 else { return false; }
     var r = json::reader(body);
-    var scratch:  u8[>..] = [];
-    var act_buf:  u8[>..] = [];
-    var id_buf:   u8[>..] = [];
-    var node_buf: u8[>..] = [];
-    var uia_buf:  u8[>..] = [];
-    var val_buf:  u8[>..] = [];
+    var scratch:  u8[>..]   = [];
+    var act_buf:  u8[..512] = [];
+    var id_buf:   u8[..512] = [];
+    var node_buf: u8[..512] = [];
+    var uia_buf:  u8[..512] = [];
+    var val_buf:  u8[..512] = [];
     var has_val = false;
     json::each_member(r) { key =>
         if key == "action" {
-            act_buf.clear();
-            act_buf.append(json::read_string(r, scratch));
+            let _ = hub_set_bounded(act_buf, json::read_string(r, scratch));
         } else if key == "id" {
-            id_buf.clear();
-            id_buf.append(json::read_string(r, scratch));
+            let _ = hub_set_bounded(id_buf, json::read_string(r, scratch));
         } else if key == "node_id" {
-            node_buf.clear();
-            node_buf.append(json::read_string(r, scratch));
+            let _ = hub_set_bounded(node_buf, json::read_string(r, scratch));
         } else if key == "ui_action" {
-            uia_buf.clear();
-            uia_buf.append(json::read_string(r, scratch));
+            let _ = hub_set_bounded(uia_buf, json::read_string(r, scratch));
         } else if key == "value" {
             let ch = json::peek(r);
             val_buf.clear();
             if ch == '"' {
-                val_buf.append(json::read_string(r, scratch));
+                let _ = hub_set_bounded(val_buf, json::read_string(r, scratch));
                 has_val = true;
             } else if ch == 't' || ch == 'f' {
-                val_buf.append(if json::read_bool(r) { "true" } else { "false" });
+                let _ = hub_set_bounded(val_buf, if json::read_bool(r) { "true" } else { "false" });
                 has_val = true;
             } else if ch == '-' || (ch >= '0' && ch <= '9') {
-                val_buf.append(str(json::read_number(r)));
+                let _ = hub_set_bounded(val_buf, str(json::read_number(r)));
                 has_val = true;
             } else {
                 json::skip(r);
@@ -590,17 +610,17 @@ fn hub_parse_source_action_post(
         return true;
     }
     guard act_buf.len > 0 else { return false; }
-    var synth: u8[>..] = [];
-    synth.push('{');
-    kometa_ipc::json_kv_str(synth, false, "id", act_buf[..]);
-    kometa_ipc::json_kv_str(synth, true, "action", if uia_buf.len > 0 { uia_buf[..] } else { "click" });
+    scratch.clear();
+    scratch.push('{');
+    kometa_ipc::json_kv_str(scratch, false, "id", act_buf[..]);
+    kometa_ipc::json_kv_str(scratch, true, "action", if uia_buf.len > 0 { uia_buf[..] } else { "click" });
     if has_val {
-        kometa_ipc::json_kv_str(synth, true, "value", val_buf[..]);
+        kometa_ipc::json_kv_str(scratch, true, "value", val_buf[..]);
     }
-    synth.push('}');
-    guard synth.len <= 512 else { return false; }
+    scratch.push('}');
+    guard scratch.len <= 512 else { return false; }
     out_cmd.kind = kometa_ipc::DaemonCmdKind.SourceUiAction;
-    kometa_ipc::ipc_set_text16(out_cmd.text, out_cmd.text_len, synth[..]);
+    kometa_ipc::ipc_set_text16(out_cmd.text, out_cmd.text_len, scratch[..]);
     return true;
 }
 
@@ -610,14 +630,14 @@ fn hub_begin_source_config_save(
     body:            const u8[:],
     close_after:     bool,
     consumed:        i64,
-    next_cfg_req_id: u64&,
+    next_cfg_req_id: i64&,
 ) -> bool {
     guard kometa_ipc::is_valid_plugin_id(id) && body.len > 0 && body.len <= 4096 else {
         let _ = hub_send_http(c.fd, 400, "application/json", "{\"ok\":false,\"message\":\"invalid source config\"}", true);
         return false;
     }
     next_cfg_req_id += 1;
-    let rid = next_cfg_req_id;
+    let rid: u64 = if next_cfg_req_id > 0 { next_cfg_req_id as! u64 } else { 1 };
     var msg = kometa_ipc::DaemonSourceConfigSaveMsg { req_id: rid, .. };
     kometa_ipc::ipc_set_text8(msg.id, msg.id_len, id);
     kometa_ipc::ipc_set_text16(msg.json, msg.len, body);
@@ -659,7 +679,7 @@ fn hub_handle_post_route(
     close_after:     bool,
     consumed:        i64,
     v:               const HubViews&,
-    next_cfg_req_id: u64&,
+    next_cfg_req_id: i64&,
 ) -> bool {
     guard hub_check_api_token(head, v.api_token) else {
         let _ = hub_send_http(c.fd, 401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}", true);
@@ -718,7 +738,7 @@ fn hub_handle_post_route(
         return false;
     }
     if path == kometa_ipc::API_ROUTE_SOURCES_CFG {
-        var id_buf: u8[>..] = [];
+        var id_buf: u8[..64] = [];
         if hub_extract_json_str(body, "id", id_buf) {
             return hub_begin_source_config_save(c, id_buf[..], body, close_after, consumed, next_cfg_req_id);
         }
@@ -746,7 +766,7 @@ fn hub_handle_http_turn(
     c:               HubConn&,
     v:               const HubViews&,
     plugin_ui_json:  const u8[:],
-    next_cfg_req_id: u64&,
+    next_cfg_req_id: i64&,
 ) -> bool {
     let req, pst = hub_parse_http_req(c.rx_buf[..c.rx_len]);
     if pst == 0 { return true; }
@@ -878,7 +898,7 @@ fn hub_handle_ws_turn(
             } else {
                 var authed = c.ws_authed || v.api_token.len == 0;
                 if !authed {
-                    var tok_buf: u8[>..] = [];
+                    var tok_buf: u8[..128] = [];
                     if hub_extract_json_str(payload, "token", tok_buf) {
                         authed = hub_const_time_eq(tok_buf[..], v.api_token);
                     }
@@ -900,12 +920,57 @@ fn hub_handle_ws_turn(
     }
 }
 
+fn hub_open_http_conn(c: HubConn&, fd: i64) {
+    c.kind = HubConnKind.Http;
+    c.fd = fd;
+    c.sub_state = false;
+    c.sub_vis = false;
+    c.sub_plugin_ui = false;
+    c.ws_authed = false;
+    c.plugin_id_len = 0;
+    c.pending_cfg_req_id = 0;
+    c.pending_cfg_close = false;
+    c.pending_cfg_start_ms = 0;
+    c.rx_len = 0;
+}
+
+inline fn hub_sc_view(buf: const u8[:], lens: const i64[8]&, idx: i64) -> const u8[:] {
+    guard idx >= 0 && idx < 8 else { return ""; }
+    let off = HUB_SC_OFFS[idx];
+    let n = clamp(lens[idx], 0, HUB_SC_CAPS[idx]);
+    return buf[off..(off + n)];
+}
+
+fn hub_sc_write(buf: u8[:], lens: i64[8]&, idx: i64, src: const u8[:]) -> bool {
+    guard idx >= 0 && idx < 8 && src.len <= HUB_SC_CAPS[idx] else { return false; }
+    let off = HUB_SC_OFFS[idx];
+    if src.len > 0 {
+        buf[off..(off + src.len)].copy_from(src);
+    }
+    lens[idx] = src.len;
+    return true;
+}
+
+fn hub_handle_plugin_ui_update(
+    payload:  const u8[:],
+    sc_buf:   u8[:],
+    sc_lens:  i64[8]&,
+    ui_dirty: bool&,
+) {
+    var ui_tree_tmp = kometa_ipc::UiTree { .. };
+    var ui_msg_tmp = kometa_ipc::PluginUiTreeJson { .. };
+    if kometa_ipc::plugin_ui_to_msg(payload, ui_msg_tmp, ui_tree_tmp) {
+        if hub_sc_write(sc_buf, sc_lens, HUB_SC_PLUGIN_UI, kometa_ipc::ipc_text(ui_msg_tmp.data, ui_msg_tmp.len)) {
+            ui_dirty = true;
+        }
+    }
+}
+
 fn hub_handle_plugin_ws_turn(
-    c:              HubConn&,
-    ui_tree_tmp:    kometa_ipc::UiTree&,
-    ui_msg_tmp:     kometa_ipc::PluginUiTreeJson&,
-    last_plugin_ui: u8[>..]&,
-    ui_dirty:       bool&,
+    c:        HubConn&,
+    sc_buf:   u8[:],
+    sc_lens:  i64[8]&,
+    ui_dirty: bool&,
 ) -> bool {
     loop {
         if c.rx_len < 2 { return true; }
@@ -976,11 +1041,7 @@ fn hub_handle_plugin_ws_turn(
                     let _ = qput(pe);
                 }
             } else if pkind == kometa_ipc::PluginWsMsgKind.PluginUi {
-                if kometa_ipc::plugin_ui_to_msg(payload, ui_msg_tmp, ui_tree_tmp) {
-                    last_plugin_ui.clear();
-                    last_plugin_ui.append(kometa_ipc::ipc_text(ui_msg_tmp.data, ui_msg_tmp.len));
-                    ui_dirty = true;
-                }
+                hub_handle_plugin_ui_update(payload, sc_buf, sc_lens, ui_dirty);
             }
         }
         hub_compact_rx(c, total);
@@ -990,10 +1051,9 @@ fn hub_handle_plugin_ws_turn(
 fn hub_pump_conn(
     c:               HubConn&,
     v:               const HubViews&,
-    next_cfg_req_id: u64&,
-    ui_tree_tmp:     kometa_ipc::UiTree&,
-    ui_msg_tmp:      kometa_ipc::PluginUiTreeJson&,
-    last_plugin_ui:  u8[>..]&,
+    next_cfg_req_id: i64&,
+    sc_buf:          u8[:],
+    sc_lens:         i64[8]&,
     ui_dirty:        bool&,
     plugin_dropped:  bool&,
     sub_changed:     bool&,
@@ -1032,12 +1092,13 @@ fn hub_pump_conn(
             return;
         }
         c.rx_len += n;
+        let plugin_ui_json = hub_sc_view(sc_buf, sc_lens, HUB_SC_PLUGIN_UI);
         let alive = if c.kind == HubConnKind.Http {
-            hub_handle_http_turn(c, v, last_plugin_ui[..], next_cfg_req_id)
+            hub_handle_http_turn(c, v, plugin_ui_json, next_cfg_req_id)
         } else if c.kind == HubConnKind.Ws {
-            hub_handle_ws_turn(c, v, last_plugin_ui[..], sub_changed)
+            hub_handle_ws_turn(c, v, plugin_ui_json, sub_changed)
         } else {
-            hub_handle_plugin_ws_turn(c, ui_tree_tmp, ui_msg_tmp, last_plugin_ui, ui_dirty)
+            hub_handle_plugin_ws_turn(c, sc_buf, sc_lens, ui_dirty)
         };
         if !alive {
             if c.sub_vis { sub_changed = true; }
@@ -1052,8 +1113,12 @@ fn hub_pump_conn(
     }
 }
 
-fn hub_finish_pending_cfg(conns: HubConn[HUB_MAX_CONNS]&, ack: const kometa_ipc::DaemonSourceConfigAck&) {
-    var body: u8[>..] = [];
+fn hub_finish_pending_cfg(
+    conns: HubConn[HUB_MAX_CONNS]&,
+    ack:   const kometa_ipc::DaemonSourceConfigAck&,
+    body:  u8[>..]&,
+) {
+    body.clear();
     body.push('{');
     kometa_ipc::json_kv_bool(body, false, "ok", ack.ok);
     kometa_ipc::json_kv_str(body, true, "id", kometa_ipc::ipc_text(ack.id, ack.id_len));
@@ -1075,14 +1140,14 @@ fn hub_finish_pending_cfg(conns: HubConn[HUB_MAX_CONNS]&, ack: const kometa_ipc:
 }
 
 fn hub_dispatch_plugin_outbound(
-    conns:          HubConn[HUB_MAX_CONNS]&,
-    out:            const kometa_ipc::PluginHostOutboundMsg&,
-    last_plugin_ui: u8[>..]&,
+    conns:   HubConn[HUB_MAX_CONNS]&,
+    out:     const kometa_ipc::PluginHostOutboundMsg&,
+    sc_lens: i64[8]&,
 ) {
     let target_id = kometa_ipc::ipc_text(out.id, out.id_len);
     let payload = kometa_ipc::ipc_text(out.data, out.len);
     if out.is_close {
-        last_plugin_ui.clear();
+        sc_lens[HUB_SC_PLUGIN_UI] = 0;
     }
     var ws_frame: u8[..8192] = [];
     if payload.len > 0 && payload.len + 14 <= 8192 {
@@ -1111,14 +1176,7 @@ fn hub_dispatch_plugin_outbound(
     }
 }
 
-fn hub_drain_text_sidecars(
-    presets_json:   u8[>..]&,
-    apo_text:       u8[>..]&,
-    queue_json:     u8[>..]&,
-    playlists_json: u8[>..]&,
-    sources_json:   u8[>..]&,
-    devices_json:   u8[>..]&,
-) {
+fn hub_drain_presets(sc_buf: u8[:], sc_lens: i64[8]&, enc_tmp: u8[>..]&) {
     var got_pres = false;
     var plist = kometa_ipc::DaemonPresetList { .. };
     loop {
@@ -1127,15 +1185,21 @@ fn hub_drain_text_sidecars(
         plist = p;
         got_pres = true;
     }
-    if got_pres { kometa_ipc::presets_to_json(plist, presets_json); }
+    if got_pres {
+        kometa_ipc::presets_to_json(plist, enc_tmp);
+        let _ = hub_sc_write(sc_buf, sc_lens, HUB_SC_PRESETS, enc_tmp[..]);
+    }
+}
 
+fn hub_drain_apo(sc_buf: u8[:], sc_lens: i64[8]&) {
     loop {
         let a, ok_a = qpoll<kometa_ipc::DaemonApoText>();
         if !ok_a { break; }
-        apo_text.clear();
-        apo_text.append(kometa_ipc::ipc_text(a.data, a.len));
+        let _ = hub_sc_write(sc_buf, sc_lens, HUB_SC_APO, kometa_ipc::ipc_text(a.data, a.len));
     }
+}
 
+fn hub_drain_queue(sc_buf: u8[:], sc_lens: i64[8]&) {
     var got_qt = false;
     var qtxt = kometa_ipc::DaemonQueueText { .. };
     loop {
@@ -1145,10 +1209,11 @@ fn hub_drain_text_sidecars(
         got_qt = true;
     }
     if got_qt {
-        queue_json.clear();
-        queue_json.append(kometa_ipc::ipc_text(qtxt.data, qtxt.len));
+        let _ = hub_sc_write(sc_buf, sc_lens, HUB_SC_QUEUE, kometa_ipc::ipc_text(qtxt.data, qtxt.len));
     }
+}
 
+fn hub_drain_playlists(sc_buf: u8[:], sc_lens: i64[8]&, enc_tmp: u8[>..]&) {
     var got_pl = false;
     var pllist = kometa_ipc::DaemonPlaylistList { .. };
     loop {
@@ -1157,8 +1222,13 @@ fn hub_drain_text_sidecars(
         pllist = pl;
         got_pl = true;
     }
-    if got_pl { kometa_ipc::playlists_to_json(pllist, playlists_json); }
+    if got_pl {
+        kometa_ipc::playlists_to_json(pllist, enc_tmp);
+        let _ = hub_sc_write(sc_buf, sc_lens, HUB_SC_PLAYLISTS, enc_tmp[..]);
+    }
+}
 
+fn hub_drain_sources(sc_buf: u8[:], sc_lens: i64[8]&) {
     var got_sl = false;
     var slist = kometa_ipc::DaemonSourcesListJson { .. };
     loop {
@@ -1168,10 +1238,11 @@ fn hub_drain_text_sidecars(
         got_sl = true;
     }
     if got_sl {
-        sources_json.clear();
-        sources_json.append(kometa_ipc::ipc_text(slist.data, slist.len));
+        let _ = hub_sc_write(sc_buf, sc_lens, HUB_SC_SOURCES, kometa_ipc::ipc_text(slist.data, slist.len));
     }
+}
 
+fn hub_drain_devices(sc_buf: u8[:], sc_lens: i64[8]&) {
     var got_dl = false;
     var dlist = kometa_ipc::DaemonAudioDevicesJson { .. };
     loop {
@@ -1181,9 +1252,59 @@ fn hub_drain_text_sidecars(
         got_dl = true;
     }
     if got_dl {
-        devices_json.clear();
-        devices_json.append(kometa_ipc::ipc_text(dlist.data, dlist.len));
+        let _ = hub_sc_write(sc_buf, sc_lens, HUB_SC_DEVICES, kometa_ipc::ipc_text(dlist.data, dlist.len));
     }
+}
+
+fn hub_drain_text_sidecars(sc_buf: u8[:], sc_lens: i64[8]&, enc_tmp: u8[>..]&) {
+    hub_drain_presets(sc_buf, sc_lens, enc_tmp);
+    hub_drain_apo(sc_buf, sc_lens);
+    hub_drain_queue(sc_buf, sc_lens);
+    hub_drain_playlists(sc_buf, sc_lens, enc_tmp);
+    hub_drain_sources(sc_buf, sc_lens);
+    hub_drain_devices(sc_buf, sc_lens);
+}
+
+fn hub_drain_snapshot(
+    conns:       HubConn[HUB_MAX_CONNS]&,
+    sc_buf:      u8[:],
+    sc_lens:     i64[8]&,
+    enc_tmp:     u8[>..]&,
+    sub_changed: bool&,
+) {
+    var got_snap = false;
+    var snap = kometa_ipc::DaemonStateSnapshot { .. };
+    loop {
+        let s, ok_s = qpoll<kometa_ipc::DaemonStateSnapshot>();
+        if !ok_s { break; }
+        snap = s;
+        got_snap = true;
+    }
+    if got_snap {
+        if !snap.ext_active { sc_lens[HUB_SC_PLUGIN_UI] = 0; }
+        if kometa_ipc::snapshot_to_json(snap, enc_tmp) && hub_sc_write(sc_buf, sc_lens, HUB_SC_STATE, enc_tmp[..])
+            && sc_lens[HUB_SC_STATE] > 0
+        {
+            hub_broadcast_ws(conns, HubTopic.State, hub_sc_view(sc_buf, sc_lens, HUB_SC_STATE), sub_changed);
+        }
+    }
+}
+
+fn hub_drain_vis(conns: HubConn[HUB_MAX_CONNS]&, enc_tmp: u8[>..]&, sub_changed: bool&) -> i32 {
+    var vis_pkt = kometa_ipc::DaemonVisPacket { .. };
+    var got_vis = false;
+    loop {
+        let vp, ok_v = qpoll<kometa_ipc::DaemonVisPacket>();
+        if !ok_v { break; }
+        vis_pkt = vp;
+        got_vis = true;
+    }
+    var vis_subs = hub_count_vis_subs(conns);
+    if got_vis && vis_subs > 0 && kometa_ipc::vis_encode(vis_pkt, enc_tmp) && enc_tmp.len > 0 {
+        hub_broadcast_ws(conns, HubTopic.Vis, enc_tmp[..], sub_changed);
+        if sub_changed { vis_subs = hub_count_vis_subs(conns); }
+    }
+    return vis_subs;
 }
 
 // Thread actor running non-blocking HTTP/1.1 + WebSocket hub on `127.0.0.1:<args.port>`.
@@ -1208,28 +1329,25 @@ thread_fn hub_worker(args: HubArgs) {
     qlimit<kometa_ipc::DaemonSourcesListJson>(4);
     qlimit<kometa_ipc::DaemonAudioDevicesJson>(4);
 
-    var conns:          HubConn[HUB_MAX_CONNS] = [HubConn { .. }; HUB_MAX_CONNS];
-    var state_json:     u8[>..]                = [];
-    var presets_json:   u8[>..]                = [];
-    var apo_text:       u8[>..]                = [];
-    var queue_json:     u8[>..]                = [];
-    var playlists_json: u8[>..]                = [];
-    var sources_json:   u8[>..]                = [];
-    var devices_json:   u8[>..]                = [];
-    var last_plugin_ui: u8[>..]                = [];
-    var vis_raw:        u8[>..]                = [];
-    var ui_tree_tmp = kometa_ipc::UiTree { .. };
-    var ui_msg_tmp = kometa_ipc::PluginUiTreeJson { .. };
-    var last_vis_subs:   i32 = -1;
-    var next_cfg_req_id: u64 = 0;
+    var conns:           HubConn[HUB_MAX_CONNS] = [HubConn { .. }; HUB_MAX_CONNS];
+    var enc_tmp:         u8[>..]                = [];
+    var sc_buf:          u8[HUB_SC_TOTAL]       = [0; HUB_SC_TOTAL];
+    var sc_lens:         i64[8]                 = [0; 8];
+    var last_vis_subs:   i32                    = -1;
+    var next_cfg_req_id: i64                    = 0;
     let api_tok = kometa_ipc::ipc_text(args.api_token, args.api_token_len);
     let plug_tok = kometa_ipc::ipc_text(args.plugin_token, args.plugin_token_len);
 
-    presets_json.append("{\"presets\":[]}");
-    queue_json.append("{\"rev\":0,\"cursor\":-1,\"total\":0,\"items\":[]}");
-    playlists_json.append("{\"rev\":0,\"active\":\"\",\"playlists\":[]}");
-    sources_json.append("{\"rev\":0,\"active\":\"\",\"sources\":[]}");
-    devices_json.append("{\"rev\":0,\"selected_output_id\":\"\",\"resolved_output_id\":\"\",\"fallback_used\":false,\"output_devices\":[],\"capture_devices\":[]}");
+    let _ = hub_sc_write(sc_buf[..], sc_lens, HUB_SC_PRESETS, "{\"presets\":[]}");
+    let _ = hub_sc_write(sc_buf[..], sc_lens, HUB_SC_QUEUE, "{\"rev\":0,\"cursor\":-1,\"total\":0,\"items\":[]}");
+    let _ = hub_sc_write(sc_buf[..], sc_lens, HUB_SC_PLAYLISTS, "{\"rev\":0,\"active\":\"\",\"playlists\":[]}");
+    let _ = hub_sc_write(sc_buf[..], sc_lens, HUB_SC_SOURCES, "{\"rev\":0,\"active\":\"\",\"sources\":[]}");
+    let _ = hub_sc_write(
+        sc_buf[..],
+        sc_lens,
+        HUB_SC_DEVICES,
+        "{\"rev\":0,\"selected_output_id\":\"\",\"resolved_output_id\":\"\",\"fallback_used\":false,\"output_devices\":[],\"capture_devices\":[]}",
+    );
     let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: 0, port: bound_port, ready: true });
     defer {
         for i in HUB_MAX_CONNS { hub_close_conn(conns[i]); }
@@ -1248,7 +1366,7 @@ thread_fn hub_worker(args: HubArgs) {
             var placed = false;
             for i in HUB_MAX_CONNS {
                 if conns[i].kind == HubConnKind.Free {
-                    conns[i] = HubConn { kind: HubConnKind.Http, fd: cfd, .. };
+                    hub_open_http_conn(conns[i], cfd);
                     placed = true;
                     break;
                 }
@@ -1257,32 +1375,17 @@ thread_fn hub_worker(args: HubArgs) {
         }
 
         var sub_changed = false;
-        var got_snap = false;
-        var snap = kometa_ipc::DaemonStateSnapshot { .. };
-        loop {
-            let s, ok_s = qpoll<kometa_ipc::DaemonStateSnapshot>();
-            if !ok_s { break; }
-            snap = s;
-            got_snap = true;
-        }
-        if got_snap {
-            if !snap.ext_active { last_plugin_ui.clear(); }
-            let _ = kometa_ipc::snapshot_to_json(snap, state_json);
-            if state_json.len > 0 {
-                hub_broadcast_ws(conns, HubTopic.State, state_json[..], sub_changed);
-            }
-        }
-
-        hub_drain_text_sidecars(presets_json, apo_text, queue_json, playlists_json, sources_json, devices_json);
+        hub_drain_snapshot(conns, sc_buf[..], sc_lens, enc_tmp, sub_changed);
+        hub_drain_text_sidecars(sc_buf[..], sc_lens, enc_tmp);
         loop {
             let ack, ok_ack = qpoll<kometa_ipc::DaemonSourceConfigAck>();
             if !ok_ack { break; }
-            hub_finish_pending_cfg(conns, ack);
+            hub_finish_pending_cfg(conns, ack, enc_tmp);
         }
         loop {
             let pout, ok_po = qpoll<kometa_ipc::PluginHostOutboundMsg>();
             if !ok_po { break; }
-            hub_dispatch_plugin_outbound(conns, pout, last_plugin_ui);
+            hub_dispatch_plugin_outbound(conns, pout, sc_lens);
         }
 
         for i in HUB_MAX_CONNS {
@@ -1290,39 +1393,27 @@ thread_fn hub_worker(args: HubArgs) {
                 bound_port:     bound_port,
                 api_token:      api_tok,
                 plugin_token:   plug_tok,
-                state_json:     state_json[..],
-                presets_json:   presets_json[..],
-                apo_text:       apo_text[..],
-                queue_json:     queue_json[..],
-                playlists_json: playlists_json[..],
-                sources_json:   sources_json[..],
-                devices_json:   devices_json[..],
+                state_json:     hub_sc_view(sc_buf[..], sc_lens, HUB_SC_STATE),
+                presets_json:   hub_sc_view(sc_buf[..], sc_lens, HUB_SC_PRESETS),
+                apo_text:       hub_sc_view(sc_buf[..], sc_lens, HUB_SC_APO),
+                queue_json:     hub_sc_view(sc_buf[..], sc_lens, HUB_SC_QUEUE),
+                playlists_json: hub_sc_view(sc_buf[..], sc_lens, HUB_SC_PLAYLISTS),
+                sources_json:   hub_sc_view(sc_buf[..], sc_lens, HUB_SC_SOURCES),
+                devices_json:   hub_sc_view(sc_buf[..], sc_lens, HUB_SC_DEVICES),
             };
             var ui_dirty = false;
             var plugin_dropped = false;
             hub_pump_conn(
-                conns[i], views, next_cfg_req_id, ui_tree_tmp, ui_msg_tmp,
-                last_plugin_ui, ui_dirty, plugin_dropped, sub_changed,
+                conns[i], views, next_cfg_req_id, sc_buf[..], sc_lens,
+                ui_dirty, plugin_dropped, sub_changed,
             );
-            if plugin_dropped { last_plugin_ui.clear(); }
-            if ui_dirty && last_plugin_ui.len > 0 {
-                hub_broadcast_ws(conns, HubTopic.PluginUi, last_plugin_ui[..], sub_changed);
+            if plugin_dropped { sc_lens[HUB_SC_PLUGIN_UI] = 0; }
+            if ui_dirty && sc_lens[HUB_SC_PLUGIN_UI] > 0 {
+                hub_broadcast_ws(conns, HubTopic.PluginUi, hub_sc_view(sc_buf[..], sc_lens, HUB_SC_PLUGIN_UI), sub_changed);
             }
         }
 
-        var vis_pkt = kometa_ipc::DaemonVisPacket { .. };
-        var got_vis = false;
-        loop {
-            let vp, ok_v = qpoll<kometa_ipc::DaemonVisPacket>();
-            if !ok_v { break; }
-            vis_pkt = vp;
-            got_vis = true;
-        }
-        var vis_subs = hub_count_vis_subs(conns);
-        if got_vis && vis_subs > 0 && kometa_ipc::vis_encode(vis_pkt, vis_raw) && vis_raw.len > 0 {
-            hub_broadcast_ws(conns, HubTopic.Vis, vis_raw[..], sub_changed);
-            if sub_changed { vis_subs = hub_count_vis_subs(conns); }
-        }
+        let vis_subs = hub_drain_vis(conns, enc_tmp, sub_changed);
         if sub_changed || vis_subs != last_vis_subs {
             last_vis_subs = vis_subs;
             let _ = qput(kometa_ipc::HubMetaMsg { vis_subscribers: vis_subs, port: bound_port, ready: true });

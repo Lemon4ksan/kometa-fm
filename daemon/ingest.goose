@@ -58,14 +58,14 @@ fn ingest_trim_ows(s: const u8[:]) -> const u8[:] {
 fn ingest_parse_u64(s: const u8[:]) -> u64, bool {
     let t = ingest_trim_ows(s);
     guard t.len > 0 else { return 0, false; }
-    var v: u64 = 0;
+    var v: i64 = 0;
     for ch in t {
         guard ch >= '0' && ch <= '9' else { return 0, false; }
-        let d: u64 = ch - '0';
-        guard v <= (0xFFFF_FFFF_FFFF_FFFF - d) / 10 else { return 0, false; }
+        let d: i64 = ch - '0';
+        guard v <= (9223372036854775807 - d) / 10 else { return 0, false; }
         v = v * 10 + d;
     }
-    return v, true;
+    return v as! u64, true;
 }
 
 // Parses URL into host, port, path, and scheme; returns `LocalFile` for non-URL paths.
@@ -91,8 +91,9 @@ fn ingest_split_url(
         return IngestScheme.LocalFile;
     }
 
+    let ulen = uri.len;
     var slash = off;
-    while slash < uri.len && uri[slash] != '/' { slash += 1; }
+    while slash < ulen && uri[slash] != '/' { slash += 1; }
     let authority = uri[off..slash];
     var colon: i64 = -1;
     for ch, i in authority {
@@ -171,9 +172,10 @@ fn ingest_parse_http_head(
     var line_end: i64 = 0;
     while line_end < crlf2 && buf[line_end] != '\n' { line_end += 1; }
     let status_line = ingest_trim_ows(buf[..line_end]);
+    let sline_len = status_line.len;
     var sp: i64 = 0;
-    while sp < status_line.len && status_line[sp] != ' ' { sp += 1; }
-    guard sp > 0 && sp < status_line.len else { return true, false; }
+    while sp < sline_len && status_line[sp] != ' ' { sp += 1; }
+    guard sp > 0 && sp < sline_len else { return true, false; }
     let proto = status_line[..sp];
     if ingest_eq_ci(proto, "ICY") {
         out_is_icy = true;
@@ -181,8 +183,9 @@ fn ingest_parse_http_head(
         return true, false;
     }
     var rest = ingest_trim_ows(status_line[sp..]);
+    let rlen = rest.len;
     var sp2: i64 = 0;
-    while sp2 < rest.len && rest[sp2] != ' ' { sp2 += 1; }
+    while sp2 < rlen && rest[sp2] != ' ' { sp2 += 1; }
     let st_u64, ok_st = ingest_parse_u64(rest[..sp2]);
     guard ok_st && st_u64 >= 100 && st_u64 <= 599 else { return true, false; }
     out_status = st_u64 as! i32;
@@ -213,10 +216,11 @@ fn ingest_parse_http_head(
 }
 
 fn ingest_parse_dotted_octet2(host: const u8[:], prefix: const u8[:]) -> u64, bool {
-    guard host.len > prefix.len && host[..prefix.len] == prefix else { return 0, false; }
+    let hlen = host.len;
+    guard hlen > prefix.len && host[..prefix.len] == prefix else { return 0, false; }
     var end = prefix.len;
-    while end < host.len && host[end] != '.' { end += 1; }
-    guard end < host.len else { return 0, false; }
+    while end < hlen && host[end] != '.' { end += 1; }
+    guard end < hlen else { return 0, false; }
     return ingest_parse_u64(host[prefix.len..end]);
 }
 
@@ -370,10 +374,12 @@ fn decode_chunk(d: DaemonLazyCodec&, src: const u8[:], out_interleaved_f32: f32[
 // Top-level deck owners (Goose disallows nested `root struct` fields inside structs).
 var g_ds_a:             kometa::DeckSource          = kometa::DeckSource { .. };
 var g_ds_b:             kometa::DeckSource          = kometa::DeckSource { .. };
+var g_ds_probe:         kometa::DeckSource          = kometa::DeckSource { .. };
 var g_pipe_a:           kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
 var g_pipe_b:           kometa::AudioStreamPipeline = kometa::AudioStreamPipeline { .. };
 var g_dec_a:            DaemonLazyCodec             = DaemonLazyCodec { .. };
 var g_dec_b:            DaemonLazyCodec             = DaemonLazyCodec { .. };
+var g_dec_probe:        DaemonLazyCodec             = DaemonLazyCodec { .. };
 var g_sess:             wcli::Client                = wcli::Client { .. };
 var g_sess_ready:       bool                        = false;
 var g_sess_allow_local: bool                        = false;
@@ -571,13 +577,14 @@ fn feeder_open_wing(f: DeckFeeder&, uri: const u8[:], allow_local: bool) -> bool
     return true;
 }
 
-fn ingest_resolve_url(base: const u8[:], rel: const u8[:], out: u8[>..]&) -> bool {
+fn ingest_resolve_url<B>(base: const u8[:], rel: const u8[:], out: B&) -> bool {
     out.clear();
     let t = ingest_trim_ows(rel);
     guard t.len > 0 else { return false; }
     if ingest_starts_with_ci(t, "http://") || ingest_starts_with_ci(t, "https://") {
+        guard t.len <= 512 else { return false; }
         out.append(t);
-        return out.len <= 512;
+        return true;
     }
     var auth_start: i64 = 0;
     for i in 0..max(0, base.len - 2) {
@@ -602,9 +609,10 @@ fn ingest_resolve_url(base: const u8[:], rel: const u8[:], out: u8[>..]&) -> boo
         }
     }
     if t[0] == '/' {
+        guard path_start + t.len <= 512 else { return false; }
         out.append(base[..path_start]);
         out.append(t);
-        return out.len <= 512;
+        return true;
     }
     var dir_end = path_start;
     var j = scan_end - 1;
@@ -615,10 +623,12 @@ fn ingest_resolve_url(base: const u8[:], rel: const u8[:], out: u8[>..]&) -> boo
         }
         j -= 1;
     }
+    let need = dir_end + (if dir_end == path_start { 1 } else { 0 }) + t.len;
+    guard need <= 512 else { return false; }
     out.append(base[..dir_end]);
     if dir_end == path_start { out.push('/'); }
     out.append(t);
-    return out.len <= 512;
+    return true;
 }
 
 fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[>..]&) -> bool {
@@ -645,10 +655,11 @@ fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[>..]&
 }
 
 fn feeder_hls_has_magic(src: const u8[:]) -> bool {
+    let slen = src.len;
     var i: i64 = 0;
-    if src.len >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { i = 3; }
-    while i < src.len && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
-    return src.len - i >= 7 && src[i..(i + 7)] == "#EXTM3U";
+    if slen >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF { i = 3; }
+    while i < slen && (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') { i += 1; }
+    return slen - i >= 7 && src[i..(i + 7)] == "#EXTM3U";
 }
 
 fn feeder_hls_advance_segment(f: DeckFeeder&, allow_reload: bool) -> bool {
@@ -678,7 +689,7 @@ fn feeder_hls_advance_segment(f: DeckFeeder&, allow_reload: bool) -> bool {
     }
     guard st == kometa::HlsStepStatus.Segment else { return false; }
 
-    var resolved: u8[>..] = [];
+    var resolved: u8[..1024] = [];
     if seg.has_init_map && seg.init_changed && seg.init_uri.len > 0 {
         guard ingest_resolve_url(base_url, seg.init_uri[..], resolved) else { return false; }
         var init_buf: u8[>..] = [];
@@ -690,11 +701,11 @@ fn feeder_hls_advance_segment(f: DeckFeeder&, allow_reload: bool) -> bool {
     return feeder_wing_open_stream(id, resolved[..], f.allow_local, 40);
 }
 
-fn feeder_open_hls_or_m3u(
+fn feeder_open_hls_or_m3u<B>(
     f:            DeckFeeder&,
     url:          const u8[:],
     allow_local:  bool,
-    out_redirect: u8[>..]&,
+    out_redirect: B&,
     is_redirect:  bool&,
 ) -> bool {
     is_redirect = false;
@@ -707,9 +718,10 @@ fn feeder_open_hls_or_m3u(
         // Plain `.m3u` link list: pick first non-comment URL for caller to reopen.
         var pos: i64 = 0;
         let raw = mbuf[..];
-        while pos < raw.len {
+        let rlen = raw.len;
+        while pos < rlen {
             var end = pos;
-            while end < raw.len && raw[end] != '\n' { end += 1; }
+            while end < rlen && raw[end] != '\n' { end += 1; }
             let line = ingest_trim_ows(raw[pos..end]);
             pos = end + 1;
             if line.len == 0 || line[0] == '#' { continue; }
@@ -722,7 +734,7 @@ fn feeder_open_hls_or_m3u(
 
     let best_var, is_master = kometa::hls_pick_variant(mbuf[..], 0);
     if is_master {
-        var var_url: u8[>..] = [];
+        var var_url: u8[..1024] = [];
         guard ingest_resolve_url(url, best_var.uri.slice(mbuf[..]), var_url) else { return false; }
         for i in var_url.len { f.uri[i] = var_url[i]; }
         f.uri_len = var_url.len as! u16;
@@ -750,7 +762,11 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
     let id = f.slot_id;
     var opened = false;
     defer if !opened { g_slot_busy[(id & 1) as i64] = false; }
-    var cur_uri: u8[>..] = [];
+    var cur_uri: u8[..1024] = [];
+    guard uri.len <= cur_uri.cap else {
+        feeder_set_err(f, "Invalid media URI");
+        return false;
+    }
     cur_uri.append(uri);
     var allow_initial = false;
 
@@ -810,7 +826,7 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
             return false;
         }
         if scheme == IngestScheme.HlsPlaylist {
-            var next_uri: u8[>..] = [];
+            var next_uri: u8[..1024] = [];
             var is_red = false;
             guard feeder_open_hls_or_m3u(f, cur_uri[..], f.allow_local, next_uri, is_red) else {
                 feeder_set_err(f, "HLS playlist open failed");
@@ -902,7 +918,7 @@ fn feeder_pump_mmap_read(f: DeckFeeder&) -> kometa::DeckSourceStatus {
 }
 
 // Quickly probes a local audio file's duration and basename title without touching active decks.
-fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..]&) -> bool {
+fn ingest_probe_local_info<B>(uri: const u8[:], out_dur_ms: i64&, out_title: B&) -> bool {
     out_dur_ms = 0;
     out_title.clear();
     guard uri.len > 0 else { return false; }
@@ -916,11 +932,9 @@ fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..
     for b, i in uri {
         if b == '/' || b == '\\' { last_sep = i; }
     }
-    if last_sep >= 0 && last_sep + 1 < uri.len {
-        out_title.append(uri[(last_sep + 1)..]);
-    } else {
-        out_title.append(uri);
-    }
+    let bname = if last_sep >= 0 && last_sep + 1 < uri.len { uri[(last_sep + 1)..] } else { uri };
+    let bn = min(bname.len, 256);
+    if bn > 0 { out_title.append(bname[..bn]); }
 
     let mf, ok_m = kometa_ipc::file_open(uri);
     guard ok_m && mf.size > 0 else { return false; }
@@ -928,7 +942,7 @@ fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..
 
     var io_err = false;
     var sample_rate: u32 = 0;
-    var duration_ms: u64 = 0;
+    var duration_ms: i64 = 0;
     if !g_slot_busy[1] {
         g_ds_b.reset(mf.size as! i64, false);
         g_dec_b.reset();
@@ -939,16 +953,29 @@ fn ingest_probe_local_info(uri: const u8[:], out_dur_ms: u64&, out_title: u8[>..
         let _ = ingest_pump_mmap_loop(g_ds_b, g_dec_b, mf, 128, io_err);
         let info = g_ds_b.info();
         sample_rate = info.sample_rate;
-        duration_ms = info.duration_ms;
-    } else {
-        var tmp_ds = kometa::DeckSource { .. };
-        var tmp_dec = DaemonLazyCodec { .. };
-        tmp_ds.reset(mf.size as! i64, false);
-        tmp_dec.reset();
-        let _ = ingest_pump_mmap_loop(tmp_ds, tmp_dec, mf, 128, io_err);
-        let info = tmp_ds.info();
+        duration_ms = info.duration_ms as! i64;
+    } else if !g_slot_busy[0] {
+        g_ds_a.reset(mf.size as! i64, false);
+        g_dec_a.reset();
+        defer {
+            g_ds_a.reset(0, true);
+            g_dec_a.reset();
+        }
+        let _ = ingest_pump_mmap_loop(g_ds_a, g_dec_a, mf, 128, io_err);
+        let info = g_ds_a.info();
         sample_rate = info.sample_rate;
-        duration_ms = info.duration_ms;
+        duration_ms = info.duration_ms as! i64;
+    } else {
+        g_ds_probe.reset(mf.size as! i64, false);
+        g_dec_probe.reset();
+        defer {
+            g_ds_probe.reset(0, true);
+            g_dec_probe.reset();
+        }
+        let _ = ingest_pump_mmap_loop(g_ds_probe, g_dec_probe, mf, 128, io_err);
+        let info = g_ds_probe.info();
+        sample_rate = info.sample_rate;
+        duration_ms = info.duration_ms as! i64;
     }
     guard !io_err && (sample_rate >= 8000 || duration_ms > 0) else { return false; }
     out_dur_ms = duration_ms;

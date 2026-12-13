@@ -640,12 +640,12 @@ fn test_utf8_cyrillic_and_em_dash_local_paths() {
     assert(ok_r && rn == 4 && head[0] == 'f' && head[1] == 'L' && head[2] == 'a' && head[3] == 'C');
     kometa_ipc::file_close(mf);
 
-    var dur_flac:   u64     = 0;
+    var dur_flac:   i64     = 0;
     var title_flac: u8[>..] = [];
     assert(kometa_daemon::ingest_probe_local_info(flac_path[..], dur_flac, title_flac));
     assert(dur_flac > 900 && title_flac[..] == "CREAM SODA — ГЛАМУР.flac");
 
-    var dur_mp3:   u64     = 0;
+    var dur_mp3:   i64     = 0;
     var title_mp3: u8[>..] = [];
     assert(kometa_daemon::ingest_probe_local_info(mp3_path[..], dur_mp3, title_mp3));
     assert(dur_mp3 > 400 && title_mp3[..] == "HLEB - Чай, сахар.mp3");
@@ -898,7 +898,7 @@ fn test_stage2_mp4_reject_large_moov_and_downmix() {
     // 2. ingest_probe_local_info succeeds on an .m4a with > 1.6 MiB embedded artwork (exercises Mp4MoovCompactor + max_iters=128)
     let big_art_path = str(dir[..], "/big_artwork.m4a");
     write_test_m4a_stage2(big_art_path[..], false, 1_700_000, 4800, 48000);
-    var big_dur_ms: u64     = 0;
+    var big_dur_ms: i64     = 0;
     var big_title:  u8[>..] = [];
     assert(kometa_daemon::ingest_probe_local_info(big_art_path[..], big_dur_ms, big_title));
     assert(big_dur_ms == 100 && big_title[..] == "big_artwork.m4a");

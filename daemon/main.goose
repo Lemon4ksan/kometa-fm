@@ -15,7 +15,7 @@ import kometa_daemon from ".";
 
 fn parse_u16_arg(s: const u8[:]) -> u16, bool {
     guard s.len > 0 else { return 0, false; }
-    var v: u64 = 0;
+    var v: i64 = 0;
     for b in s {
         guard b >= '0' && b <= '9' else { return 0, false; }
         v = v * 10 + (b - '0');
@@ -30,15 +30,16 @@ fn main() {
     var backend = kometa_audio::AudioBackend.Auto;
 
     let argc = kometa_ipc::proc_arg_count();
-    var i: i64 = 1;
+    var av: u8[>..] = [];
+    var i:  i64     = 1;
     while i < argc {
-        var av: u8[>..] = [];
+        av.clear();
         kometa_ipc::proc_arg(i, av);
         if av[..] == "--port" && i + 1 < argc {
             i += 1;
-            var pv: u8[>..] = [];
-            kometa_ipc::proc_arg(i, pv);
-            let p, ok = parse_u16_arg(pv[..]);
+            av.clear();
+            kometa_ipc::proc_arg(i, av);
+            let p, ok = parse_u16_arg(av[..]);
             if ok { req_port = p; }
         } else if av[..] == "--dir" && i + 1 < argc {
             i += 1;
@@ -46,11 +47,11 @@ fn main() {
             kometa_ipc::proc_arg(i, override_dir);
         } else if av[..] == "--backend" && i + 1 < argc {
             i += 1;
-            var bv: u8[>..] = [];
-            kometa_ipc::proc_arg(i, bv);
-            if bv[..] == "null" {
+            av.clear();
+            kometa_ipc::proc_arg(i, av);
+            if av[..] == "null" {
                 backend = kometa_audio::AudioBackend.Null;
-            } else if bv[..] == "native" {
+            } else if av[..] == "native" {
                 backend = kometa_audio::AudioBackend.OsNative;
             }
         }
@@ -63,7 +64,7 @@ fn main() {
         exit(1);
     }
 
-    var existing_pid:  u64 = 0;
+    var existing_pid:  i64 = 0;
     var existing_port: u16 = 0;
     if kometa_ipc::lockfile_read(data_dir[..], existing_pid, existing_port) {
         print("kometa-d: already running pid=", existing_pid, " port=", existing_port, "\n");

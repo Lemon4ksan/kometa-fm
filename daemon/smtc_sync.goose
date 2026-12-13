@@ -42,13 +42,13 @@ fn smtc_repeat_for_display(ext_active: bool, raw_repeat: u8) -> smtc::SmtcRepeat
 }
 
 // Resolves normalized SMTC display metadata and transport state from `eng` (local or `ext_active`).
-fn smtc_display_fields(
+fn smtc_display_fields<B1, B2, B3>(
     eng:         const PlayerEngine&,
-    out_title:   u8[>..]&,
-    out_artist:  u8[>..]&,
-    out_album:   u8[>..]&,
-    out_pos_ms:  u64&,
-    out_dur_ms:  u64&,
+    out_title:   B1&,
+    out_artist:  B2&,
+    out_album:   B3&,
+    out_pos_ms:  i64&,
+    out_dur_ms:  i64&,
     out_shuffle: bool&,
     out_repeat:  smtc::SmtcRepeatMode&,
     out_rate:    f64&,
@@ -58,18 +58,18 @@ fn smtc_display_fields(
     out_album.clear();
     if eng.ext.active {
         if eng.ext.title_len > 0 {
-            out_title.append(eng.ext.title[..eng.ext.title_len]);
+            out_title.append(eng.ext.title[..min(eng.ext.title_len as i64, 256)]);
         } else {
-            out_title.append(eng.ext.name[..eng.ext.name_len]);
+            out_title.append(eng.ext.name[..min(eng.ext.name_len as i64, 256)]);
         }
         if eng.ext.artist_len > 0 {
-            out_artist.append(eng.ext.artist[..eng.ext.artist_len]);
+            out_artist.append(eng.ext.artist[..min(eng.ext.artist_len as i64, 256)]);
         } else {
-            out_artist.append(eng.ext.attrib_label[..eng.ext.attrib_len]);
+            out_artist.append(eng.ext.attrib_label[..min(eng.ext.attrib_len as i64, 256)]);
         }
-        out_album.append(eng.ext.album[..eng.ext.album_len]);
-        out_pos_ms = sources_effective_pos_ms(eng.ext);
-        out_dur_ms = eng.ext.dur_ms;
+        out_album.append(eng.ext.album[..min(eng.ext.album_len as i64, 256)]);
+        out_pos_ms = sources_effective_pos_ms(eng.ext) as! i64;
+        out_dur_ms = eng.ext.dur_ms as! i64;
         out_shuffle = eng.ext.shuffle;
         out_repeat = smtc_repeat_for_display(true, eng.ext.repeat);
         out_rate = if eng.ext.speed > 0.0 && eng.ext.speed <= 4.0 { eng.ext.speed } else { 1.0 };
@@ -80,18 +80,21 @@ fn smtc_display_fields(
     if eng.gen_active {
         out_title.append("Signal Generator");
     } else if cur.active && cur.feeder.icy_len > 0 {
-        out_title.append(cur.feeder.icy_title[..cur.feeder.icy_len]);
+        out_title.append(cur.feeder.icy_title[..min(cur.feeder.icy_len as i64, 256)]);
     } else if cur.active && etch::title_slice(eng.cur_meta).len > 0 {
-        out_title.append(etch::title_slice(eng.cur_meta));
+        let ts = etch::title_slice(eng.cur_meta);
+        out_title.append(ts[..min(ts.len, 256)]);
     } else if cur.active && cur.title_len > 0 {
-        out_title.append(cur.title[..cur.title_len]);
+        out_title.append(cur.title[..min(cur.title_len as i64, 256)]);
     }
     if !eng.gen_active && cur.active {
-        out_artist.append(etch::artist_slice(eng.cur_meta));
-        out_album.append(etch::album_slice(eng.cur_meta));
+        let as_s = etch::artist_slice(eng.cur_meta);
+        out_artist.append(as_s[..min(as_s.len, 256)]);
+        let al_s = etch::album_slice(eng.cur_meta);
+        out_album.append(al_s[..min(al_s.len, 256)]);
     }
-    out_pos_ms = if cur.active { deck_slot_position_ms(cur) } else { 0 };
-    out_dur_ms = if cur.active { cur.duration_ms } else { 0 };
+    out_pos_ms = if cur.active { deck_slot_position_ms(cur) as! i64 } else { 0 };
+    out_dur_ms = if cur.active { cur.duration_ms as! i64 } else { 0 };
     out_shuffle = eng.cfg.shuffle;
     out_repeat = smtc_repeat_for_display(false, eng.cfg.repeat_mode);
     out_rate = clamp(eng.cfg.playback_rate, 0.25, 4.0);
@@ -169,11 +172,11 @@ fn smtc_sync_push(ctx: smtc::SmtcContext&, trk: SmtcSyncTracker&, eng: const Pla
         trk.initialized = true;
     }
 
-    var title:  u8[>..]              = [];
-    var artist: u8[>..]              = [];
-    var album:  u8[>..]              = [];
-    var pos_ms: u64                  = 0;
-    var dur_ms: u64                  = 0;
+    var title:  u8[..256]            = [];
+    var artist: u8[..256]            = [];
+    var album:  u8[..256]            = [];
+    var pos_ms: i64                  = 0;
+    var dur_ms: i64                  = 0;
     var shuf:   bool                 = false;
     var rep_m:  smtc::SmtcRepeatMode = smtc::SmtcRepeatMode.Off;
     var rate:   f64                  = 1.0;
@@ -223,13 +226,15 @@ fn smtc_sync_push(ctx: smtc::SmtcContext&, trk: SmtcSyncTracker&, eng: const Pla
     }
 
     let now_mono = max(0, clock_ns() / 1_000_000);
-    let pos_diff = abs((pos_ms as! i64) - (trk.last_pos_ms as! i64));
-    if state_or_meta_changed || dur_ms != trk.last_dur_ms || pos_diff > 1500
+    let pos_u = max(0, pos_ms) as! u64;
+    let dur_u = max(0, dur_ms) as! u64;
+    let pos_diff = abs(pos_ms - (trk.last_pos_ms as! i64));
+    if state_or_meta_changed || dur_u != trk.last_dur_ms || pos_diff > 1500
         || (eng.playing && !eng.paused && now_mono - trk.last_tl_mono_ms >= 1000)
     {
-        let _ = ctx.set_timeline(pos_ms, dur_ms);
-        trk.last_pos_ms = pos_ms;
-        trk.last_dur_ms = dur_ms;
+        let _ = ctx.set_timeline(pos_u, dur_u);
+        trk.last_pos_ms = pos_u;
+        trk.last_dur_ms = dur_u;
         trk.last_tl_mono_ms = now_mono;
     }
 }

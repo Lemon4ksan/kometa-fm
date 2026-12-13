@@ -61,13 +61,25 @@ inline fn dvr_f32_to_i16(v: f32) -> i16 {
     return (scaled - 0.5) as! i16;
 }
 
-inline fn dvr_push_i16le(out: u8[>..]&, s: i16) {
+inline fn dvr_push_i16le<B>(out: B&, s: i16) {
     let u = s as! u16;
     out.push((u & 0xFF) as! u8);
     out.push(((u >> 8) & 0xFF) as! u8);
 }
 
-fn dvr_write_wav_header(out: u8[>..]&, data_bytes: u64) {
+inline fn dvr_write_u16le<B>(out: B&, v: u16) {
+    out.push((v & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+}
+
+inline fn dvr_write_u32le<B>(out: B&, v: u32) {
+    out.push((v & 0xFF) as! u8);
+    out.push(((v >> 8) & 0xFF) as! u8);
+    out.push(((v >> 16) & 0xFF) as! u8);
+    out.push(((v >> 24) & 0xFF) as! u8);
+}
+
+fn dvr_write_wav_header<B>(out: B&, data_bytes: u64) {
     out.clear();
     let max_payload: u64 = 0xFFFF_FFFF - 36;
     let db = min(data_bytes, max_payload) as! u32;
@@ -76,20 +88,20 @@ fn dvr_write_wav_header(out: u8[>..]&, data_bytes: u64) {
     let align:     u16 = DVR_CHANNELS * 2;
 
     out.append("RIFF");
-    binary::write_u32le(out, riff_sz);
+    dvr_write_u32le(out, riff_sz);
     out.append("WAVEfmt ");
-    binary::write_u32le(out, 16);
-    binary::write_u16le(out, 1);
-    binary::write_u16le(out, DVR_CHANNELS);
-    binary::write_u32le(out, DVR_SAMPLE_RATE);
-    binary::write_u32le(out, byte_rate);
-    binary::write_u16le(out, align);
-    binary::write_u16le(out, 16);
+    dvr_write_u32le(out, 16);
+    dvr_write_u16le(out, 1);
+    dvr_write_u16le(out, DVR_CHANNELS);
+    dvr_write_u32le(out, DVR_SAMPLE_RATE);
+    dvr_write_u32le(out, byte_rate);
+    dvr_write_u16le(out, align);
+    dvr_write_u16le(out, 16);
     out.append("data");
-    binary::write_u32le(out, db);
+    dvr_write_u32le(out, db);
 }
 
-fn dvr_ensure_clips_dir(ddir: const u8[:], out_dir: u8[>..]&) -> bool {
+fn dvr_ensure_clips_dir<B>(ddir: const u8[:], out_dir: B&) -> bool {
     guard ddir.len > 0 else { return false; }
     guard make_dir(ddir) else { return false; }
     out_dir.clear();
@@ -115,12 +127,12 @@ fn dvr_buf_text(buf: const u8[512]&, len: u16) -> const u8[:] {
     return buf[..n];
 }
 
-fn dvr_make_name(
+fn dvr_make_name<B>(
     dvr:    DvrRecorder&,
     cdir:   const u8[:],
     prefix: const u8[:],
     ext:    const u8[:],
-    out:    u8[>..]&,
+    out:    B&,
 ) {
     dvr.clip_seq += 1;
     let ts = max(0, time() as! i64);
@@ -198,14 +210,14 @@ fn dvr_push_stereo(dvr: DvrRecorder&, pcm: const f32[:]) -> bool {
 // Begins live stereo WAV recording into `<data_dir>/clips/rec_*.wav`.
 fn dvr_start_rec(dvr: DvrRecorder&, ddir: const u8[:]) -> bool {
     guard !dvr.recording else { return false; }
-    var cdir: u8[>..] = [];
+    var cdir: u8[..512] = [];
     guard dvr_ensure_clips_dir(ddir, cdir) else { return false; }
 
     let seq_save = dvr.clip_seq;
-    var wpath: u8[>..] = [];
+    var wpath: u8[..512] = [];
     dvr_make_name(dvr, cdir[..], "rec_", ".wav", wpath);
     dvr.clip_seq = seq_save;
-    var rpath: u8[>..] = [];
+    var rpath: u8[..512] = [];
     dvr_make_name(dvr, cdir[..], "rec_", ".pcm.tmp", rpath);
 
     let _ = delete_file(rpath[..]);
@@ -236,12 +248,12 @@ fn dvr_stop_rec(dvr: DvrRecorder&) -> bool {
         return false;
     }
 
-    var tmp_wav: u8[>..] = [];
+    var tmp_wav: u8[..512] = [];
     tmp_wav.append(wpath);
     tmp_wav.append(".tmp");
     let _ = delete_file(tmp_wav[..]);
 
-    var hdr: u8[>..] = [];
+    var hdr: u8[..64] = [];
     dvr_write_wav_header(hdr, dvr.rec_bytes);
     guard write_file(tmp_wav[..], hdr[..]) else {
         let _ = delete_file(tmp_wav[..]);
@@ -288,7 +300,7 @@ fn dvr_save_clip(dvr: DvrRecorder&, ddir: const u8[:], req_secs: i64) -> bool {
     let avail = min(dvr.total_frames, cap_fr);
     guard avail > 0 else { return false; }
 
-    var cdir: u8[>..] = [];
+    var cdir: u8[..512] = [];
     guard dvr_ensure_clips_dir(ddir, cdir) else { return false; }
 
     let secs = if req_secs <= 0 { DVR_DEFAULT_SECS } else { clamp(req_secs, 1, DVR_RING_SECS) };
@@ -297,27 +309,28 @@ fn dvr_save_clip(dvr: DvrRecorder&, ddir: const u8[:], req_secs: i64) -> bool {
     let data_bytes = take_fr * 4;
     let start_fr = dvr.total_frames - take_fr;
 
-    var wpath: u8[>..] = [];
+    var wpath: u8[..512] = [];
     dvr_make_name(dvr, cdir[..], "clip_", ".wav", wpath);
-    var tmp_wav: u8[>..] = [];
+    var tmp_wav: u8[..512] = [];
     tmp_wav.append(wpath[..]);
     tmp_wav.append(".tmp");
     let _ = delete_file(tmp_wav[..]);
 
-    var hdr: u8[>..] = [];
+    var hdr: u8[..64] = [];
     dvr_write_wav_header(hdr, data_bytes);
     guard write_file(tmp_wav[..], hdr[..]) else {
         let _ = delete_file(tmp_wav[..]);
         return false;
     }
 
-    var chunk:   u8[>..] = [];
-    var written: u64     = 0;
-    while written < take_fr {
+    var chunk: u8[..(DVR_CLIP_CHUNK_FR * 4)] = [];
+    let take_fr_i64 = take_fr as! i64;
+    var written: i64 = 0;
+    while written < take_fr_i64 {
         chunk.clear();
-        let batch = min(DVR_CLIP_CHUNK_FR, (take_fr - written) as! i64);
+        let batch = min(DVR_CLIP_CHUNK_FR, take_fr_i64 - written);
         for i in batch {
-            let slot = ((start_fr + written + (i as u64)) % cap_fr) as! i64;
+            let slot = ((start_fr + (written as u64) + (i as u64)) % cap_fr) as! i64;
             let idx = slot * 2;
             if idx + 1 < g_dvr_pcm.len {
                 dvr_push_i16le(chunk, g_dvr_pcm[idx]);
@@ -331,7 +344,7 @@ fn dvr_save_clip(dvr: DvrRecorder&, ddir: const u8[:], req_secs: i64) -> bool {
             let _ = delete_file(tmp_wav[..]);
             return false;
         }
-        written += batch as u64;
+        written += batch;
     }
 
     guard rename_file(tmp_wav[..], wpath[..]) else {
