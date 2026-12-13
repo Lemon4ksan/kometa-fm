@@ -38,6 +38,7 @@ class CaseSpec:
     seek_ms: int = 0
     ffmpeg_ac: int = 0  # override channels passed to ffmpeg (e.g. downmix=2)
     channel_perm: tuple[int, ...] | None = None
+    ffmpeg_ar: int = 0  # override output sample rate passed to ffmpeg (e.g. DSD 88200 Hz)
 
 
 def parse_goose_int_const(test_file: Path, const_name: str) -> list[int]:
@@ -187,7 +188,7 @@ def ffmpeg_encoders() -> str:
     return res.stdout
 
 
-def decode_with_ffmpeg(path: Path, ac: int = 0) -> tuple[np.ndarray, int, int]:
+def decode_with_ffmpeg(path: Path, ac: int = 0, ar: int = 0) -> tuple[np.ndarray, int, int]:
     probe = subprocess.run(
         [
             "ffprobe",
@@ -206,11 +207,13 @@ def decode_with_ffmpeg(path: Path, ac: int = 0) -> tuple[np.ndarray, int, int]:
         check=True,
     )
     lines = [ln.strip() for ln in probe.stdout.splitlines() if ln.strip()]
-    sr = int(lines[0])
+    sr = ar if ar > 0 else int(lines[0])
     ch = ac if ac > 0 else int(lines[1])
     cmd = ["ffmpeg", "-v", "error", "-i", str(path)]
     if ac > 0:
         cmd.extend(["-ac", str(ac)])
+    if ar > 0:
+        cmd.extend(["-ar", str(ar)])
     cmd.extend(["-f", "f32le", "-acodec", "pcm_f32le", "-"])
     proc = subprocess.run(cmd, capture_output=True, check=True)
     samples = np.frombuffer(proc.stdout, dtype="<f4").astype(np.float64)
@@ -421,6 +424,36 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         )
         cases.append(CaseSpec("mkv_ac3_stripped", stripped_p, "pipeline", "lossy"))
 
+    # DSD (.dsf), Musepack (SV7 / SV8), and Monkey's Audio (.ape) golden vectors vs ffmpeg.
+    dsd_test_path = ROOT / "tests" / "codec_aiff_dsd_test.goose"
+    if dsd_test_path.exists():
+        dsf_p = ORACLE_DIR / "dsf_mono.dsf"
+        dsf_p.write_bytes(parse_goose_byte_const(dsd_test_path, "DSF_MONO_BYTES"))
+        cases.append(CaseSpec("dsf_mono", dsf_p, "decoder", "lossy", ffmpeg_ar=88200))
+        cases.append(CaseSpec("pipeline_dsf_mono", dsf_p, "pipeline", "lossy", ffmpeg_ar=88200))
+
+    mpc_test_path = ROOT / "tests" / "codec_mpc_test.goose"
+    if mpc_test_path.exists():
+        mpc7_p = ORACLE_DIR / "mpc_sv7_main.mpc"
+        mpc7_p.write_bytes(parse_goose_byte_const(mpc_test_path, "MPC_SV7_MAIN"))
+        mpc8_m = ORACLE_DIR / "mpc_sv8_mono.mpc"
+        mpc8_m.write_bytes(parse_goose_byte_const(mpc_test_path, "MPC_SV8_MONO"))
+        mpc8_s = ORACLE_DIR / "mpc_sv8_stereo.mpc"
+        mpc8_s.write_bytes(parse_goose_byte_const(mpc_test_path, "MPC_SV8_STEREO_MS"))
+        cases.append(CaseSpec("mpc_sv7_main", mpc7_p, "decoder", "lossy"))
+        cases.append(CaseSpec("mpc_sv8_mono", mpc8_m, "decoder", "lossy"))
+        cases.append(CaseSpec("mpc_sv8_stereo", mpc8_s, "decoder", "lossy"))
+        cases.append(CaseSpec("pipeline_mpc_sv8_mono", mpc8_m, "pipeline", "lossy"))
+        cases.append(CaseSpec("seek_mpc_sv8_mono", mpc8_m, "decoder", "seek", seek_ms=50))
+
+    ape_test_path = ROOT / "tests" / "codec_ape_test.goose"
+    if ape_test_path.exists():
+        ape_p = ORACLE_DIR / "ape_large.ape"
+        ape_p.write_bytes(parse_goose_byte_const(ape_test_path, "VEC_LARGE_BYTES"))
+        cases.append(CaseSpec("ape_large", ape_p, "decoder", "lossless"))
+        cases.append(CaseSpec("pipeline_ape_large", ape_p, "pipeline", "lossless"))
+        cases.append(CaseSpec("seek_ape_large", ape_p, "decoder", "seek", seek_ms=150))
+
     # Mid-stream seek conformance cases (1000 ms target)
     seek_targets = [
         ("seek_wav_i16", "wav_i16", "decoder"),
@@ -572,7 +605,7 @@ def eval_case(runner_bin: Path, spec: CaseSpec, tmp_dir: Path) -> tuple[bool, di
         raise RuntimeError(f"PCM size mismatch for {spec.name}: got {len(k_arr)} != {k_frames}*{k_ch}")
     k_pcm = k_arr.reshape(k_frames, k_ch)
 
-    ff_pcm, ff_sr, ff_ch = decode_with_ffmpeg(spec.fixture, ac=spec.ffmpeg_ac)
+    ff_pcm, ff_sr, ff_ch = decode_with_ffmpeg(spec.fixture, ac=spec.ffmpeg_ac, ar=spec.ffmpeg_ar)
 
     if spec.channel_perm is not None:
         ff_pcm = ff_pcm[:, list(spec.channel_perm)]
@@ -615,6 +648,7 @@ def eval_case(runner_bin: Path, spec: CaseSpec, tmp_dir: Path) -> tuple[bool, di
                 "seek_flac_st",
                 "seek_wavpack_s16",
                 "seek_mp4_alac",
+                "seek_ape_large",
             )
             else min(2048, len(k_pcm) // 4)
         )
