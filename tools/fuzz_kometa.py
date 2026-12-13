@@ -490,9 +490,7 @@ def make_vis_seed(v2: bool) -> bytes:
     meta = struct.pack(
         "<QQQ10f", 42, 1234, 180000, 0.25, -6.0, -7.0, -12.0, -13.0, -4.0, -5.0, -14.0, 0.85, 0.0
     )
-    arrays = (
-        bytes([60] * nb + [70] * nb) + bytes([10] * ns) + (struct.pack("<bb", 5, -5) * ng)
-    )
+    arrays = bytes([60] * nb + [70] * nb) + bytes([10] * ns) + (struct.pack("<bb", 5, -5) * ng)
     if not v2:
         return hdr + meta + arrays
     npcm = 8

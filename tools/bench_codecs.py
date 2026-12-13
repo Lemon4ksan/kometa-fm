@@ -387,6 +387,143 @@ def generate_fixtures() -> dict[str, Path]:
                 "webm",
             ],
         ),
+        (
+            "wav_ms_adpcm",
+            DATA_DIR / "bench_wav_ms_adpcm.wav",
+            ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ms"],
+        ),
+        (
+            "wav_ima_adpcm",
+            DATA_DIR / "bench_wav_ima_adpcm.wav",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "adpcm_ima_wav",
+            ],
+        ),
+        (
+            "aiff_i16",
+            DATA_DIR / "bench_aiff_i16.aiff",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "pcm_s16be",
+                "-f",
+                "aiff",
+            ],
+        ),
+        (
+            "mp4_alac",
+            DATA_DIR / "bench_mp4_alac.mp4",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "alac",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+            ],
+        ),
+        (
+            "ac3",
+            DATA_DIR / "bench_ac3.ac3",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                str(raw48_st),
+                "-c:a",
+                "ac3",
+                "-b:a",
+                "192k",
+                "-f",
+                "ac3",
+            ],
+        ),
+        (
+            "eac3",
+            DATA_DIR / "bench_eac3.eac3",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-i",
+                str(raw48_st),
+                "-c:a",
+                "eac3",
+                "-b:a",
+                "192k",
+                "-f",
+                "eac3",
+            ],
+        ),
+        (
+            "wavpack",
+            DATA_DIR / "bench_wavpack.wv",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "wavpack",
+                "-f",
+                "wv",
+            ],
+        ),
+        (
+            "wma_v2",
+            DATA_DIR / "bench_wma_v2.wma",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "wmav2",
+                "-b:a",
+                "128k",
+                "-f",
+                "asf",
+            ],
+        ),
     ]
 
     files: dict[str, Path] = {}
@@ -394,6 +531,34 @@ def generate_fixtures() -> dict[str, Path]:
         if not out_path.exists():
             run_ffmpeg([*args, str(out_path)])
         files[key] = out_path
+    dsf_path = DATA_DIR / "bench_dsd_dsf.dsf"
+    if not dsf_path.exists():
+        # 10.0s mono DSD64 (2.8224 MHz = 352,800 B/s) via tiled 10ms 1st-order delta-sigma tile.
+        sr_dsd = 2_822_400
+        total_samples = int(sr_dsd * DURATION_SEC)
+        tile_bits = 28_224
+        tile_bytes = bytearray(tile_bits // 8)
+        err = 0.0
+        for i in range(tile_bits):
+            x = 0.4 * math.sin(2.0 * math.pi * 200.0 * (i / sr_dsd))
+            bit = 1 if (x + err) >= 0.0 else 0
+            err += x - (1.0 if bit else -1.0)
+            if bit:
+                tile_bytes[i // 8] |= 1 << (i % 8)
+        raw_dsd = (bytes(tile_bytes) * ((total_samples // tile_bits) + 1))[: (total_samples // 8)]
+        blk_sz = 4096
+        padded_len = ((len(raw_dsd) + blk_sz - 1) // blk_sz) * blk_sz
+        data_body = raw_dsd + (b"\x69" * (padded_len - len(raw_dsd)))
+        data_hdr = b"data" + struct.pack("<Q", 12 + len(data_body))
+        fmt_chunk = (
+            b"fmt "
+            + struct.pack("<QIIIIIIQI", 52, 1, 0, 1, 1, sr_dsd, 1, total_samples, blk_sz)
+            + b"\x00\x00\x00\x00"
+        )
+        file_sz = 28 + len(fmt_chunk) + len(data_hdr) + len(data_body)
+        dsd_hdr = b"DSD " + struct.pack("<QQQ", 28, file_sz, 0)
+        dsf_path.write_bytes(dsd_hdr + fmt_chunk + data_hdr + data_body)
+    files["dsd_dsf"] = dsf_path
     files["pipeline_mp4_aac"] = files["mp4_aac_lc"]
     return files
 

@@ -14,35 +14,44 @@ Public, reproducible single-threaded decode, container demuxing, streaming pipel
 
 | Format | Fixture | kometa (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg | Heap allocs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `wav_i16` | 44.1 kHz stereo 16-bit PCM (1,764,078 B) | 19,268.5x RT | 1,699.48 MS/s | 6,229.1x RT | 309.3% | 0 |
-| `wav_f32` | 44.1 kHz stereo 32-bit float (3,528,092 B) | 11,809.7x RT | 1,041.61 MS/s | 5,744.9x RT | 205.6% | 0 |
-| `flac` | 44.1 kHz stereo 16-bit FLAC (367,285 B) | 1,536.0x RT | 135.48 MS/s | 1,029.8x RT | 149.2% | 0 |
-| `mp3_128k` | 44.1 kHz stereo 128 kbps MP3 (160,496 B) | 1,801.6x RT | 158.90 MS/s | 1,323.7x RT | 136.1% | 0 |
-| `ogg_flac` | 44.1 kHz stereo Ogg FLAC 1.0 (360,889 B) | 1,505.1x RT | 132.75 MS/s | 1,145.0x RT | 131.5% | 0 |
-| `ogg_vorbis` | 44.1 kHz stereo Vorbis I `-q:a 5` (72,154 B) | 1,572.2x RT | 138.67 MS/s | 1,235.1x RT | 127.3% | 0 |
-| `ogg_opus_celt` | 48 kHz stereo CELT FB 128k (218,242 B) | 468.3x RT | 44.96 MS/s | 413.5x RT | 113.3% | 0 |
-| `ogg_opus_silk` | 48 kHz mono SILK WB 10k VoIP (13,530 B) | 1,568.5x RT | 75.29 MS/s | 971.4x RT | 161.5% | 0 |
-| `aac_adts_128k` | 44.1 kHz stereo ADTS AAC-LC 128k (169,858 B) | 1,440.6x RT | 127.06 MS/s | 1,472.8x RT | 97.8% | 0 |
-| `aac_adts_51` | 48 kHz 5.1 ADTS AAC-LC 320k (404,793 B) | 523.2x RT | 150.68 MS/s | 837.8x RT | 62.4% | 0 |
-| `mp4_aac_lc` | 44.1 kHz stereo MP4 AAC-LC 128k (169,368 B) | 1,523.5x RT | 134.37 MS/s | 1,491.8x RT | 102.1% | 0 |
-| `mp4_opus` | 48 kHz stereo MP4 Opus 128k (219,582 B) | 500.6x RT | 48.06 MS/s | 393.2x RT | 127.3% | 0 |
-| `mp4_flac` | 44.1 kHz stereo MP4 FLAC 16-bit (360,199 B) | 1,557.7x RT | 137.39 MS/s | 1,151.7x RT | 135.3% | 0 |
-| `webm_opus` | 48 kHz stereo WebM Opus 128k (220,898 B) | 506.5x RT | 48.63 MS/s | 403.4x RT | 125.6% | 0 |
-| `webm_vorbis` | 44.1 kHz stereo WebM Vorbis `-q:a 5` (79,361 B) | 1,687.6x RT | 148.85 MS/s | 1,177.0x RT | 143.4% | 0 |
-| `pipeline_mp4_aac` | `AudioStreamPipeline` 16 KB chunks MP4 AAC (169,368 B) | 1,453.5x RT | 128.20 MS/s | 1,491.8x RT | 97.4% | 0 |
+| `wav_i16` | 44.1 kHz stereo 16-bit PCM (1,764,078 B) | 12,950.2x RT | 1,142.21 MS/s | 5,344.7x RT | 242.3% | 0 |
+| `wav_f32` | 44.1 kHz stereo 32-bit float (3,528,092 B) | 8,266.2x RT | 729.08 MS/s | 4,235.0x RT | 195.2% | 0 |
+| `wav_ms_adpcm` | 44.1 kHz stereo MS-ADPCM WAV (446,588 B) | 3,651.1x RT | 322.02 MS/s | 2,306.1x RT | 158.3% | 0 |
+| `wav_ima_adpcm` | 44.1 kHz stereo IMA-ADPCM WAV (444,510 B) | 3,349.4x RT | 295.41 MS/s | 1,783.4x RT | 187.8% | 0 |
+| `aiff_i16` | 44.1 kHz stereo 16-bit BE AIFF (1,764,054 B) | 11,767.2x RT | 1,037.87 MS/s | 2,367.1x RT | 497.1% | 0 |
+| `dsd_dsf` | 2.8224 MHz mono DSD64 DSF -> 88.2 kHz (3,530,844 B) | 93.1x RT | 8.22 MS/s | 447.4x RT | 20.8% | 0 |
+| `flac` | 44.1 kHz stereo 16-bit FLAC (367,285 B) | 1,436.1x RT | 126.66 MS/s | 958.9x RT | 149.8% | 0 |
+| `mp3_128k` | 44.1 kHz stereo 128 kbps MP3 (160,496 B) | 1,535.2x RT | 135.41 MS/s | 1,152.4x RT | 133.2% | 0 |
+| `ogg_flac` | 44.1 kHz stereo Ogg FLAC 1.0 (360,889 B) | 1,437.9x RT | 126.82 MS/s | 1,122.7x RT | 128.1% | 0 |
+| `ogg_vorbis` | 44.1 kHz stereo Vorbis I `-q:a 5` (72,154 B) | 1,404.5x RT | 123.88 MS/s | 1,068.8x RT | 131.4% | 0 |
+| `ogg_opus_celt` | 48 kHz stereo CELT FB 128k (218,242 B) | 457.4x RT | 43.91 MS/s | 359.5x RT | 127.2% | 0 |
+| `ogg_opus_silk` | 48 kHz mono SILK WB 10k VoIP (13,530 B) | 1,526.7x RT | 73.28 MS/s | 922.3x RT | 165.5% | 0 |
+| `aac_adts_128k` | 44.1 kHz stereo ADTS AAC-LC 128k (169,858 B) | 1,251.5x RT | 110.38 MS/s | 1,172.2x RT | 106.8% | 0 |
+| `aac_adts_51` | 48 kHz 5.1 ADTS AAC-LC 320k (404,793 B) | 490.6x RT | 141.29 MS/s | 750.1x RT | 65.4% | 0 |
+| `mp4_aac_lc` | 44.1 kHz stereo MP4 AAC-LC 128k (169,368 B) | 1,306.5x RT | 115.23 MS/s | 1,348.9x RT | 96.9% | 0 |
+| `mp4_opus` | 48 kHz stereo MP4 Opus 128k (219,582 B) | 385.8x RT | 37.04 MS/s | 367.1x RT | 105.1% | 0 |
+| `mp4_flac` | 44.1 kHz stereo MP4 FLAC 16-bit (360,199 B) | 1,471.3x RT | 129.77 MS/s | 1,133.8x RT | 129.8% | 0 |
+| `mp4_alac` | 44.1 kHz stereo MP4 ALAC (1,348,067 B) | 273.8x RT | 24.15 MS/s | 374.1x RT | 73.2% | 0 |
+| `ac3` | 48 kHz stereo ATSC A/52 AC-3 192k (240,384 B) | 576.2x RT | 55.32 MS/s | 1,444.8x RT | 39.9% | 0 |
+| `eac3` | 48 kHz stereo E-AC-3 192k (240,384 B) | 587.9x RT | 56.44 MS/s | 1,485.1x RT | 39.6% | 0 |
+| `wavpack` | 44.1 kHz stereo WavPack (1,869,622 B) | 239.0x RT | 21.08 MS/s | 390.6x RT | 61.2% | 0 |
+| `wma_v2` | 44.1 kHz stereo ASF WMAv2 128k (173,342 B) | 1,078.6x RT | 95.13 MS/s | 1,931.2x RT | 55.9% | 0 |
+| `webm_opus` | 48 kHz stereo WebM Opus 128k (220,898 B) | 402.9x RT | 38.68 MS/s | 336.8x RT | 119.6% | 0 |
+| `webm_vorbis` | 44.1 kHz stereo WebM Vorbis `-q:a 5` (79,361 B) | 1,413.1x RT | 124.63 MS/s | 1,118.1x RT | 126.4% | 0 |
+| `pipeline_mp4_aac` | `AudioStreamPipeline` 16 KB chunks MP4 AAC (169,368 B) | 1,177.3x RT | 103.84 MS/s | 1,348.9x RT | 87.3% | 0 |
 
 ## DSP and spectral analysis throughput (1,706.7 audio seconds at 48 kHz)
 
 | Kernel | Audio (s) | Elapsed (ms) | kometa_dsp (x RT) | Throughput | Heap allocs |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `fft_wide_2048` | 1,706.7 | 2,191.98 | 778.6x RT | 37.37 MS/s | 0 |
-| `fft_wide_16384` | 1,706.7 | 3,116.43 | 547.6x RT | 26.29 MS/s | 0 |
-| `biquad_stereo` | 1,706.7 | 624.10 | 2,734.6x RT | 262.52 MS/s | 0 |
-| `compressor_stereo` | 1,706.7 | 1,675.22 | 1,018.8x RT | 97.80 MS/s | 0 |
-| `delay_stereo` | 1,706.7 | 218.94 | 7,795.3x RT | 748.34 MS/s | 0 |
-| `stereopanner` | 1,706.7 | 28.45 | 59,981.3x RT | 5,758.21 MS/s | 0 |
-| `waveshaper_4x` | 1,706.7 | 16,943.72 | 100.7x RT | 9.67 MS/s | 0 |
-| `iir_filter` | 1,706.7 | 884.30 | 1,930.0x RT | 185.28 MS/s | 0 |
+| `fft_wide_2048` | 1,706.7 | 3,640.65 | 468.8x RT | 22.50 MS/s | 0 |
+| `fft_wide_16384` | 1,706.7 | 4,278.47 | 398.9x RT | 19.15 MS/s | 0 |
+| `biquad_stereo` | 1,706.7 | 710.74 | 2,401.2x RT | 230.52 MS/s | 0 |
+| `compressor_stereo` | 1,706.7 | 1,769.24 | 964.6x RT | 92.60 MS/s | 0 |
+| `delay_stereo` | 1,706.7 | 446.69 | 3,820.7x RT | 366.79 MS/s | 0 |
+| `stereopanner` | 1,706.7 | 25.86 | 65,987.5x RT | 6,334.80 MS/s | 0 |
+| `waveshaper_4x` | 1,706.7 | 10,266.08 | 166.2x RT | 15.96 MS/s | 0 |
+| `iir_filter` | 1,706.7 | 1,015.88 | 1,680.0x RT | 161.28 MS/s | 0 |
 
 ## Optimization highlights
 
@@ -61,12 +70,14 @@ Generate the 10-second deterministic fixtures (requires `ffmpeg` on `PATH`), bui
 python tools/bench_codecs.py --build --loops 100
 ```
 
-Run the 36-case differential conformance oracle against `ffmpeg 9.0.2` (both `-O2` release and `-O0 --debug`) or the standalone parser/codec fuzzer:
+Run the 103-case differential conformance oracle against `ffmpeg 9.0.2` (both `-O2` release and `-O0 --debug`), the `wasm32` freestanding build/execution check, or the standalone parser/codec/runtime fuzzer:
 
 ```powershell
 python tools/diff_oracle.py
 python tools/diff_oracle.py --debug
+python tools/verify_wasm32.py
 python tools/fuzz_kometa.py --mode debug --max-iters 2048
+python tools/fuzz_kometa.py --suite runtime --mode debug --max-iters 2048
 ```
 
 Fixtures are written to `benches/data/` (gitignored) and generated deterministically from synthetic chords and percussive transients so every run encodes identical bitstreams.

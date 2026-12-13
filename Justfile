@@ -189,3 +189,6 @@ fuzz mode="debug" max_iters="2048" *args:
 
 bench loops="100" *args:
     python tools/bench_codecs.py --build --loops "{{ loops }}" {{ args }}
+
+wasm-check *args:
+    python tools/verify_wasm32.py {{ args }}

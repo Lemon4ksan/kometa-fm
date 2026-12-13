@@ -400,9 +400,9 @@ fn run_mp4_pass(data: const u8[:]) -> i64, i64, i64, f64 {
         Opus => { err = g_dec.init_raw_opus(info.audio.opus_head_bytes()); },
         Flac => { err = g_dec.init_raw_flac(info.audio.flac_streaminfo(data)); },
         Mp3 => { err = g_dec.init_raw_mp3(info.audio.sample_rate, info.audio.channels); },
-        Alac => { return 0, 44100, 2, 0.0; },
-        Ac3 => { return 0, 44100, 2, 0.0; },
-        Eac3 => { return 0, 44100, 2, 0.0; },
+        Alac => { err = g_dec.init_raw_alac(info.audio.alac_magic_cookie()); },
+        Ac3 => { err = g_dec.init_raw_ac3(false, info.audio.sample_rate, info.audio.channels); },
+        Eac3 => { err = g_dec.init_raw_ac3(true, info.audio.sample_rate, info.audio.channels); },
         Pcm => { return 0, 44100, 2, 0.0; },
         Adpcm => { return 0, 44100, 2, 0.0; },
         Unknown => { return 0, 44100, 2, 0.0; },
@@ -530,6 +530,91 @@ fn bench_webm(name: const u8[:], data: const u8[:], loops: i64) {
     let t0 = clock_ns();
     for _ in loops {
         let f, s, c, sk = run_webm_pass(data);
+        total_frames += f;
+        sr = s;
+        ch = c;
+        sink += sk;
+    }
+    let elapsed = clock_ns() - t0;
+    report_bench(name, total_frames, sr, ch, elapsed, sink);
+}
+
+fn run_asf_pass(data: const u8[:]) -> i64, i64, i64, f64 {
+    let info, st = kometa::asf_parse(data);
+    if !st.ok() || !info.audio.found {
+        return 0, 44100, 2, 0.0;
+    }
+    var cur = kometa::AsfPacketCursor { .. };
+    if !kometa::asf_open_packets_into(cur, data, info) {
+        return 0, 44100, 2, 0.0;
+    }
+    g_dec.reset();
+    let err = g_dec.init_raw_wma(
+        info.audio.format_tag,
+        info.audio.channels,
+        info.audio.sample_rate,
+        info.audio.avg_bytes_per_sec,
+        info.audio.block_align,
+        info.audio.bits_per_sample,
+        info.audio.codec_data_bytes(),
+    );
+    if !err.ok() {
+        return 0, 44100, 2, 0.0;
+    }
+    let ainfo = g_dec.info();
+    let ch: i64 = ainfo.channels;
+    var frames: i64 = 0;
+    var sink:   f64 = 0.0;
+    loop {
+        let pkt_n, pst = cur.next(data);
+        if !pst.ok() || pst == kometa::AsfStatus.End {
+            break;
+        }
+        let pkt = pkt_n.slice(cur, data);
+        if pkt.len == 0 {
+            continue;
+        }
+        var off: i64 = 0;
+        loop {
+            if off >= pkt.len {
+                break;
+            }
+            let res = g_dec.decode_raw_packet(pkt[off..], g_pcm_out[..]);
+            if !res.err.ok() {
+                break;
+            }
+            if res.frames_written > 0 {
+                frames += res.frames_written;
+                sink += g_pcm_out[0];
+            }
+            if res.bytes_consumed > 0 {
+                off += res.bytes_consumed;
+            } else if res.frames_written == 0 {
+                break;
+            }
+        }
+    }
+    loop {
+        let fres = g_dec.decode_raw_packet(data[0..0], g_pcm_out[..]);
+        if !fres.err.ok() || fres.frames_written == 0 {
+            break;
+        }
+        frames += fres.frames_written;
+        sink += g_pcm_out[0];
+    }
+    return frames, ainfo.sample_rate, ch, sink;
+}
+
+fn bench_asf(name: const u8[:], data: const u8[:], loops: i64) {
+    let _, _, _, _ = run_asf_pass(data);
+
+    var total_frames: i64 = 0;
+    var sr:           i64 = 44100;
+    var ch:           i64 = 2;
+    var sink:         f64 = 0.0;
+    let t0 = clock_ns();
+    for _ in loops {
+        let f, s, c, sk = run_asf_pass(data);
         total_frames += f;
         sr = s;
         ch = c;
@@ -857,6 +942,60 @@ fn main() {
     buf.clear();
     if read_file(p[..], buf) {
         bench_webm("webm_vorbis", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_wav_ms_adpcm.wav", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("wav_ms_adpcm", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_wav_ima_adpcm.wav", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("wav_ima_adpcm", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_aiff_i16.aiff", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("aiff_i16", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_dsd_dsf.dsf", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("dsd_dsf", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_mp4_alac.mp4", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_mp4("mp4_alac", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_ac3.ac3", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("ac3", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_eac3.eac3", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("eac3", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_wavpack.wv", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("wavpack", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_wma_v2.wma", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_asf("wma_v2", buf[..], loops);
     }
 
     bench_dsp_all(loops);
