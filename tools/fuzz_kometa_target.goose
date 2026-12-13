@@ -9,6 +9,7 @@ import os;
 import binary;
 import etch from "../../goose-etch";
 import kometa from "..";
+import kometa_ipc from "../ipc";
 
 const KIND_MP4:          u8 = 0;
 const KIND_WEBM:         u8 = 1;
@@ -24,6 +25,9 @@ const KIND_WAVPACK:      u8 = 10;
 const KIND_APE:          u8 = 11;
 const KIND_MPC:          u8 = 12;
 const KIND_AIFF_DSD:     u8 = 13;
+const KIND_M3U_PLAYLIST: u8 = 14;
+const KIND_IPC_WIRE:     u8 = 15;
+const KIND_IPC_PLUGIN:   u8 = 16;
 
 const MAX_DEMUX_STEPS:  i64 = 16;
 const MAX_DECODE_STEPS: i64 = 16;
@@ -70,6 +74,63 @@ fn fuzz_read_u32(buf: const u8[:], pos: i64&) -> u32, bool {
     let v = kometa_codec::codec_read_le_u32(buf, pos);
     pos += 4;
     return v, true;
+}
+
+var g_playlist = kometa::PlaylistQueue { .. };
+var g_vis = kometa_ipc::DaemonVisPacket { .. };
+var g_cmd = kometa_ipc::DaemonCmd { .. };
+var g_snap = kometa_ipc::DaemonStateSnapshot { .. };
+var g_presets = kometa_ipc::DaemonPresetList { .. };
+var g_playlists = kometa_ipc::DaemonPlaylistList { .. };
+var g_q_items: kometa_ipc::QueueJsonItem[128] = [kometa_ipc::QueueJsonItem { .. }; 128];
+var g_manifest = kometa_ipc::PluginManifest { .. };
+var g_ui_tree = kometa_ipc::UiTree { .. };
+var g_p_hello = kometa_ipc::PluginHelloMsg { .. };
+var g_p_state = kometa_ipc::PluginStateMsg { .. };
+var g_p_ui_msg = kometa_ipc::PluginUiTreeJson { .. };
+var g_h_cfg = kometa_ipc::HostConfigMsg { .. };
+var g_h_cmd = kometa_ipc::HostCommandMsg { .. };
+var g_h_ui = kometa_ipc::HostUiActionMsg { .. };
+var g_m3u_out: u8[..16384] = [];
+var g_ipc_out: u8[>..]     = [];
+
+fn fuzz_m3u_playlist(payload: const u8[:]) {
+    let _, _ = kometa::playlist_parse_extinf(payload);
+    g_playlist.reset();
+    let _, _ = kometa::playlist_parse_m3u(payload, "C:/music", g_playlist);
+    g_m3u_out.clear();
+    let _ = kometa::playlist_format_m3u(g_playlist, g_m3u_out);
+}
+
+fn fuzz_ipc_wire(payload: const u8[:]) {
+    let _ = kometa_ipc::vis_decode(payload, g_vis);
+    let _ = kometa_ipc::cmd_from_json(payload, g_cmd);
+    let _ = kometa_ipc::snapshot_from_json(payload, g_snap);
+    var cur: i64 = 0;
+    var tot: i64 = 0;
+    var cnt: i64 = 0;
+    let _ = kometa_ipc::queue_json_decode(payload, g_snap.state_ver, cur, tot, g_q_items[..], cnt);
+    let _ = kometa_ipc::presets_from_json(payload, g_presets);
+    let _ = kometa_ipc::playlists_from_json(payload, g_playlists);
+}
+
+fn fuzz_ipc_plugin(payload: const u8[:]) {
+    let _ = kometa_ipc::manifest_parse(payload, "plugins/sources/test", g_manifest);
+    if kometa_ipc::ui_tree_from_json(payload, g_ui_tree) {
+        g_ipc_out.clear();
+        let _ = kometa_ipc::ui_tree_to_json(g_ui_tree, g_ipc_out);
+    }
+    let _ = kometa_ipc::plugin_ws_msg_type(payload);
+    let _ = kometa_ipc::plugin_hello_from_json(payload, g_p_hello);
+    let _ = kometa_ipc::plugin_state_from_json(payload, g_p_state);
+    g_ipc_out.clear();
+    let _ = kometa_ipc::plugin_ui_from_json(payload, g_ipc_out, g_p_ui_msg.revision, g_ui_tree);
+    let _ = kometa_ipc::plugin_ui_to_msg(payload, g_p_ui_msg, g_ui_tree);
+    let _ = kometa_ipc::host_config_from_json(payload, g_h_cfg);
+    let _ = kometa_ipc::host_command_from_json(payload, g_h_cmd);
+    let _ = kometa_ipc::host_ui_action_from_json(payload, g_h_ui);
+    g_ipc_out.clear();
+    let _ = kometa_ipc::host_shutdown_from_json(payload, g_ipc_out);
 }
 
 fn mp4_pcm_to_codec_enc(pcm: const kometa::Mp4PcmConfig&) -> kometa_codec::PcmSampleEncoding {
@@ -971,6 +1032,12 @@ fn dispatch_record(kind: u8, payload: const u8[:]) {
         fuzz_mpc_pipeline(payload);
     } else if kind == KIND_AIFF_DSD {
         fuzz_aiff_dsd_pipeline(payload);
+    } else if kind == KIND_M3U_PLAYLIST {
+        fuzz_m3u_playlist(payload);
+    } else if kind == KIND_IPC_WIRE {
+        fuzz_ipc_wire(payload);
+    } else if kind == KIND_IPC_PLUGIN {
+        fuzz_ipc_plugin(payload);
     }
 }
 
