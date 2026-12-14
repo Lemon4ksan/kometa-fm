@@ -1463,6 +1463,19 @@ inline fn aac_huff_decode(br: BitReader&, src: const u8[:], root_off: i64) -> u3
     return aac_huff_decode_slow(br, src, AAC_HUFF_LUT[..], root_off, 9);
 }
 
+inline fn aac_read_bit(br: BitReader&, src: const u8[:]) -> i32 {
+    if br.bit_count == 0 {
+        br.refill(src);
+        if br.bit_count == 0 {
+            return -1;
+        }
+    }
+    let bit = (br.bit_buf >> 63) as! i32;
+    br.bit_buf <<= 1;
+    br.bit_count -= 1;
+    return bit;
+}
+
 // Decodes one signed SBR delta symbol from codebook `cb_idx` (0..9), or `AAC_HUFF_DELTA_INVALID`.
 inline fn sbr_huff_decode(br: BitReader&, src: const u8[:], cb_idx: i64) -> i32 {
     guard cb_idx >= 0 && cb_idx < 10 else { return AAC_HUFF_DELTA_INVALID; }
@@ -1977,23 +1990,23 @@ fn aac_decode_spectral_data(
                         var v2 = ((p >> 4) & 3) as! i32;
                         var v3 = ((p >> 6) & 3) as! i32;
                         if v0 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v0 = -v0; }
                         }
                         if v1 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v1 = -v1; }
                         }
                         if v2 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v2 = -v2; }
                         }
                         if v3 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v3 = -v3; }
                         }
                         q_win[k] = v0;
@@ -2021,13 +2034,13 @@ fn aac_decode_spectral_data(
                         var v0 = (p & 31) as! i32;
                         var v1 = ((p >> 5) & 31) as! i32;
                         if v0 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v0 = -v0; }
                         }
                         if v1 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v1 = -v1; }
                         }
                         q_win[k] = v0;
@@ -2045,13 +2058,13 @@ fn aac_decode_spectral_data(
                         var s0_neg = false;
                         var s1_neg = false;
                         if v0 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             s0_neg = s != 0;
                         }
                         if v1 != 0 {
-                            let s, oks = br.read_u32(src, 1);
-                            guard oks else { return CodecError.CorruptedBitstream; }
+                            let s = aac_read_bit(br, src);
+                            guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             s1_neg = s != 0;
                         }
                         if v0 == 16 {
