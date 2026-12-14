@@ -595,16 +595,18 @@ fn check_floor0_curve_and_imdct_8192() {
     assert(spec_hi[0] > 0.0);
 
     // 3. Direct IMDCT reference verification at blocksize 64 and 8192.
-    var tw_re:   f32[2048] = [0.0; 2048];
-    var tw_im:   f32[2048] = [0.0; 2048];
-    var fft_re:  f32[2048] = [0.0; 2048];
-    var fft_im:  f32[2048] = [0.0; 2048];
-    var r4_tw:   f32[2432] = [0.0; 2432];
-    var bitrev:  u16[2048] = [0; 2048];
-    var work_re: f32[2048] = [0.0; 2048];
-    var work_im: f32[2048] = [0.0; 2048];
-    var sp8192:  f32[4096] = [0.0; 4096];
-    var out8192: f32[8192] = [0.0; 8192];
+    var tw_re:    f32[2048] = [0.0; 2048];
+    var tw_im:    f32[2048] = [0.0; 2048];
+    var tw_re_br: f32[2048] = [0.0; 2048];
+    var tw_im_br: f32[2048] = [0.0; 2048];
+    var fft_re:   f32[2048] = [0.0; 2048];
+    var fft_im:   f32[2048] = [0.0; 2048];
+    var r4_tw:    f32[2432] = [0.0; 2432];
+    var bitrev:   u16[2048] = [0; 2048];
+    var work_re:  f32[2048] = [0.0; 2048];
+    var work_im:  f32[2048] = [0.0; 2048];
+    var sp8192:   f32[4096] = [0.0; 4096];
+    var out8192:  f32[8192] = [0.0; 8192];
 
     sp8192[0] = 0.75;
     sp8192[7] = -0.5;
@@ -612,8 +614,8 @@ fn check_floor0_curve_and_imdct_8192() {
     sp8192[2047] = -0.25;
     sp8192[4095] = 0.4;
 
-    kometa_codec::vorbis_init_imdct_tables(8192, tw_re[..], tw_im[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..]);
-    kometa_codec::vorbis_imdct(sp8192[..], 8192, tw_re[..], tw_im[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..], work_re[..], work_im[..], out8192[..]);
+    kometa_codec::vorbis_init_imdct_tables(8192, tw_re[..], tw_im[..], tw_re_br[..], tw_im_br[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..]);
+    kometa_codec::vorbis_imdct(sp8192[..], 8192, tw_re[..], tw_im[..], tw_re_br[..], tw_im_br[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..], work_re[..], work_im[..], out8192[..]);
 
     let probe_i: i64[8] = [0, 1, 511, 2048, 4095, 4096, 6143, 8191];
     let probe_k: i64[5] = [0, 7, 513, 2047, 4095];
@@ -635,8 +637,8 @@ fn check_floor0_curve_and_imdct_8192() {
     sp64[0] = 1.0;
     sp64[5] = -0.6;
     sp64[31] = 0.25;
-    kometa_codec::vorbis_init_imdct_tables(64, tw_re[..], tw_im[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..]);
-    kometa_codec::vorbis_imdct(sp64[..], 64, tw_re[..], tw_im[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..], work_re[..], work_im[..], out64[..]);
+    kometa_codec::vorbis_init_imdct_tables(64, tw_re[..], tw_im[..], tw_re_br[..], tw_im_br[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..]);
+    kometa_codec::vorbis_imdct(sp64[..], 64, tw_re[..], tw_im[..], tw_re_br[..], tw_im_br[..], fft_re[..], fft_im[..], r4_tw[..], bitrev[..], work_re[..], work_im[..], out64[..]);
     let s64 = 6.28318530717958647692 / 64.0;
     for idx in 64 {
         let r0 = kometa_codec::vorbis_cos_f64(s64 * (idx + 0.5 + 16.0) * 0.5);

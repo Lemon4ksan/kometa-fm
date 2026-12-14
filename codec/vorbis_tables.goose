@@ -382,6 +382,8 @@ fn vorbis_init_imdct_tables(
     blocksize: i64,
     tw_re:     f32[:],
     tw_im:     f32[:],
+    tw_re_br:  f32[:],
+    tw_im_br:  f32[:],
     fft_re:    f32[:],
     fft_im:    f32[:],
     r4_tw:     f32[:],
@@ -389,7 +391,8 @@ fn vorbis_init_imdct_tables(
 ) {
     guard blocksize >= 64 && blocksize <= 8192 && (blocksize & (blocksize - 1)) == 0 else { return; }
     let m = blocksize >> 2;
-    guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return; }
+    guard tw_re.len >= m && tw_im.len >= m && tw_re_br.len >= m && tw_im_br.len >= m else { return; }
+    guard fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return; }
 
     let m_f64: f64 = m;
     let c_step = VORBIS_PI / (2.0 * m_f64);
@@ -450,61 +453,57 @@ fn vorbis_init_imdct_tables(
         rev ^= bit;
         bitrev[i] = rev as! u16;
     }
+    for j in m {
+        let r: i64 = bitrev[j];
+        guard r >= 0 && r < m else { return; }
+        tw_re_br[j] = tw_re[r];
+        tw_im_br[j] = tw_im[r];
+    }
 }
 
 // Executes Vorbis IMDCT Step 1+2+3a (bit-reverse gather, pre-twiddle, and Radix-4 stages 1+2).
 checkfree fn vorbis_imdct_stage1(
-    spec:    const f32[:],
-    m:       i64,
-    n2:      i64,
-    tw_re:   const f32[:],
-    tw_im:   const f32[:],
-    bitrev:  const u16[:],
-    work_re: f32[:],
-    work_im: f32[:],
+    spec:     const f32[:],
+    m:        i64,
+    n2:       i64,
+    tw_re:    const f32[:],
+    tw_im:    const f32[:],
+    tw_re_br: const f32[:],
+    tw_im_br: const f32[:],
+    bitrev:   const u16[:],
+    work_re:  f32[:],
+    work_im:  f32[:],
 ) -> bool {
     guard m >= 16 && (m & (m - 1)) == 0 && n2 == m * 2 else { return false; }
-    guard spec.len >= n2 && tw_re.len >= m && tw_im.len >= m && bitrev.len >= m else { return false; }
+    guard spec.len >= n2 && tw_re.len >= m && tw_im.len >= m && tw_re_br.len >= m && tw_im_br.len >= m && bitrev.len >= m else {
+        return false;
+    }
     guard work_re.len >= m && work_im.len >= m else { return false; }
 
     if m == 512 {
-        guard spec.len >= 1024 && tw_re.len >= 512 && tw_im.len >= 512 && bitrev.len >= 512 && work_re.len >= 512 && work_im.len >= 512 else {
+        guard spec.len >= 1024 && tw_re_br.len >= 512 && tw_im_br.len >= 512 && bitrev.len >= 512 && work_re.len >= 512 && work_im.len >= 512 else {
             return false;
+        }
+        for j in 512 {
+            let r = (bitrev[j] as i64) & 511;
+            let r2 = r << 1;
+            work_re[j] = spec[r2];
+            work_im[j] = -spec[(1023 - r2) & 1023];
+        }
+        for j in 512 {
+            let xr = work_re[j];
+            let xi = work_im[j];
+            let tr = tw_re_br[j];
+            let ti = tw_im_br[j];
+            work_re[j] = xr * tr - xi * ti;
+            work_im[j] = xr * ti + xi * tr;
         }
         for grp in 128 {
             let j = grp * 4;
-            let r0 = (bitrev[j] as i64) & 511;
-            let r0_2 = r0 << 1;
-            let x0r_in = spec[r0_2];
-            let x0i_in = -spec[(1023 - r0_2) & 1023];
-            let t0r = tw_re[r0]; let t0i = tw_im[r0];
-            let x0r = x0r_in * t0r - x0i_in * t0i;
-            let x0i = x0r_in * t0i + x0i_in * t0r;
-
-            let r1 = (bitrev[j + 1] as i64) & 511;
-            let r1_2 = r1 << 1;
-            let x1r_in = spec[r1_2];
-            let x1i_in = -spec[(1023 - r1_2) & 1023];
-            let t1r = tw_re[r1]; let t1i = tw_im[r1];
-            let x1r = x1r_in * t1r - x1i_in * t1i;
-            let x1i = x1r_in * t1i + x1i_in * t1r;
-
-            let r2 = (bitrev[j + 2] as i64) & 511;
-            let r2_2 = r2 << 1;
-            let x2r_in = spec[r2_2];
-            let x2i_in = -spec[(1023 - r2_2) & 1023];
-            let t2r = tw_re[r2]; let t2i = tw_im[r2];
-            let x2r = x2r_in * t2r - x2i_in * t2i;
-            let x2i = x2r_in * t2i + x2i_in * t2r;
-
-            let r3 = (bitrev[j + 3] as i64) & 511;
-            let r3_2 = r3 << 1;
-            let x3r_in = spec[r3_2];
-            let x3i_in = -spec[(1023 - r3_2) & 1023];
-            let t3r = tw_re[r3]; let t3i = tw_im[r3];
-            let x3r = x3r_in * t3r - x3i_in * t3i;
-            let x3i = x3r_in * t3i + x3i_in * t3r;
-
+            let x0r = work_re[j];     let x0i = work_im[j];
+            let x1r = work_re[j + 1]; let x1i = work_im[j + 1];
+            let x2r = work_re[j + 2]; let x2i = work_im[j + 2];
+            let x3r = work_re[j + 3]; let x3i = work_im[j + 3];
             let a0r = x0r + x1r; let a0i = x0i + x1i;
             let a1r = x0r - x1r; let a1i = x0i - x1i;
             let a2r = x2r + x3r; let a2i = x2i + x3i;
@@ -607,6 +606,8 @@ checkfree fn vorbis_imdct_core(
     blocksize: i64,
     tw_re:     const f32[:],
     tw_im:     const f32[:],
+    tw_re_br:  const f32[:],
+    tw_im_br:  const f32[:],
     fft_re:    const f32[:],
     fft_im:    const f32[:],
     r4_tw:     const f32[:],
@@ -620,10 +621,11 @@ checkfree fn vorbis_imdct_core(
     let m2 = m >> 1;
     guard m2 >= 8 && m2 * 2 == m && m * 2 == n2 && n2 * 2 == blocksize else { return false; }
     guard spec.len >= n2 else { return false; }
-    guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return false; }
+    guard tw_re.len >= m && tw_im.len >= m && tw_re_br.len >= m && tw_im_br.len >= m else { return false; }
+    guard fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return false; }
     guard work_re.len >= m && work_im.len >= m else { return false; }
 
-    guard vorbis_imdct_stage1(spec, m, n2, tw_re, tw_im, bitrev, work_re, work_im) else {
+    guard vorbis_imdct_stage1(spec, m, n2, tw_re, tw_im, tw_re_br, tw_im_br, bitrev, work_re, work_im) else {
         return false;
     }
 
@@ -748,6 +750,8 @@ checkfree fn vorbis_imdct(
     blocksize: i64,
     tw_re:     const f32[:],
     tw_im:     const f32[:],
+    tw_re_br:  const f32[:],
+    tw_im_br:  const f32[:],
     fft_re:    const f32[:],
     fft_im:    const f32[:],
     r4_tw:     const f32[:],
@@ -762,7 +766,7 @@ checkfree fn vorbis_imdct(
     let m2 = m >> 1;
     guard m2 >= 8 && m2 * 2 == m && m * 2 == n2 && n2 * 2 == blocksize && out.len >= blocksize else { return; }
     guard vorbis_imdct_core(
-        spec, blocksize, tw_re, tw_im, fft_re, fft_im, r4_tw, bitrev, work_re, work_im,
+        spec, blocksize, tw_re, tw_im, tw_re_br, tw_im_br, fft_re, fft_im, r4_tw, bitrev, work_re, work_im,
     ) else {
         return;
     }
@@ -852,71 +856,5 @@ checkfree fn vorbis_imdct(
         out1[rev] = -cr;
         out3[rev] = -ci;
         out2[idx] = -ci;
-    }
-}
-
-// Fuses IMDCT + Vorbis slope window + overlap-add directly into planar `out_lin[0..blocksize/2]`
-// and `prev_right[0..blocksize/2]` for steady-state same-blocksize transitions (`checkfree`).
-checkfree fn vorbis_imdct_window_ola_planar(
-    spec:       const f32[:],
-    blocksize:  i64,
-    tw_re:      const f32[:],
-    tw_im:      const f32[:],
-    fft_re:     const f32[:],
-    fft_im:     const f32[:],
-    r4_tw:      const f32[:],
-    bitrev:     const u16[:],
-    work_re:    f32[:],
-    work_im:    f32[:],
-    win:        const f32[:],
-    win_rev:    const f32[:],
-    prev_right: f32[:],
-    out_lin:    f32[:],
-) {
-    guard vorbis_imdct_core(
-        spec, blocksize, tw_re, tw_im, fft_re, fft_im, r4_tw, bitrev, work_re, work_im,
-    ) else {
-        return;
-    }
-    let n2 = blocksize >> 1;
-    let m = blocksize >> 2;
-    let m2 = m >> 1;
-    guard m >= 16 && m <= n2 && m2 * 2 == m && n2 == m * 2 && blocksize == n2 * 2 else { return; }
-    guard work_re.len >= m && work_im.len >= m && win.len >= n2 && win_rev.len >= n2 else { return; }
-    guard prev_right.len >= n2 && out_lin.len >= n2 else { return; }
-
-    let wr_lo = work_re[0..m2];
-    let wr_hi = work_re[m2..m];
-    let wi_lo = work_im[0..m2];
-    let wi_hi = work_im[m2..m];
-    let o0 = out_lin[0..m];
-    let o1 = out_lin[m..n2];
-    let p0 = prev_right[0..m];
-    let p1 = prev_right[m..n2];
-    let w0 = win[0..m];
-    let w1 = win[m..n2];
-    let rv0 = win_rev[0..m];
-    let rv1 = win_rev[m..n2];
-    guard wr_lo.len >= m2 && wr_hi.len >= m2 && wi_lo.len >= m2 && wi_hi.len >= m2 else { return; }
-    guard o0.len >= m && o1.len >= m && p0.len >= m && p1.len >= m else { return; }
-    guard w0.len >= m && w1.len >= m && rv0.len >= m && rv1.len >= m else { return; }
-
-    for j in m2 {
-        let j2 = j << 1;
-        let k = m2 - 1 - j;
-        guard j2 >= 0 && j2 + 1 < m && k >= 0 && k < m2 else { break; }
-        o0[j2] = p0[j2] + wr_hi[j] * w0[j2];
-        o0[j2 + 1] = p0[j2 + 1] + wi_lo[k] * w0[j2 + 1];
-        o1[j2] = p1[j2] - wi_lo[j] * w1[j2];
-        o1[j2 + 1] = p1[j2 + 1] - wr_hi[k] * w1[j2 + 1];
-    }
-    for j in m2 {
-        let j2 = j << 1;
-        let k = m2 - 1 - j;
-        guard j2 >= 0 && j2 + 1 < m && k >= 0 && k < m2 else { break; }
-        p0[j2] = -wi_hi[j] * rv0[j2];
-        p0[j2 + 1] = -wr_lo[k] * rv0[j2 + 1];
-        p1[j2] = -wr_lo[j] * rv1[j2];
-        p1[j2 + 1] = -wi_hi[k] * rv1[j2 + 1];
     }
 }
