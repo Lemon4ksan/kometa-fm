@@ -1510,7 +1510,7 @@ inline fn aac_huff_decode_regs(
     root_lut: const u32[:],
     root_off: i64,
 ) -> u32 {
-    if bcnt < 24 {
+    if bcnt < 28 {
         let bp = bpos;
         if bp >= 0 && bp < src.len - 3 {
             let word: u64 = ((src[bp] as u64) << 24) | ((src[bp + 1] as u64) << 16) |
@@ -2186,6 +2186,8 @@ checkfree fn aac_decode_spectrum_and_dequant(
             guard root_lut.len >= 512 else { return 1024, CodecError.InvalidHuffmanCode; }
             let gain = aac_gain_pow2(sf_val - 160);
             let ngain = -gain;
+            let lut3: f32[4] = [ngain, 0.0, gain, 0.0];
+            let mag4: f32[4] = [0.0, gain, gain * 2.5198421, 0.0];
 
             for w in glen {
                 let win_off = (win_base + w) * short_len;
@@ -2197,7 +2199,6 @@ checkfree fn aac_decode_spectrum_and_dequant(
                 guard s1 <= sp_win.len else { return 1024, CodecError.CorruptedBitstream; }
                 let sp_band = sp_win[s0..s1];
                 if cb <= 2 {
-                    let lut3: f32[4] = [ngain, 0.0, gain, 0.0];
                     let k_cnt = (s1 - s0) >> 2;
                     for ki in k_cnt {
                         let k = ki * 4;
@@ -2215,7 +2216,6 @@ checkfree fn aac_decode_spectrum_and_dequant(
                         }
                     }
                 } else if cb <= 4 {
-                    let mag4: f32[4] = [0.0, gain, gain * 2.5198421, 0.0];
                     let k_cnt = (s1 - s0) >> 2;
                     for ki in k_cnt {
                         let k = ki * 4;
@@ -6431,11 +6431,9 @@ fn aac_decode_rdb(
                         }
                     } else {
                         let lwin_prev = if dec.prev_win_shape[c] != 0 { AAC_KBD_1024_SC[..] } else { AAC_SINE_1024_SC[..] };
-                        let lwin_cur = if dec.chan_wshp[c] != 0 { AAC_KBD_1024_SC[..] } else { AAC_SINE_1024_SC[..] };
+                        let lwin_cur_rev = if dec.chan_wshp[c] != 0 { AAC_KBD_1024_SC_REV[..] } else { AAC_SINE_1024_SC_REV[..] };
                         aac_imdct_2048_ola_inplace(
-                            buf,
-                            dec.work_re[..], dec.work_im[..],
-                            lwin_prev, lwin_cur, ovl, chan_max_nz[c],
+                            buf, lwin_prev, lwin_cur_rev, ovl, chan_max_nz[c],
                         );
                     }
                 } else {
