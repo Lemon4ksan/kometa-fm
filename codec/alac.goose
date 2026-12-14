@@ -255,13 +255,8 @@ inline fn alac_sign_extend_i32(v: u32, bits: i32) -> i32 {
     if bits >= 32 {
         return v as! i32;
     }
-    let mask:     u32 = ((1 as u32) << (bits as! u64)) - 1;
-    let sign_bit: u32 = (1 as u32) << ((bits - 1) as! u64);
-    let masked:   u32 = v & mask;
-    if (masked & sign_bit) != 0 {
-        return (masked | ~mask) as! i32;
-    }
-    return masked as! i32;
+    let sh: u64 = (32 - bits) as! u64;
+    return ((v << (sh as! u32)) as! i32) >> sh;
 }
 
 inline fn alac_lead32(x: u32) -> i32 {
@@ -342,6 +337,15 @@ fn alac_dyn_get(r: BitReader&, src: const u8[:], k: i32, max_bits: i32) -> u64, 
     return (prefix as u64) * m + rem, true;
 }
 
+// Slow byte-by-byte tail refill near EOF when fewer than 4 bytes remain.
+fn alac_refill_slow(src: const u8[:], slen: i64, bpos: i64&, bbuf: u64&, bcnt: i32&) {
+    while bcnt <= 56 && bpos >= 0 && bpos < slen {
+        bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+        bcnt += 8;
+        bpos += 1;
+    }
+}
+
 // Decodes adaptive Golomb-Rice residuals (`ag_dec.c`) for one channel into `out[0..ns]`.
 fn alac_dyn_decomp(
     r:         BitReader&,
@@ -356,6 +360,16 @@ fn alac_dyn_decomp(
     guard ns >= 1 && ns <= out.len else { return CodecError.CorruptedBitstream; }
     guard chan_bits >= 1 && chan_bits <= 32 else { return CodecError.UnsupportedBitDepth; }
 
+    let slen = src.len;
+    var bpos = r.byte_pos;
+    var bbuf = r.bit_buf;
+    var bcnt = r.bit_count;
+    defer {
+        r.byte_pos = bpos;
+        r.bit_buf = bbuf;
+        r.bit_count = bcnt;
+    }
+
     var mb:    u32 = mb0;
     var zmode: u32 = 0;
     var i:     i64 = 0;
@@ -365,8 +379,66 @@ fn alac_dyn_decomp(
         let k_raw: i32 = 31 - alac_lead32(m_q + 3);
         let k:     i32 = if k_raw > (kb as! i32) { kb as! i32 } else { k_raw };
 
-        let n_raw, ok_n = alac_dyn_get(r, src, k, chan_bits);
-        guard ok_n else { return CodecError.NeedMoreInput; }
+        if bcnt < 25 {
+            if bpos >= 0 && bpos + 3 < slen {
+                let w: u64 = ((src[bpos] as u64) << 24) |
+                    ((src[bpos + 1] as u64) << 16) |
+                    ((src[bpos + 2] as u64) << 8) |
+                    src[bpos + 3];
+                bbuf |= w << ((32 - bcnt) as! u64);
+                bcnt += 32;
+                bpos += 4;
+            } else {
+                alac_refill_slow(src, slen, bpos, bbuf, bcnt);
+            }
+        }
+        guard bcnt > 0 else { return CodecError.NeedMoreInput; }
+
+        var n_raw: u64 = 0;
+        let inv:      u64 = ~bbuf;
+        let ones_raw: i32 = if inv != 0 { clz(inv) as! i32 } else { 64 };
+        if ones_raw < ALAC_AG_MAX_PREFIX && ones_raw < bcnt {
+            let prefix = ones_raw;
+            let drop = ones_raw + 1;
+            bbuf <<= (drop as! u64);
+            bcnt -= drop;
+            if k <= 0 {
+                n_raw = 0;
+            } else if k == 1 {
+                n_raw = prefix as u64;
+            } else {
+                let m: u64 = ((1 as u64) << (k as! u64)) - 1;
+                if bcnt < k {
+                    alac_refill_slow(src, slen, bpos, bbuf, bcnt);
+                    guard bcnt >= k - 1 else { return CodecError.NeedMoreInput; }
+                }
+                let hi: u64 = bbuf >> ((65 - k) as! u64);
+                bbuf <<= ((k - 1) as! u64);
+                bcnt -= (k - 1);
+                if hi == 0 {
+                    n_raw = (prefix as u64) * m;
+                } else {
+                    if bcnt == 0 {
+                        alac_refill_slow(src, slen, bpos, bbuf, bcnt);
+                        guard bcnt > 0 else { return CodecError.NeedMoreInput; }
+                    }
+                    let lo: u64 = bbuf >> 63;
+                    bbuf <<= 1;
+                    bcnt -= 1;
+                    n_raw = (prefix as u64) * m + (((hi << 1) | lo) - 1);
+                }
+            }
+        } else {
+            r.byte_pos = bpos;
+            r.bit_buf = bbuf;
+            r.bit_count = bcnt;
+            let v_esc, ok_e = alac_dyn_get(r, src, k, chan_bits);
+            bpos = r.byte_pos;
+            bbuf = r.bit_buf;
+            bcnt = r.bit_count;
+            guard ok_e else { return CodecError.NeedMoreInput; }
+            n_raw = v_esc;
+        }
 
         let n: u64 = n_raw + zmode;
         zmode = 0;
@@ -386,12 +458,19 @@ fn alac_dyn_decomp(
         if mb < 128 && i < ns {
             let k_z_raw: i32 = alac_lead32(mb) - ALAC_AG_BITOFF + (((mb + ALAC_AG_MOFF) >> ALAC_AG_MDENSHIFT) as! i32);
             let k_z:     i32 = if k_z_raw > 16 { 16 } else if k_z_raw < 0 { 0 } else { k_z_raw };
+            r.byte_pos = bpos;
+            r.bit_buf = bbuf;
+            r.bit_count = bcnt;
             let z_u64, ok_z = alac_dyn_get(r, src, k_z, ALAC_AG_MAX_RUN_BITS);
+            bpos = r.byte_pos;
+            bbuf = r.bit_buf;
+            bcnt = r.bit_count;
             guard ok_z else { return CodecError.NeedMoreInput; }
             let z: i64 = z_u64 as! i64;
             guard z >= 0 && z <= ns - i else { return CodecError.CorruptedBitstream; }
-            for j in 0..z {
-                out[i + j] = 0;
+            let zs = out[i..i + z];
+            for j in z {
+                zs[j] = 0;
             }
             i += z;
             if z_u64 < ALAC_AG_MAX_RUN_ESCAPE {
@@ -450,36 +529,113 @@ checkfree fn alac_predictor_fir_adapt(
     let den_half: i64 = if den_shift > 0 { (1 as i64) << ((den_shift - 1) as! u64) } else { 0 };
     let q_shift:  u64 = den_shift as! u64;
 
+    if order == 6 {
+        var c0: i16 = coefs[0]; var c1: i16 = coefs[1]; var c2: i16 = coefs[2];
+        var c3: i16 = coefs[3]; var c4: i16 = coefs[4]; var c5: i16 = coefs[5];
+        for i in 7..ns {
+            guard i - 7 >= 0 && i < buf.len else { break; }
+            let w0: i64 = buf[i - 7];
+            let w1: i64 = buf[i - 6]; let w2: i64 = buf[i - 5]; let w3: i64 = buf[i - 4];
+            let w4: i64 = buf[i - 3]; let w5: i64 = buf[i - 2]; let w6: i64 = buf[i - 1];
+            let s1: i64 = den_half + c0 * (w6 - w0) + c1 * (w5 - w0) + c2 * (w4 - w0) +
+                c3 * (w3 - w0) + c4 * (w2 - w0) + c5 * (w1 - w0);
+            var ev: i64 = buf[i];
+            buf[i] = alac_sign_extend_i32((w0 + (s1 >> q_shift) + ev) as! u32, chan_bits);
+            if ev > 0 {
+                let d1 = w0 - w1;
+                if d1 > 0 { c5 -= 1; ev -= d1 >> q_shift; } else if d1 < 0 { c5 += 1; ev -= (-d1) >> q_shift; }
+                if ev > 0 {
+                    let d2 = w0 - w2;
+                    if d2 > 0 { c4 -= 1; ev -= (d2 >> q_shift) * 2; } else if d2 < 0 { c4 += 1; ev -= ((-d2) >> q_shift) * 2; }
+                    if ev > 0 {
+                        let d3 = w0 - w3;
+                        if d3 > 0 { c3 -= 1; ev -= (d3 >> q_shift) * 3; } else if d3 < 0 { c3 += 1; ev -= ((-d3) >> q_shift) * 3; }
+                        if ev > 0 {
+                            let d4 = w0 - w4;
+                            if d4 > 0 { c2 -= 1; ev -= (d4 >> q_shift) * 4; } else if d4 < 0 { c2 += 1; ev -= ((-d4) >> q_shift) * 4; }
+                            if ev > 0 {
+                                let d5 = w0 - w5;
+                                if d5 > 0 { c1 -= 1; ev -= (d5 >> q_shift) * 5; } else if d5 < 0 { c1 += 1; ev -= ((-d5) >> q_shift) * 5; }
+                                if ev > 0 {
+                                    let d6 = w0 - w6;
+                                    if d6 > 0 { c0 -= 1; } else if d6 < 0 { c0 += 1; }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if ev < 0 {
+                let d1 = w0 - w1;
+                if d1 > 0 { c5 += 1; ev -= (-d1) >> q_shift; } else if d1 < 0 { c5 -= 1; ev -= d1 >> q_shift; }
+                if ev < 0 {
+                    let d2 = w0 - w2;
+                    if d2 > 0 { c4 += 1; ev -= ((-d2) >> q_shift) * 2; } else if d2 < 0 { c4 -= 1; ev -= (d2 >> q_shift) * 2; }
+                    if ev < 0 {
+                        let d3 = w0 - w3;
+                        if d3 > 0 { c3 += 1; ev -= ((-d3) >> q_shift) * 3; } else if d3 < 0 { c3 -= 1; ev -= (d3 >> q_shift) * 3; }
+                        if ev < 0 {
+                            let d4 = w0 - w4;
+                            if d4 > 0 { c2 += 1; ev -= ((-d4) >> q_shift) * 4; } else if d4 < 0 { c2 -= 1; ev -= (d4 >> q_shift) * 4; }
+                            if ev < 0 {
+                                let d5 = w0 - w5;
+                                if d5 > 0 { c1 += 1; ev -= ((-d5) >> q_shift) * 5; } else if d5 < 0 { c1 -= 1; ev -= (d5 >> q_shift) * 5; }
+                                if ev < 0 {
+                                    let d6 = w0 - w6;
+                                    if d6 > 0 { c0 += 1; } else if d6 < 0 { c0 -= 1; }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        coefs[0] = c0; coefs[1] = c1; coefs[2] = c2;
+        coefs[3] = c3; coefs[4] = c4; coefs[5] = c5;
+        return;
+    }
+
     for i in (order + 1)..ns {
         let top_idx = i - 1 - order;
-        guard top_idx >= 0 && top_idx < buf.len else { break; }
+        guard top_idx >= 0 && i < buf.len else { break; }
         let top: i64 = buf[top_idx];
         var s1: i64 = den_half;
         for j in 0..order {
             let s_idx = i - 1 - j;
-            if s_idx >= 0 && s_idx < buf.len {
-                s1 += coefs[j] * (buf[s_idx] - top);
-            }
+            guard s_idx >= 0 && s_idx < buf.len else { break; }
+            s1 += coefs[j] * (buf[s_idx] - top);
         }
         var ev: i64 = buf[i];
         buf[i] = alac_sign_extend_i32((top + (s1 >> q_shift) + ev) as! u32, chan_bits);
 
-        let esgn: i64 = if ev < 0 { -1 } else if ev > 0 { 1 } else { 0 };
-        if esgn != 0 {
+        if ev > 0 {
             for j in 0..order {
                 let hist_idx = i - order + j;
                 let coef_idx = order - 1 - j;
-                if hist_idx >= 0 && hist_idx < buf.len && coef_idx >= 0 && coef_idx < coefs.len {
-                    var val: i64 = top - buf[hist_idx];
-                    let vsgn: i64 = if val < 0 { -1 } else if val > 0 { 1 } else { 0 };
-                    let sgn:  i64 = vsgn * esgn;
-                    coefs[coef_idx] = (coefs[coef_idx] - (sgn as! i32)) as! i16;
-                    val *= sgn;
+                guard hist_idx >= 0 && hist_idx < buf.len && coef_idx >= 0 && coef_idx < coefs.len else { break; }
+                let val: i64 = top - buf[hist_idx];
+                if val > 0 {
+                    coefs[coef_idx] -= 1;
                     ev -= (val >> q_shift) * (j + 1);
-                    if ev * esgn <= 0 {
-                        break;
-                    }
+                } else if val < 0 {
+                    coefs[coef_idx] += 1;
+                    ev -= ((-val) >> q_shift) * (j + 1);
                 }
+                if ev <= 0 { break; }
+            }
+        } else if ev < 0 {
+            for j in 0..order {
+                let hist_idx = i - order + j;
+                let coef_idx = order - 1 - j;
+                guard hist_idx >= 0 && hist_idx < buf.len && coef_idx >= 0 && coef_idx < coefs.len else { break; }
+                let val: i64 = top - buf[hist_idx];
+                if val > 0 {
+                    coefs[coef_idx] += 1;
+                    ev -= ((-val) >> q_shift) * (j + 1);
+                } else if val < 0 {
+                    coefs[coef_idx] -= 1;
+                    ev -= (val >> q_shift) * (j + 1);
+                }
+                if ev >= 0 { break; }
             }
         }
     }
@@ -577,10 +733,21 @@ checkfree fn alac_interleave_f32(
     guard channels >= 1 && channels <= ALAC_MAX_CHANNELS && ns >= 1 else { return; }
     guard channels * ns <= ch_buf.len && channels * ns <= out_f32.len else { return; }
 
+    let is_f64_32 = bit_depth != 16 && bit_depth != 20 && bit_depth != 24;
+    let scale: f32 = if bit_depth == 16 {
+        ALAC_INV_I16
+    } else if bit_depth == 20 {
+        ALAC_INV_I20
+    } else {
+        ALAC_INV_I24
+    };
+
     if channels == 1 {
         guard ns <= ch_buf.len && ns <= out_f32.len else { return; }
-        for i in 0..ns {
-            out_f32[i] = alac_pcm_scale_f32(ch_buf[i], bit_depth);
+        if is_f64_32 {
+            for i in 0..ns { out_f32[i] = (ch_buf[i] * ALAC_INV_I32_F64) as f32; }
+        } else {
+            for i in 0..ns { out_f32[i] = ch_buf[i] * scale; }
         }
         return;
     }
@@ -589,12 +756,18 @@ checkfree fn alac_interleave_f32(
         guard 0 <= ns && ns <= ns2 && ns2 <= ch_buf.len && ns2 <= out_f32.len else { return; }
         let c0 = ch_buf[0..ns];
         let c1 = ch_buf[ns..ns2];
-        guard c0.len >= ns && c1.len >= ns else { return; }
-        for i in 0..ns {
-            let b = i + i;
-            guard b >= 0 && b + 1 < out_f32.len else { break; }
-            out_f32[b] = alac_pcm_scale_f32(c0[i], bit_depth);
-            out_f32[b + 1] = alac_pcm_scale_f32(c1[i], bit_depth);
+        let o2 = out_f32[0..ns2];
+        guard c0.len == ns && c1.len == ns && o2.len >= ns * 2 else { return; }
+        if is_f64_32 {
+            for i in 0..ns {
+                o2[i * 2] = (c0[i] * ALAC_INV_I32_F64) as f32;
+                o2[i * 2 + 1] = (c1[i] * ALAC_INV_I32_F64) as f32;
+            }
+        } else {
+            for i in 0..ns {
+                o2[i * 2] = c0[i] * scale;
+                o2[i * 2 + 1] = c1[i] * scale;
+            }
         }
         return;
     }
