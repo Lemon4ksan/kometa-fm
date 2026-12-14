@@ -3191,15 +3191,31 @@ checkfree fn aac_interleave_6ch(
           c3.len >= 1024 && c4.len >= 1024 && c5.len >= 1024 && out_pcm.len >= 6144 else {
         return;
     }
-    for i in 1024 {
-        let d = i * 6;
-        guard d >= 0 && d < 6144 && d + 5 < 6144 else { break; }
-        out_pcm[d] = c0[i];
-        out_pcm[d + 1] = c1[i];
-        out_pcm[d + 2] = c2[i];
-        out_pcm[d + 3] = c3[i];
-        out_pcm[d + 4] = c4[i];
-        out_pcm[d + 5] = c5[i];
+    let s0 = c0[0..1024];
+    let s1 = c1[0..1024];
+    let s2 = c2[0..1024];
+    let s3 = c3[0..1024];
+    let s4 = c4[0..1024];
+    let s5 = c5[0..1024];
+    let dst = out_pcm[0..6144];
+    guard s0.len == 1024 && s1.len == 1024 && s2.len == 1024 &&
+          s3.len == 1024 && s4.len == 1024 && s5.len == 1024 && dst.len == 6144 else {
+        return;
+    }
+    for g in 256 {
+        let i = g * 4;
+        let d = g * 24;
+        guard i >= 0 && i < 1024 && i + 3 < 1024 && d >= 0 && d < 6144 && d + 23 < 6144 else {
+            break;
+        }
+        dst[d] = s0[i];          dst[d + 1] = s1[i];      dst[d + 2] = s2[i];
+        dst[d + 3] = s3[i];      dst[d + 4] = s4[i];      dst[d + 5] = s5[i];
+        dst[d + 6] = s0[i + 1];  dst[d + 7] = s1[i + 1];  dst[d + 8] = s2[i + 1];
+        dst[d + 9] = s3[i + 1];  dst[d + 10] = s4[i + 1]; dst[d + 11] = s5[i + 1];
+        dst[d + 12] = s0[i + 2]; dst[d + 13] = s1[i + 2]; dst[d + 14] = s2[i + 2];
+        dst[d + 15] = s3[i + 2]; dst[d + 16] = s4[i + 2]; dst[d + 17] = s5[i + 2];
+        dst[d + 18] = s0[i + 3]; dst[d + 19] = s1[i + 3]; dst[d + 20] = s2[i + 3];
+        dst[d + 21] = s3[i + 3]; dst[d + 22] = s4[i + 3]; dst[d + 23] = s5[i + 3];
     }
 }
 
