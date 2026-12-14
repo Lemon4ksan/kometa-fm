@@ -608,10 +608,6 @@ struct Ac3Decoder {
     ch_exps:        i8[2048]   = [0; 2048],
     ch_bap:         u8[2048]   = [0; 2048],
     cpl_aht_bap:    u8[256]    = [0; 256],
-    psd_tmp:        i16[256]   = [0; 256],
-    bndpsd_tmp:     i16[50]    = [0; 50],
-    excite_tmp:     i16[50]    = [0; 50],
-    mask_tmp:       i16[50]    = [0; 50],
     gaq_tmp:        u8[256]    = [0; 256],
     spx_noise:      f32[136]   = [0.0; 136],
     spx_sig:        f32[136]   = [0.0; 136],
@@ -1053,31 +1049,16 @@ checkfree fn ac3_dit_ifft_r2(re: f32[:], im: f32[:], m: i64) {
     }
 }
 
-// Stages 1..6 of the specialized checkfree 128-point DIT unscaled IFFT (leaves Stage 7 radix-2 butterfly to caller).
-checkfree fn ac3_dit_ifft_128_s1_6(re: f32[:], im: f32[:]) {
+// Stages 3..6 of the specialized checkfree 128-point DIT unscaled IFFT.
+checkfree fn ac3_dit_ifft_128_s3_6(re: f32[:], im: f32[:]) {
     guard re.len >= 128 && im.len >= 128 else { return; }
 
-    // Stage 1+2 (`half = 1, 2`): 32 blocks with zero twiddles.
-    var b0: i64 = 0;
-    while b0 >= 0 && b0 + 4 <= 128 {
-        let x0r = re[b0];     let x0i = im[b0];
-        let x1r = re[b0 + 1]; let x1i = im[b0 + 1];
-        let x2r = re[b0 + 2]; let x2i = im[b0 + 2];
-        let x3r = re[b0 + 3]; let x3i = im[b0 + 3];
-        let a0r = x0r + x1r; let a0i = x0i + x1i;
-        let a1r = x0r - x1r; let a1i = x0i - x1i;
-        let a2r = x2r + x3r; let a2i = x2i + x3i;
-        let a3r = x2r - x3r; let a3i = x2i - x3i;
-        re[b0] = a0r + a2r;     im[b0] = a0i + a2i;
-        re[b0 + 1] = a1r - a3i; im[b0 + 1] = a1i + a3r;
-        re[b0 + 2] = a0r - a2r; im[b0 + 2] = a0i - a2i;
-        re[b0 + 3] = a1r + a3i; im[b0 + 3] = a1i - a3r;
-        b0 += 4;
-    }
-
     // Stage 3+4 (`half = 4, grp = 16`): 8 blocks, unrolled k = 0..3 with constant twiddles.
-    var b16: i64 = 0;
-    while b16 >= 0 && b16 + 16 <= 128 {
+    let C8:  f32 = 0.923879504;
+    let S8:  f32 = 0.382683426;
+    let C16: f32 = 0.707106769;
+    for blk in 8 {
+        let b16 = blk * 16;
         let u0r = re[b16];      let u0i = im[b16];
         let v1r = re[b16 + 4];  let v1i = im[b16 + 4];
         let v2r = re[b16 + 8];  let v2i = im[b16 + 8];
@@ -1092,9 +1073,6 @@ checkfree fn ac3_dit_ifft_128_s1_6(re: f32[:], im: f32[:]) {
         re[b16 + 12] = c1r + c3i; im[b16 + 12] = c1i - c3r;
 
         // k = 1: w1=(C8, S8), w2=(C16, C16), w3=(S8, C8)
-        let C8:  f32 = 0.923879504;
-        let S8:  f32 = 0.382683426;
-        let C16: f32 = 0.707106769;
         let u1r = re[b16 + 1];  let u1i = im[b16 + 1];
         let p1r = re[b16 + 5];  let p1i = im[b16 + 5];
         let p2r = re[b16 + 9];  let p2i = im[b16 + 9];
@@ -1144,46 +1122,39 @@ checkfree fn ac3_dit_ifft_128_s1_6(re: f32[:], im: f32[:]) {
         re[b16 + 11] = f0r - f2r; im[b16 + 11] = f0i - f2i;
         re[b16 + 7] = f1r - f3i;  im[b16 + 7] = f1i + f3r;
         re[b16 + 15] = f1r + f3i; im[b16 + 15] = f1i - f3r;
-        b16 += 16;
     }
 
     // Stage 5+6 (`half = 16, grp = 64`): 2 blocks, k = 0 unrolled + k in 1..16 via AC3_R4_TW64.
-    let tw0 = AC3_R4_TW64[0..16];
-    let tw1 = AC3_R4_TW64[16..32];
-    let tw2 = AC3_R4_TW64[32..48];
-    let tw3 = AC3_R4_TW64[48..64];
-    let tw4 = AC3_R4_TW64[64..80];
-    let tw5 = AC3_R4_TW64[80..96];
     for blk in 2 {
         let base = blk * 64;
-        let re0 = re[base..base + 16];
-        let im0 = im[base..base + 16];
-        let re1 = re[base + 16..base + 32];
-        let im1 = im[base + 16..base + 32];
-        let re2 = re[base + 32..base + 48];
-        let im2 = im[base + 32..base + 48];
-        let re3 = re[base + 48..base + 64];
-        let im3 = im[base + 48..base + 64];
-        let z0r = re0[0]; let z0i = im0[0];
-        let z1r = re1[0]; let z1i = im1[0];
-        let z2r = re2[0]; let z2i = im2[0];
-        let z3r = re3[0]; let z3i = im3[0];
+        guard base >= 0 && base + 64 <= 128 else { return; }
+        let b16 = base + 16;
+        let b32 = base + 32;
+        let b48 = base + 48;
+        let z0r = re[base]; let z0i = im[base];
+        let z1r = re[b16];  let z1i = im[b16];
+        let z2r = re[b32];  let z2i = im[b32];
+        let z3r = re[b48];  let z3i = im[b48];
         let b0r = z0r + z1r; let b0i = z0i + z1i;
         let b1r = z0r - z1r; let b1i = z0i - z1i;
         let b2r = z2r + z3r; let b2i = z2i + z3i;
         let b3r = z2r - z3r; let b3i = z2i - z3i;
-        re0[0] = b0r + b2r; im0[0] = b0i + b2i;
-        re2[0] = b0r - b2r; im2[0] = b0i - b2i;
-        re1[0] = b1r - b3i; im1[0] = b1i + b3r;
-        re3[0] = b1r + b3i; im3[0] = b1i - b3r;
+        re[base] = b0r + b2r; im[base] = b0i + b2i;
+        re[b32] = b0r - b2r;  im[b32] = b0i - b2i;
+        re[b16] = b1r - b3i;  im[b16] = b1i + b3r;
+        re[b48] = b1r + b3i;  im[b48] = b1i - b3r;
         for k in 1..16 {
-            let w1r = tw0[k]; let w1i = tw1[k];
-            let w2r = tw2[k]; let w2i = tw3[k];
-            let w3r = tw4[k]; let w3i = tw5[k];
-            let u0r = re0[k]; let u0i = im0[k];
-            let v1r = re1[k]; let v1i = im1[k];
-            let v2r = re2[k]; let v2i = im2[k];
-            let v3r = re3[k]; let v3i = im3[k];
+            let w1r = AC3_R4_TW64[k];      let w1i = AC3_R4_TW64[16 + k];
+            let w2r = AC3_R4_TW64[32 + k]; let w2i = AC3_R4_TW64[48 + k];
+            let w3r = AC3_R4_TW64[64 + k]; let w3i = AC3_R4_TW64[80 + k];
+            let i0 = base + k;
+            let i1 = b16 + k;
+            let i2 = b32 + k;
+            let i3 = b48 + k;
+            let u0r = re[i0]; let u0i = im[i0];
+            let v1r = re[i1]; let v1i = im[i1];
+            let v2r = re[i2]; let v2i = im[i2];
+            let v3r = re[i3]; let v3i = im[i3];
             let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
             let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
             let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
@@ -1191,10 +1162,10 @@ checkfree fn ac3_dit_ifft_128_s1_6(re: f32[:], im: f32[:]) {
             let c1r = u0r - t2r; let c1i = u0i - t2i;
             let c2r = t1r + t3r; let c2i = t1i + t3i;
             let c3r = t1r - t3r; let c3i = t1i - t3i;
-            re0[k] = c0r + c2r; im0[k] = c0i + c2i;
-            re2[k] = c0r - c2r; im2[k] = c0i - c2i;
-            re1[k] = c1r - c3i; im1[k] = c1i + c3r;
-            re3[k] = c1r + c3i; im3[k] = c1i - c3r;
+            re[i0] = c0r + c2r; im[i0] = c0i + c2i;
+            re[i2] = c0r - c2r; im[i2] = c0i - c2i;
+            re[i1] = c1r - c3i; im[i1] = c1i + c3r;
+            re[i3] = c1r + c3i; im[i3] = c1i - c3r;
         }
     }
 }
@@ -1202,7 +1173,22 @@ checkfree fn ac3_dit_ifft_128_s1_6(re: f32[:], im: f32[:]) {
 // Specialized checkfree 128-point radix-4/radix-2 DIT unscaled IFFT for AC-3 512-point IMDCT.
 checkfree fn ac3_dit_ifft_128(re: f32[:], im: f32[:]) {
     guard re.len >= 128 && im.len >= 128 else { return; }
-    ac3_dit_ifft_128_s1_6(re, im);
+    for grp in 32 {
+        let b0 = grp * 4;
+        let x0r = re[b0];     let x0i = im[b0];
+        let x1r = re[b0 + 1]; let x1i = im[b0 + 1];
+        let x2r = re[b0 + 2]; let x2i = im[b0 + 2];
+        let x3r = re[b0 + 3]; let x3i = im[b0 + 3];
+        let a0r = x0r + x1r; let a0i = x0i + x1i;
+        let a1r = x0r - x1r; let a1i = x0i - x1i;
+        let a2r = x2r + x3r; let a2i = x2i + x3i;
+        let a3r = x2r - x3r; let a3i = x2i - x3i;
+        re[b0] = a0r + a2r;     im[b0] = a0i + a2i;
+        re[b0 + 1] = a1r - a3i; im[b0 + 1] = a1i + a3r;
+        re[b0 + 2] = a0r - a2r; im[b0 + 2] = a0i - a2i;
+        re[b0 + 3] = a1r + a3i; im[b0 + 3] = a1i - a3r;
+    }
+    ac3_dit_ifft_128_s3_6(re, im);
 
     // Stage 7 (`half = 64`): k = 0 unrolled + k in 1..64.
     let u0r = re[0];  let u0i = im[0];
@@ -1371,18 +1357,54 @@ checkfree fn ac3_imdct_512_ola(
     guard spec.len >= 256 && fft_re.len >= 128 && fft_im.len >= 128 && ola_256.len >= 256 else { return; }
     guard out_ch > 0 && ch_slot >= 0 && ch_slot < out_ch && out_pcm.len >= 256 * out_ch else { return; }
 
-    for j in 128 {
-        let r: i64 = (AC3_BITREV_128[j] as i64) & 127;
-        let r2 = r * 2;
-        let ri = 255 - r2;
-        let xr = spec[r2];
-        let xi = -spec[ri];
-        let tr = AC3_TW_RE_128[r];
-        let ti = AC3_TW_IM_128[r];
-        fft_re[j] = xr * tr - xi * ti;
-        fft_im[j] = xr * ti + xi * tr;
+    for grp in 32 {
+        let j = grp * 4;
+        let r0: i64 = (AC3_BITREV_128[j] as i64) & 127;
+        let r0_2 = r0 * 2;
+        let x0r_in = spec[r0_2];
+        let x0i_in = -spec[255 - r0_2];
+        let t0r = AC3_TW_RE_128_BR[j];
+        let t0i = AC3_TW_IM_128_BR[j];
+        let x0r = x0r_in * t0r - x0i_in * t0i;
+        let x0i = x0r_in * t0i + x0i_in * t0r;
+
+        let r1: i64 = (AC3_BITREV_128[j + 1] as i64) & 127;
+        let r1_2 = r1 * 2;
+        let x1r_in = spec[r1_2];
+        let x1i_in = -spec[255 - r1_2];
+        let t1r = AC3_TW_RE_128_BR[j + 1];
+        let t1i = AC3_TW_IM_128_BR[j + 1];
+        let x1r = x1r_in * t1r - x1i_in * t1i;
+        let x1i = x1r_in * t1i + x1i_in * t1r;
+
+        let r2: i64 = (AC3_BITREV_128[j + 2] as i64) & 127;
+        let r2_2 = r2 * 2;
+        let x2r_in = spec[r2_2];
+        let x2i_in = -spec[255 - r2_2];
+        let t2r = AC3_TW_RE_128_BR[j + 2];
+        let t2i = AC3_TW_IM_128_BR[j + 2];
+        let x2r = x2r_in * t2r - x2i_in * t2i;
+        let x2i = x2r_in * t2i + x2i_in * t2r;
+
+        let r3: i64 = (AC3_BITREV_128[j + 3] as i64) & 127;
+        let r3_2 = r3 * 2;
+        let x3r_in = spec[r3_2];
+        let x3i_in = -spec[255 - r3_2];
+        let t3r = AC3_TW_RE_128_BR[j + 3];
+        let t3i = AC3_TW_IM_128_BR[j + 3];
+        let x3r = x3r_in * t3r - x3i_in * t3i;
+        let x3i = x3r_in * t3i + x3i_in * t3r;
+
+        let a0r = x0r + x1r; let a0i = x0i + x1i;
+        let a1r = x0r - x1r; let a1i = x0i - x1i;
+        let a2r = x2r + x3r; let a2i = x2i + x3i;
+        let a3r = x2r - x3r; let a3i = x2i - x3i;
+        fft_re[j] = a0r + a2r;     fft_im[j] = a0i + a2i;
+        fft_re[j + 1] = a1r - a3i; fft_im[j + 1] = a1i + a3r;
+        fft_re[j + 2] = a0r - a2r; fft_im[j + 2] = a0i - a2i;
+        fft_re[j + 3] = a1r + a3i; fft_im[j + 3] = a1i - a3r;
     }
-    ac3_dit_ifft_128_s1_6(fft_re, fft_im);
+    ac3_dit_ifft_128_s3_6(fft_re, fft_im);
 
     if out_ch == 2 {
         guard (ch_slot == 0 || ch_slot == 1) && out_pcm.len >= 512 else { return; }
@@ -1651,22 +1673,6 @@ checkfree fn ac3_window_ola_channel(
     }
 }
 
-checkfree fn ac3_refill_slow(src: const u8[:], bpos: i64&, bbuf: u64&, bcnt: i32&) {
-    var p = bpos;
-    var buf = bbuf;
-    var cnt = bcnt;
-    defer {
-        bpos = p;
-        bbuf = buf;
-        bcnt = cnt;
-    }
-    while cnt <= 56 && p >= 0 && p < src.len {
-        buf |= (src[p] as u64) << ((56 - cnt) as! u64);
-        cnt += 8;
-        p += 1;
-    }
-}
-
 // Unpacks `num_grps` 7-bit differential exponent triples (`EXP_UNPACK`) using strategy `exp_str` (`1=D15, 2=D25, 3=D45`).
 //
 // Example:
@@ -1706,7 +1712,13 @@ checkfree fn ac3_decode_exponents(
                 bcnt += 32;
                 bpos = bp + 4;
             } else {
-                ac3_refill_slow(src, bpos, bbuf, bcnt);
+                br.byte_pos = bpos;
+                br.bit_buf = bbuf;
+                br.bit_count = bcnt;
+                br.refill(src);
+                bpos = br.byte_pos;
+                bbuf = br.bit_buf;
+                bcnt = br.bit_count;
             }
             guard bcnt >= 7 else { return CodecError.NeedMoreInput; }
         }
@@ -1780,12 +1792,17 @@ fn ac3_decode_band_structure(
     return n_bands, CodecError.None;
 }
 
+inline fn ac3_finalize_mask(ex: i16, bp: i16, dbknee: i16, hth: i16) -> i16 {
+    let e_adj: i16 = if bp < dbknee { ex + ((dbknee - bp) >> 2) } else { ex };
+    return if e_adj > hth { e_adj } else { hth };
+}
+
 // Runs ATSC A/52A/B Section 7.2 bit allocation (PSD, masking curve, DBA, BAP/HEBAP lookup).
 checkfree fn ac3_bit_alloc(
-    dec:      Ac3Decoder&,
+    exps:     const i8[:],
+    bap:      u8[:],
     fscod:    i64,
     sr_shift: u8,
-    ch_off:   i64,
     start:    i64,
     end_bin:  i64,
     fgain:    i16,
@@ -1808,35 +1825,28 @@ checkfree fn ac3_bit_alloc(
 ) {
     guard fscod >= 0 && fscod < 3 else { return; }
     guard start >= 0 && end_bin > start && end_bin <= 253 else { return; }
-    let end_off = ch_off + 256;
-    guard ch_off >= 0 && end_off >= ch_off && end_off <= dec.ch_exps.len && end_off <= dec.ch_bap.len else { return; }
-    guard dec.psd_tmp.len >= 256 && dec.bndpsd_tmp.len >= 50 && dec.excite_tmp.len >= 50 && dec.mask_tmp.len >= 50 else { return; }
-
-    let exps = dec.ch_exps[ch_off..end_off];
-    let bap = dec.ch_bap[ch_off..end_off];
+    guard exps.len >= 256 && bap.len >= 256 else { return; }
 
     if snroffst == -960 && dba_mode != 1 {
-        guard exps.len >= 256 && bap.len >= 256 else { return; }
         for k in start..end_bin {
             bap[k] = 0;
         }
         return;
     }
 
-    let psd = dec.psd_tmp[..];
-    let bndpsd = dec.bndpsd_tmp[..];
-    let excite = dec.excite_tmp[..];
-    let mask = dec.mask_tmp[..];
-    guard exps.len >= 256 && bap.len >= 256 && psd.len >= 256 && bndpsd.len >= 50 && excite.len >= 50 && mask.len >= 50 else {
-        return;
-    }
+    var psd:    i16[256] = [0; 256];
+    var bndpsd: i16[50]  = [0; 50];
+    var mask:   i16[50]  = [0; 50];
+
     for k in start..end_bin {
         psd[k] = 3072 - ((exps[k] as i16) << 7);
     }
 
     let bnd_start: i64 = AC3_BIN_TO_BAND[start];
     let bnd_end:   i64 = (AC3_BIN_TO_BAND[end_bin - 1] as i64) + 1;
+    let hth_base = fscod * 50;
     guard bnd_start >= 0 && bnd_start <= bnd_end && bnd_end <= 50 else { return; }
+    guard hth_base >= 0 && hth_base + bnd_end <= AC3_HTH_TAB.len else { return; }
     for bnd in bnd_start..bnd_end {
         let b_s: i64 = AC3_BAND_START[bnd];
         let b_e: i64 = AC3_BAND_START[bnd + 1];
@@ -1859,85 +1869,82 @@ checkfree fn ac3_bit_alloc(
 
     if start == 0 {
         guard bnd_end >= 1 else { return; }
+        let bp0 = bndpsd[0];
         let next0 = if bnd_end > 1 { bndpsd[1] } else { 0 };
-        lc = ac3_calc_lowcomp1(0, bndpsd[0], next0, 0);
-        excite[0] = bndpsd[0] - fgain - lc;
+        lc = ac3_calc_lowcomp1(0, bp0, next0, 0);
+        mask[0] = ac3_finalize_mask(bp0 - fgain - lc, bp0, dbknee, AC3_HTH_TAB[hth_base]);
         if bnd_end > 1 {
+            let bp1 = bndpsd[1];
             let next1 = if bnd_end > 2 { bndpsd[2] } else { 0 };
-            lc = ac3_calc_lowcomp1(lc, bndpsd[1], next1, 1);
-            excite[1] = bndpsd[1] - fgain - lc;
+            lc = ac3_calc_lowcomp1(lc, bp1, next1, 1);
+            mask[1] = ac3_finalize_mask(bp1 - fgain - lc, bp1, dbknee, AC3_HTH_TAB[hth_base + 1]);
         }
         let begin: i64 = if bnd_end < 7 { bnd_end } else { 7 };
         guard begin >= 0 && begin <= bndpsd.len && bnd_end <= bndpsd.len else { return; }
         var stop_bnd: i64 = begin;
         for bnd in 2..begin {
+            let bp = bndpsd[bnd];
             if !(is_lfe && bnd == 6) {
                 let nb = if bnd + 1 < bnd_end { bndpsd[bnd + 1] } else { 0 };
-                lc = ac3_calc_lowcomp1(lc, bndpsd[bnd], nb, bnd);
+                lc = ac3_calc_lowcomp1(lc, bp, nb, bnd);
             }
-            fastleak = bndpsd[bnd] - fgain;
-            slowleak = bndpsd[bnd] - sgain;
-            excite[bnd] = fastleak - lc;
-            if !(is_lfe && bnd == 6) && bnd + 1 < bnd_end && bndpsd[bnd] <= bndpsd[bnd + 1] {
+            fastleak = bp - fgain;
+            slowleak = bp - sgain;
+            mask[bnd] = ac3_finalize_mask(fastleak - lc, bp, dbknee, AC3_HTH_TAB[hth_base + bnd]);
+            if !(is_lfe && bnd == 6) && bnd + 1 < bnd_end && bp <= bndpsd[bnd + 1] {
                 stop_bnd = bnd + 1;
                 break;
             }
         }
         bnd_i = stop_bnd;
     } else {
-        guard bnd_i >= 0 && bnd_i < bndpsd.len else { return; }
         if is_cpl {
             fastleak = ((cplfleak << 8) + 768) as! i16;
             slowleak = ((cplsleak << 8) + 768) as! i16;
         } else {
+            guard bnd_i >= 0 && bnd_i < bndpsd.len else { return; }
             fastleak = bndpsd[bnd_i] - fgain;
             slowleak = bndpsd[bnd_i] - sgain;
         }
     }
 
-    guard bnd_i >= 0 && bnd_i <= bnd_end && bnd_end <= 50 && bnd_end <= bndpsd.len else { return; }
     let end1 = if bnd_end < 22 { bnd_end } else { 22 };
-    guard end1 <= bndpsd.len else { return; }
-    for bnd in bnd_i..end1 {
-        if is_lfe && bnd == 7 {
-            excite[bnd] = bndpsd[bnd] - fgain;
-            continue;
+    if bnd_i < end1 {
+        guard bnd_i >= 0 && end1 <= bndpsd.len else { return; }
+        for bnd in bnd_i..end1 {
+            let bp = bndpsd[bnd];
+            if is_lfe && bnd == 7 {
+                mask[bnd] = ac3_finalize_mask(bp - fgain, bp, dbknee, AC3_HTH_TAB[hth_base + bnd]);
+                continue;
+            }
+            if !(is_lfe && bnd == 6) {
+                let nb = if bnd + 1 < bnd_end { bndpsd[bnd + 1] } else { 0 };
+                lc = ac3_calc_lowcomp1(lc, bp, nb, bnd);
+            }
+            let d_fast = fastleak - eff_fdecay;
+            let p_fast = bp - fgain;
+            fastleak = if d_fast > p_fast { d_fast } else { p_fast };
+            let d_slow = slowleak - eff_sdecay;
+            let p_slow = bp - sgain;
+            slowleak = if d_slow > p_slow { d_slow } else { p_slow };
+            let f_adj = fastleak - lc;
+            let ex: i16 = if f_adj > slowleak { f_adj } else { slowleak };
+            mask[bnd] = ac3_finalize_mask(ex, bp, dbknee, AC3_HTH_TAB[hth_base + bnd]);
         }
-        if !(is_lfe && bnd == 6) {
-            let nb = if bnd + 1 < bnd_end { bndpsd[bnd + 1] } else { 0 };
-            lc = ac3_calc_lowcomp1(lc, bndpsd[bnd], nb, bnd);
-        }
-        let d_fast = fastleak - eff_fdecay;
-        let p_fast = bndpsd[bnd] - fgain;
-        fastleak = if d_fast > p_fast { d_fast } else { p_fast };
-        let d_slow = slowleak - eff_sdecay;
-        let p_slow = bndpsd[bnd] - sgain;
-        slowleak = if d_slow > p_slow { d_slow } else { p_slow };
-        let f_adj = fastleak - lc;
-        excite[bnd] = if f_adj > slowleak { f_adj } else { slowleak };
     }
 
     let start22 = if bnd_start > 22 { bnd_start } else { 22 };
     guard start22 >= 0 else { return; }
     for bnd in start22..bnd_end {
+        let bp = bndpsd[bnd];
         let d_fast = fastleak - eff_fdecay;
-        let p_fast = bndpsd[bnd] - fgain;
+        let p_fast = bp - fgain;
         fastleak = if d_fast > p_fast { d_fast } else { p_fast };
         let d_slow = slowleak - eff_sdecay;
-        let p_slow = bndpsd[bnd] - sgain;
+        let p_slow = bp - sgain;
         slowleak = if d_slow > p_slow { d_slow } else { p_slow };
-        excite[bnd] = if fastleak > slowleak { fastleak } else { slowleak };
-    }
-
-    let hth_base = fscod * 50;
-    guard hth_base >= 0 && hth_base + bnd_end <= AC3_HTH_TAB.len else { return; }
-    for bnd in bnd_start..bnd_end {
-        var ex = excite[bnd];
-        if bndpsd[bnd] < dbknee {
-            ex += (dbknee - bndpsd[bnd]) >> 2;
-        }
-        let hth = AC3_HTH_TAB[hth_base + bnd];
-        mask[bnd] = if ex > hth { ex } else { hth };
+        let ex: i16 = if fastleak > slowleak { fastleak } else { slowleak };
+        mask[bnd] = ac3_finalize_mask(ex, bp, dbknee, AC3_HTH_TAB[hth_base + bnd]);
     }
 
     if dba_mode == 0 || dba_mode == 1 {
@@ -1960,39 +1967,22 @@ checkfree fn ac3_bit_alloc(
         }
     }
 
-    if !is_aht {
-        for bnd in bnd_start..bnd_end {
-            let b_s: i64 = AC3_BAND_START[bnd];
-            let b_e: i64 = AC3_BAND_START[bnd + 1];
-            let k0 = if start > b_s { start } else { b_s };
-            let k1 = if end_bin < b_e { end_bin } else { b_e };
-            guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
-            var mv: i32 = mask[bnd] - snroffst - floor;
-            if mv < 0 { mv = 0; }
-            let qm: i32 = (mv & 0x1FE0) + floor;
-            for k in k0..k1 {
-                var addr: i64 = (psd[k] - qm) >> 5;
-                if addr < 0 { addr = 0; }
-                if addr > 63 { addr = 63; }
-                bap[k] = AC3_BAP_TAB[addr & 63];
-            }
-        }
-    } else {
-        for bnd in bnd_start..bnd_end {
-            let b_s: i64 = AC3_BAND_START[bnd];
-            let b_e: i64 = AC3_BAND_START[bnd + 1];
-            let k0 = if start > b_s { start } else { b_s };
-            let k1 = if end_bin < b_e { end_bin } else { b_e };
-            guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
-            var mv: i32 = mask[bnd] - snroffst - floor;
-            if mv < 0 { mv = 0; }
-            let qm: i32 = (mv & 0x1FE0) + floor;
-            for k in k0..k1 {
-                var addr: i64 = (psd[k] - qm) >> 5;
-                if addr < 0 { addr = 0; }
-                if addr > 63 { addr = 63; }
-                bap[k] = EAC3_HEBAP_TAB[addr & 63];
-            }
+    let bap_tab = if !is_aht { AC3_BAP_TAB[..] } else { EAC3_HEBAP_TAB[..] };
+    guard bap_tab.len >= 64 else { return; }
+    for bnd in bnd_start..bnd_end {
+        let b_s: i64 = AC3_BAND_START[bnd];
+        let b_e: i64 = AC3_BAND_START[bnd + 1];
+        let k0 = if start > b_s { start } else { b_s };
+        let k1 = if end_bin < b_e { end_bin } else { b_e };
+        guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
+        var mv: i32 = mask[bnd] - snroffst - floor;
+        if mv < 0 { mv = 0; }
+        let qm: i32 = (mv & 0x1FE0) + floor;
+        for k in k0..k1 {
+            var addr: i64 = (psd[k] - qm) >> 5;
+            if addr < 0 { addr = 0; }
+            if addr > 63 { addr = 63; }
+            bap[k] = bap_tab[addr & 63];
         }
     }
 }
@@ -2123,9 +2113,21 @@ checkfree fn ac3_decode_mantissas_ch(
         mg.b4_f0 = b4_f0;
     }
 
+    if lfsr == 0 { lfsr = AC3_DITH_LFSR_INIT; }
     for k in start..end_bin {
         let b = bap[k];
-        if b != 0 && bcnt < 16 {
+        if b == 0 {
+            if !dither {
+                specs[k] = 0.0;
+            } else {
+                let bit = (lfsr ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
+                lfsr = (lfsr >> 1) | (bit << 15);
+                let s16: i32 = lfsr as! i16;
+                specs[k] = s16 * AC3_DITH_POW2[(exps[k] as i64) & 31];
+            }
+            continue;
+        }
+        if bcnt < 16 {
             let bp = bpos;
             if bp >= 0 && bp < slen - 3 {
                 let w: u64 = ((src[bp] as u64) << 24) | ((src[bp + 1] as u64) << 16) |
@@ -2134,23 +2136,17 @@ checkfree fn ac3_decode_mantissas_ch(
                 bcnt += 32;
                 bpos = bp + 4;
             } else {
-                ac3_refill_slow(src, bpos, bbuf, bcnt);
+                br.byte_pos = bpos;
+                br.bit_buf = bbuf;
+                br.bit_count = bcnt;
+                br.refill(src);
+                bpos = br.byte_pos;
+                bbuf = br.bit_buf;
+                bcnt = br.bit_count;
             }
         }
         match b {
-            0 => {
-                if !dither {
-                    specs[k] = 0.0;
-                } else {
-                    var st = lfsr;
-                    if st == 0 { st = AC3_DITH_LFSR_INIT; }
-                    let bit = (st ^ (st >> 2) ^ (st >> 3) ^ (st >> 5)) & 1;
-                    st = (st >> 1) | (bit << 15);
-                    lfsr = st;
-                    let s16: i32 = st as! i16;
-                    specs[k] = s16 * AC3_DITH_POW2[(exps[k] as i64) & 31];
-                }
-            },
+            0 => {},
             1 => {
                 var m: f32 = 0.0;
                 if b1_c == 0 {
@@ -2411,7 +2407,7 @@ fn eac3_decode_aht_ch(
 }
 
 // Reconstructs coupled channel coefficients (`ch = 1..nfchans`) from decoded `CPL` channel (`dec.specs[0..256]`).
-fn ac3_uncouple_block(
+checkfree fn ac3_uncouple_block(
     dec:        Ac3Decoder&,
     nfchans:    i64,
     acmod:      u8,
@@ -2423,41 +2419,61 @@ fn ac3_uncouple_block(
     dithflag:   const u8[:],
     cpl_aht:    bool,
 ) {
-    guard n_cpl_bnds >= 0 && n_cpl_bnds <= 18 else { return; }
+    guard nfchans >= 0 && nfchans <= 5 && blk >= 0 && blk < 6 else { return; }
+    guard cpl_start >= 0 && n_cpl_bnds >= 0 && n_cpl_bnds <= 18 else { return; }
+    guard ch_in_cpl.len >= nfchans + 1 && dithflag.len >= nfchans + 1 && phsflg.len >= n_cpl_bnds else { return; }
+    guard dec.specs.len >= 1536 && dec.ch_bap.len >= 256 && dec.ch_exps.len >= 256 && dec.cpl_aht_bap.len >= 256 else { return; }
+    let cpl_specs = dec.specs[0..256];
+    let cpl_bap = dec.ch_bap[0..256];
+    let cpl_exps = dec.ch_exps[0..256];
+    let aht_bap = dec.cpl_aht_bap[0..256];
+    var lfsr = dec.dith_lfsr;
+    if lfsr == 0 { lfsr = AC3_DITH_LFSR_INIT; }
+    defer {
+        dec.dith_lfsr = lfsr;
+    }
+
     var k = cpl_start;
     for bnd in n_cpl_bnds {
         let bsz: i64 = dec.cpl_bnd_sz[bnd];
+        let k_end = k + bsz;
+        guard k >= 0 && k_end >= k && k_end <= 256 else { break; }
         for cc in 1..(nfchans + 1) {
             if ch_in_cpl[cc] == 0 { continue; }
             let ch_off = cc * 256;
+            let ch_specs = dec.specs[ch_off..ch_off + 256];
             let coord = dec.cpl_coord[cc * 18 + bnd];
             let flip = acmod == 2 && cc == 2 && phsflg[bnd] != 0;
             let eff_coord = if flip { -coord } else { coord };
             if !cpl_aht {
                 if dithflag[cc] == 0 {
-                    for kk in k..(k + bsz) {
-                        dec.specs[ch_off + kk] = if dec.ch_bap[kk] == 0 { 0.0 } else { dec.specs[kk] * eff_coord };
+                    for kk in k..k_end {
+                        ch_specs[kk] = if cpl_bap[kk] == 0 { 0.0 } else { cpl_specs[kk] * eff_coord };
                     }
                 } else {
-                    for kk in k..(k + bsz) {
-                        var c_val = dec.specs[kk];
-                        if dec.ch_bap[kk] == 0 {
-                            let sc: f32 = AC3_INV_POW2[(dec.ch_exps[kk] as i64) & 31];
-                            c_val = ac3_dither_next(dec.dith_lfsr) * sc;
+                    for kk in k..k_end {
+                        var c_val = cpl_specs[kk];
+                        if cpl_bap[kk] == 0 {
+                            let bit = (lfsr ^ (lfsr >> 2) ^ (lfsr >> 3) ^ (lfsr >> 5)) & 1;
+                            lfsr = (lfsr >> 1) | (bit << 15);
+                            let s16: i32 = lfsr as! i16;
+                            c_val = s16 * AC3_DITH_POW2[(cpl_exps[kk] as i64) & 31];
                         }
-                        dec.specs[ch_off + kk] = c_val * eff_coord;
+                        ch_specs[kk] = c_val * eff_coord;
                     }
                 }
             } else {
-                for kk in k..(k + bsz) {
-                    var c_val = dec.specs[kk];
-                    let bap = dec.cpl_aht_bap[kk];
+                for kk in k..k_end {
+                    var c_val = cpl_specs[kk];
+                    let bap = aht_bap[kk];
                     if bap == 0 {
-                        let sc: f32 = AC3_INV_POW2[(dec.ch_exps[kk] as i64) & 31];
+                        let sc: f32 = AC3_INV_POW2[(cpl_exps[kk] as i64) & 31];
                         if dithflag[cc] == 0 {
                             c_val = 0.0;
                         } else {
-                            let pm = dec.pre_mant[(cc * 256 + kk) * 6 + blk];
+                            let pm_idx = (ch_off + kk) * 6 + blk;
+                            guard pm_idx >= 0 && pm_idx < dec.pre_mant.len else { break; }
+                            let pm = dec.pre_mant[pm_idx];
                             c_val = (pm * (1.0 / 8388608.0)) * sc;
                         }
                     }
@@ -2465,11 +2481,11 @@ fn ac3_uncouple_block(
                     if flip && (bap != 0 || dithflag[2] != 0) {
                         v = -v;
                     }
-                    dec.specs[ch_off + kk] = v;
+                    ch_specs[kk] = v;
                 }
             }
         }
-        k += bsz;
+        k = k_end;
     }
 }
 
@@ -2704,7 +2720,7 @@ fn ac3_read_cpl_coords(
 }
 
 // Scales spectral coefficients, zeroes unused bins, runs 256/512 IMDCT + KBD OLA, and writes 256 interleaved samples.
-fn ac3_render_block_to_pcm(
+checkfree fn ac3_render_block_to_pcm(
     dec:       Ac3Decoder&,
     hdr:       const Ac3Header&,
     nfchans:   i64,
@@ -2720,15 +2736,22 @@ fn ac3_render_block_to_pcm(
     ch_slots:  const i64[:],
     ola_base:  i64,
 ) {
+    guard nfchans >= 0 && nfchans <= 5 && nch >= 1 && nch <= 6 && out_ch >= 1 && out_ch <= 8 else { return; }
+    guard ola_base >= 0 && ola_base + nch <= 8 else { return; }
+    guard ch_in_cpl.len >= nch + 1 && endmant.len >= nch + 1 && blksw.len >= nch + 1 else { return; }
+    guard dyn_gain.len >= 2 && ch_slots.len >= nch && out_pcm.len >= 256 * out_ch else { return; }
+    guard dec.specs.len >= 2048 && dec.ola.len >= 2048 else { return; }
     let apply_d = dec.apply_drc;
     for c_idx in nch {
         let ch = c_idx + 1;
         let sp_off = ch * 256;
+        let sp = dec.specs[sp_off..sp_off + 256];
         let is_lfe = hdr.lfe_on && c_idx == nfchans;
         var end_k: i64 = if is_lfe { 7 } else if cplinu && ch_in_cpl[ch] != 0 { cpl_end } else { endmant[ch] };
+        if end_k < 0 { end_k = 0; }
         if end_k > 256 { end_k = 256; }
         for k in end_k..256 {
-            dec.specs[sp_off + k] = 0.0;
+            sp[k] = 0.0;
         }
         var post_scale: f32 = -2.0;
         if apply_d {
@@ -2740,26 +2763,28 @@ fn ac3_render_block_to_pcm(
         }
         let is_short = (!is_lfe) && blksw[ch] != 0;
         let ola_off = (ola_base + c_idx) * 256;
+        let ola_end = ola_off + 256;
+        guard ola_off >= 0 && ola_end >= ola_off && ola_end <= dec.ola.len else { break; }
         if is_short {
             if post_scale != -2.0 {
                 let g = dyn_gain[if hdr.acmod == 0 && ch == 2 { 1 } else { 0 }];
                 for k in end_k {
-                    dec.specs[sp_off + k] *= g;
+                    sp[k] *= g;
                 }
             }
-            ac3_imdct_256(dec.specs[sp_off..sp_off + 256], dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..]);
+            ac3_imdct_256(sp, dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..]);
             ac3_window_ola_channel(
                 dec.time_tmp[..],
-                dec.ola[ola_off..ola_off + 256],
+                dec.ola[ola_off..ola_end],
                 out_pcm,
                 ch_slots[c_idx],
                 out_ch,
             );
         } else {
             ac3_imdct_512_ola(
-                dec.specs[sp_off..sp_off + 256],
+                sp,
                 dec.fft_re[..], dec.fft_im[..],
-                dec.ola[ola_off..ola_off + 256],
+                dec.ola[ola_off..ola_end],
                 out_pcm,
                 ch_slots[c_idx],
                 out_ch,
@@ -3053,8 +3078,10 @@ fn ac3_decode_frame_body(
             bap_dirty[ch] = false;
             prev_endmant[ch] = e_bin;
             let db_s = ch * 8;
+            let ch_off = ch * 256;
             ac3_bit_alloc(
-                dec, fscod, sr_shift, ch * 256, s_bin, e_bin,
+                dec.ch_exps[ch_off..ch_off + 256], dec.ch_bap[ch_off..ch_off + 256],
+                fscod, sr_shift, s_bin, e_bin,
                 fgain[ch], snroffst[ch], sdecay, fdecay, sgain, dbknee, floor,
                 dec.dba_mode[ch], dec.dba_nsegs[ch],
                 dec.dba_off[db_s..db_s + 8], dec.dba_len[db_s..db_s + 8], dec.dba_val[db_s..db_s + 8],
@@ -3673,8 +3700,10 @@ fn eac3_decode_frame_body(
             bap_dirty[ch] = false;
             prev_endmant[ch] = e_bin;
             let db_s = ch * 8;
+            let ch_off = ch * 256;
             ac3_bit_alloc(
-                dec, fscod, sr_shift, ch * 256, s_bin, e_bin,
+                dec.ch_exps[ch_off..ch_off + 256], dec.ch_bap[ch_off..ch_off + 256],
+                fscod, sr_shift, s_bin, e_bin,
                 fgain[ch], snroffst[ch], sdecay, fdecay, sgain, dbknee, floor,
                 dec.dba_mode[ch], dec.dba_nsegs[ch],
                 dec.dba_off[db_s..db_s + 8], dec.dba_len[db_s..db_s + 8], dec.dba_val[db_s..db_s + 8],
@@ -3805,6 +3834,70 @@ fn ac3_decode_au_internal(dec: Ac3Decoder&, src: const u8[:], out_pcm: f32[:]) -
         return DecodeResult { err: CodecError.ChecksumMismatch };
     }
 
+    // Fast path for single-substream AC-3 / E-AC-3 (no dependent substreams, no downmix).
+    let maybe_dep = hdr.is_eac3 && hdr.frame_bytes + AC3_MIN_HEADER_BYTES <= src.len &&
+                    src[hdr.frame_bytes] == AC3_SYNC_HI && src[hdr.frame_bytes + 1] == AC3_SYNC_LO &&
+                    ((src[hdr.frame_bytes + 2] >> 6) & 3) == 1;
+    let total_ch_fast: i64 = hdr.channels;
+    let spf = hdr.samples_per_frame;
+    if !maybe_dep && !(dec.downmix_stereo && total_ch_fast > 2) {
+        let needed = spf * total_ch_fast;
+        guard spf > 0 && spf <= AC3_MAX_FRAME_SAMPLES && out_pcm.len >= needed else {
+            return DecodeResult { err: CodecError.OutputBufferTooSmall };
+        }
+        let fmt_changed = dec.initialized && (
+            dec.sample_rate != hdr.sample_rate ||
+            dec.channels != hdr.channels ||
+            dec.is_eac3 != hdr.is_eac3 ||
+            dec.acmod != hdr.acmod ||
+            dec.lfe_on != hdr.lfe_on
+        );
+        if fmt_changed {
+            dec.flush();
+        }
+        var committed = false;
+        defer if !committed {
+            dec.flush();
+        }
+        var ch_slots: i64[8] = [0; 8];
+        for c in hdr.channels {
+            ch_slots[c] = ac3_canon_slot(hdr.acmod, hdr.lfe_on, c);
+        }
+        let berr = if hdr.frame_bytes >= 32 {
+            if hdr.is_eac3 {
+                eac3_decode_frame_body(dec, hdr_br, src[..hdr.frame_bytes], hdr, out_pcm[..needed], total_ch_fast, ch_slots[..], 0)
+            } else {
+                ac3_decode_frame_body(dec, hdr_br, src[..hdr.frame_bytes], hdr, out_pcm[..needed], total_ch_fast, ch_slots[..], 0)
+            }
+        } else {
+            ac3_decode_syncframe_body(
+                dec, src[..hdr.frame_bytes], hdr, out_pcm[..needed], total_ch_fast, ch_slots[..], 0,
+            )
+        };
+        if !berr.ok() {
+            return DecodeResult { err: berr };
+        }
+        dec.sample_rate = hdr.sample_rate;
+        dec.channels = hdr.channels;
+        dec.output_channels = hdr.channels;
+        dec.acmod = hdr.acmod;
+        dec.lfe_on = hdr.lfe_on;
+        dec.is_eac3 = hdr.is_eac3;
+        dec.cmixlev = hdr.cmixlev;
+        dec.surmixlev = hdr.surmixlev;
+        dec.dsurmod = hdr.dsurmod;
+        dec.dialnorm = hdr.dialnorm;
+        dec.channel_mask = ac3_canon_channel_mask(hdr.acmod, hdr.lfe_on, total_ch_fast);
+        dec.initialized = true;
+        dec.frames_seen += 1;
+        committed = true;
+        return DecodeResult {
+            bytes_consumed: hdr.frame_bytes,
+            frames_written: spf,
+            err:            CodecError.None,
+        };
+    }
+
     // Check for trailing E-AC-3 dependent substream(s) belonging to the same audio access unit.
     var au_bytes: i64          = hdr.frame_bytes;
     var dep_hdrs: Ac3Header[3] = [Ac3Header { .. }; 3];
@@ -3846,7 +3939,6 @@ fn ac3_decode_au_internal(dec: Ac3Decoder&, src: const u8[:], out_pcm: f32[:]) -
     }
 
     let eff_out_ch: i64 = if dec.downmix_stereo && total_ch > 2 { 2 } else { total_ch };
-    let spf = hdr.samples_per_frame;
     let needed = spf * eff_out_ch;
     guard spf > 0 && spf <= AC3_MAX_FRAME_SAMPLES && out_pcm.len >= needed else {
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
