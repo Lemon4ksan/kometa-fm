@@ -2919,18 +2919,22 @@ checkfree inline fn aac_imdct_2048_fft_post(
             let blk: i64 = AAC_BITREV3[p];
             guard blk >= 0 && blk < 8 else { break; }
             let base = blk * 64;
-            let xr = spec[p * 2];
+            let be = base + 64;
+            guard base >= 0 && be >= base && be <= 512 else { break; }
+            let wre_b = work_re[base..be];
+            let wim_b = work_im[base..be];
+            let xr = spec[(p << 1) & 14];
             let ar = xr * AAC_TW_RE_2048[p];
             let ai = xr * AAC_TW_IM_2048[p];
             let r_hi = 504 + p;
-            let xi = -spec[1023 - r_hi * 2];
+            let xi = -spec[(1023 - (r_hi << 1)) & 1023];
             let br = -xi * AAC_TW_IM_2048[r_hi];
             let bi = xi * AAC_TW_RE_2048[r_hi];
             for k in 64 {
                 let cr = AAC_W64_CONJ_RE[k];
                 let ci = AAC_W64_CONJ_IM[k];
-                work_re[base + k] = ar + br * cr - bi * ci;
-                work_im[base + k] = ai + br * ci + bi * cr;
+                wre_b[k] = ar + br * cr - bi * ci;
+                wim_b[k] = ai + br * ci + bi * cr;
             }
         }
         aac_dit_ifft_512_s7_8(work_re, work_im);
@@ -3008,6 +3012,17 @@ checkfree inline fn aac_imdct_2048_fft_post(
     }
 }
 
+// Non-inline wrapper so cold callers like `aac_imdct` share one FFT+post-twiddle body.
+checkfree fn aac_imdct_2048_fft_post_cold(
+    spec:    const f32[:],
+    work_re: f32[:],
+    work_im: f32[:],
+    max_nz:  i64,
+) {
+    guard spec.len >= 1024 && work_re.len >= 512 && work_im.len >= 512 else { return; }
+    aac_imdct_2048_fft_post(spec, work_re, work_im, max_nz);
+}
+
 // Executes AAC-LC IMDCT of length `blocksize` (`2048` or `256`) with `(2.0 / blocksize)` normalization:
 //   out[i] = (2 / N) * sum_{k=0}^{N/2 - 1} spec[k] * cos((2*pi / N) * (i + 0.5 + N/4) * (k + 0.5))
 // Zero heap allocations; `work_re`/`work_im` must have length >= `blocksize / 4`.
@@ -3043,7 +3058,7 @@ checkfree fn aac_imdct(
     if blocksize == 2048 {
         var w_re: f32[512] = [0.0; 512];
         var w_im: f32[512] = [0.0; 512];
-        aac_imdct_2048_fft_post(spec, w_re[..], w_im[..], 1024);
+        aac_imdct_2048_fft_post_cold(spec, w_re[..], w_im[..], 1024);
         let scale: f32 = 1.0 / 1024.0;
         let u_re = w_re[0..256];
         let u_im = w_im[0..256];
@@ -3104,99 +3119,72 @@ checkfree fn aac_imdct(
     }
 }
 
-// Decoupled AAC-2048 IMDCT + Stage 9 + sequential pre-scaled long window + OLA straight into `out_pcm` and `overlap` (`checkfree`).
+// Decoupled AAC-2048 IMDCT + Stage 9 + vectorized window OLA straight into `out_pcm` and `overlap` (`checkfree`).
 checkfree fn aac_imdct_2048_ola(
     spec:         const f32[:],
-    work_re:      f32[:],
-    work_im:      f32[:],
     lwin_prev_sc: const f32[:],
-    lwin_cur_sc:  const f32[:],
+    lwin_cur_rev: const f32[:],
     overlap:      f32[:],
     out_pcm:      f32[:],
     ch:           i64,
     nch:          i64,
     max_nz:       i64 = 1024,
 ) {
-    guard spec.len >= 1024 && overlap.len >= 1024 && lwin_prev_sc.len >= 1024 && lwin_cur_sc.len >= 1024 else { return; }
-    guard work_re.len >= 512 && work_im.len >= 512 else { return; }
+    guard spec.len >= 1024 && overlap.len >= 1024 && lwin_prev_sc.len >= 1024 && lwin_cur_rev.len >= 1024 else { return; }
     guard nch >= 1 && nch <= 8 && ch >= 0 && ch < nch && out_pcm.len >= 1024 * nch else { return; }
 
-    var w_re: f32[512] = [0.0; 512];
-    var w_im: f32[512] = [0.0; 512];
+    var w_re: f32[512]  = [0.0; 512];
+    var w_im: f32[512]  = [0.0; 512];
+    var tmp:  f32[1024] = [0.0; 1024];
     aac_imdct_2048_fft_post(spec, w_re[..], w_im[..], max_nz);
     let u_re = w_re[0..256];
     let u_im = w_im[0..256];
     let v_re = w_re[256..512];
     let v_im = w_im[256..512];
 
-    if nch == 1 {
-        guard out_pcm.len >= 1024 else { return; }
-        for r in 256 {
-            let r2 = (r << 1) & 510;
-            let k = (255 - r) & 255;
-            out_pcm[r2] = overlap[r2] + v_re[r] * lwin_prev_sc[r2];
-            out_pcm[r2 + 1] = overlap[r2 + 1] + u_im[k] * lwin_prev_sc[r2 + 1];
-            overlap[r2] = -v_im[r] * lwin_cur_sc[(1023 - r2) & 1023];
-            overlap[r2 + 1] = -u_re[k] * lwin_cur_sc[(1022 - r2) & 1023];
-        }
-        for r in 256 {
-            let r2 = (r << 1) & 510;
-            let i = 512 + r2;
-            let k = (255 - r) & 255;
-            out_pcm[i] = overlap[i] - u_im[r] * lwin_prev_sc[i];
-            out_pcm[i + 1] = overlap[i + 1] - v_re[k] * lwin_prev_sc[i + 1];
-            overlap[i] = -u_re[r] * lwin_cur_sc[(511 - r2) & 511];
-            overlap[i + 1] = -v_im[k] * lwin_cur_sc[(510 - r2) & 511];
-        }
-        return;
-    }
-    if nch == 2 {
-        guard out_pcm.len >= 2048 && (ch == 0 || ch == 1) else { return; }
-        let dst = out_pcm[ch..];
-        guard dst.len >= 2047 else { return; }
-        for r in 256 {
-            let r2 = (r << 1) & 510;
-            let d2 = (r2 << 1) & 1020;
-            let k = (255 - r) & 255;
-            dst[d2] = overlap[r2] + v_re[r] * lwin_prev_sc[r2];
-            dst[d2 + 2] = overlap[r2 + 1] + u_im[k] * lwin_prev_sc[r2 + 1];
-            overlap[r2] = -v_im[r] * lwin_cur_sc[(1023 - r2) & 1023];
-            overlap[r2 + 1] = -u_re[k] * lwin_cur_sc[(1022 - r2) & 1023];
-        }
-        for r in 256 {
-            let r2 = (r << 1) & 510;
-            let i = 512 + r2;
-            let d2 = (i << 1) & 2044;
-            let k = (255 - r) & 255;
-            dst[d2] = overlap[i] - u_im[r] * lwin_prev_sc[i];
-            dst[d2 + 2] = overlap[i + 1] - v_re[k] * lwin_prev_sc[i + 1];
-            overlap[i] = -u_re[r] * lwin_cur_sc[(511 - r2) & 511];
-            overlap[i + 1] = -v_im[k] * lwin_cur_sc[(510 - r2) & 511];
-        }
-        return;
-    }
-    for r in 256 {
-        let r2 = (r << 1) & 510;
-        let k = (255 - r) & 255;
-        let d0 = r2 * nch + ch;
-        let d1 = d0 + nch;
-        guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
-        out_pcm[d0] = overlap[r2] + v_re[r] * lwin_prev_sc[r2];
-        out_pcm[d1] = overlap[r2 + 1] + u_im[k] * lwin_prev_sc[r2 + 1];
-        overlap[r2] = -v_im[r] * lwin_cur_sc[(1023 - r2) & 1023];
-        overlap[r2 + 1] = -u_re[k] * lwin_cur_sc[(1022 - r2) & 1023];
-    }
     for r in 256 {
         let r2 = (r << 1) & 510;
         let i = 512 + r2;
         let k = (255 - r) & 255;
-        let d0 = i * nch + ch;
-        let d1 = d0 + nch;
-        guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
-        out_pcm[d0] = overlap[i] - u_im[r] * lwin_prev_sc[i];
-        out_pcm[d1] = overlap[i + 1] - v_re[k] * lwin_prev_sc[i + 1];
-        overlap[i] = -u_re[r] * lwin_cur_sc[(511 - r2) & 511];
-        overlap[i + 1] = -v_im[k] * lwin_cur_sc[(510 - r2) & 511];
+        tmp[r2] = v_re[r];
+        tmp[r2 + 1] = u_im[k];
+        tmp[i] = -u_im[r];
+        tmp[i + 1] = -v_re[k];
+    }
+    for i in 1024 {
+        tmp[i] = overlap[i] + tmp[i] * lwin_prev_sc[i];
+    }
+    if nch == 1 {
+        guard out_pcm.len >= 1024 else { return; }
+        for i in 1024 {
+            out_pcm[i] = tmp[i];
+        }
+    } else if nch == 2 {
+        guard out_pcm.len >= 2048 && (ch == 0 || ch == 1) else { return; }
+        let dst = out_pcm[ch..];
+        guard dst.len >= 2047 else { return; }
+        for i in 1024 {
+            dst[(i << 1) & 2046] = tmp[i];
+        }
+    } else {
+        for i in 1024 {
+            let d = i * nch + ch;
+            guard d >= 0 && d < out_pcm.len else { break; }
+            out_pcm[d] = tmp[i];
+        }
+    }
+
+    for r in 256 {
+        let r2 = (r << 1) & 510;
+        let i = 512 + r2;
+        let k = (255 - r) & 255;
+        overlap[r2] = -v_im[r];
+        overlap[r2 + 1] = -u_re[k];
+        overlap[i] = -u_re[r];
+        overlap[i + 1] = -v_im[k];
+    }
+    for i in 1024 {
+        overlap[i] *= lwin_cur_rev[i];
     }
 }
 

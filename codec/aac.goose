@@ -3250,11 +3250,9 @@ checkfree fn aac_window_overlap_channel(
             return;
         }
         let lwin_prev = if prev_win_shape != 0 { AAC_KBD_1024_SC[..] } else { AAC_SINE_1024_SC[..] };
-        let lwin_cur = if cur_win_shape != 0 { AAC_KBD_1024_SC[..] } else { AAC_SINE_1024_SC[..] };
+        let lwin_cur_rev = if cur_win_shape != 0 { AAC_KBD_1024_SC_REV[..] } else { AAC_SINE_1024_SC_REV[..] };
         aac_imdct_2048_ola(
-            spec,
-            work_re, work_im,
-            lwin_prev, lwin_cur, overlap, out_pcm, ch, nch, max_nz,
+            spec, lwin_prev, lwin_cur_rev, overlap, out_pcm, ch, nch, max_nz,
         );
         return;
     }
