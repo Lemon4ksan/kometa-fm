@@ -33,6 +33,9 @@ const CELT_COMBFILTER_MAXPER: i32 = 1022;
 const CELT_POSTFILTER_HIST:   i64 = 1024;
 const CELT_PF_STRIDE:         i64 = 2104; // 1024 hist + 960 max frame + 120 TDAC overlap tail
 const CELT_PREEMPH_COEF:      f32 = 0.85000610;
+const CELT_DEEMPH_A2:         f32 = 0.72251040;
+const CELT_DEEMPH_A3:         f32 = 0.61413825;
+const CELT_DEEMPH_A4:         f32 = 0.52202123;
 const CELT_INV_SIG_SCALE:     f32 = 1.0 / 32768.0;
 const CELT_INV_SQRT2:         f32 = 0.7071067811865475;
 const CELT_EPSILON:           f32 = 1e-15;
@@ -133,7 +136,7 @@ inline fn celt_frac_mul16(a: i32, b: i32) -> i32 {
 // RFC 6716 bit-exact Q15 cosine approximation for `x in [0, 16384]`.
 inline fn celt_bitexact_cos(x: i32) -> i32 {
     let tmp = (4096 + x * x) >> 13;
-    let x2 = clamp(tmp, 0, 32767);
+    let x2 = if tmp < 0 { 0 } else if tmp > 32767 { 32767 } else { tmp };
     let inner: i32 = -626;
     let p1 = 8277 + celt_frac_mul16(inner, x2);
     let p2 = -7651 + celt_frac_mul16(x2, p1);
@@ -927,6 +930,238 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
     return yy_i;
 }
 
+checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:], nz_val: i32[:]) -> i64, i64 {
+    guard n_in >= 2 && n_in <= 176 && k_in >= 1 && k_in <= 32 && nz_pos.len >= 32 && nz_val.len >= 32 else {
+        return 0, 0;
+    }
+    var n = n_in;
+    var k = k_in;
+    var idx = idx_in;
+    var pos:  i64 = 0;
+    var yy_i: i64 = 0;
+    var cnt:  i64 = 0;
+
+    while n > 3 {
+        if k == 0 {
+            return cnt, yy_i;
+        }
+        if k == 1 {
+            let idx_i: i64 = idx;
+            let dst = if idx_i < n { pos + idx_i } else { pos + (2 * n - 1 - idx_i) };
+            let val: i32 = if idx_i < n { 1 } else { -1 };
+            if dst >= 0 && dst < n_in && cnt >= 0 && cnt < 32 {
+                nz_pos[cnt] = dst as! u8;
+                nz_val[cnt] = val;
+                cnt += 1;
+            }
+            return cnt, yy_i + 1;
+        }
+        if k == 2 {
+            let idx_i: i64 = idx;
+            let n2 = n * n;
+            guard idx_i >= 0 && idx_i < 2 * n2 else { return cnt, yy_i; }
+            let neg1 = idx_i >= n2;
+            let sq_arg: i64 = if !neg1 { n2 - 1 - idx_i } else { idx_i - n2 };
+            let d:      i64 = (celt_isqrt32(sq_arg as! u32) as i64) + 1;
+            let rem:    i64 = if !neg1 { idx_i - (n2 - d * d) } else { idx_i - (n2 + (d - 1) * (d - 1)) };
+            let p1 = pos + (n - d);
+            if rem == 0 {
+                if p1 >= 0 && p1 < n_in && cnt >= 0 && cnt < 32 {
+                    nz_pos[cnt] = p1 as! u8;
+                    nz_val[cnt] = if neg1 { -2 } else { 2 };
+                    cnt += 1;
+                }
+                return cnt, yy_i + 4;
+            }
+            if p1 >= 0 && p1 < n_in && cnt >= 0 && cnt < 32 {
+                nz_pos[cnt] = p1 as! u8;
+                nz_val[cnt] = if neg1 { -1 } else { 1 };
+                cnt += 1;
+            }
+            let rem_d = d - 1;
+            let idx2 = rem - 1;
+            let p2 = if idx2 < rem_d { p1 + 1 + idx2 } else { p1 + 1 + (2 * rem_d - 1 - idx2) };
+            let v2: i32 = if idx2 < rem_d { 1 } else { -1 };
+            if p2 >= 0 && p2 < n_in && cnt >= 0 && cnt < 32 {
+                nz_pos[cnt] = p2 as! u8;
+                nz_val[cnt] = v2;
+                cnt += 1;
+            }
+            return cnt, yy_i + 2;
+        }
+        guard pos >= 0 && pos < n_in else { return cnt, yy_i; }
+        if k >= n {
+            guard n >= 0 && n < 15 else { return cnt, yy_i; }
+            let row_off: i64 = CELT_PVQ_U_ROW_OFF[n];
+            let p_idx = row_off + k + 1;
+            let q_idx = row_off + n;
+            guard p_idx >= 0 && p_idx < 1272 && q_idx >= 0 && q_idx < 1272 else { return cnt, yy_i; }
+            var p: u32 = CELT_PVQ_U_DATA[p_idx];
+            var neg = false;
+            if idx >= p {
+                neg = true;
+                idx -= p;
+            }
+            let k0 = k;
+            let q: u32 = CELT_PVQ_U_DATA[q_idx];
+            if q > idx {
+                k = n;
+                loop {
+                    k -= 1;
+                    guard k >= 0 && k < 15 else { return cnt, yy_i; }
+                    let ui = CELT_PVQ_U_ROW_OFF[k] + n;
+                    guard ui >= 0 && ui < 1272 else { return cnt, yy_i; }
+                    p = CELT_PVQ_U_DATA[ui];
+                    if p <= idx {
+                        break;
+                    }
+                }
+            } else {
+                let ui0 = row_off + k;
+                guard ui0 >= 0 && ui0 < 1272 else { return cnt, yy_i; }
+                p = CELT_PVQ_U_DATA[ui0];
+                while p > idx {
+                    k -= 1;
+                    let ui = row_off + k;
+                    guard ui >= 0 && ui < 1272 else { return cnt, yy_i; }
+                    p = CELT_PVQ_U_DATA[ui];
+                }
+            }
+            idx -= p;
+            let mag: i64 = k0 - k;
+            if mag != 0 && cnt >= 0 && cnt < 32 {
+                nz_pos[cnt] = pos as! u8;
+                nz_val[cnt] = if neg { -(mag as! i32) } else { mag as! i32 };
+                cnt += 1;
+            }
+            pos += 1;
+            yy_i += mag * mag;
+            n -= 1;
+        } else {
+            // Exact binary search on `H(d, k) = (U(d, k) + U(d, k+1)) >> 1` for `3 <= k < n`.
+            guard k >= 3 && k < 14 && n >= 0 && n <= n_in else { return cnt, yy_i; }
+            let row_k:  i64 = CELT_PVQ_U_ROW_OFF[k];
+            let row_k1: i64 = CELT_PVQ_U_ROW_OFF[k + 1];
+            let rk_end = row_k + n + 1;
+            let rk1_end = row_k1 + n + 1;
+            guard row_k >= 0 && rk_end >= row_k && rk_end <= 1272 else { return cnt, yy_i; }
+            guard row_k1 >= 0 && rk1_end >= row_k1 && rk1_end <= 1272 else { return cnt, yy_i; }
+            let u_k = CELT_PVQ_U_DATA[row_k..rk_end];
+            let u_k1 = CELT_PVQ_U_DATA[row_k1..rk1_end];
+            guard u_k.len >= n + 1 && u_k1.len >= n + 1 && k + 1 < u_k.len && n < u_k.len && n < u_k1.len else {
+                return cnt, yy_i;
+            }
+            let h_n: u32 = (u_k[n] + u_k1[n]) >> 1;
+            guard h_n > 0 else { return cnt, yy_i; }
+            let h_k: u32 = (u_k[k] + u_k[k + 1]) >> 1;
+            let neg = idx >= h_n;
+            let target: u32 = if neg { idx - h_n } else { h_n - 1 - idx };
+            if target < h_k {
+                pos += n - k;
+                idx -= h_n - h_k;
+                n = k;
+                continue;
+            }
+            var lo = k;
+            var hi = n;
+            var h_lo = h_k;
+            var h_hi = h_n;
+            while hi - lo > 1 {
+                let mid = (lo + hi) >> 1;
+                guard mid >= 0 && mid < u_k.len && mid < u_k1.len else { return cnt, yy_i; }
+                let h_mid: u32 = (u_k[mid] + u_k1[mid]) >> 1;
+                if target < h_mid {
+                    hi = mid;
+                    h_hi = h_mid;
+                } else {
+                    lo = mid;
+                    h_lo = h_mid;
+                }
+            }
+            let d = hi;
+            pos += n - d;
+            idx = if neg { target - h_lo } else { h_hi - 1 - target };
+            let k0 = k;
+            var p: u32 = 0;
+            loop {
+                k -= 1;
+                guard k >= 0 && k < 15 else { return cnt, yy_i; }
+                let ui = CELT_PVQ_U_ROW_OFF[k] + d;
+                guard ui >= 0 && ui < 1272 else { return cnt, yy_i; }
+                p = CELT_PVQ_U_DATA[ui];
+                if p <= idx {
+                    break;
+                }
+            }
+            idx -= p;
+            let mag: i64 = k0 - k;
+            if mag != 0 && pos >= 0 && pos < n_in && cnt >= 0 && cnt < 32 {
+                nz_pos[cnt] = pos as! u8;
+                nz_val[cnt] = if neg { -(mag as! i32) } else { mag as! i32 };
+                cnt += 1;
+            }
+            yy_i += mag * mag;
+            pos += 1;
+            n = d - 1;
+        }
+    }
+
+    if n == 3 {
+        if k == 0 {
+            return cnt, yy_i;
+        }
+        let q3: u32 = ((2 * k * k + 2 * k + 1) as! u32);
+        var neg3 = false;
+        if idx >= q3 {
+            neg3 = true;
+            idx -= q3;
+        }
+        let k0_3 = k;
+        let kp: i64 = if idx == 0 { 0 } else { (celt_isqrt32(2 * idx - 1) + 1) >> 1 };
+        let p3: u32 = if kp == 0 { 0 } else { ((2 * kp * kp - 2 * kp + 1) as! u32) };
+        idx -= p3;
+        k = kp;
+        let mag3: i64 = k0_3 - kp;
+        if mag3 != 0 && pos >= 0 && pos < n_in && cnt >= 0 && cnt < 32 {
+            nz_pos[cnt] = pos as! u8;
+            nz_val[cnt] = if neg3 { -(mag3 as! i32) } else { mag3 as! i32 };
+            cnt += 1;
+        }
+        pos += 1;
+        yy_i += mag3 * mag3;
+    }
+
+    let p2_idx = pos + 1;
+    // n == 2
+    let p2: u32 = ((2 * k + 1) as! u32);
+    var neg2 = false;
+    if idx >= p2 {
+        neg2 = true;
+        idx -= p2;
+    }
+    let k0_2 = k;
+    k = ((idx + 1) >> 1);
+    if k != 0 {
+        idx -= (2 * k - 1) as! u32;
+    }
+    let mag2: i64 = k0_2 - k;
+    if mag2 != 0 && pos >= 0 && pos < n_in && cnt >= 0 && cnt < 32 {
+        nz_pos[cnt] = pos as! u8;
+        nz_val[cnt] = if neg2 { -(mag2 as! i32) } else { mag2 as! i32 };
+        cnt += 1;
+    }
+    yy_i += mag2 * mag2;
+
+    // n == 1
+    if k != 0 && p2_idx >= 0 && p2_idx < n_in && cnt >= 0 && cnt < 32 {
+        nz_pos[cnt] = p2_idx as! u8;
+        nz_val[cnt] = if idx != 0 { -(k as! i32) } else { k as! i32 };
+        cnt += 1;
+    }
+    yy_i += k * k;
+    return cnt, yy_i;
+}
+
 inline fn celt_decode_pulses(y: i32[:], n: i64, k: i64, ec: OpusRangeDec&, pkt: const u8[:]) -> f32 {
     let v = celt_pvq_v(n, k);
     let idx = ec.ec_dec_uint(pkt, v);
@@ -1199,6 +1434,108 @@ fn celt_alg_unquant(
         let one: u32 = 1;
         return one << ((dst / n0) as! u32);
     }
+    if k == 2 {
+        // Closed-form 2-pulse PVQ (`V(n, 2) = 2 * n * n`): exact energy norms (`1` or `1/sqrt(2)`), zero `iy`/`rsqrt`.
+        let idx: i64 = ec.ec_dec_uint(pkt, (2 * n * n) as! u32);
+        celt_zero_f32(x, n);
+        let n2 = n * n;
+        guard idx >= 0 && idx < 2 * n2 else { return 1; }
+        let neg1 = idx >= n2;
+        let sq_arg: i64 = if !neg1 { n2 - 1 - idx } else { idx - n2 };
+        let d:      i64 = (celt_isqrt32(sq_arg as! u32) as i64) + 1;
+        let rem:    i64 = if !neg1 { idx - (n2 - d * d) } else { idx - (n2 + (d - 1) * (d - 1)) };
+        let pos1 = n - d;
+        var pos2 = pos1;
+        if rem == 0 {
+            if pos1 >= 0 && pos1 < n {
+                x[pos1] = if neg1 { -gain } else { gain };
+            }
+        } else {
+            let g2 = gain * CELT_INV_SQRT2;
+            if pos1 >= 0 && pos1 < n {
+                x[pos1] = if neg1 { -g2 } else { g2 };
+            }
+            let rem_d = d - 1;
+            let idx2 = rem - 1;
+            pos2 = if idx2 < rem_d { pos1 + 1 + idx2 } else { pos1 + 1 + (2 * rem_d - 1 - idx2) };
+            if pos2 >= 0 && pos2 < n {
+                x[pos2] = if idx2 < rem_d { g2 } else { -g2 };
+            }
+        }
+        celt_exp_rotation(x[..n], n, -1, b_blocks, 2, spread);
+        if b_blocks <= 1 {
+            return 1;
+        }
+        let n0 = if b_blocks == 2 {
+            n >> 1
+        } else if b_blocks == 4 {
+            n >> 2
+        } else if b_blocks == 8 {
+            n >> 3
+        } else {
+            n / b_blocks
+        };
+        if n0 <= 0 {
+            return 1;
+        }
+        let one: u32 = 1;
+        let b1 = pos1 / n0;
+        var cm: u32 = if b1 >= 0 && b1 < 32 { one << (b1 as! u32) } else { 0 };
+        if rem != 0 {
+            let b2 = pos2 / n0;
+            if b2 >= 0 && b2 < 32 {
+                cm |= one << (b2 as! u32);
+            }
+        }
+        return cm;
+    }
+    if k <= 32 {
+        let v = celt_pvq_v(n, k);
+        let idx = ec.ec_dec_uint(pkt, v);
+        var nz_pos: u8[32]  = [0; 32];
+        var nz_val: i32[32] = [0; 32];
+        let cnt, yy_i = celt_cwrsi_sparse(n, k, idx, nz_pos[..], nz_val[..]);
+        celt_zero_f32(x, n);
+        var cm: u32 = 0;
+        if yy_i > 0 {
+            let yy_f: f32 = yy_i;
+            let g:    f32 = gain * celt_rsqrt_pos_f32(yy_f);
+            guard cnt >= 0 && cnt <= 32 else { return 1; }
+            if b_blocks <= 1 {
+                for i in cnt {
+                    let p: i64 = nz_pos[i];
+                    if p >= 0 && p < n {
+                        x[p] = g * nz_val[i];
+                    }
+                }
+            } else {
+                let n0 = if b_blocks == 2 {
+                    n >> 1
+                } else if b_blocks == 4 {
+                    n >> 2
+                } else if b_blocks == 8 {
+                    n >> 3
+                } else {
+                    n / b_blocks
+                };
+                let one: u32 = 1;
+                for i in cnt {
+                    let p: i64 = nz_pos[i];
+                    if p >= 0 && p < n {
+                        x[p] = g * nz_val[i];
+                        if n0 > 0 {
+                            let blk = p / n0;
+                            if blk >= 0 && blk < b_blocks && blk < 32 {
+                                cm |= one << (blk as! u32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        celt_exp_rotation(x[..n], n, -1, b_blocks, k, spread);
+        return if b_blocks <= 1 { 1 } else { cm };
+    }
     let ryy = celt_decode_pulses(iy[..n], n, k, ec, pkt);
     let g: f32 = gain * celt_rsqrt_pos_f32(ryy);
     celt_scale_i32_to_f32(x, iy, n, g);
@@ -1370,6 +1707,7 @@ fn celt_compute_theta(
     pkt:     const u8[:],
 ) -> i32, u32 {
     // Returns updated `(b, fill)`.
+    guard ctx.band >= 0 && ctx.band < CELT_NB_EBANDS else { return b_in, fill_in; }
     var b = b_in;
     var fill = fill_in;
     let n_i32 = n as! i32;
@@ -1387,7 +1725,7 @@ fn celt_compute_theta(
     if qn != 1 {
         if stereo && n > 2 {
             let p0: i32 = 3;
-            let x0: i32 = qn / 2;
+            let x0: i32 = qn >> 1;
             let ft: i32 = p0 * (x0 + 1) + x0;
             let fs: i32 = ec.ec_decode(ft as! u32) as! i32;
             let x: i32 = if fs < (x0 + 1) * p0 {
@@ -1420,7 +1758,13 @@ fn celt_compute_theta(
             }
             ec.ec_update(pkt, fl as! u32, (fl + fs) as! u32, ft as! u32);
         }
-        itheta = (itheta * 16384) / qn;
+        if qn >= 2 {
+            if (qn & (qn - 1)) == 0 {
+                itheta = (itheta * 16384) >> (ctz(qn as! u64) as! i32);
+            } else {
+                itheta = (itheta * 16384) / qn;
+            }
+        }
     } else if stereo {
         if b > (2 << CELT_BITRES) && ctx.remaining_bits > (2 << CELT_BITRES) {
             inv = ec.ec_dec_bit_logp(pkt, 2) != 0;
@@ -1549,10 +1893,13 @@ recursive fn celt_quant_partition(
             if sctx.itheta > 8192 {
                 delta -= delta >> (4 - lm);
             } else {
-                delta = min(0, delta + (((n as! i32) << CELT_BITRES) >> (5 - lm)));
+                let d_step = delta + (((n as! i32) << CELT_BITRES) >> (5 - lm));
+                delta = if d_step < 0 { d_step } else { 0 };
             }
         }
-        var mbits = max(0, min(b, celt_sudiv(b - delta, 2)));
+        let sd = celt_sudiv(b - delta, 2);
+        let mb_lim = if sd < b { sd } else { b };
+        var mbits = if mb_lim > 0 { mb_lim } else { 0 };
         var sbits = b - mbits;
         ctx.remaining_bits -= sctx.qalloc;
 
@@ -1605,21 +1952,24 @@ recursive fn celt_quant_partition(
             if fill == 0 {
                 celt_zero_f32(x, n);
             } else {
+                guard n >= 0 && n <= x.len && (!has_lowband || n <= lowband.len) else { return 0; }
+                var seed = ctx.seed;
                 if !has_lowband {
                     for j in n {
-                        ctx.seed = celt_lcg_rand(ctx.seed);
-                        let rv: i32 = (ctx.seed as! i32) >> 20;
+                        seed = 1664525 * seed + 1013904223;
+                        let rv: i32 = (seed as! i32) >> 20;
                         x[j] = rv;
                     }
                     cm = cm_mask;
                 } else {
                     for j in n {
-                        ctx.seed = celt_lcg_rand(ctx.seed);
-                        let tmp: f32 = if (ctx.seed & 0x8000) != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 };
+                        seed = 1664525 * seed + 1013904223;
+                        let tmp: f32 = if (seed & 0x8000) != 0 { 1.0 / 256.0 } else { -1.0 / 256.0 };
                         x[j] = lowband[j] + tmp;
                     }
                     cm = fill;
                 }
+                ctx.seed = seed;
                 celt_renormalise_vector(x, n, gain);
             }
         }
@@ -1930,8 +2280,11 @@ fn celt_quant_all_bands(
         ctx.remaining_bits = remaining_bits;
         var b: i32 = 0;
         if i <= coded_bands - 1 {
-            let curr_balance = celt_sudiv(balance, min(3, (coded_bands - i) as! i32));
-            b = clamp(pulses[i] + curr_balance, 0, 16383);
+            let rem_cb = (coded_bands - i) as! i32;
+            let div_c = if rem_cb < 3 { rem_cb } else { 3 };
+            let curr_balance = celt_sudiv(balance, div_c);
+            let b_raw = pulses[i] + curr_balance;
+            b = if b_raw < 0 { 0 } else if b_raw > 16383 { 16383 } else { b_raw };
         }
         if i == end - 1 {
             last = 1;
@@ -2777,8 +3130,20 @@ checkfree fn celt_comb_filter_inplace(
     }
     guard n >= 0 && x_off >= 0 && x_off + n <= buf.len else { return; }
     guard tapset0 >= 0 && tapset0 <= 2 && tapset1 >= 0 && tapset1 <= 2 else { return; }
-    let p0: i64 = clamp(t0, CELT_COMBFILTER_MINPER, CELT_COMBFILTER_MAXPER);
-    let p1: i64 = clamp(t1, CELT_COMBFILTER_MINPER, CELT_COMBFILTER_MAXPER);
+    let p0: i64 = if t0 < CELT_COMBFILTER_MINPER {
+        CELT_COMBFILTER_MINPER
+    } else if t0 > CELT_COMBFILTER_MAXPER {
+        CELT_COMBFILTER_MAXPER
+    } else {
+        t0
+    };
+    let p1: i64 = if t1 < CELT_COMBFILTER_MINPER {
+        CELT_COMBFILTER_MINPER
+    } else if t1 > CELT_COMBFILTER_MAXPER {
+        CELT_COMBFILTER_MAXPER
+    } else {
+        t1
+    };
 
     let g10 = g1 * CELT_POSTFILTER_TAPS[tapset1 * 3];
     let g11 = g1 * CELT_POSTFILTER_TAPS[tapset1 * 3 + 1];
@@ -2789,25 +3154,42 @@ checkfree fn celt_comb_filter_inplace(
     let e1 = s1 + n + 4;
     guard s1 >= 0 && s1 <= e1 && e1 <= buf.len else { return; }
     guard x_off <= dst_end && dst_end <= buf.len else { return; }
-    let b1 = buf[s1..e1];
-    let dst = buf[x_off..dst_end];
-    let n1 = n + 1;
-    let n2 = n + 2;
-    let n3 = n + 3;
-    let n4 = n + 4;
-    guard b1.len >= n4 && dst.len >= n else { return; }
-    guard 1 <= n1 && n1 <= b1.len && 2 <= n2 && n2 <= b1.len && 3 <= n3 && n3 <= b1.len && 4 <= n4 && n <= b1.len else { return; }
-    let b1_0 = b1[0..n];
-    let b1_1 = b1[1..n1];
-    let b1_2 = b1[2..n2];
-    let b1_3 = b1[3..n3];
-    let b1_4 = b1[4..n4];
-    guard b1_0.len >= n && b1_1.len >= n && b1_2.len >= n && b1_3.len >= n && b1_4.len >= n else { return; }
 
-    // Fast path when old and new comb parameters match (always true for the overlap head call).
+    // Process in chunks <= `p1 - 2` (>= 13) so read and write slices are provably disjoint for SSE2.
     if p0 == p1 && g0 == g1 && tapset0 == tapset1 {
-        for i in n {
-            dst[i] = dst[i] + g10 * b1_2[i] + g11 * (b1_3[i] + b1_1[i]) + g12 * (b1_4[i] + b1_0[i]);
+        let chunk_max = p1 - 2;
+        guard chunk_max >= 13 else { return; }
+        var pos: i64 = 0;
+        while pos < n {
+            let rem = n - pos;
+            let step = if rem < chunk_max { rem } else { chunk_max };
+            let c_s = s1 + pos;
+            let c_e = c_s + step + 4;
+            let d_s = x_off + pos;
+            let d_e = d_s + step;
+            guard step >= 1 && c_s >= 0 && c_s <= c_e && c_e <= buf.len && d_s >= 0 && d_s <= d_e && d_e <= buf.len else { return; }
+            let cb = buf[c_s..c_e];
+            let cd = buf[d_s..d_e];
+            let st1 = step + 1;
+            let st2 = step + 2;
+            let st3 = step + 3;
+            let st4 = step + 4;
+            guard cb.len >= st4 && cd.len >= step else { return; }
+            guard 1 <= st1 && st1 <= cb.len && 2 <= st2 && st2 <= cb.len && 3 <= st3 && st3 <= cb.len && 4 <= st4 && step <= cb.len else {
+                return;
+            }
+            let cb0 = cb[0..step];
+            let cb1 = cb[1..st1];
+            let cb2 = cb[2..st2];
+            let cb3 = cb[3..st3];
+            let cb4 = cb[4..st4];
+            guard cb0.len >= step && cb1.len >= step && cb2.len >= step && cb3.len >= step && cb4.len >= step else {
+                return;
+            }
+            for i in step {
+                cd[i] = cd[i] + g10 * cb2[i] + g11 * (cb3[i] + cb1[i]) + g12 * (cb4[i] + cb0[i]);
+            }
+            pos += step;
         }
         return;
     }
@@ -2816,32 +3198,97 @@ checkfree fn celt_comb_filter_inplace(
     let g01 = g0 * CELT_POSTFILTER_TAPS[tapset0 * 3 + 1];
     let g02 = g0 * CELT_POSTFILTER_TAPS[tapset0 * 3 + 2];
 
-    let ov = min(CELT_OVERLAP, n);
+    let ov = if n < CELT_OVERLAP { n } else { CELT_OVERLAP };
     let s0 = x_off - p0 - 2;
     let e0 = s0 + ov + 4;
     guard ov >= 0 && ov <= CELT_OVERLAP && ov <= n && s0 >= 0 && s0 <= e0 && e0 <= buf.len else { return; }
-    let b0 = buf[s0..e0];
-    let ov1 = ov + 1;
-    let ov2 = ov + 2;
-    let ov3 = ov + 3;
-    let ov4 = ov + 4;
-    guard b0.len >= ov4 else { return; }
-    guard 1 <= ov1 && ov1 <= b0.len && 2 <= ov2 && ov2 <= b0.len && 3 <= ov3 && ov3 <= b0.len && 4 <= ov4 && ov <= b0.len else { return; }
-    let b0_0 = b0[0..ov];
-    let b0_1 = b0[1..ov1];
-    let b0_2 = b0[2..ov2];
-    let b0_3 = b0[3..ov3];
-    let b0_4 = b0[4..ov4];
-    guard b0_0.len >= ov && b0_1.len >= ov && b0_2.len >= ov && b0_3.len >= ov && b0_4.len >= ov else { return; }
-    for i in ov {
-        let w = CELT_WINDOW120[i];
-        let f = w * w;
-        let v0 = g00 * b0_2[i] + g01 * (b0_3[i] + b0_1[i]) + g02 * (b0_4[i] + b0_0[i]);
-        let v1 = g10 * b1_2[i] + g11 * (b1_3[i] + b1_1[i]) + g12 * (b1_4[i] + b1_0[i]);
-        dst[i] = dst[i] + (1.0 - f) * v0 + f * v1;
+    let min_p = if p0 < p1 { p0 } else { p1 };
+    let ov_chunk_max = min_p - 2;
+    guard ov_chunk_max >= 13 else { return; }
+    var pos: i64 = 0;
+    while pos < ov {
+        let rem = ov - pos;
+        let step = if rem < ov_chunk_max { rem } else { ov_chunk_max };
+        let c0_s = s0 + pos;
+        let c0_e = c0_s + step + 4;
+        let c1_s = s1 + pos;
+        let c1_e = c1_s + step + 4;
+        let d_s = x_off + pos;
+        let d_e = d_s + step;
+        let w_e = pos + step;
+        guard step >= 1 && c0_s >= 0 && c0_s <= c0_e && c0_e <= buf.len && c1_s >= 0 && c1_s <= c1_e && c1_e <= buf.len && d_s >= 0 && d_s <= d_e && d_e <= buf.len else {
+            return;
+        }
+        guard pos >= 0 && pos <= w_e && w_e <= 120 else { return; }
+        let b0 = buf[c0_s..c0_e];
+        let b1 = buf[c1_s..c1_e];
+        let cd = buf[d_s..d_e];
+        let win = CELT_WINDOW120[pos..w_e];
+        let st1 = step + 1;
+        let st2 = step + 2;
+        let st3 = step + 3;
+        let st4 = step + 4;
+        guard b0.len >= st4 && b1.len >= st4 && cd.len >= step && win.len >= step else { return; }
+        guard 1 <= st1 && st1 <= b0.len && 2 <= st2 && st2 <= b0.len && 3 <= st3 && st3 <= b0.len && 4 <= st4 && step <= b0.len else {
+            return;
+        }
+        guard 1 <= st1 && st1 <= b1.len && 2 <= st2 && st2 <= b1.len && 3 <= st3 && st3 <= b1.len && 4 <= st4 && step <= b1.len else {
+            return;
+        }
+        let b0_0 = b0[0..step];
+        let b0_1 = b0[1..st1];
+        let b0_2 = b0[2..st2];
+        let b0_3 = b0[3..st3];
+        let b0_4 = b0[4..st4];
+        let b1_0 = b1[0..step];
+        let b1_1 = b1[1..st1];
+        let b1_2 = b1[2..st2];
+        let b1_3 = b1[3..st3];
+        let b1_4 = b1[4..st4];
+        guard b0_0.len >= step && b0_1.len >= step && b0_2.len >= step && b0_3.len >= step && b0_4.len >= step else { return; }
+        guard b1_0.len >= step && b1_1.len >= step && b1_2.len >= step && b1_3.len >= step && b1_4.len >= step else { return; }
+        for i in step {
+            let w = win[i];
+            let f = w * w;
+            let v0 = g00 * b0_2[i] + g01 * (b0_3[i] + b0_1[i]) + g02 * (b0_4[i] + b0_0[i]);
+            let v1 = g10 * b1_2[i] + g11 * (b1_3[i] + b1_1[i]) + g12 * (b1_4[i] + b1_0[i]);
+            cd[i] = cd[i] + (1.0 - f) * v0 + f * v1;
+        }
+        pos += step;
     }
-    for i in ov..n {
-        dst[i] = dst[i] + g10 * b1_2[i] + g11 * (b1_3[i] + b1_1[i]) + g12 * (b1_4[i] + b1_0[i]);
+
+    let chunk_max = p1 - 2;
+    guard chunk_max >= 13 else { return; }
+    while pos < n {
+        let rem = n - pos;
+        let step = if rem < chunk_max { rem } else { chunk_max };
+        let c_s = s1 + pos;
+        let c_e = c_s + step + 4;
+        let d_s = x_off + pos;
+        let d_e = d_s + step;
+        guard step >= 1 && c_s >= 0 && c_s <= c_e && c_e <= buf.len && d_s >= 0 && d_s <= d_e && d_e <= buf.len else { return; }
+        let cb = buf[c_s..c_e];
+        let cd = buf[d_s..d_e];
+        let st1 = step + 1;
+        let st2 = step + 2;
+        let st3 = step + 3;
+        let st4 = step + 4;
+        guard cb.len >= st4 && cd.len >= step else { return; }
+        guard 1 <= st1 && st1 <= cb.len && 2 <= st2 && st2 <= cb.len && 3 <= st3 && st3 <= cb.len && 4 <= st4 && step <= cb.len else {
+            return;
+        }
+        let cb0 = cb[0..step];
+        let cb1 = cb[1..st1];
+        let cb2 = cb[2..st2];
+        let cb3 = cb[3..st3];
+        let cb4 = cb[4..st4];
+        guard cb0.len >= step && cb1.len >= step && cb2.len >= step && cb3.len >= step && cb4.len >= step else {
+            return;
+        }
+        for i in step {
+            cd[i] = cd[i] + g10 * cb2[i] + g11 * (cb3[i] + cb1[i]) + g12 * (cb4[i] + cb0[i]);
+        }
+        pos += step;
     }
 }
 
@@ -2890,11 +3337,60 @@ checkfree fn celt_postfilter_deemph_out(
     }
 
     var mem = deemph_mem;
+    let n4 = frame_size >> 2;
+    let n4_end = n4 << 2;
+    guard n4_end >= 0 && n4_end <= frame_size else { return; }
     if out_stride > 0 {
         guard out_pcm.len >= frame_size * out_stride && slot0 >= 0 && slot0 < out_stride else { return; }
         if channels == 2 && coded_ch == 1 {
             guard slot1 >= 0 && slot1 < out_stride else { return; }
-            for i in frame_size {
+            let o_step = out_stride * 4;
+            for g in n4 {
+                let base = g * 4;
+                let be = base + 4;
+                let ob = base * out_stride;
+                let oe = ob + o_step;
+                guard base >= 0 && base <= be && be <= frame_size && ob >= 0 && ob <= oe && oe <= out_pcm.len else { break; }
+                let x0 = cur[base];
+                let x1 = cur[base + 1];
+                let x2 = cur[base + 2];
+                let x3 = cur[base + 3];
+                let p01 = x1 + CELT_PREEMPH_COEF * x0;
+                let p23 = x3 + CELT_PREEMPH_COEF * x2;
+                let s2 = (x2 + CELT_PREEMPH_COEF * x1) + CELT_DEEMPH_A2 * x0;
+                let s3 = p23 + CELT_DEEMPH_A2 * p01;
+                let y0 = x0 + CELT_PREEMPH_COEF * mem;
+                let y1 = p01 + CELT_DEEMPH_A2 * mem;
+                let y2 = s2 + CELT_DEEMPH_A3 * mem;
+                let y3 = s3 + CELT_DEEMPH_A4 * mem;
+                mem = y3;
+                let out4 = out_pcm[ob..oe];
+                let os0 = slot0;
+                let os1 = slot1;
+                let os2 = out_stride + slot0;
+                let os3 = out_stride + slot1;
+                let os4 = out_stride * 2 + slot0;
+                let os5 = out_stride * 2 + slot1;
+                let os6 = out_stride * 3 + slot0;
+                let os7 = out_stride * 3 + slot1;
+                guard os0 >= 0 && os1 >= 0 && os6 >= 0 && os7 >= 0 && os6 < out4.len && os7 < out4.len else { break; }
+                guard os2 >= 0 && os3 >= 0 && os4 >= 0 && os5 >= 0 && os2 < out4.len && os3 < out4.len && os4 < out4.len && os5 < out4.len else {
+                    break;
+                }
+                let q0 = y0 * CELT_INV_SIG_SCALE;
+                let q1 = y1 * CELT_INV_SIG_SCALE;
+                let q2 = y2 * CELT_INV_SIG_SCALE;
+                let q3 = y3 * CELT_INV_SIG_SCALE;
+                out4[os0] = q0;
+                out4[os1] = q0;
+                out4[os2] = q1;
+                out4[os3] = q1;
+                out4[os4] = q2;
+                out4[os5] = q2;
+                out4[os6] = q3;
+                out4[os7] = q3;
+            }
+            for i in n4_end..frame_size {
                 let v = cur[i] + CELT_PREEMPH_COEF * mem;
                 mem = v;
                 let s = v * CELT_INV_SIG_SCALE;
@@ -2905,8 +3401,77 @@ checkfree fn celt_postfilter_deemph_out(
                 out_pcm[d0] = s;
                 out_pcm[d1] = s;
             }
+        } else if out_stride == 6 {
+            for g in n4 {
+                let base = g * 4;
+                let be = base + 4;
+                let ob = base * 6;
+                let oe = ob + 24;
+                guard base >= 0 && base <= be && be <= frame_size && ob >= 0 && ob <= oe && oe <= out_pcm.len else { break; }
+                let x0 = cur[base];
+                let x1 = cur[base + 1];
+                let x2 = cur[base + 2];
+                let x3 = cur[base + 3];
+                let p01 = x1 + CELT_PREEMPH_COEF * x0;
+                let p23 = x3 + CELT_PREEMPH_COEF * x2;
+                let s2 = (x2 + CELT_PREEMPH_COEF * x1) + CELT_DEEMPH_A2 * x0;
+                let s3 = p23 + CELT_DEEMPH_A2 * p01;
+                let y0 = x0 + CELT_PREEMPH_COEF * mem;
+                let y1 = p01 + CELT_DEEMPH_A2 * mem;
+                let y2 = s2 + CELT_DEEMPH_A3 * mem;
+                let y3 = s3 + CELT_DEEMPH_A4 * mem;
+                mem = y3;
+                let out4 = out_pcm[ob..oe];
+                guard out4.len >= 24 && slot0 >= 0 && slot0 <= 5 else { break; }
+                out4[slot0] = y0 * CELT_INV_SIG_SCALE;
+                out4[6 + slot0] = y1 * CELT_INV_SIG_SCALE;
+                out4[12 + slot0] = y2 * CELT_INV_SIG_SCALE;
+                out4[18 + slot0] = y3 * CELT_INV_SIG_SCALE;
+            }
+            for i in n4_end..frame_size {
+                let v = cur[i] + CELT_PREEMPH_COEF * mem;
+                mem = v;
+                let d = i * 6 + slot0;
+                guard d >= 0 && d < out_pcm.len else { break; }
+                out_pcm[d] = v * CELT_INV_SIG_SCALE;
+            }
         } else {
-            for i in frame_size {
+            let o_step = out_stride * 4;
+            for g in n4 {
+                let base = g * 4;
+                let be = base + 4;
+                let ob = base * out_stride;
+                let oe = ob + o_step;
+                guard base >= 0 && base <= be && be <= frame_size && ob >= 0 && ob <= oe && oe <= out_pcm.len else { break; }
+                let c4 = cur[base..be];
+                guard c4.len >= 4 else { break; }
+                let x0 = c4[0];
+                let x1 = c4[1];
+                let x2 = c4[2];
+                let x3 = c4[3];
+                let p01 = x1 + CELT_PREEMPH_COEF * x0;
+                let p23 = x3 + CELT_PREEMPH_COEF * x2;
+                let s2 = (x2 + CELT_PREEMPH_COEF * x1) + CELT_DEEMPH_A2 * x0;
+                let s3 = p23 + CELT_DEEMPH_A2 * p01;
+                let y0 = x0 + CELT_PREEMPH_COEF * mem;
+                let y1 = p01 + CELT_DEEMPH_A2 * mem;
+                let y2 = s2 + CELT_DEEMPH_A3 * mem;
+                let y3 = s3 + CELT_DEEMPH_A4 * mem;
+                mem = y3;
+                let out4 = out_pcm[ob..oe];
+                let d0 = slot0;
+                let d1 = out_stride + slot0;
+                let d2 = out_stride * 2 + slot0;
+                let d3 = out_stride * 3 + slot0;
+                guard d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 && d0 < out4.len && d1 < out4.len && d2 < out4.len && d3 < out4.len else {
+                    break;
+                }
+                out4[d0] = y0 * CELT_INV_SIG_SCALE;
+                out4[d1] = y1 * CELT_INV_SIG_SCALE;
+                out4[d2] = y2 * CELT_INV_SIG_SCALE;
+                out4[d3] = y3 * CELT_INV_SIG_SCALE;
+            }
+            for i in n4_end..frame_size {
                 let v = cur[i] + CELT_PREEMPH_COEF * mem;
                 mem = v;
                 let d = i * out_stride + slot0;
@@ -2916,14 +3481,67 @@ checkfree fn celt_postfilter_deemph_out(
         }
     } else if channels == 1 {
         guard out_pcm.len >= frame_size else { return; }
-        for i in frame_size {
+        for g in n4 {
+            let base = g * 4;
+            let be = base + 4;
+            guard base >= 0 && be <= frame_size else { break; }
+            let x0 = cur[base];
+            let x1 = cur[base + 1];
+            let x2 = cur[base + 2];
+            let x3 = cur[base + 3];
+            let p01 = x1 + CELT_PREEMPH_COEF * x0;
+            let p23 = x3 + CELT_PREEMPH_COEF * x2;
+            let s2 = (x2 + CELT_PREEMPH_COEF * x1) + CELT_DEEMPH_A2 * x0;
+            let s3 = p23 + CELT_DEEMPH_A2 * p01;
+            let y0 = x0 + CELT_PREEMPH_COEF * mem;
+            let y1 = p01 + CELT_DEEMPH_A2 * mem;
+            let y2 = s2 + CELT_DEEMPH_A3 * mem;
+            let y3 = s3 + CELT_DEEMPH_A4 * mem;
+            mem = y3;
+            out_pcm[base] = y0 * CELT_INV_SIG_SCALE;
+            out_pcm[base + 1] = y1 * CELT_INV_SIG_SCALE;
+            out_pcm[base + 2] = y2 * CELT_INV_SIG_SCALE;
+            out_pcm[base + 3] = y3 * CELT_INV_SIG_SCALE;
+        }
+        for i in n4_end..frame_size {
             let v = cur[i] + CELT_PREEMPH_COEF * mem;
             mem = v;
             out_pcm[i] = v * CELT_INV_SIG_SCALE;
         }
     } else if coded_ch == 1 {
         guard out_pcm.len >= frame_size * 2 else { return; }
-        for i in frame_size {
+        for g in n4 {
+            let base = g * 4;
+            let be = base + 4;
+            let ob = base * 2;
+            guard base >= 0 && be <= frame_size && ob >= 0 && ob + 8 <= out_pcm.len else { break; }
+            let x0 = cur[base];
+            let x1 = cur[base + 1];
+            let x2 = cur[base + 2];
+            let x3 = cur[base + 3];
+            let p01 = x1 + CELT_PREEMPH_COEF * x0;
+            let p23 = x3 + CELT_PREEMPH_COEF * x2;
+            let s2 = (x2 + CELT_PREEMPH_COEF * x1) + CELT_DEEMPH_A2 * x0;
+            let s3 = p23 + CELT_DEEMPH_A2 * p01;
+            let y0 = x0 + CELT_PREEMPH_COEF * mem;
+            let y1 = p01 + CELT_DEEMPH_A2 * mem;
+            let y2 = s2 + CELT_DEEMPH_A3 * mem;
+            let y3 = s3 + CELT_DEEMPH_A4 * mem;
+            mem = y3;
+            let q0 = y0 * CELT_INV_SIG_SCALE;
+            let q1 = y1 * CELT_INV_SIG_SCALE;
+            let q2 = y2 * CELT_INV_SIG_SCALE;
+            let q3 = y3 * CELT_INV_SIG_SCALE;
+            out_pcm[ob] = q0;
+            out_pcm[ob + 1] = q0;
+            out_pcm[ob + 2] = q1;
+            out_pcm[ob + 3] = q1;
+            out_pcm[ob + 4] = q2;
+            out_pcm[ob + 5] = q2;
+            out_pcm[ob + 6] = q3;
+            out_pcm[ob + 7] = q3;
+        }
+        for i in n4_end..frame_size {
             let v = cur[i] + CELT_PREEMPH_COEF * mem;
             mem = v;
             let s = v * CELT_INV_SIG_SCALE;
@@ -2932,18 +3550,34 @@ checkfree fn celt_postfilter_deemph_out(
         }
     } else {
         guard out_pcm.len >= frame_size * 2 else { return; }
-        if c == 0 {
-            for i in frame_size {
-                let v = cur[i] + CELT_PREEMPH_COEF * mem;
-                mem = v;
-                out_pcm[i * 2] = v * CELT_INV_SIG_SCALE;
-            }
-        } else {
-            for i in frame_size {
-                let v = cur[i] + CELT_PREEMPH_COEF * mem;
-                mem = v;
-                out_pcm[i * 2 + 1] = v * CELT_INV_SIG_SCALE;
-            }
+        let ch_off: i64 = if c == 0 { 0 } else { 1 };
+        for g in n4 {
+            let base = g * 4;
+            let be = base + 4;
+            let ob = base * 2 + ch_off;
+            guard base >= 0 && be <= frame_size && ob >= 0 && ob + 6 < out_pcm.len else { break; }
+            let x0 = cur[base];
+            let x1 = cur[base + 1];
+            let x2 = cur[base + 2];
+            let x3 = cur[base + 3];
+            let p01 = x1 + CELT_PREEMPH_COEF * x0;
+            let p23 = x3 + CELT_PREEMPH_COEF * x2;
+            let s2 = (x2 + CELT_PREEMPH_COEF * x1) + CELT_DEEMPH_A2 * x0;
+            let s3 = p23 + CELT_DEEMPH_A2 * p01;
+            let y0 = x0 + CELT_PREEMPH_COEF * mem;
+            let y1 = p01 + CELT_DEEMPH_A2 * mem;
+            let y2 = s2 + CELT_DEEMPH_A3 * mem;
+            let y3 = s3 + CELT_DEEMPH_A4 * mem;
+            mem = y3;
+            out_pcm[ob] = y0 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 2] = y1 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 4] = y2 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 6] = y3 * CELT_INV_SIG_SCALE;
+        }
+        for i in n4_end..frame_size {
+            let v = cur[i] + CELT_PREEMPH_COEF * mem;
+            mem = v;
+            out_pcm[i * 2 + ch_off] = v * CELT_INV_SIG_SCALE;
         }
     }
     deemph_mem = mem;
@@ -2981,25 +3615,190 @@ checkfree fn celt_deemph_stereo_out(
 
     var m0 = deemph0;
     var m1 = deemph1;
+    let n4 = frame_size >> 2;
+    let n4_end = n4 << 2;
+    guard n4_end >= 0 && n4_end <= frame_size else { return; }
     if out_stride > 0 {
         guard slot0 >= 0 && slot0 < out_stride && slot1 >= 0 && slot1 < out_stride && out_pcm.len >= frame_size * out_stride else {
             return;
         }
-        for i in frame_size {
-            let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
-            let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
-            m0 = v0;
-            m1 = v1;
-            let b = i * out_stride;
-            let d0 = b + slot0;
-            let d1 = b + slot1;
-            guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
-            out_pcm[d0] = v0 * CELT_INV_SIG_SCALE;
-            out_pcm[d1] = v1 * CELT_INV_SIG_SCALE;
+        if out_stride == 6 {
+            for g in n4 {
+                let base = g * 4;
+                let be = base + 4;
+                let ob = base * 6;
+                let oe = ob + 24;
+                guard base >= 0 && base <= be && be <= frame_size && ob >= 0 && ob <= oe && oe <= out_pcm.len else { break; }
+                let x0_0 = cur0[base];
+                let x0_1 = cur0[base + 1];
+                let x0_2 = cur0[base + 2];
+                let x0_3 = cur0[base + 3];
+                let x1_0 = cur1[base];
+                let x1_1 = cur1[base + 1];
+                let x1_2 = cur1[base + 2];
+                let x1_3 = cur1[base + 3];
+
+                let p01_0 = x0_1 + CELT_PREEMPH_COEF * x0_0;
+                let p23_0 = x0_3 + CELT_PREEMPH_COEF * x0_2;
+                let s2_0 = (x0_2 + CELT_PREEMPH_COEF * x0_1) + CELT_DEEMPH_A2 * x0_0;
+                let s3_0 = p23_0 + CELT_DEEMPH_A2 * p01_0;
+                let y0_0 = x0_0 + CELT_PREEMPH_COEF * m0;
+                let y1_0 = p01_0 + CELT_DEEMPH_A2 * m0;
+                let y2_0 = s2_0 + CELT_DEEMPH_A3 * m0;
+                let y3_0 = s3_0 + CELT_DEEMPH_A4 * m0;
+                m0 = y3_0;
+
+                let p01_1 = x1_1 + CELT_PREEMPH_COEF * x1_0;
+                let p23_1 = x1_3 + CELT_PREEMPH_COEF * x1_2;
+                let s2_1 = (x1_2 + CELT_PREEMPH_COEF * x1_1) + CELT_DEEMPH_A2 * x1_0;
+                let s3_1 = p23_1 + CELT_DEEMPH_A2 * p01_1;
+                let y0_1 = x1_0 + CELT_PREEMPH_COEF * m1;
+                let y1_1 = p01_1 + CELT_DEEMPH_A2 * m1;
+                let y2_1 = s2_1 + CELT_DEEMPH_A3 * m1;
+                let y3_1 = s3_1 + CELT_DEEMPH_A4 * m1;
+                m1 = y3_1;
+
+                let out4 = out_pcm[ob..oe];
+                guard out4.len >= 24 && slot0 <= 5 && slot1 <= 5 else { break; }
+                out4[slot0] = y0_0 * CELT_INV_SIG_SCALE;
+                out4[slot1] = y0_1 * CELT_INV_SIG_SCALE;
+                out4[6 + slot0] = y1_0 * CELT_INV_SIG_SCALE;
+                out4[6 + slot1] = y1_1 * CELT_INV_SIG_SCALE;
+                out4[12 + slot0] = y2_0 * CELT_INV_SIG_SCALE;
+                out4[12 + slot1] = y2_1 * CELT_INV_SIG_SCALE;
+                out4[18 + slot0] = y3_0 * CELT_INV_SIG_SCALE;
+                out4[18 + slot1] = y3_1 * CELT_INV_SIG_SCALE;
+            }
+            for i in n4_end..frame_size {
+                let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
+                let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
+                m0 = v0;
+                m1 = v1;
+                let b = i * 6;
+                let d0 = b + slot0;
+                let d1 = b + slot1;
+                guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
+                out_pcm[d0] = v0 * CELT_INV_SIG_SCALE;
+                out_pcm[d1] = v1 * CELT_INV_SIG_SCALE;
+            }
+        } else {
+            let o_step = out_stride * 4;
+            for g in n4 {
+                let base = g * 4;
+                let be = base + 4;
+                let ob = base * out_stride;
+                let oe = ob + o_step;
+                guard base >= 0 && base <= be && be <= frame_size && ob >= 0 && ob <= oe && oe <= out_pcm.len else { break; }
+                let x0_0 = cur0[base];
+                let x0_1 = cur0[base + 1];
+                let x0_2 = cur0[base + 2];
+                let x0_3 = cur0[base + 3];
+                let x1_0 = cur1[base];
+                let x1_1 = cur1[base + 1];
+                let x1_2 = cur1[base + 2];
+                let x1_3 = cur1[base + 3];
+
+                let p01_0 = x0_1 + CELT_PREEMPH_COEF * x0_0;
+                let p23_0 = x0_3 + CELT_PREEMPH_COEF * x0_2;
+                let s2_0 = (x0_2 + CELT_PREEMPH_COEF * x0_1) + CELT_DEEMPH_A2 * x0_0;
+                let s3_0 = p23_0 + CELT_DEEMPH_A2 * p01_0;
+                let y0_0 = x0_0 + CELT_PREEMPH_COEF * m0;
+                let y1_0 = p01_0 + CELT_DEEMPH_A2 * m0;
+                let y2_0 = s2_0 + CELT_DEEMPH_A3 * m0;
+                let y3_0 = s3_0 + CELT_DEEMPH_A4 * m0;
+                m0 = y3_0;
+
+                let p01_1 = x1_1 + CELT_PREEMPH_COEF * x1_0;
+                let p23_1 = x1_3 + CELT_PREEMPH_COEF * x1_2;
+                let s2_1 = (x1_2 + CELT_PREEMPH_COEF * x1_1) + CELT_DEEMPH_A2 * x1_0;
+                let s3_1 = p23_1 + CELT_DEEMPH_A2 * p01_1;
+                let y0_1 = x1_0 + CELT_PREEMPH_COEF * m1;
+                let y1_1 = p01_1 + CELT_DEEMPH_A2 * m1;
+                let y2_1 = s2_1 + CELT_DEEMPH_A3 * m1;
+                let y3_1 = s3_1 + CELT_DEEMPH_A4 * m1;
+                m1 = y3_1;
+
+                let out4 = out_pcm[ob..oe];
+                let os0 = slot0;
+                let os1 = slot1;
+                let os2 = out_stride + slot0;
+                let os3 = out_stride + slot1;
+                let os4 = out_stride * 2 + slot0;
+                let os5 = out_stride * 2 + slot1;
+                let os6 = out_stride * 3 + slot0;
+                let os7 = out_stride * 3 + slot1;
+                guard os0 >= 0 && os1 >= 0 && os6 >= 0 && os7 >= 0 && os6 < out4.len && os7 < out4.len else { break; }
+                guard os2 >= 0 && os3 >= 0 && os4 >= 0 && os5 >= 0 && os2 < out4.len && os3 < out4.len && os4 < out4.len && os5 < out4.len else {
+                    break;
+                }
+                out4[os0] = y0_0 * CELT_INV_SIG_SCALE;
+                out4[os1] = y0_1 * CELT_INV_SIG_SCALE;
+                out4[os2] = y1_0 * CELT_INV_SIG_SCALE;
+                out4[os3] = y1_1 * CELT_INV_SIG_SCALE;
+                out4[os4] = y2_0 * CELT_INV_SIG_SCALE;
+                out4[os5] = y2_1 * CELT_INV_SIG_SCALE;
+                out4[os6] = y3_0 * CELT_INV_SIG_SCALE;
+                out4[os7] = y3_1 * CELT_INV_SIG_SCALE;
+            }
+            for i in n4_end..frame_size {
+                let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
+                let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
+                m0 = v0;
+                m1 = v1;
+                let b = i * out_stride;
+                let d0 = b + slot0;
+                let d1 = b + slot1;
+                guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
+                out_pcm[d0] = v0 * CELT_INV_SIG_SCALE;
+                out_pcm[d1] = v1 * CELT_INV_SIG_SCALE;
+            }
         }
     } else {
         guard out_pcm.len >= frame_size * 2 else { return; }
-        for i in frame_size {
+        for g in n4 {
+            let base = g * 4;
+            let be = base + 4;
+            let ob = base * 2;
+            guard base >= 0 && be <= frame_size && ob >= 0 && ob + 8 <= out_pcm.len else { break; }
+            let x0_0 = cur0[base];
+            let x0_1 = cur0[base + 1];
+            let x0_2 = cur0[base + 2];
+            let x0_3 = cur0[base + 3];
+            let x1_0 = cur1[base];
+            let x1_1 = cur1[base + 1];
+            let x1_2 = cur1[base + 2];
+            let x1_3 = cur1[base + 3];
+
+            let p01_0 = x0_1 + CELT_PREEMPH_COEF * x0_0;
+            let p23_0 = x0_3 + CELT_PREEMPH_COEF * x0_2;
+            let s2_0 = (x0_2 + CELT_PREEMPH_COEF * x0_1) + CELT_DEEMPH_A2 * x0_0;
+            let s3_0 = p23_0 + CELT_DEEMPH_A2 * p01_0;
+            let y0_0 = x0_0 + CELT_PREEMPH_COEF * m0;
+            let y1_0 = p01_0 + CELT_DEEMPH_A2 * m0;
+            let y2_0 = s2_0 + CELT_DEEMPH_A3 * m0;
+            let y3_0 = s3_0 + CELT_DEEMPH_A4 * m0;
+            m0 = y3_0;
+
+            let p01_1 = x1_1 + CELT_PREEMPH_COEF * x1_0;
+            let p23_1 = x1_3 + CELT_PREEMPH_COEF * x1_2;
+            let s2_1 = (x1_2 + CELT_PREEMPH_COEF * x1_1) + CELT_DEEMPH_A2 * x1_0;
+            let s3_1 = p23_1 + CELT_DEEMPH_A2 * p01_1;
+            let y0_1 = x1_0 + CELT_PREEMPH_COEF * m1;
+            let y1_1 = p01_1 + CELT_DEEMPH_A2 * m1;
+            let y2_1 = s2_1 + CELT_DEEMPH_A3 * m1;
+            let y3_1 = s3_1 + CELT_DEEMPH_A4 * m1;
+            m1 = y3_1;
+
+            out_pcm[ob] = y0_0 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 1] = y0_1 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 2] = y1_0 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 3] = y1_1 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 4] = y2_0 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 5] = y2_1 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 6] = y3_0 * CELT_INV_SIG_SCALE;
+            out_pcm[ob + 7] = y3_1 * CELT_INV_SIG_SCALE;
+        }
+        for i in n4_end..frame_size {
             let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
             let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
             m0 = v0;
