@@ -1189,26 +1189,27 @@ checkfree fn dsd_stage0_batch_ch(
             let p7 = DSD_STAGE0_LUT_REV[1792 + o7] + DSD_STAGE0_LUT[1792 + n7];
             dst[i] = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
         }
-        for i in 15..n_bytes {
-            let bo = i - 15;
-            guard bo >= 0 && i < src_ch.len else { break; }
-            let r0: i64 = src_ch[bo];     let o0 = r0 & 255; let rn0: i64 = src_ch[i];     let n0 = rn0 & 255;
-            let r1: i64 = src_ch[bo + 1]; let o1 = r1 & 255; let rn1: i64 = src_ch[i - 1]; let n1 = rn1 & 255;
-            let r2: i64 = src_ch[bo + 2]; let o2 = r2 & 255; let rn2: i64 = src_ch[i - 2]; let n2 = rn2 & 255;
-            let r3: i64 = src_ch[bo + 3]; let o3 = r3 & 255; let rn3: i64 = src_ch[i - 3]; let n3 = rn3 & 255;
-            let r4: i64 = src_ch[bo + 4]; let o4 = r4 & 255; let rn4: i64 = src_ch[i - 4]; let n4 = rn4 & 255;
-            let r5: i64 = src_ch[bo + 5]; let o5 = r5 & 255; let rn5: i64 = src_ch[i - 5]; let n5 = rn5 & 255;
-            let r6: i64 = src_ch[bo + 6]; let o6 = r6 & 255; let rn6: i64 = src_ch[i - 6]; let n6 = rn6 & 255;
-            let r7: i64 = src_ch[bo + 7]; let o7 = r7 & 255; let rn7: i64 = src_ch[i - 7]; let n7 = rn7 & 255;
-            let p0 = DSD_STAGE0_LUT_REV[o0] + DSD_STAGE0_LUT[n0];
-            let p1 = DSD_STAGE0_LUT_REV[256 + o1] + DSD_STAGE0_LUT[256 + n1];
-            let p2 = DSD_STAGE0_LUT_REV[512 + o2] + DSD_STAGE0_LUT[512 + n2];
-            let p3 = DSD_STAGE0_LUT_REV[768 + o3] + DSD_STAGE0_LUT[768 + n3];
-            let p4 = DSD_STAGE0_LUT_REV[1024 + o4] + DSD_STAGE0_LUT[1024 + n4];
-            let p5 = DSD_STAGE0_LUT_REV[1280 + o5] + DSD_STAGE0_LUT[1280 + n5];
-            let p6 = DSD_STAGE0_LUT_REV[1536 + o6] + DSD_STAGE0_LUT[1536 + n6];
-            let p7 = DSD_STAGE0_LUT_REV[1792 + o7] + DSD_STAGE0_LUT[1792 + n7];
-            dst[i] = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+        if n_bytes > 15 {
+            let tail_n = n_bytes - 15;
+            for k in tail_n {
+                let r0: i64 = src_ch[k];      let o0 = r0 & 255; let rn0: i64 = src_ch[k + 15]; let n0 = rn0 & 255;
+                let r1: i64 = src_ch[k + 1];  let o1 = r1 & 255; let rn1: i64 = src_ch[k + 14]; let n1 = rn1 & 255;
+                let r2: i64 = src_ch[k + 2];  let o2 = r2 & 255; let rn2: i64 = src_ch[k + 13]; let n2 = rn2 & 255;
+                let r3: i64 = src_ch[k + 3];  let o3 = r3 & 255; let rn3: i64 = src_ch[k + 12]; let n3 = rn3 & 255;
+                let r4: i64 = src_ch[k + 4];  let o4 = r4 & 255; let rn4: i64 = src_ch[k + 11]; let n4 = rn4 & 255;
+                let r5: i64 = src_ch[k + 5];  let o5 = r5 & 255; let rn5: i64 = src_ch[k + 10]; let n5 = rn5 & 255;
+                let r6: i64 = src_ch[k + 6];  let o6 = r6 & 255; let rn6: i64 = src_ch[k + 9];  let n6 = rn6 & 255;
+                let r7: i64 = src_ch[k + 7];  let o7 = r7 & 255; let rn7: i64 = src_ch[k + 8];  let n7 = rn7 & 255;
+                let p0 = DSD_STAGE0_LUT_REV[o0] + DSD_STAGE0_LUT[n0];
+                let p1 = DSD_STAGE0_LUT_REV[256 + o1] + DSD_STAGE0_LUT[256 + n1];
+                let p2 = DSD_STAGE0_LUT_REV[512 + o2] + DSD_STAGE0_LUT[512 + n2];
+                let p3 = DSD_STAGE0_LUT_REV[768 + o3] + DSD_STAGE0_LUT[768 + n3];
+                let p4 = DSD_STAGE0_LUT_REV[1024 + o4] + DSD_STAGE0_LUT[1024 + n4];
+                let p5 = DSD_STAGE0_LUT_REV[1280 + o5] + DSD_STAGE0_LUT[1280 + n5];
+                let p6 = DSD_STAGE0_LUT_REV[1536 + o6] + DSD_STAGE0_LUT[1536 + n6];
+                let p7 = DSD_STAGE0_LUT_REV[1792 + o7] + DSD_STAGE0_LUT[1792 + n7];
+                dst[k + 15] = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+            }
         }
         return;
     }
@@ -1264,7 +1265,6 @@ checkfree fn dsd_hb27_batch_ch(
     guard n_out >= 0 && n_out <= dst.len && buf.len >= 32 + n_out * 2 else { return; }
     for o in n_out {
         let base = o * 2 + 7;
-        guard base >= 0 && base + 26 < buf.len else { break; }
         let t0 = DSD_HB27_WEIGHTS[0] * (buf[base] + buf[base + 26]);
         let t1 = DSD_HB27_WEIGHTS[1] * (buf[base + 2] + buf[base + 24]);
         let t2 = DSD_HB27_WEIGHTS[2] * (buf[base + 4] + buf[base + 22]);
@@ -1288,7 +1288,6 @@ checkfree fn dsd_fin63_batch_ch(
     let w_center = DSD_FINAL63_HALF[31];
     for o in n_out {
         let base = o * 2 + 3;
-        guard base >= 0 && base + 62 < buf.len else { break; }
         var a0: f32 = 0.0;
         var a1: f32 = 0.0;
         var a2: f32 = 0.0;
@@ -1318,7 +1317,6 @@ checkfree fn dsd_fin95_batch_ch(
     let w_center = DSD_FINAL95_HALF[47];
     for o in n_out {
         let base = o * 2 + 35;
-        guard base >= 0 && base + 94 < buf.len else { break; }
         var a0: f32 = 0.0;
         var a1: f32 = 0.0;
         var a2: f32 = 0.0;
@@ -1437,7 +1435,6 @@ fn dsd_decode_dsf_batch(
             for j in 128 { dec.fin95_ring[c95_off + ((fin95_p + n63 + j) & 127)] = fin95_buf[n63 + j]; }
             dsd_fin95_batch_ch(fin95_buf[..], n63, ch_out[..]);
         }
-
         for f in n_frames {
             out_f32[(frames_off + f) * ch + c] = ch_out[f];
         }
