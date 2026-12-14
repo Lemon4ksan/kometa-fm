@@ -2694,6 +2694,9 @@ checkfree fn celt_postfilter_deemph_out(
     channels:   i64,
     coded_ch:   i64,
     c:          i64,
+    out_stride: i64 = 0,
+    slot0:      i64 = 0,
+    slot1:      i64 = 1,
 ) {
     guard frame_size >= 120 && frame_size <= CELT_MAX_FRAME_SIZE else { return; }
     guard pf_buf.len >= CELT_PF_STRIDE else { return; }
@@ -2719,7 +2722,31 @@ checkfree fn celt_postfilter_deemph_out(
     }
 
     var mem = deemph_mem;
-    if channels == 1 {
+    if out_stride > 0 {
+        guard out_pcm.len >= frame_size * out_stride && slot0 >= 0 && slot0 < out_stride else { return; }
+        if channels == 2 && coded_ch == 1 {
+            guard slot1 >= 0 && slot1 < out_stride else { return; }
+            for i in frame_size {
+                let v = cur[i] + CELT_PREEMPH_COEF * mem;
+                mem = v;
+                let s = v * CELT_INV_SIG_SCALE;
+                let b = i * out_stride;
+                let d0 = b + slot0;
+                let d1 = b + slot1;
+                guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
+                out_pcm[d0] = s;
+                out_pcm[d1] = s;
+            }
+        } else {
+            for i in frame_size {
+                let v = cur[i] + CELT_PREEMPH_COEF * mem;
+                mem = v;
+                let d = i * out_stride + slot0;
+                guard d >= 0 && d < out_pcm.len else { break; }
+                out_pcm[d] = v * CELT_INV_SIG_SCALE;
+            }
+        }
+    } else if channels == 1 {
         guard out_pcm.len >= frame_size else { return; }
         for i in frame_size {
             let v = cur[i] + CELT_PREEMPH_COEF * mem;
@@ -2772,10 +2799,12 @@ checkfree fn celt_deemph_stereo_out(
     deemph0:    f32&,
     deemph1:    f32&,
     out_pcm:    f32[:],
+    out_stride: i64 = 0,
+    slot0:      i64 = 0,
+    slot1:      i64 = 1,
 ) {
     guard frame_size >= 120 && frame_size <= CELT_MAX_FRAME_SIZE else { return; }
     guard pf_buf0.len >= CELT_PF_STRIDE && pf_buf1.len >= CELT_PF_STRIDE else { return; }
-    guard out_pcm.len >= frame_size * 2 else { return; }
     let pf_end = CELT_POSTFILTER_HIST + frame_size;
     guard pf_end <= pf_buf0.len && pf_end <= pf_buf1.len else { return; }
     let cur0 = pf_buf0[CELT_POSTFILTER_HIST..pf_end];
@@ -2784,13 +2813,32 @@ checkfree fn celt_deemph_stereo_out(
 
     var m0 = deemph0;
     var m1 = deemph1;
-    for i in frame_size {
-        let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
-        let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
-        m0 = v0;
-        m1 = v1;
-        out_pcm[i * 2] = v0 * CELT_INV_SIG_SCALE;
-        out_pcm[i * 2 + 1] = v1 * CELT_INV_SIG_SCALE;
+    if out_stride > 0 {
+        guard slot0 >= 0 && slot0 < out_stride && slot1 >= 0 && slot1 < out_stride && out_pcm.len >= frame_size * out_stride else {
+            return;
+        }
+        for i in frame_size {
+            let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
+            let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
+            m0 = v0;
+            m1 = v1;
+            let b = i * out_stride;
+            let d0 = b + slot0;
+            let d1 = b + slot1;
+            guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
+            out_pcm[d0] = v0 * CELT_INV_SIG_SCALE;
+            out_pcm[d1] = v1 * CELT_INV_SIG_SCALE;
+        }
+    } else {
+        guard out_pcm.len >= frame_size * 2 else { return; }
+        for i in frame_size {
+            let v0 = cur0[i] + CELT_PREEMPH_COEF * m0;
+            let v1 = cur1[i] + CELT_PREEMPH_COEF * m1;
+            m0 = v0;
+            m1 = v1;
+            out_pcm[i * 2] = v0 * CELT_INV_SIG_SCALE;
+            out_pcm[i * 2 + 1] = v1 * CELT_INV_SIG_SCALE;
+        }
     }
     deemph0 = m0;
     deemph1 = m1;
@@ -2819,6 +2867,9 @@ fn celt_decode_frame(
     start_band: i64,
     end_band:   i64,
     out_pcm:    f32[:],
+    out_stride: i64 = 0,
+    slot0:      i64 = 0,
+    slot1:      i64 = 1,
 ) -> CodecError {
     guard frame_size == 120 || frame_size == 240 || frame_size == 480 || frame_size == 960 else {
         return CodecError.UnsupportedBlockSize;
@@ -2826,7 +2877,13 @@ fn celt_decode_frame(
     guard (channels == 1 || channels == 2) && (coded_ch == 1 || coded_ch == 2) else {
         return CodecError.UnsupportedChannelLayout;
     }
-    guard out_pcm.len >= frame_size * channels else { return CodecError.OutputBufferTooSmall; }
+    let eff_ch = if out_stride > 0 { out_stride } else { channels };
+    guard eff_ch >= channels && out_pcm.len >= frame_size * eff_ch else { return CodecError.OutputBufferTooSmall; }
+    if out_stride > 0 {
+        guard slot0 >= 0 && slot0 < out_stride && (channels == 1 || (slot1 >= 0 && slot1 < out_stride)) else {
+            return CodecError.OutputBufferTooSmall;
+        }
+    }
 
     var lm: i32 = 0;
     if frame_size == 240 {
@@ -2848,8 +2905,18 @@ fn celt_decode_frame(
     }
 
     if silence {
-        for i in (frame_size * channels) {
-            out_pcm[i] = 0.0;
+        if out_stride > 0 {
+            for i in frame_size {
+                let b = i * out_stride;
+                out_pcm[b + slot0] = 0.0;
+                if channels == 2 {
+                    out_pcm[b + slot1] = 0.0;
+                }
+            }
+        } else {
+            for i in (frame_size * channels) {
+                out_pcm[i] = 0.0;
+            }
         }
         for i in 42 {
             st.old_band_e[i] = -28.0;
@@ -3071,6 +3138,9 @@ fn celt_decode_frame(
                 channels,
                 coded_ch,
                 c,
+                out_stride,
+                slot0,
+                slot1,
             );
         }
     }
@@ -3082,6 +3152,9 @@ fn celt_decode_frame(
             st.deemph_mem[0],
             st.deemph_mem[1],
             out_pcm,
+            out_stride,
+            slot0,
+            slot1,
         );
     }
 

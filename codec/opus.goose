@@ -58,6 +58,8 @@ struct OggOpusDecoder {
     headers_parsed: bool             = false,
     frame_scratch:  f32[7536]        = [0.0; 7536], // silk(1920) + celt(1920) + red(480) + resamp(3216)
     stream_pcm:     f32[11520]       = [0.0; 11520],
+    frame_offs:     i64[48]          = [0; 48],
+    frame_lens:     i64[48]          = [0; 48],
 }
 
 fn opus_reset_streams(dec: OggOpusDecoder&) {
@@ -341,24 +343,43 @@ checkfree fn opus_smooth_fade(in1: const f32[:], in2: const f32[:], out: f32[:],
 
 // Decodes one individual Opus frame payload (SILK, Hybrid, or CELT) into `out_pcm`.
 fn opus_decode_single_frame(
-    celt:    OpusCeltState&,
-    silk:    OpusSilkState&,
-    out_ch:  i64,
-    toc:     const OpusTocInfo&,
-    frame:   const u8[:],
-    out_pcm: f32[:],
-    scratch: f32[:],
+    celt:       OpusCeltState&,
+    silk:       OpusSilkState&,
+    out_ch:     i64,
+    toc:        const OpusTocInfo&,
+    frame:      const u8[:],
+    out_pcm:    f32[:],
+    scratch:    f32[:],
+    out_stride: i64 = 0,
+    slot0:      i64 = 0,
+    slot1:      i64 = 1,
 ) -> CodecError {
     guard out_ch == 1 || out_ch == 2 else { return CodecError.UnsupportedChannelLayout; }
-    let nsamp = toc.frame_size * out_ch;
-    guard out_pcm.len >= nsamp && scratch.len >= 7536 else { return CodecError.OutputBufferTooSmall; }
+    let eff_ch = if out_stride > 0 { out_stride } else { out_ch };
+    let nsamp = toc.frame_size * eff_ch;
+    guard eff_ch >= out_ch && out_pcm.len >= nsamp && scratch.len >= 7536 else {
+        return CodecError.OutputBufferTooSmall;
+    }
 
     let prev_mode = silk.prev_mode;
     let prev_red = silk.prev_redundancy;
 
     if frame.len == 0 {
-        for i in nsamp {
-            out_pcm[i] = 0.0;
+        if out_stride > 0 {
+            guard slot0 >= 0 && slot0 < out_stride && (out_ch == 1 || (slot1 >= 0 && slot1 < out_stride)) else {
+                return CodecError.OutputBufferTooSmall;
+            }
+            for i in toc.frame_size {
+                let b = i * out_stride;
+                out_pcm[b + slot0] = 0.0;
+                if out_ch == 2 {
+                    out_pcm[b + slot1] = 0.0;
+                }
+            }
+        } else {
+            for i in nsamp {
+                out_pcm[i] = 0.0;
+            }
         }
         silk.prev_mode = toc.mode;
         silk.prev_redundancy = false;
@@ -373,7 +394,10 @@ fn opus_decode_single_frame(
         if prev_mode >= 0 && prev_mode != 2 && !prev_red {
             celt.reset();
         }
-        let cerr = celt_decode_frame(celt, ec, frame, toc.frame_size, out_ch, toc.coded_ch, 0, toc.celt_end, out_pcm);
+        let cerr = celt_decode_frame(
+            celt, ec, frame, toc.frame_size, out_ch, toc.coded_ch, 0, toc.celt_end, out_pcm,
+            out_stride, slot0, slot1,
+        );
         silk.prev_mode = 2;
         silk.prev_redundancy = false;
         return cerr;
@@ -763,8 +787,8 @@ fn opus_decode_multistream_packet(
         return DecodeResult { err: CodecError.UnsupportedChannelLayout };
     }
 
-    var frame_offs: i64[48] = [0; 48];
-    var frame_lens: i64[48] = [0; 48];
+    let frame_offs = dec.frame_offs[..];
+    let frame_lens = dec.frame_lens[..];
     let stream_pcm = dec.stream_pcm[..];
     var pkt_pos:    i64 = 0;
     var expected_f: i64 = 0;
@@ -775,7 +799,7 @@ fn opus_decode_multistream_packet(
             return DecodeResult { err: CodecError.CorruptedBitstream };
         }
         let sub = pkt[pkt_pos..pkt.len];
-        let stoc, n_frames, used, serr = opus_parse_packet_frames(sub, self_delim, frame_offs[..], frame_lens[..]);
+        let stoc, n_frames, used, serr = opus_parse_packet_frames(sub, self_delim, frame_offs, frame_lens);
         if !serr.ok() {
             return DecodeResult { err: serr };
         }
@@ -803,38 +827,6 @@ fn opus_decode_multistream_packet(
 
         let s_ch:   i64 = if s < n_coupled { 2 } else { 1 };
         let s_base: i64 = if s < n_coupled { s * 2 } else { n_coupled + s };
-        let s_step = stoc.frame_size * s_ch;
-        guard expected_f * s_ch <= stream_pcm.len else {
-            return DecodeResult { err: CodecError.CorruptedBitstream };
-        }
-
-        for i in n_frames {
-            let f_off = frame_offs[i];
-            let f_len = frame_lens[i];
-            let dst_off = i * s_step;
-            guard f_off >= 0 && f_len >= 0 && f_off + f_len <= sub.len && dst_off >= 0 && dst_off + s_step <= stream_pcm.len else {
-                return DecodeResult { err: CodecError.CorruptedBitstream };
-            }
-            let fslice = sub[f_off..f_off + f_len];
-            let dslice = stream_pcm[dst_off..dst_off + s_step];
-            var derr = CodecError.None;
-            if s == 0 {
-                derr = opus_decode_single_frame(
-                    dec.celt, dec.silk, s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
-                );
-            } else {
-                guard s - 1 >= 0 && s - 1 < dec.extra_celt.len && s - 1 < dec.extra_silk.len else {
-                    return DecodeResult { err: CodecError.CorruptedBitstream };
-                }
-                derr = opus_decode_single_frame(
-                    dec.extra_celt[s - 1], dec.extra_silk[s - 1], s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
-                );
-            }
-            if !derr.ok() {
-                return DecodeResult { err: derr };
-            }
-        }
-
         var slot0: i64 = -1;
         var slot1: i64 = -1;
         var cnt0:  i64 = 0;
@@ -853,21 +845,87 @@ fn opus_decode_multistream_packet(
                 }
             }
         }
-        if s_ch == 2 && cnt0 == 1 && cnt1 == 1 && slot0 >= 0 && slot0 < ch && slot1 >= 0 && slot1 < ch {
-            opus_scatter_stream_pcm(stream_pcm, out_pcm, expected_f, 2, ch, slot0, slot1);
-        } else if s_ch == 1 && cnt0 == 1 && slot0 >= 0 && slot0 < ch {
-            opus_scatter_stream_pcm(stream_pcm, out_pcm, expected_f, 1, ch, slot0, -1);
+
+        let single_mapped = (s_ch == 2 && cnt0 == 1 && cnt1 == 1 && slot0 >= 0 && slot0 < ch && slot1 >= 0 && slot1 < ch) ||
+            (s_ch == 1 && cnt0 == 1 && slot0 >= 0 && slot0 < ch);
+        let direct_celt = stoc.mode == 2 && single_mapped;
+        if direct_celt {
+            let out_f_step = stoc.frame_size * ch;
+            for i in n_frames {
+                let f_off = frame_offs[i];
+                let f_len = frame_lens[i];
+                let dst_off = i * out_f_step;
+                guard f_off >= 0 && f_len >= 0 && f_off + f_len <= sub.len && dst_off >= 0 && dst_off + out_f_step <= out_pcm.len else {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
+                let fslice = sub[f_off..f_off + f_len];
+                let dslice = out_pcm[dst_off..dst_off + out_f_step];
+                var derr = CodecError.None;
+                if s == 0 {
+                    derr = opus_decode_single_frame(
+                        dec.celt, dec.silk, s_ch, stoc, fslice, dslice, dec.frame_scratch[..], ch, slot0, slot1,
+                    );
+                } else {
+                    guard s - 1 >= 0 && s - 1 < dec.extra_celt.len && s - 1 < dec.extra_silk.len else {
+                        return DecodeResult { err: CodecError.CorruptedBitstream };
+                    }
+                    derr = opus_decode_single_frame(
+                        dec.extra_celt[s - 1], dec.extra_silk[s - 1], s_ch, stoc, fslice, dslice, dec.frame_scratch[..], ch, slot0, slot1,
+                    );
+                }
+                if !derr.ok() {
+                    return DecodeResult { err: derr };
+                }
+            }
         } else {
-            for c in ch {
-                let m = dec.head.channel_map[c];
-                if m != 255 {
-                    let m_i: i64 = m;
-                    let in_s = m_i - s_base;
-                    if in_s >= 0 && in_s < s_ch {
-                        let dst_slot = opus_smpte_slot(ch, c);
-                        guard dst_slot >= 0 && dst_slot < ch else { continue; }
-                        for f in expected_f {
-                            out_pcm[f * ch + dst_slot] = stream_pcm[f * s_ch + in_s];
+            let s_step = stoc.frame_size * s_ch;
+            guard expected_f * s_ch <= stream_pcm.len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
+
+            for i in n_frames {
+                let f_off = frame_offs[i];
+                let f_len = frame_lens[i];
+                let dst_off = i * s_step;
+                guard f_off >= 0 && f_len >= 0 && f_off + f_len <= sub.len && dst_off >= 0 && dst_off + s_step <= stream_pcm.len else {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
+                let fslice = sub[f_off..f_off + f_len];
+                let dslice = stream_pcm[dst_off..dst_off + s_step];
+                var derr = CodecError.None;
+                if s == 0 {
+                    derr = opus_decode_single_frame(
+                        dec.celt, dec.silk, s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
+                    );
+                } else {
+                    guard s - 1 >= 0 && s - 1 < dec.extra_celt.len && s - 1 < dec.extra_silk.len else {
+                        return DecodeResult { err: CodecError.CorruptedBitstream };
+                    }
+                    derr = opus_decode_single_frame(
+                        dec.extra_celt[s - 1], dec.extra_silk[s - 1], s_ch, stoc, fslice, dslice, dec.frame_scratch[..],
+                    );
+                }
+                if !derr.ok() {
+                    return DecodeResult { err: derr };
+                }
+            }
+
+            if s_ch == 2 && cnt0 == 1 && cnt1 == 1 && slot0 >= 0 && slot0 < ch && slot1 >= 0 && slot1 < ch {
+                opus_scatter_stream_pcm(stream_pcm, out_pcm, expected_f, 2, ch, slot0, slot1);
+            } else if s_ch == 1 && cnt0 == 1 && slot0 >= 0 && slot0 < ch {
+                opus_scatter_stream_pcm(stream_pcm, out_pcm, expected_f, 1, ch, slot0, -1);
+            } else {
+                for c in ch {
+                    let m = dec.head.channel_map[c];
+                    if m != 255 {
+                        let m_i: i64 = m;
+                        let in_s = m_i - s_base;
+                        if in_s >= 0 && in_s < s_ch {
+                            let dst_slot = opus_smpte_slot(ch, c);
+                            guard dst_slot >= 0 && dst_slot < ch else { continue; }
+                            for f in expected_f {
+                                out_pcm[f * ch + dst_slot] = stream_pcm[f * s_ch + in_s];
+                            }
                         }
                     }
                 }
