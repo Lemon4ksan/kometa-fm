@@ -1397,6 +1397,122 @@ checkfree fn ac3_imdct_512_ola(
 }
 
 // 4-channel SIMD AoSoA (`[128][4]`) batched 512-point AC-3 IMDCT + KBD window + OLA (`post_scale == -2.0`).
+// 128-point 4-channel SIMD AoSoA (`work[k*8 + c]` re, `work[k*8 + 4 + c]` im) radix-4/2 IFFT core (`checkfree`).
+checkfree fn ac3_imdct_512_4ch_fft(work: f32[:]) {
+    guard work.len >= 1024 else { return; }
+
+    for grp in 32 {
+        let j0 = grp * 32;
+        let j1 = j0 + 32;
+        guard j0 >= 0 && j1 <= work.len else { break; }
+        let w = work[j0..j1];
+        guard w.len >= 32 else { break; }
+        for c in 4 {
+            let x0r = w[c];      let x0i = w[4 + c];
+            let x1r = w[8 + c];  let x1i = w[12 + c];
+            let x2r = w[16 + c]; let x2i = w[20 + c];
+            let x3r = w[24 + c]; let x3i = w[28 + c];
+            let a0r = x0r + x1r; let a0i = x0i + x1i;
+            let a1r = x0r - x1r; let a1i = x0i - x1i;
+            let a2r = x2r + x3r; let a2i = x2i + x3i;
+            let a3r = x2r - x3r; let a3i = x2i - x3i;
+            w[c] = a0r + a2r;      w[4 + c] = a0i + a2i;
+            w[16 + c] = a0r - a2r; w[20 + c] = a0i - a2i;
+            w[8 + c] = a1r - a3i;  w[12 + c] = a1i + a3r;
+            w[24 + c] = a1r + a3i; w[28 + c] = a1i - a3r;
+        }
+    }
+
+    for blk in 8 {
+        let b16 = blk * 128;
+        for k in 4 {
+            let w1r = AC3_S34_W1R[k]; let w1i = AC3_S34_W1I[k];
+            let w2r = AC3_S34_W2R[k]; let w2i = AC3_S34_W2I[k];
+            let w3r = AC3_S34_W3R[k]; let w3i = AC3_S34_W3I[k];
+            let off = b16 + k * 8;
+            let end_o = off + 104;
+            guard off >= 0 && end_o <= work.len else { break; }
+            let w = work[off..end_o];
+            guard w.len >= 104 else { break; }
+            for c in 4 {
+                let u0r = w[c];      let u0i = w[4 + c];
+                let v1r = w[32 + c]; let v1i = w[36 + c];
+                let v2r = w[64 + c]; let v2i = w[68 + c];
+                let v3r = w[96 + c]; let v3i = w[100 + c];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                w[c] = c0r + c2r;      w[4 + c] = c0i + c2i;
+                w[64 + c] = c0r - c2r; w[68 + c] = c0i - c2i;
+                w[32 + c] = c1r - c3i; w[36 + c] = c1i + c3r;
+                w[96 + c] = c1r + c3i; w[100 + c] = c1i - c3r;
+            }
+        }
+    }
+
+    for blk in 2 {
+        let base = blk * 512;
+        for k in 16 {
+            let w1r = AC3_R4_TW64[k];      let w1i = AC3_R4_TW64[16 + k];
+            let w2r = AC3_R4_TW64[32 + k]; let w2i = AC3_R4_TW64[48 + k];
+            let w3r = AC3_R4_TW64[64 + k]; let w3i = AC3_R4_TW64[80 + k];
+            let off = base + k * 8;
+            let end_o = off + 392;
+            guard off >= 0 && end_o <= work.len else { break; }
+            let w = work[off..end_o];
+            guard w.len >= 392 else { break; }
+            for c in 4 {
+                let u0r = w[c];       let u0i = w[4 + c];
+                let v1r = w[128 + c]; let v1i = w[132 + c];
+                let v2r = w[256 + c]; let v2i = w[260 + c];
+                let v3r = w[384 + c]; let v3i = w[388 + c];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                w[c] = c0r + c2r;       w[4 + c] = c0i + c2i;
+                w[256 + c] = c0r - c2r; w[260 + c] = c0i - c2i;
+                w[128 + c] = c1r - c3i; w[132 + c] = c1i + c3r;
+                w[384 + c] = c1r + c3i; w[388 + c] = c1i - c3r;
+            }
+        }
+    }
+
+    for r in 64 {
+        let wr = AC3_IFFT_COS_128[r];
+        let wi = AC3_IFFT_SIN_128[r];
+        let tr0 = AC3_TW_RE_128[r];
+        let ti0 = AC3_TW_IM_128[r];
+        let tr1 = AC3_TW_RE_128[r + 64];
+        let ti1 = AC3_TW_IM_128[r + 64];
+        let r8 = r * 8;
+        let r8_end = r8 + 520;
+        guard r8 >= 0 && r8_end <= work.len else { break; }
+        let w = work[r8..r8_end];
+        guard w.len >= 520 else { break; }
+        for c in 4 {
+            let ur = w[c];       let ui = w[4 + c];
+            let vr = w[512 + c]; let vi = w[516 + c];
+            let sr = vr * wr - vi * wi;
+            let si = vr * wi + vi * wr;
+            let a0r = ur + sr; let a0i = ui + si;
+            let a1r = ur - sr; let a1i = ui - si;
+            w[c] = a0r * tr0 - a0i * ti0;
+            w[4 + c] = a0r * ti0 + a0i * tr0;
+            w[512 + c] = a1r * tr1 - a1i * ti1;
+            w[516 + c] = a1r * ti1 + a1i * tr1;
+        }
+    }
+}
+
+// 4-channel SIMD AoSoA (`[128][4]`) batched 512-point AC-3 IMDCT + KBD window + OLA (`post_scale == -2.0`).
 checkfree fn ac3_imdct_512_ola_4ch(
     sp0:  const f32[:],
     sp1:  const f32[:],
@@ -1410,13 +1526,12 @@ checkfree fn ac3_imdct_512_ola_4ch(
     out1: f32[:],
     out2: f32[:],
     out3: f32[:],
-    re:   f32[:],
-    im:   f32[:],
+    work: f32[:],
 ) {
     guard sp0.len >= 256 && sp1.len >= 256 && sp2.len >= 256 && sp3.len >= 256 else { return; }
     guard ola0.len >= 256 && ola1.len >= 256 && ola2.len >= 256 && ola3.len >= 256 else { return; }
     guard out0.len >= 256 && out1.len >= 256 && out2.len >= 256 && out3.len >= 256 else { return; }
-    guard re.len >= 512 && im.len >= 512 else { return; }
+    guard work.len >= 1024 else { return; }
 
     for j in 128 {
         let r: i64 = (AC3_BITREV_128[j] as i64) & 127;
@@ -1428,142 +1543,33 @@ checkfree fn ac3_imdct_512_ola_4ch(
         let x1r = sp1[r2]; let x1i = -sp1[ri];
         let x2r = sp2[r2]; let x2i = -sp2[ri];
         let x3r = sp3[r2]; let x3i = -sp3[ri];
-        let j4 = j * 4;
-        guard j4 >= 0 && j4 + 4 <= 512 else { break; }
-        let rej = re[j4..j4 + 4];
-        let imj = im[j4..j4 + 4];
-        rej[0] = x0r * tr - x0i * ti; imj[0] = x0r * ti + x0i * tr;
-        rej[1] = x1r * tr - x1i * ti; imj[1] = x1r * ti + x1i * tr;
-        rej[2] = x2r * tr - x2i * ti; imj[2] = x2r * ti + x2i * tr;
-        rej[3] = x3r * tr - x3i * ti; imj[3] = x3r * ti + x3i * tr;
+        let j8 = j * 8;
+        guard j8 >= 0 && j8 + 8 <= work.len else { break; }
+        work[j8] = x0r * tr - x0i * ti;     work[j8 + 4] = x0r * ti + x0i * tr;
+        work[j8 + 1] = x1r * tr - x1i * ti; work[j8 + 5] = x1r * ti + x1i * tr;
+        work[j8 + 2] = x2r * tr - x2i * ti; work[j8 + 6] = x2r * ti + x2i * tr;
+        work[j8 + 3] = x3r * tr - x3i * ti; work[j8 + 7] = x3r * ti + x3i * tr;
     }
 
-    for grp in 32 {
-        let j0 = grp * 16;
-        guard j0 >= 0 && j0 + 16 <= 512 else { break; }
-        let r0 = re[j0..j0 + 4];      let m0 = im[j0..j0 + 4];
-        let r1 = re[j0 + 4..j0 + 8];  let m1 = im[j0 + 4..j0 + 8];
-        let r2 = re[j0 + 8..j0 + 12]; let m2 = im[j0 + 8..j0 + 12];
-        let r3 = re[j0 + 12..j0 + 16]; let m3 = im[j0 + 12..j0 + 16];
-        for c in 4 {
-            let x0r = r0[c]; let x0i = m0[c];
-            let x1r = r1[c]; let x1i = m1[c];
-            let x2r = r2[c]; let x2i = m2[c];
-            let x3r = r3[c]; let x3i = m3[c];
-            let a0r = x0r + x1r; let a0i = x0i + x1i;
-            let a1r = x0r - x1r; let a1i = x0i - x1i;
-            let a2r = x2r + x3r; let a2i = x2i + x3i;
-            let a3r = x2r - x3r; let a3i = x2i - x3i;
-            r0[c] = a0r + a2r; m0[c] = a0i + a2i;
-            r2[c] = a0r - a2r; m2[c] = a0i - a2i;
-            r1[c] = a1r - a3i; m1[c] = a1i + a3r;
-            r3[c] = a1r + a3i; m3[c] = a1i - a3r;
-        }
-    }
-
-    for blk in 8 {
-        let b16 = blk * 64;
-        for k in 4 {
-            let w1r = AC3_S34_W1R[k]; let w1i = AC3_S34_W1I[k];
-            let w2r = AC3_S34_W2R[k]; let w2i = AC3_S34_W2I[k];
-            let w3r = AC3_S34_W3R[k]; let w3i = AC3_S34_W3I[k];
-            let off = b16 + k * 4;
-            guard off >= 0 && off + 52 <= 512 else { break; }
-            let r0 = re[off..off + 4];      let m0 = im[off..off + 4];
-            let r1 = re[off + 16..off + 20]; let m1 = im[off + 16..off + 20];
-            let r2 = re[off + 32..off + 36]; let m2 = im[off + 32..off + 36];
-            let r3 = re[off + 48..off + 52]; let m3 = im[off + 48..off + 52];
-            for c in 4 {
-                let u0r = r0[c]; let u0i = m0[c];
-                let v1r = r1[c]; let v1i = m1[c];
-                let v2r = r2[c]; let v2i = m2[c];
-                let v3r = r3[c]; let v3i = m3[c];
-                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
-                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
-                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
-                let c0r = u0r + t2r; let c0i = u0i + t2i;
-                let c1r = u0r - t2r; let c1i = u0i - t2i;
-                let c2r = t1r + t3r; let c2i = t1i + t3i;
-                let c3r = t1r - t3r; let c3i = t1i - t3i;
-                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
-                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
-                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
-                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
-            }
-        }
-    }
-
-    for blk in 2 {
-        let base = blk * 256;
-        for k in 16 {
-            let w1r = AC3_R4_TW64[k];      let w1i = AC3_R4_TW64[16 + k];
-            let w2r = AC3_R4_TW64[32 + k]; let w2i = AC3_R4_TW64[48 + k];
-            let w3r = AC3_R4_TW64[64 + k]; let w3i = AC3_R4_TW64[80 + k];
-            let off = base + k * 4;
-            guard off >= 0 && off + 196 <= 512 else { break; }
-            let r0 = re[off..off + 4];       let m0 = im[off..off + 4];
-            let r1 = re[off + 64..off + 68]; let m1 = im[off + 64..off + 68];
-            let r2 = re[off + 128..off + 132]; let m2 = im[off + 128..off + 132];
-            let r3 = re[off + 192..off + 196]; let m3 = im[off + 192..off + 196];
-            for c in 4 {
-                let u0r = r0[c]; let u0i = m0[c];
-                let v1r = r1[c]; let v1i = m1[c];
-                let v2r = r2[c]; let v2i = m2[c];
-                let v3r = r3[c]; let v3i = m3[c];
-                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
-                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
-                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
-                let c0r = u0r + t2r; let c0i = u0i + t2i;
-                let c1r = u0r - t2r; let c1i = u0i - t2i;
-                let c2r = t1r + t3r; let c2i = t1i + t3i;
-                let c3r = t1r - t3r; let c3i = t1i - t3i;
-                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
-                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
-                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
-                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
-            }
-        }
-    }
-
-    for r in 64 {
-        let wr = AC3_IFFT_COS_128[r];
-        let wi = AC3_IFFT_SIN_128[r];
-        let tr0 = AC3_TW_RE_128[r];
-        let ti0 = AC3_TW_IM_128[r];
-        let tr1 = AC3_TW_RE_128[r + 64];
-        let ti1 = AC3_TW_IM_128[r + 64];
-        let u4 = r * 4;
-        let v4 = (64 + r) * 4;
-        guard u4 >= 0 && u4 + 4 <= 512 && v4 >= 0 && v4 + 4 <= 512 else { break; }
-        let ur_s = re[u4..u4 + 4]; let ui_s = im[u4..u4 + 4];
-        let vr_s = re[v4..v4 + 4]; let vi_s = im[v4..v4 + 4];
-        for c in 4 {
-            let ur = ur_s[c]; let ui = ui_s[c];
-            let vr = vr_s[c]; let vi = vi_s[c];
-            let sr = vr * wr - vi * wi;
-            let si = vr * wi + vi * wr;
-            let a0r = ur + sr; let a0i = ui + si;
-            let a1r = ur - sr; let a1i = ui - si;
-            ur_s[c] = a0r * tr0 - a0i * ti0;
-            ui_s[c] = a0r * ti0 + a0i * tr0;
-            vr_s[c] = a1r * tr1 - a1i * ti1;
-            vi_s[c] = a1r * ti1 + a1i * tr1;
-        }
-    }
+    ac3_imdct_512_4ch_fft(work);
 
     for r in 64 {
         let r2 = (r << 1) & 126;
+        let i = 128 + r2;
+        let i1 = i + 1;
         let k = (63 - r) & 63;
-        let ur = r * 4;
-        let vr = (64 + r) * 4;
-        let uk = k * 4;
-        let vk = (64 + k) * 4;
-        guard ur + 4 <= 512 && vr + 4 <= 512 && uk + 4 <= 512 && vk + 4 <= 512 else { break; }
+        let ur = r * 8;
+        let vr = (64 + r) * 8;
+        let uk = k * 8;
+        let vk = (64 + k) * 8;
+        guard r2 >= 0 && r2 < 255 && i >= 0 && i1 >= 0 && i1 < 256 else { break; }
+        guard ur >= 0 && ur + 8 <= work.len && vr >= 0 && vr + 8 <= work.len else { break; }
+        guard uk >= 0 && uk + 8 <= work.len && vk >= 0 && vk + 8 <= work.len else { break; }
 
-        out0[r2] = re[vr];      out0[r2 + 1] = im[uk];      out0[128 + r2] = -im[ur];     out0[128 + r2 + 1] = -re[vk];
-        out1[r2] = re[vr + 1];  out1[r2 + 1] = im[uk + 1];  out1[128 + r2] = -im[ur + 1]; out1[128 + r2 + 1] = -re[vk + 1];
-        out2[r2] = re[vr + 2];  out2[r2 + 1] = im[uk + 2];  out2[128 + r2] = -im[ur + 2]; out2[128 + r2 + 1] = -re[vk + 2];
-        out3[r2] = re[vr + 3];  out3[r2 + 1] = im[uk + 3];  out3[128 + r2] = -im[ur + 3]; out3[128 + r2 + 1] = -re[vk + 3];
+        out0[r2] = work[vr];     out0[r2 + 1] = work[uk + 4]; out0[i] = -work[ur + 4]; out0[i1] = -work[vk];
+        out1[r2] = work[vr + 1]; out1[r2 + 1] = work[uk + 5]; out1[i] = -work[ur + 5]; out1[i1] = -work[vk + 1];
+        out2[r2] = work[vr + 2]; out2[r2 + 1] = work[uk + 6]; out2[i] = -work[ur + 6]; out2[i1] = -work[vk + 2];
+        out3[r2] = work[vr + 3]; out3[r2 + 1] = work[uk + 7]; out3[i] = -work[ur + 7]; out3[i1] = -work[vk + 3];
     }
     for i in 256 {
         let w = AC3_WIN_256_NEG2[i];
@@ -1574,17 +1580,21 @@ checkfree fn ac3_imdct_512_ola_4ch(
     }
     for r in 64 {
         let r2 = (r << 1) & 126;
+        let i = 128 + r2;
+        let i1 = i + 1;
         let k = (63 - r) & 63;
-        let ur = r * 4;
-        let vr = (64 + r) * 4;
-        let uk = k * 4;
-        let vk = (64 + k) * 4;
-        guard ur + 4 <= 512 && vr + 4 <= 512 && uk + 4 <= 512 && vk + 4 <= 512 else { break; }
+        let ur = r * 8;
+        let vr = (64 + r) * 8;
+        let uk = k * 8;
+        let vk = (64 + k) * 8;
+        guard r2 >= 0 && r2 < 255 && i >= 0 && i1 >= 0 && i1 < 256 else { break; }
+        guard ur >= 0 && ur + 8 <= work.len && vr >= 0 && vr + 8 <= work.len else { break; }
+        guard uk >= 0 && uk + 8 <= work.len && vk >= 0 && vk + 8 <= work.len else { break; }
 
-        ola0[r2] = -im[vr];     ola0[r2 + 1] = -re[uk];     ola0[128 + r2] = -re[ur];     ola0[128 + r2 + 1] = -im[vk];
-        ola1[r2] = -im[vr + 1]; ola1[r2 + 1] = -re[uk + 1]; ola1[128 + r2] = -re[ur + 1]; ola1[128 + r2 + 1] = -im[vk + 1];
-        ola2[r2] = -im[vr + 2]; ola2[r2 + 1] = -re[uk + 2]; ola2[128 + r2] = -re[ur + 2]; ola2[128 + r2 + 1] = -im[vk + 2];
-        ola3[r2] = -im[vr + 3]; ola3[r2 + 1] = -re[uk + 3]; ola3[128 + r2] = -re[ur + 3]; ola3[128 + r2 + 1] = -im[vk + 3];
+        ola0[r2] = -work[vr + 4]; ola0[r2 + 1] = -work[uk];     ola0[i] = -work[ur];     ola0[i1] = -work[vk + 4];
+        ola1[r2] = -work[vr + 5]; ola1[r2 + 1] = -work[uk + 1]; ola1[i] = -work[ur + 1]; ola1[i1] = -work[vk + 5];
+        ola2[r2] = -work[vr + 6]; ola2[r2 + 1] = -work[uk + 2]; ola2[i] = -work[ur + 2]; ola2[i1] = -work[vk + 6];
+        ola3[r2] = -work[vr + 7]; ola3[r2 + 1] = -work[uk + 3]; ola3[i] = -work[ur + 3]; ola3[i1] = -work[vk + 7];
     }
     for i in 256 {
         let wr = AC3_WIN_256_NEG2_REV[i];
@@ -2884,8 +2894,7 @@ checkfree fn ac3_render_block_to_pcm(
                     dec.blk_planar[d1..d1e],
                     dec.blk_planar[d2..d2e],
                     dec.blk_planar[d3..d3e],
-                    dec.blk_pcm[0..512],
-                    dec.blk_pcm[512..1024],
+                    dec.blk_pcm[0..1024],
                 );
                 start_idx = 4;
             }

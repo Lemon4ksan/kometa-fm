@@ -727,11 +727,41 @@ checkfree fn vorbis_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, out: f32
     if x >= x_lim {
         return;
     }
-    // Fast path for valid Vorbis Y range `[0, 255]`: branchless cmov Bresenham stays in `0..255`.
+    // Fast path for valid Vorbis Y range `[0, 255]`: 4x unrolled 32.32 fixed-point Bresenham (`adx <= 1024`),
+    // falling back to branchless cmov Bresenham for wide lines.
     if y0 >= 0 && y0 <= 255 && y1 >= 0 && y1 <= 255 {
         let seg = out[x..x_lim];
         let slen = x_lim - x;
         guard slen >= 1 && seg.len >= slen else { return; }
+        if adx <= 1024 && slen <= 1024 {
+            let step:  i64 = (((ady as i64) << 32) + adx - 1) / adx;
+            let sstep: i64 = if dy > 0 { step } else { -step };
+            var acc: i64 = if dy > 0 { (y0 as i64) << 32 } else { ((y0 as i64) << 32) | 0xFFFF_FFFF };
+            let s2 = sstep + sstep;
+            let s3 = s2 + sstep;
+            let s4 = s2 + s2;
+            let groups = slen >> 2;
+            for g in groups {
+                let i = g * 4;
+                guard i >= 0 && i + 3 < slen else { break; }
+                let a0 = acc + sstep;
+                let a1 = acc + s2;
+                let a2 = acc + s3;
+                let a3 = acc + s4;
+                acc = a3;
+                seg[i] *= VORBIS_FLOOR1_INVERSE_DB[(a0 >> 32) & 255];
+                seg[i + 1] *= VORBIS_FLOOR1_INVERSE_DB[(a1 >> 32) & 255];
+                seg[i + 2] *= VORBIS_FLOOR1_INVERSE_DB[(a2 >> 32) & 255];
+                seg[i + 3] *= VORBIS_FLOOR1_INVERSE_DB[(a3 >> 32) & 255];
+            }
+            let tail_start = groups * 4;
+            guard tail_start >= 0 && tail_start <= slen else { return; }
+            for i in tail_start..slen {
+                acc += sstep;
+                seg[i] *= VORBIS_FLOOR1_INVERSE_DB[(acc >> 32) & 255];
+            }
+            return;
+        }
         for i in slen {
             err += ady2;
             let e_sub = err - adx;
@@ -1964,7 +1994,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
                 dec.prev_right[2 * m_stride..3 * m_stride],
                 dec.prev_right[3 * m_stride..4 * m_stride],
                 win_s, win_rev_s, tw_re_s, tw_im_s, tw_re_br_s, tw_im_br_s, fft_re_s, fft_im_s, r4_tw_s, bitrev_s,
-                dec.cur_pcm[0..2048], dec.cur_pcm[2048..4096],
+                dec.cur_pcm[0..4096],
             );
             start_ch = 4;
         }

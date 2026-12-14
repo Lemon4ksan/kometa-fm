@@ -3247,15 +3247,14 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
     o3:           f32[:],
     lwin_prev_sc: const f32[:],
     lwin_cur_rev: const f32[:],
-    re:           f32[:],
-    im:           f32[:],
+    work:         f32[:],
 ) {
     guard b0.len >= 1024 && b1.len >= 1024 && b2.len >= 1024 && b3.len >= 1024 else { return; }
     guard o0.len >= 1024 && o1.len >= 1024 && o2.len >= 1024 && o3.len >= 1024 else { return; }
     guard lwin_prev_sc.len >= 1024 && lwin_cur_rev.len >= 1024 else { return; }
-    guard re.len >= 2048 && im.len >= 2048 else { return; }
+    guard work.len >= 4096 else { return; }
 
-    // Bitrev gather + pre-twiddle across 4 channels simultaneously (`re[j*4 + c]`, `im[j*4 + c]`).
+    // Bitrev gather + pre-twiddle into single interleaved buffer (`work[j*8 + c]` re, `work[j*8 + 4 + c]` im).
     for j in 512 {
         let r = (AAC_BITREV_2048[j] as i64) & 511;
         let r2 = r << 1;
@@ -3266,58 +3265,54 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
         let x1r = b1[r2]; let x1i = -b1[ri];
         let x2r = b2[r2]; let x2i = -b2[ri];
         let x3r = b3[r2]; let x3i = -b3[ri];
-        let j4 = j * 4;
-        guard j4 >= 0 && j4 + 4 <= 2048 else { break; }
-        let re_j = re[j4..j4 + 4];
-        let im_j = im[j4..j4 + 4];
-        re_j[0] = x0r * tr - x0i * ti; im_j[0] = x0r * ti + x0i * tr;
-        re_j[1] = x1r * tr - x1i * ti; im_j[1] = x1r * ti + x1i * tr;
-        re_j[2] = x2r * tr - x2i * ti; im_j[2] = x2r * ti + x2i * tr;
-        re_j[3] = x3r * tr - x3i * ti; im_j[3] = x3r * ti + x3i * tr;
+        let j8 = j * 8;
+        guard j8 >= 0 && j8 + 8 <= 4096 else { break; }
+        work[j8] = x0r * tr - x0i * ti;     work[j8 + 4] = x0r * ti + x0i * tr;
+        work[j8 + 1] = x1r * tr - x1i * ti; work[j8 + 5] = x1r * ti + x1i * tr;
+        work[j8 + 2] = x2r * tr - x2i * ti; work[j8 + 6] = x2r * ti + x2i * tr;
+        work[j8 + 3] = x3r * tr - x3i * ti; work[j8 + 7] = x3r * ti + x3i * tr;
     }
 
     // Stage 1+2 (`half = 1, grp = 4`): 128 groups x 4 SSE2 channels.
     for grp in 128 {
-        let j0 = grp * 16;
-        guard j0 >= 0 && j0 + 16 <= 2048 else { break; }
-        let r0 = re[j0..j0 + 4];       let m0 = im[j0..j0 + 4];
-        let r1 = re[j0 + 4..j0 + 8];   let m1 = im[j0 + 4..j0 + 8];
-        let r2 = re[j0 + 8..j0 + 12];  let m2 = im[j0 + 8..j0 + 12];
-        let r3 = re[j0 + 12..j0 + 16]; let m3 = im[j0 + 12..j0 + 16];
+        let j0 = grp * 32;
+        let j1 = j0 + 32;
+        guard j0 >= 0 && j1 <= work.len else { break; }
+        let w = work[j0..j1];
+        guard w.len >= 32 else { break; }
         for c in 4 {
-            let x0r = r0[c]; let x0i = m0[c];
-            let x1r = r1[c]; let x1i = m1[c];
-            let x2r = r2[c]; let x2i = m2[c];
-            let x3r = r3[c]; let x3i = m3[c];
+            let x0r = w[c];      let x0i = w[4 + c];
+            let x1r = w[8 + c];  let x1i = w[12 + c];
+            let x2r = w[16 + c]; let x2i = w[20 + c];
+            let x3r = w[24 + c]; let x3i = w[28 + c];
             let a0r = x0r + x1r; let a0i = x0i + x1i;
             let a1r = x0r - x1r; let a1i = x0i - x1i;
             let a2r = x2r + x3r; let a2i = x2i + x3i;
             let a3r = x2r - x3r; let a3i = x2i - x3i;
-            r0[c] = a0r + a2r; m0[c] = a0i + a2i;
-            r2[c] = a0r - a2r; m2[c] = a0i - a2i;
-            r1[c] = a1r - a3i; m1[c] = a1i + a3r;
-            r3[c] = a1r + a3i; m3[c] = a1i - a3r;
+            w[c] = a0r + a2r;      w[4 + c] = a0i + a2i;
+            w[16 + c] = a0r - a2r; w[20 + c] = a0i - a2i;
+            w[8 + c] = a1r - a3i;  w[12 + c] = a1i + a3r;
+            w[24 + c] = a1r + a3i; w[28 + c] = a1i - a3r;
         }
     }
 
     // Stage 3+4 (`half = 4, grp = 16`): 32 blocks x 4 twiddles x 4 SSE2 channels.
     for blk in 32 {
-        let b16 = blk * 64;
+        let b16 = blk * 128;
         for k in 4 {
             let w1r = AAC_R4_TW_2048[k];       let w1i = AAC_R4_TW_2048[128 + k];
             let w2r = AAC_R4_TW_2048[256 + k]; let w2i = AAC_R4_TW_2048[384 + k];
             let w3r = AAC_R4_TW_2048[512 + k]; let w3i = AAC_R4_TW_2048[640 + k];
-            let off = b16 + k * 4;
-            guard off >= 0 && off + 52 <= 2048 else { break; }
-            let r0 = re[off..off + 4];       let m0 = im[off..off + 4];
-            let r1 = re[off + 16..off + 20]; let m1 = im[off + 16..off + 20];
-            let r2 = re[off + 32..off + 36]; let m2 = im[off + 32..off + 36];
-            let r3 = re[off + 48..off + 52]; let m3 = im[off + 48..off + 52];
+            let off = b16 + k * 8;
+            let end_o = off + 104;
+            guard off >= 0 && end_o <= work.len else { break; }
+            let w = work[off..end_o];
+            guard w.len >= 104 else { break; }
             for c in 4 {
-                let u0r = r0[c]; let u0i = m0[c];
-                let v1r = r1[c]; let v1i = m1[c];
-                let v2r = r2[c]; let v2i = m2[c];
-                let v3r = r3[c]; let v3i = m3[c];
+                let u0r = w[c];      let u0i = w[4 + c];
+                let v1r = w[32 + c]; let v1i = w[36 + c];
+                let v2r = w[64 + c]; let v2i = w[68 + c];
+                let v3r = w[96 + c]; let v3i = w[100 + c];
                 let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
                 let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
                 let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
@@ -3325,32 +3320,31 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
                 let c1r = u0r - t2r; let c1i = u0i - t2i;
                 let c2r = t1r + t3r; let c2i = t1i + t3i;
                 let c3r = t1r - t3r; let c3i = t1i - t3i;
-                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
-                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
-                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
-                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
+                w[c] = c0r + c2r;      w[4 + c] = c0i + c2i;
+                w[64 + c] = c0r - c2r; w[68 + c] = c0i - c2i;
+                w[32 + c] = c1r - c3i; w[36 + c] = c1i + c3r;
+                w[96 + c] = c1r + c3i; w[100 + c] = c1i - c3r;
             }
         }
     }
 
     // Stage 5+6 (`half = 16, grp = 64`): 8 blocks x 16 twiddles x 4 SSE2 channels.
     for blk in 8 {
-        let base = blk * 256;
+        let base = blk * 512;
         for k in 16 {
             let w1r = AAC_R4_TW_2048[4 + k];   let w1i = AAC_R4_TW_2048[132 + k];
             let w2r = AAC_R4_TW_2048[260 + k]; let w2i = AAC_R4_TW_2048[388 + k];
             let w3r = AAC_R4_TW_2048[516 + k]; let w3i = AAC_R4_TW_2048[644 + k];
-            let off = base + k * 4;
-            guard off >= 0 && off + 196 <= 2048 else { break; }
-            let r0 = re[off..off + 4];         let m0 = im[off..off + 4];
-            let r1 = re[off + 64..off + 68];   let m1 = im[off + 64..off + 68];
-            let r2 = re[off + 128..off + 132]; let m2 = im[off + 128..off + 132];
-            let r3 = re[off + 192..off + 196]; let m3 = im[off + 192..off + 196];
+            let off = base + k * 8;
+            let end_o = off + 392;
+            guard off >= 0 && end_o <= work.len else { break; }
+            let w = work[off..end_o];
+            guard w.len >= 392 else { break; }
             for c in 4 {
-                let u0r = r0[c]; let u0i = m0[c];
-                let v1r = r1[c]; let v1i = m1[c];
-                let v2r = r2[c]; let v2i = m2[c];
-                let v3r = r3[c]; let v3i = m3[c];
+                let u0r = w[c];       let u0i = w[4 + c];
+                let v1r = w[128 + c]; let v1i = w[132 + c];
+                let v2r = w[256 + c]; let v2i = w[260 + c];
+                let v3r = w[384 + c]; let v3i = w[388 + c];
                 let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
                 let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
                 let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
@@ -3358,32 +3352,31 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
                 let c1r = u0r - t2r; let c1i = u0i - t2i;
                 let c2r = t1r + t3r; let c2i = t1i + t3i;
                 let c3r = t1r - t3r; let c3i = t1i - t3i;
-                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
-                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
-                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
-                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
+                w[c] = c0r + c2r;       w[4 + c] = c0i + c2i;
+                w[256 + c] = c0r - c2r; w[260 + c] = c0i - c2i;
+                w[128 + c] = c1r - c3i; w[132 + c] = c1i + c3r;
+                w[384 + c] = c1r + c3i; w[388 + c] = c1i - c3r;
             }
         }
     }
 
     // Stage 7+8 (`half = 64, grp = 256`): 2 blocks x 64 twiddles x 4 SSE2 channels.
     for blk in 2 {
-        let base = blk * 1024;
+        let base = blk * 2048;
         for k in 64 {
             let w1r = AAC_R4_TW_2048[20 + k];  let w1i = AAC_R4_TW_2048[148 + k];
             let w2r = AAC_R4_TW_2048[276 + k]; let w2i = AAC_R4_TW_2048[404 + k];
             let w3r = AAC_R4_TW_2048[532 + k]; let w3i = AAC_R4_TW_2048[660 + k];
-            let off = base + k * 4;
-            guard off >= 0 && off + 772 <= 2048 else { break; }
-            let r0 = re[off..off + 4];         let m0 = im[off..off + 4];
-            let r1 = re[off + 256..off + 260]; let m1 = im[off + 256..off + 260];
-            let r2 = re[off + 512..off + 516]; let m2 = im[off + 512..off + 516];
-            let r3 = re[off + 768..off + 772]; let m3 = im[off + 768..off + 772];
+            let off = base + k * 8;
+            let end_o = off + 1544;
+            guard off >= 0 && end_o <= work.len else { break; }
+            let w = work[off..end_o];
+            guard w.len >= 1544 else { break; }
             for c in 4 {
-                let u0r = r0[c]; let u0i = m0[c];
-                let v1r = r1[c]; let v1i = m1[c];
-                let v2r = r2[c]; let v2i = m2[c];
-                let v3r = r3[c]; let v3i = m3[c];
+                let u0r = w[c];        let u0i = w[4 + c];
+                let v1r = w[512 + c];  let v1i = w[516 + c];
+                let v2r = w[1024 + c]; let v2i = w[1028 + c];
+                let v3r = w[1536 + c]; let v3i = w[1540 + c];
                 let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
                 let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
                 let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
@@ -3391,10 +3384,10 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
                 let c1r = u0r - t2r; let c1i = u0i - t2i;
                 let c2r = t1r + t3r; let c2i = t1i + t3i;
                 let c3r = t1r - t3r; let c3i = t1i - t3i;
-                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
-                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
-                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
-                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
+                w[c] = c0r + c2r;        w[4 + c] = c0i + c2i;
+                w[1024 + c] = c0r - c2r; w[1028 + c] = c0i - c2i;
+                w[512 + c] = c1r - c3i;  w[516 + c] = c1i + c3r;
+                w[1536 + c] = c1r + c3i; w[1540 + c] = c1i - c3r;
             }
         }
     }
@@ -3407,22 +3400,19 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
         let ti0 = AAC_TW_IM_2048[r];
         let tr1 = AAC_TW_RE_2048[r + 256];
         let ti1 = AAC_TW_IM_2048[r + 256];
-        let u4 = r * 4;
-        let v4 = (256 + r) * 4;
-        guard u4 >= 0 && u4 + 4 <= 2048 && v4 >= 0 && v4 + 4 <= 2048 else { break; }
-        let ur_s = re[u4..u4 + 4]; let ui_s = im[u4..u4 + 4];
-        let vr_s = re[v4..v4 + 4]; let vi_s = im[v4..v4 + 4];
+        let r8 = r * 8;
+        guard r8 >= 0 && r8 + 2056 <= 4096 else { break; }
         for c in 4 {
-            let ur = ur_s[c]; let ui = ui_s[c];
-            let vr = vr_s[c]; let vi = vi_s[c];
+            let ur = work[r8 + c];        let ui = work[r8 + 4 + c];
+            let vr = work[r8 + 2048 + c]; let vi = work[r8 + 2052 + c];
             let sr = wr * vr - wi * vi;
             let si = wr * vi + wi * vr;
             let a0r = ur + sr; let a0i = ui + si;
             let a1r = ur - sr; let a1i = ui - si;
-            ur_s[c] = a0r * tr0 - a0i * ti0;
-            ui_s[c] = a0r * ti0 + a0i * tr0;
-            vr_s[c] = a1r * tr1 - a1i * ti1;
-            vi_s[c] = a1r * ti1 + a1i * tr1;
+            work[r8 + c] = a0r * tr0 - a0i * ti0;
+            work[r8 + 4 + c] = a0r * ti0 + a0i * tr0;
+            work[r8 + 2048 + c] = a1r * tr1 - a1i * ti1;
+            work[r8 + 2052 + c] = a1r * ti1 + a1i * tr1;
         }
     }
 
@@ -3430,16 +3420,16 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
         let r2 = (r << 1) & 510;
         let i = 512 + r2;
         let k = (255 - r) & 255;
-        let ur = r * 4;
-        let vr = (256 + r) * 4;
-        let uk = k * 4;
-        let vk = (256 + k) * 4;
-        guard ur + 4 <= 2048 && vr + 4 <= 2048 && uk + 4 <= 2048 && vk + 4 <= 2048 else { break; }
+        let ur = r * 8;
+        let vr = (256 + r) * 8;
+        let uk = k * 8;
+        let vk = (256 + k) * 8;
+        guard ur + 8 <= 4096 && vr + 8 <= 4096 && uk + 8 <= 4096 && vk + 8 <= 4096 else { break; }
 
-        b0[r2] = re[vr];      b0[r2 + 1] = im[uk];      b0[i] = -im[ur];     b0[i + 1] = -re[vk];
-        b1[r2] = re[vr + 1];  b1[r2 + 1] = im[uk + 1];  b1[i] = -im[ur + 1]; b1[i + 1] = -re[vk + 1];
-        b2[r2] = re[vr + 2];  b2[r2 + 1] = im[uk + 2];  b2[i] = -im[ur + 2]; b2[i + 1] = -re[vk + 2];
-        b3[r2] = re[vr + 3];  b3[r2 + 1] = im[uk + 3];  b3[i] = -im[ur + 3]; b3[i + 1] = -re[vk + 3];
+        b0[r2] = work[vr];     b0[r2 + 1] = work[uk + 4]; b0[i] = -work[ur + 4]; b0[i + 1] = -work[vk];
+        b1[r2] = work[vr + 1]; b1[r2 + 1] = work[uk + 5]; b1[i] = -work[ur + 5]; b1[i + 1] = -work[vk + 1];
+        b2[r2] = work[vr + 2]; b2[r2 + 1] = work[uk + 6]; b2[i] = -work[ur + 6]; b2[i + 1] = -work[vk + 2];
+        b3[r2] = work[vr + 3]; b3[r2 + 1] = work[uk + 7]; b3[i] = -work[ur + 7]; b3[i + 1] = -work[vk + 3];
     }
     for i in 1024 {
         let w = lwin_prev_sc[i];
@@ -3452,16 +3442,16 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
         let r2 = (r << 1) & 510;
         let i = 512 + r2;
         let k = (255 - r) & 255;
-        let ur = r * 4;
-        let vr = (256 + r) * 4;
-        let uk = k * 4;
-        let vk = (256 + k) * 4;
-        guard ur + 4 <= 2048 && vr + 4 <= 2048 && uk + 4 <= 2048 && vk + 4 <= 2048 else { break; }
+        let ur = r * 8;
+        let vr = (256 + r) * 8;
+        let uk = k * 8;
+        let vk = (256 + k) * 8;
+        guard ur + 8 <= 4096 && vr + 8 <= 4096 && uk + 8 <= 4096 && vk + 8 <= 4096 else { break; }
 
-        o0[r2] = -im[vr];     o0[r2 + 1] = -re[uk];     o0[i] = -re[ur];     o0[i + 1] = -im[vk];
-        o1[r2] = -im[vr + 1]; o1[r2 + 1] = -re[uk + 1]; o1[i] = -re[ur + 1]; o1[i + 1] = -im[vk + 1];
-        o2[r2] = -im[vr + 2]; o2[r2 + 1] = -re[uk + 2]; o2[i] = -re[ur + 2]; o2[i + 1] = -im[vk + 2];
-        o3[r2] = -im[vr + 3]; o3[r2 + 1] = -re[uk + 3]; o3[i] = -re[ur + 3]; o3[i + 1] = -im[vk + 3];
+        o0[r2] = -work[vr + 4]; o0[r2 + 1] = -work[uk];     o0[i] = -work[ur];     o0[i + 1] = -work[vk + 4];
+        o1[r2] = -work[vr + 5]; o1[r2 + 1] = -work[uk + 1]; o1[i] = -work[ur + 1]; o1[i + 1] = -work[vk + 5];
+        o2[r2] = -work[vr + 6]; o2[r2 + 1] = -work[uk + 2]; o2[i] = -work[ur + 2]; o2[i + 1] = -work[vk + 6];
+        o3[r2] = -work[vr + 7]; o3[r2 + 1] = -work[uk + 3]; o3[i] = -work[ur + 3]; o3[i + 1] = -work[vk + 7];
     }
     for i in 1024 {
         let wr = lwin_cur_rev[i];

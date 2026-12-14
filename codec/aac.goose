@@ -430,7 +430,7 @@ struct AacDecoder {
     chan_wshp:         u8[8]         = [0; 8],
     chan_is_lfe:       bool[8]       = [false; 8],
     core_pcm:          f32[1024]     = [0.0; 1024],
-    time_buf:          f32[2048]     = [0.0; 2048],
+    time_buf:          f32[4096]     = [0.0; 4096],
     work_re:           f32[512]      = [0.0; 512],
     work_im:           f32[512]      = [0.0; 512],
     sbr:               AacSbrState   = AacSbrState { .. },
@@ -6454,8 +6454,7 @@ fn aac_decode_rdb(
                     dec.overlap[4096..5120],
                     lwin_prev4,
                     lwin_cur4,
-                    dec.time_buf[0..2048],
-                    dec.chan_spec[6144..8192],
+                    dec.time_buf[0..4096],
                 );
                 dec.prev_win_shape[1] = dec.chan_wshp[1];
                 dec.prev_win_shape[2] = dec.chan_wshp[2];
