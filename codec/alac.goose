@@ -394,38 +394,38 @@ fn alac_dyn_decomp(
         }
         guard bcnt > 0 else { return CodecError.NeedMoreInput; }
 
-        var n_raw: u64 = 0;
+        var n_raw: i64 = 0;
         let inv:      u64 = ~bbuf;
         let ones_raw: i32 = if inv != 0 { clz(inv) as! i32 } else { 64 };
         if ones_raw < ALAC_AG_MAX_PREFIX && ones_raw < bcnt {
-            let prefix = ones_raw;
+            let prefix: i64 = ones_raw;
             let drop = ones_raw + 1;
             bbuf <<= (drop as! u64);
             bcnt -= drop;
             if k <= 0 {
                 n_raw = 0;
             } else if k == 1 {
-                n_raw = prefix as u64;
+                n_raw = prefix;
             } else {
-                let m: u64 = ((1 as u64) << (k as! u64)) - 1;
+                let m: i64 = ((1 as i64) << (k as! u64)) - 1;
                 if bcnt < k {
                     alac_refill_slow(src, slen, bpos, bbuf, bcnt);
                     guard bcnt >= k - 1 else { return CodecError.NeedMoreInput; }
                 }
-                let hi: u64 = bbuf >> ((65 - k) as! u64);
+                let hi: i64 = (bbuf >> ((65 - k) as! u64)) as! i64;
                 bbuf <<= ((k - 1) as! u64);
                 bcnt -= (k - 1);
                 if hi == 0 {
-                    n_raw = (prefix as u64) * m;
+                    n_raw = prefix * m;
                 } else {
                     if bcnt == 0 {
                         alac_refill_slow(src, slen, bpos, bbuf, bcnt);
                         guard bcnt > 0 else { return CodecError.NeedMoreInput; }
                     }
-                    let lo: u64 = bbuf >> 63;
+                    let lo: i64 = (bbuf >> 63) as! i64;
                     bbuf <<= 1;
                     bcnt -= 1;
-                    n_raw = (prefix as u64) * m + (((hi << 1) | lo) - 1);
+                    n_raw = prefix * m + (((hi << 1) | lo) - 1);
                 }
             }
         } else {
@@ -437,21 +437,21 @@ fn alac_dyn_decomp(
             bbuf = r.bit_buf;
             bcnt = r.bit_count;
             guard ok_e else { return CodecError.NeedMoreInput; }
-            n_raw = v_esc;
+            n_raw = v_esc as! i64;
         }
 
-        let n: u64 = n_raw + zmode;
+        let n: i64 = n_raw + zmode;
         zmode = 0;
-        let signed_val: i64 = ((n >> 1) as! i64) ^ -((n & 1) as! i64);
+        let signed_val: i64 = (n >> 1) ^ -(n & 1);
         out[i] = signed_val as! i32;
         i += 1;
 
-        if n > ALAC_AG_MAX_MEAN_CLAMP {
+        if n > (ALAC_AG_MAX_MEAN_CLAMP as! i64) {
             mb = ALAC_AG_MAX_MEAN_CLAMP as! u32;
         } else {
-            let pb64:    u64 = pb;
-            let mb64:    u64 = mb;
-            let next_mb: u64 = pb64 * n + mb64 - ((pb64 * mb64) >> 9);
+            let pb64:    i64 = pb;
+            let mb64:    i64 = mb;
+            let next_mb: i64 = pb64 * n + mb64 - ((pb64 * mb64) >> 9);
             mb = if next_mb <= 0xFFFF_FFFF { next_mb as! u32 } else { 0xFFFF_FFFF };
         }
 

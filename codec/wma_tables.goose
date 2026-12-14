@@ -212,7 +212,7 @@ fn wma_init_imdct_v1_cache(t: WmaImdctTables&) {
     wma_fill_imdct_slot(t, 4096, 960, 208, 0);
 }
 
-inline fn wma_imdct_offsets(t: const WmaImdctTables&, n: i64) -> i64, i64, i64, bool {
+fn wma_imdct_offsets(t: const WmaImdctTables&, n: i64) -> i64, i64, i64, bool {
     if !t.packed_v1 {
         return 0, 0, 0, t.n == n;
     }

@@ -1279,7 +1279,8 @@ fn wv_step_block_raw(blk: WvBlockState&, src: const u8[:], s_idx: i64) -> i32, i
 
 // Fast register-cached refill up to 64 bits within `[bpos, lim)`.
 inline fn wv_refill_local(src: const u8[:], lim: i64, bpos: i64&, bbuf: u64&, bcnt: i32&) {
-    if bcnt <= 32 && bpos >= 0 && bpos + 3 < lim && lim <= src.len {
+    guard lim <= src.len else { return; }
+    if bcnt <= 32 && bpos >= 0 && bpos + 3 < lim {
         let w: u64 = ((src[bpos + 3] as u64) << 24) |
             ((src[bpos + 2] as u64) << 16) |
             ((src[bpos + 1] as u64) << 8) |
@@ -1288,7 +1289,7 @@ inline fn wv_refill_local(src: const u8[:], lim: i64, bpos: i64&, bbuf: u64&, bc
         bcnt += 32;
         bpos += 4;
     }
-    while bcnt <= 56 && bpos >= 0 && bpos < lim && lim <= src.len {
+    while bcnt <= 56 && bpos >= 0 && bpos < lim {
         bbuf |= (src[bpos] as u64) << (bcnt as! u64);
         bcnt += 8;
         bpos += 1;
