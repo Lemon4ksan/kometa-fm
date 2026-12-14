@@ -52,8 +52,7 @@ struct OpusCeltState {
     postfilter_mem:        f32[4208] = [0.0; 4208], // 2 ch x (1024 hist + 960 frame + 120 overlap)
     x_buf:                 f32[1920] = [0.0; 1920],
     freq:                  f32[960]  = [0.0; 960],
-    mdct_re:               f32[480]  = [0.0; 480],
-    mdct_im:               f32[480]  = [0.0; 480],
+    mdct_buf:              f32[960]  = [0.0; 960],
     norm_x:                f32[960]  = [0.0; 960],
     norm_y:                f32[960]  = [0.0; 960],
     band_scratch:          f32[256]  = [0.0; 256],
@@ -1377,6 +1376,28 @@ checkfree fn celt_zero_f32(x: f32[:], n: i64) {
     }
 }
 
+checkfree inline fn celt_zero_small(x: f32[:], n: i64) {
+    guard n >= 0 && n <= x.len else { return; }
+    if n <= 16 {
+        let groups = n >> 2;
+        for g in groups {
+            let i = g * 4;
+            guard i >= 0 && i + 3 < n else { break; }
+            x[i] = 0.0;
+            x[i + 1] = 0.0;
+            x[i + 2] = 0.0;
+            x[i + 3] = 0.0;
+        }
+        let tail = groups * 4;
+        guard tail >= 0 && tail <= n else { return; }
+        for i in tail..n {
+            x[i] = 0.0;
+        }
+        return;
+    }
+    celt_zero_f32(x, n);
+}
+
 checkfree fn celt_scale_i32_to_f32(dst: f32[:], src: const i32[:], n: i64, g: f32) {
     guard n >= 0 && n <= dst.len && n <= src.len else { return; }
     for i in n {
@@ -1472,10 +1493,73 @@ checkfree fn celt_alg_unquant(
     gain:     f32,
 ) -> u32 {
     guard n >= 2 && n <= 176 && n <= iy.len && n <= x.len && k > 0 else { return 0; }
+    if n == 2 && k <= 1073741823 {
+        let idx: i64 = ec.ec_dec_uint(pkt, (4 * k) as! u32);
+        let p2 = 2 * k + 1;
+        var rem = idx;
+        var neg2 = false;
+        if rem >= p2 {
+            neg2 = true;
+            rem -= p2;
+        }
+        let k1 = (rem + 1) >> 1;
+        if k1 != 0 {
+            rem -= 2 * k1 - 1;
+        }
+        let m0 = k - k1;
+        let v0: i64 = if neg2 { -m0 } else { m0 };
+        let v1: i64 = if rem != 0 { -k1 } else { k1 };
+        let yy_i = m0 * m0 + k1 * k1;
+        let inv_r: f32 = if yy_i >= 0 && yy_i <= 256 { CELT_INV_SQRT_INT[yy_i] } else { celt_rsqrt_pos_f32(yy_i) };
+        let g:     f32 = gain * inv_r;
+        x[0] = g * v0;
+        x[1] = g * v1;
+        if b_blocks <= 1 {
+            return 1;
+        }
+        let m0_b: u32 = if v0 != 0 { 1 } else { 0 };
+        let m1_b: u32 = if v1 != 0 { 2 } else { 0 };
+        return m0_b | m1_b;
+    }
+    if n == 3 && k >= 2 && k <= 400 && x.len >= 3 {
+        var idx: u32 = ec.ec_dec_uint(pkt, (4 * k * k + 2) as! u32);
+        let q3: u32 = (2 * k * k + 2 * k + 1) as! u32;
+        var neg3 = false;
+        if idx >= q3 {
+            neg3 = true;
+            idx -= q3;
+        }
+        let kp: i64 = if idx == 0 { 0 } else { (celt_isqrt32(2 * idx - 1) + 1) >> 1 };
+        let p3: u32 = if kp == 0 { 0 } else { (2 * kp * kp - 2 * kp + 1) as! u32 };
+        idx -= p3;
+        let m0 = k - kp;
+        let v0: i64 = if neg3 { -m0 } else { m0 };
+
+        let p2: u32 = (2 * kp + 1) as! u32;
+        var neg2 = false;
+        if idx >= p2 {
+            neg2 = true;
+            idx -= p2;
+        }
+        let k1: i64 = (idx + 1) >> 1;
+        if k1 != 0 {
+            idx -= (2 * k1 - 1) as! u32;
+        }
+        let m1 = kp - k1;
+        let v1: i64 = if neg2 { -m1 } else { m1 };
+        let v2: i64 = if idx != 0 { -k1 } else { k1 };
+        let yy_i = m0 * m0 + m1 * m1 + k1 * k1;
+        let inv_r: f32 = if yy_i >= 0 && yy_i <= 256 { CELT_INV_SQRT_INT[yy_i] } else { celt_rsqrt_pos_f32(yy_i) };
+        let g:     f32 = gain * inv_r;
+        x[0] = g * v0;
+        x[1] = g * v1;
+        x[2] = g * v2;
+        return 1;
+    }
     if k == 1 {
         // Fast path for single-pulse PVQ (`V(n, 1) = 2 * n`): skip `iy`, `rsqrt`, and collapse scan.
         let idx: i64 = ec.ec_dec_uint(pkt, (2 * n) as! u32);
-        celt_zero_f32(x, n);
+        celt_zero_small(x, n);
         let dst = if idx < n { idx } else { 2 * n - 1 - idx };
         let val = if idx < n { gain } else { -gain };
         if dst >= 0 && dst < n {
@@ -1508,7 +1592,7 @@ checkfree fn celt_alg_unquant(
     if k == 2 {
         // Closed-form 2-pulse PVQ (`V(n, 2) = 2 * n * n`): exact energy norms (`1` or `1/sqrt(2)`), zero `iy`/`rsqrt`.
         let idx: i64 = ec.ec_dec_uint(pkt, (2 * n * n) as! u32);
-        celt_zero_f32(x, n);
+        celt_zero_small(x, n);
         let n2 = n * n;
         guard idx >= 0 && idx < 2 * n2 else { return 1; }
         let neg1 = idx >= n2;
@@ -1570,7 +1654,7 @@ checkfree fn celt_alg_unquant(
         let nz_pos = iy[0..32];
         let nz_val = iy[32..64];
         let cnt, yy_i = celt_cwrsi_sparse(n, k, idx, nz_pos, nz_val);
-        celt_zero_f32(x, n);
+        celt_zero_small(x, n);
         var cm: u32 = 0;
         if yy_i > 0 {
             let inv_r: f32 = if yy_i <= 256 { CELT_INV_SQRT_INT[yy_i] } else { celt_rsqrt_pos_f32(yy_i) };
@@ -1982,7 +2066,8 @@ recursive fn celt_quant_partition(
                 delta = if d_step < 0 { d_step } else { 0 };
             }
         }
-        let sd = celt_sudiv(b - delta, 2);
+        let bd = b - delta;
+        let sd = if bd < 0 { -((-bd) >> 1) } else { bd >> 1 };
         let mb_lim = if sd < b { sd } else { b };
         var mbits = if mb_lim > 0 { mb_lim } else { 0 };
         var sbits = b - mbits;
@@ -2040,7 +2125,7 @@ recursive fn celt_quant_partition(
         }
 
         if q != 0 {
-            let k: i64 = celt_get_pulses(q);
+            let k: i64 = if q < 8 { q } else { (8 + (q & 7)) << ((q >> 3) - 1) };
             cm = celt_alg_unquant(x, n, k, ctx.spread, b_blk, pvq_iy, ec, pkt, gain);
         } else {
             let one:     u32 = 1;
@@ -2592,85 +2677,79 @@ checkfree fn celt_denormalise_bands(
     }
 }
 
-// Specialized `checkfree` radix-5 stage (`m == 1`, zero twiddles, zero divisions).
-checkfree fn celt_fft_radix5(re: f32[:], im: f32[:], n: i64) {
-    guard n >= 0 && n <= re.len && n <= im.len else { return; }
+// Specialized `checkfree` radix-5 stage (`m == 1`, single-buffer `buf[0..480]` re / `[480..960]` im, zero aliasing).
+checkfree fn celt_fft_radix5(buf: f32[:], n: i64) {
+    guard n >= 0 && n <= 480 && buf.len >= 960 else { return; }
     let ya_r: f32 = 0.30901699437494745;
     let ya_i: f32 = -0.9510565162951535;
     let yb_r: f32 = -0.8090169943749475;
     let yb_i: f32 = -0.5877852522924731;
     var base: i64 = 0;
-    while base + 5 <= n {
-        let r0 = re[base];
-        let m0 = im[base];
-        let r1 = re[base + 1];
-        let m1 = im[base + 1];
-        let r2 = re[base + 2];
-        let m2 = im[base + 2];
-        let r3 = re[base + 3];
-        let m3 = im[base + 3];
-        let r4 = re[base + 4];
-        let m4 = im[base + 4];
+    while base >= 0 && base + 5 <= n {
+        let bi = 480 + base;
+        guard bi >= 480 && bi + 5 <= 960 else { break; }
+        let r0 = buf[base];     let m0 = buf[bi];
+        let r1 = buf[base + 1]; let m1 = buf[bi + 1];
+        let r2 = buf[base + 2]; let m2 = buf[bi + 2];
+        let r3 = buf[base + 3]; let m3 = buf[bi + 3];
+        let r4 = buf[base + 4]; let m4 = buf[bi + 4];
 
-        let s14r = r1 + r4;
-        let s14i = m1 + m4;
-        let d14r = r1 - r4;
-        let d14i = m1 - m4;
-        let s23r = r2 + r3;
-        let s23i = m2 + m3;
-        let d23r = r2 - r3;
-        let d23i = m2 - m3;
+        let s14r = r1 + r4; let s14i = m1 + m4;
+        let d14r = r1 - r4; let d14i = m1 - m4;
+        let s23r = r2 + r3; let s23i = m2 + m3;
+        let d23r = r2 - r3; let d23i = m2 - m3;
 
-        re[base] = r0 + s14r + s23r;
-        im[base] = m0 + s14i + s23i;
+        buf[base] = r0 + s14r + s23r;
+        buf[bi] = m0 + s14i + s23i;
 
         let a1r = r0 + ya_r * s14r + yb_r * s23r;
         let a1i = m0 + ya_r * s14i + yb_r * s23i;
         let b1r = ya_i * d14i + yb_i * d23i;
         let b1i = ya_i * d14r + yb_i * d23r;
-        re[base + 1] = a1r - b1r;
-        im[base + 1] = a1i + b1i;
-        re[base + 4] = a1r + b1r;
-        im[base + 4] = a1i - b1i;
+        buf[base + 1] = a1r - b1r;
+        buf[bi + 1] = a1i + b1i;
+        buf[base + 4] = a1r + b1r;
+        buf[bi + 4] = a1i - b1i;
 
         let a2r = r0 + yb_r * s14r + ya_r * s23r;
         let a2i = m0 + yb_r * s14i + ya_r * s23i;
         let b2r = yb_i * d14i - ya_i * d23i;
         let b2i = yb_i * d14r - ya_i * d23r;
-        re[base + 2] = a2r - b2r;
-        im[base + 2] = a2i + b2i;
-        re[base + 3] = a2r + b2r;
-        im[base + 3] = a2i - b2i;
+        buf[base + 2] = a2r - b2r;
+        buf[bi + 2] = a2i + b2i;
+        buf[base + 3] = a2r + b2r;
+        buf[bi + 3] = a2i - b2i;
         base += 5;
     }
 }
 
-// Specialized `checkfree` radix-3 stage (`m == 5`, `step == 32`, zero modulo).
-checkfree fn celt_fft_radix3(re: f32[:], im: f32[:], n: i64) {
-    guard n >= 0 && n <= re.len && n <= im.len else { return; }
+// Specialized `checkfree` radix-3 stage (`m == 5`, single-buffer `buf[0..960]`, zero aliasing).
+checkfree fn celt_fft_radix3(buf: f32[:], n: i64) {
+    guard n >= 0 && n <= 480 && buf.len >= 960 else { return; }
     let c3: f32 = -0.5;
     let s3: f32 = -0.8660254037844386;
     var base: i64 = 0;
-    while base + 15 <= n {
-        let re0 = re[base..base + 5];
-        let im0 = im[base..base + 5];
-        let re1 = re[base + 5..base + 10];
-        let im1 = im[base + 5..base + 10];
-        let re2 = re[base + 10..base + 15];
-        let im2 = im[base + 10..base + 15];
+    while base >= 0 && base + 15 <= n {
+        let b1 = base + 5;
+        let b2 = base + 10;
+        let b3 = base + 15;
+        let bi0 = 480 + base;
+        let bi1 = 480 + b1;
+        let bi2 = 480 + b2;
+        let bi3 = 480 + b3;
+        guard base >= 0 && b1 >= base && b2 >= b1 && b3 >= b2 && b3 <= buf.len else { break; }
+        guard bi0 >= 480 && bi1 >= bi0 && bi2 >= bi1 && bi3 >= bi2 && bi3 <= buf.len else { break; }
+        let re0 = buf[base..b1]; let im0 = buf[bi0..bi1];
+        let re1 = buf[b1..b2];   let im1 = buf[bi1..bi2];
+        let re2 = buf[b2..b3];   let im2 = buf[bi2..bi3];
         guard re0.len >= 5 && im0.len >= 5 && re1.len >= 5 && im1.len >= 5 && re2.len >= 5 && im2.len >= 5 else { break; }
 
         // k = 0: twiddles are (1, 0).
-        let z0r = re0[0];
-        let z0i = im0[0];
-        let z1r = re1[0];
-        let z1i = im1[0];
-        let z2r = re2[0];
-        let z2i = im2[0];
-        let t0r = z1r + z2r;
-        let t0i = z1i + z2i;
-        let d0r = z1r - z2r;
-        let d0i = z1i - z2i;
+        let z0r = re0[0]; let z0i = im0[0];
+        let z1r = re1[0]; let z1i = im1[0];
+        let z2r = re2[0]; let z2i = im2[0];
+        let t0r = z1r + z2r; let t0i = z1i + z2i;
+        let d0r = z1r - z2r; let d0i = z1i - z2i;
         re0[0] = z0r + t0r;
         im0[0] = z0i + t0i;
         re1[0] = z0r + c3 * t0r - s3 * d0i;
@@ -2680,21 +2759,16 @@ checkfree fn celt_fft_radix3(re: f32[:], im: f32[:], n: i64) {
 
         for j in 4 {
             let k = j + 1;
-            let w1r = CELT_TW_R3_W1R[j];
-            let w1i = CELT_TW_R3_W1I[j];
-            let w2r = CELT_TW_R3_W2R[j];
-            let w2i = CELT_TW_R3_W2I[j];
-            let r0 = re0[k];
-            let m0 = im0[k];
+            let w1r = CELT_TW_R3_W1R[j]; let w1i = CELT_TW_R3_W1I[j];
+            let w2r = CELT_TW_R3_W2R[j]; let w2i = CELT_TW_R3_W2I[j];
+            let r0 = re0[k]; let m0 = im0[k];
             let r1 = re1[k] * w1r - im1[k] * w1i;
             let m1 = re1[k] * w1i + im1[k] * w1r;
             let r2 = re2[k] * w2r - im2[k] * w2i;
             let m2 = re2[k] * w2i + im2[k] * w2r;
 
-            let tr = r1 + r2;
-            let ti = m1 + m2;
-            let dr = r1 - r2;
-            let di = m1 - m2;
+            let tr = r1 + r2; let ti = m1 + m2;
+            let dr = r1 - r2; let di = m1 - m2;
 
             re0[k] = r0 + tr;
             im0[k] = m0 + ti;
@@ -2707,117 +2781,99 @@ checkfree fn celt_fft_radix3(re: f32[:], im: f32[:], n: i64) {
     }
 }
 
-// Specialized `checkfree` radix-2 stage (`step = 480 / (2 * m)`, zero modulo).
-checkfree fn celt_fft_radix2(re: f32[:], im: f32[:], n: i64, m: i64, step: i64) {
+// Specialized `checkfree` radix-2 stage (`step = 480 / (2 * m)`, single-buffer `buf[0..960]`, zero modulo).
+checkfree fn celt_fft_radix2(buf: f32[:], n: i64, m: i64, step: i64) {
     let grp = m * 2;
-    guard m >= 1 && step >= 1 && grp >= 2 && n >= 0 && n <= re.len && n <= im.len else { return; }
+    guard m >= 1 && step >= 1 && grp >= 2 && n >= 0 && n <= 480 && buf.len >= 960 else { return; }
     var base: i64 = 0;
     while base >= 0 && base + grp <= n {
         let b1 = base + m;
         let b2 = base + grp;
-        guard b1 >= base && b2 >= b1 && b2 <= n else { break; }
-        let re0 = re[base..b1];
-        let im0 = im[base..b1];
-        let re1 = re[b1..b2];
-        let im1 = im[b1..b2];
-        guard re0.len >= m && im0.len >= m && re1.len >= m && im1.len >= m else { break; }
+        let bi0 = 480 + base;
+        let bi1 = 480 + b1;
+        guard b1 >= base && b2 >= b1 && b2 <= 480 && bi0 >= 480 && bi1 >= bi0 && bi1 + m <= 960 else { break; }
 
         // k = 0: twiddle is (1, 0).
-        let u0r = re0[0];
-        let u0i = im0[0];
-        let v0r = re1[0];
-        let v0i = im1[0];
-        re0[0] = u0r + v0r;
-        im0[0] = u0i + v0i;
-        re1[0] = u0r - v0r;
-        im1[0] = u0i - v0i;
+        let u0r = buf[base]; let u0i = buf[bi0];
+        let v0r = buf[b1];   let v0i = buf[bi1];
+        buf[base] = u0r + v0r;
+        buf[bi0] = u0i + v0i;
+        buf[b1] = u0r - v0r;
+        buf[bi1] = u0i - v0i;
 
         var tw = step;
         for k in 1..m {
             guard tw >= 0 && tw < 480 else { break; }
             let wr = CELT_FFT_TWIDDLES_RE[tw];
             let wi = CELT_FFT_TWIDDLES_IM[tw];
-            let ur = re0[k];
-            let ui = im0[k];
-            let vr = re1[k];
-            let vi = im1[k];
+            let p0 = base + k; let q0 = bi0 + k;
+            let p1 = b1 + k;   let q1 = bi1 + k;
+            let ur = buf[p0]; let ui = buf[q0];
+            let vr = buf[p1]; let vi = buf[q1];
             let tr = vr * wr - vi * wi;
             let ti = vr * wi + vi * wr;
-            re0[k] = ur + tr;
-            im0[k] = ui + ti;
-            re1[k] = ur - tr;
-            im1[k] = ui - ti;
+            buf[p0] = ur + tr;
+            buf[q0] = ui + ti;
+            buf[p1] = ur - tr;
+            buf[q1] = ui - ti;
             tw += step;
         }
         base += grp;
     }
 }
 
-// Specialized `checkfree` radix-4 stage (`step = 480 / (4 * m)`, zero modulo).
-checkfree fn celt_fft_radix4(re: f32[:], im: f32[:], n: i64, m: i64, step: i64) {
+// Specialized `checkfree` radix-4 stage (`step = 480 / (4 * m)`, single-buffer `buf[0..960]`, zero modulo).
+checkfree fn celt_fft_radix4(buf: f32[:], n: i64, m: i64, step: i64) {
     let m2 = m * 2;
     let m3 = m * 3;
     let grp = m * 4;
     let step2 = step * 2;
     let step3 = step * 3;
-    guard m >= 1 && step >= 1 && grp >= 4 && n >= 0 && n <= re.len && n <= im.len else { return; }
+    guard m >= 1 && step >= 1 && grp >= 4 && n >= 0 && n <= 480 && buf.len >= 960 else { return; }
     var base: i64 = 0;
     while base >= 0 && base + grp <= n {
         let b1 = base + m;
         let b2 = base + m2;
         let b3 = base + m3;
         let b4 = base + grp;
-        guard b1 >= base && b2 >= b1 && b3 >= b2 && b4 >= b3 && b4 <= n else { break; }
-        let re0 = re[base..b1];
-        let im0 = im[base..b1];
-        let re1 = re[b1..b2];
-        let im1 = im[b1..b2];
-        let re2 = re[b2..b3];
-        let im2 = im[b2..b3];
-        let re3 = re[b3..b4];
-        let im3 = im[b3..b4];
+        let bi0 = 480 + base;
+        let bi1 = 480 + b1;
+        let bi2 = 480 + b2;
+        let bi3 = 480 + b3;
+        let bi4 = 480 + b4;
+        guard base >= 0 && b1 >= base && b2 >= b1 && b3 >= b2 && b4 >= b3 && b4 <= buf.len else { break; }
+        guard bi0 >= 480 && bi1 >= bi0 && bi2 >= bi1 && bi3 >= bi2 && bi4 >= bi3 && bi4 <= buf.len else { break; }
+        let re0 = buf[base..b1]; let im0 = buf[bi0..bi1];
+        let re1 = buf[b1..b2];   let im1 = buf[bi1..bi2];
+        let re2 = buf[b2..b3];   let im2 = buf[bi2..bi3];
+        let re3 = buf[b3..b4];   let im3 = buf[bi3..bi4];
         guard re0.len >= m && im0.len >= m && re1.len >= m && im1.len >= m else { break; }
         guard re2.len >= m && im2.len >= m && re3.len >= m && im3.len >= m else { break; }
 
         // k = 0: all twiddles are (1, 0).
-        let z0r = re0[0];
-        let z0i = im0[0];
-        let z1r = re1[0];
-        let z1i = im1[0];
-        let z2r = re2[0];
-        let z2i = im2[0];
-        let z3r = re3[0];
-        let z3i = im3[0];
+        let z0r = re0[0]; let z0i = im0[0];
+        let z1r = re1[0]; let z1i = im1[0];
+        let z2r = re2[0]; let z2i = im2[0];
+        let z3r = re3[0]; let z3i = im3[0];
 
-        let p0r = z0r + z2r;
-        let p0i = z0i + z2i;
-        let p1r = z0r - z2r;
-        let p1i = z0i - z2i;
-        let p2r = z1r + z3r;
-        let p2i = z1i + z3i;
-        let p3r = z1r - z3r;
-        let p3i = z1i - z3i;
+        let p0r = z0r + z2r; let p0i = z0i + z2i;
+        let p1r = z0r - z2r; let p1i = z0i - z2i;
+        let p2r = z1r + z3r; let p2i = z1i + z3i;
+        let p3r = z1r - z3r; let p3i = z1i - z3i;
 
-        re0[0] = p0r + p2r;
-        im0[0] = p0i + p2i;
-        re2[0] = p0r - p2r;
-        im2[0] = p0i - p2i;
-        re1[0] = p1r + p3i;
-        im1[0] = p1i - p3r;
-        re3[0] = p1r - p3i;
-        im3[0] = p1i + p3r;
+        re0[0] = p0r + p2r; im0[0] = p0i + p2i;
+        re2[0] = p0r - p2r; im2[0] = p0i - p2i;
+        re1[0] = p1r + p3i; im1[0] = p1i - p3r;
+        re3[0] = p1r - p3i; im3[0] = p1i + p3r;
 
         var tw1 = step;
         var tw2 = step2;
         var tw3 = step3;
         for k in 1..m {
             guard tw1 >= 0 && tw1 < 480 && tw2 >= 0 && tw2 < 480 && tw3 >= 0 && tw3 < 480 else { break; }
-            let w1r = CELT_FFT_TWIDDLES_RE[tw1];
-            let w1i = CELT_FFT_TWIDDLES_IM[tw1];
-            let w2r = CELT_FFT_TWIDDLES_RE[tw2];
-            let w2i = CELT_FFT_TWIDDLES_IM[tw2];
-            let w3r = CELT_FFT_TWIDDLES_RE[tw3];
-            let w3i = CELT_FFT_TWIDDLES_IM[tw3];
+            let w1r = CELT_FFT_TWIDDLES_RE[tw1]; let w1i = CELT_FFT_TWIDDLES_IM[tw1];
+            let w2r = CELT_FFT_TWIDDLES_RE[tw2]; let w2i = CELT_FFT_TWIDDLES_IM[tw2];
+            let w3r = CELT_FFT_TWIDDLES_RE[tw3]; let w3i = CELT_FFT_TWIDDLES_IM[tw3];
 
             let r0 = re0[k];
             let m0 = im0[k];
@@ -2828,23 +2884,15 @@ checkfree fn celt_fft_radix4(re: f32[:], im: f32[:], n: i64, m: i64, step: i64) 
             let r3 = re3[k] * w3r - im3[k] * w3i;
             let m3 = re3[k] * w3i + im3[k] * w3r;
 
-            let s0r = r0 + r2;
-            let s0i = m0 + m2;
-            let s1r = r0 - r2;
-            let s1i = m0 - m2;
-            let s2r = r1 + r3;
-            let s2i = m1 + m3;
-            let s3r = r1 - r3;
-            let s3i = m1 - m3;
+            let s0r = r0 + r2; let s0i = m0 + m2;
+            let s1r = r0 - r2; let s1i = m0 - m2;
+            let s2r = r1 + r3; let s2i = m1 + m3;
+            let s3r = r1 - r3; let s3i = m1 - m3;
 
-            re0[k] = s0r + s2r;
-            im0[k] = s0i + s2i;
-            re2[k] = s0r - s2r;
-            im2[k] = s0i - s2i;
-            re1[k] = s1r + s3i;
-            im1[k] = s1i - s3r;
-            re3[k] = s1r - s3i;
-            im3[k] = s1i + s3r;
+            re0[k] = s0r + s2r; im0[k] = s0i + s2i;
+            re2[k] = s0r - s2r; im2[k] = s0i - s2i;
+            re1[k] = s1r + s3i; im1[k] = s1i - s3r;
+            re3[k] = s1r - s3i; im3[k] = s1i + s3r;
 
             tw1 += step;
             tw2 += step2;
@@ -2854,47 +2902,43 @@ checkfree fn celt_fft_radix4(re: f32[:], im: f32[:], n: i64, m: i64, step: i64) 
     }
 }
 
-// Specialized `checkfree` radix-4 stage (`m == 15`, `step == 8`, zero inner-loop guards).
-checkfree fn celt_fft_radix4_m15_s8(re: f32[:], im: f32[:], n: i64) {
-    guard n >= 0 && n <= re.len && n <= im.len else { return; }
+// Specialized `checkfree` radix-4 stage (`m == 15`, `step == 8`, single-buffer `buf[0..960]`, zero aliasing).
+checkfree fn celt_fft_radix4_m15_s8(buf: f32[:], n: i64) {
+    guard n >= 0 && n <= 480 && buf.len >= 960 else { return; }
     var base: i64 = 0;
-    while base + 60 <= n {
-        let re0 = re[base..base + 15];
-        let im0 = im[base..base + 15];
-        let re1 = re[base + 15..base + 30];
-        let im1 = im[base + 15..base + 30];
-        let re2 = re[base + 30..base + 45];
-        let im2 = im[base + 30..base + 45];
-        let re3 = re[base + 45..base + 60];
-        let im3 = im[base + 45..base + 60];
+    while base >= 0 && base + 60 <= n {
+        let b1 = base + 15;
+        let b2 = base + 30;
+        let b3 = base + 45;
+        let b4 = base + 60;
+        let bi0 = 480 + base;
+        let bi1 = 480 + b1;
+        let bi2 = 480 + b2;
+        let bi3 = 480 + b3;
+        let bi4 = 480 + b4;
+        guard base >= 0 && b1 >= base && b2 >= b1 && b3 >= b2 && b4 >= b3 && b4 <= buf.len else { break; }
+        guard bi0 >= 480 && bi1 >= bi0 && bi2 >= bi1 && bi3 >= bi2 && bi4 >= bi3 && bi4 <= buf.len else { break; }
+        let re0 = buf[base..b1]; let im0 = buf[bi0..bi1];
+        let re1 = buf[b1..b2];   let im1 = buf[bi1..bi2];
+        let re2 = buf[b2..b3];   let im2 = buf[bi2..bi3];
+        let re3 = buf[b3..b4];   let im3 = buf[bi3..bi4];
         guard re0.len >= 15 && im0.len >= 15 && re1.len >= 15 && im1.len >= 15 else { break; }
         guard re2.len >= 15 && im2.len >= 15 && re3.len >= 15 && im3.len >= 15 else { break; }
 
-        let p0r = re0[0] + re2[0];
-        let p0i = im0[0] + im2[0];
-        let p1r = re0[0] - re2[0];
-        let p1i = im0[0] - im2[0];
-        let p2r = re1[0] + re3[0];
-        let p2i = im1[0] + im3[0];
-        let p3r = re1[0] - re3[0];
-        let p3i = im1[0] - im3[0];
-        re0[0] = p0r + p2r;
-        im0[0] = p0i + p2i;
-        re2[0] = p0r - p2r;
-        im2[0] = p0i - p2i;
-        re1[0] = p1r + p3i;
-        im1[0] = p1i - p3r;
-        re3[0] = p1r - p3i;
-        im3[0] = p1i + p3r;
+        let p0r = re0[0] + re2[0]; let p0i = im0[0] + im2[0];
+        let p1r = re0[0] - re2[0]; let p1i = im0[0] - im2[0];
+        let p2r = re1[0] + re3[0]; let p2i = im1[0] + im3[0];
+        let p3r = re1[0] - re3[0]; let p3i = im1[0] - im3[0];
+        re0[0] = p0r + p2r; im0[0] = p0i + p2i;
+        re2[0] = p0r - p2r; im2[0] = p0i - p2i;
+        re1[0] = p1r + p3i; im1[0] = p1i - p3r;
+        re3[0] = p1r - p3i; im3[0] = p1i + p3r;
 
         for j in 14 {
             let k = j + 1;
-            let w1r = CELT_TW_R4_M15_W1R[j];
-            let w1i = CELT_TW_R4_M15_W1I[j];
-            let w2r = CELT_TW_R4_M15_W2R[j];
-            let w2i = CELT_TW_R4_M15_W2I[j];
-            let w3r = CELT_TW_R4_M15_W3R[j];
-            let w3i = CELT_TW_R4_M15_W3I[j];
+            let w1r = CELT_TW_R4_M15_W1R[j]; let w1i = CELT_TW_R4_M15_W1I[j];
+            let w2r = CELT_TW_R4_M15_W2R[j]; let w2i = CELT_TW_R4_M15_W2I[j];
+            let w3r = CELT_TW_R4_M15_W3R[j]; let w3i = CELT_TW_R4_M15_W3I[j];
 
             let r0 = re0[k];
             let m0 = im0[k];
@@ -2905,46 +2949,41 @@ checkfree fn celt_fft_radix4_m15_s8(re: f32[:], im: f32[:], n: i64) {
             let r3 = re3[k] * w3r - im3[k] * w3i;
             let m3 = re3[k] * w3i + im3[k] * w3r;
 
-            let s0r = r0 + r2;
-            let s0i = m0 + m2;
-            let s1r = r0 - r2;
-            let s1i = m0 - m2;
-            let s2r = r1 + r3;
-            let s2i = m1 + m3;
-            let s3r = r1 - r3;
-            let s3i = m1 - m3;
+            let s0r = r0 + r2; let s0i = m0 + m2;
+            let s1r = r0 - r2; let s1i = m0 - m2;
+            let s2r = r1 + r3; let s2i = m1 + m3;
+            let s3r = r1 - r3; let s3i = m1 - m3;
 
-            re0[k] = s0r + s2r;
-            im0[k] = s0i + s2i;
-            re2[k] = s0r - s2r;
-            im2[k] = s0i - s2i;
-            re1[k] = s1r + s3i;
-            im1[k] = s1i - s3r;
-            re3[k] = s1r - s3i;
-            im3[k] = s1i + s3r;
+            re0[k] = s0r + s2r; im0[k] = s0i + s2i;
+            re2[k] = s0r - s2r; im2[k] = s0i - s2i;
+            re1[k] = s1r + s3i; im1[k] = s1i - s3r;
+            re3[k] = s1r - s3i; im3[k] = s1i + s3r;
         }
         base += 60;
     }
 }
 
-// Specialized `checkfree` radix-2 stage (`m == 60`, `step == 4`, exact 15x4 SSE2 loop).
-checkfree fn celt_fft_radix2_m60_s4(re: f32[:], im: f32[:], n: i64) {
-    guard n >= 0 && n <= re.len && n <= im.len else { return; }
+// Specialized `checkfree` radix-2 stage (`m == 60`, `step == 4`, single-buffer `buf[0..960]`, exact 15x4 SSE2 loop).
+checkfree fn celt_fft_radix2_m60_s4(buf: f32[:], n: i64) {
+    guard n >= 0 && n <= 480 && buf.len >= 960 else { return; }
     var base: i64 = 0;
-    while base + 120 <= n {
-        let re0 = re[base..base + 60];
-        let im0 = im[base..base + 60];
-        let re1 = re[base + 60..base + 120];
-        let im1 = im[base + 60..base + 120];
+    while base >= 0 && base + 120 <= n {
+        let b1 = base + 60;
+        let b2 = base + 120;
+        let bi0 = 480 + base;
+        let bi1 = 480 + b1;
+        let bi2 = 480 + b2;
+        guard base >= 0 && b1 >= base && b2 >= b1 && b2 <= buf.len else { break; }
+        guard bi0 >= 480 && bi1 >= bi0 && bi2 >= bi1 && bi2 <= buf.len else { break; }
+        let re0 = buf[base..b1]; let im0 = buf[bi0..bi1];
+        let re1 = buf[b1..b2];   let im1 = buf[bi1..bi2];
         guard re0.len >= 60 && im0.len >= 60 && re1.len >= 60 && im1.len >= 60 else { break; }
 
         for k in 60 {
             let wr = CELT_TW_R2_M60_RE[k];
             let wi = CELT_TW_R2_M60_IM[k];
-            let ur = re0[k];
-            let ui = im0[k];
-            let vr = re1[k];
-            let vi = im1[k];
+            let ur = re0[k]; let ui = im0[k];
+            let vr = re1[k]; let vi = im1[k];
             let tr = vr * wr - vi * wi;
             let ti = vr * wi + vi * wr;
             re0[k] = ur + tr;
@@ -2956,85 +2995,62 @@ checkfree fn celt_fft_radix2_m60_s4(re: f32[:], im: f32[:], n: i64) {
     }
 }
 
-// Specialized `checkfree` final radix-4 stage for `n == 480` (`m == 120`, `step == 1`, exact 30x4 SSE2 loop).
-checkfree fn celt_fft_radix4_m120_s1(re: f32[:], im: f32[:]) {
-    guard re.len >= 480 && im.len >= 480 else { return; }
-    let re0 = re[0..120];
-    let im0 = im[0..120];
-    let re1 = re[120..240];
-    let im1 = im[120..240];
-    let re2 = re[240..360];
-    let im2 = im[240..360];
-    let re3 = re[360..480];
-    let im3 = im[360..480];
-    guard re0.len >= 120 && im0.len >= 120 && re1.len >= 120 && im1.len >= 120 else { return; }
-    guard re2.len >= 120 && im2.len >= 120 && re3.len >= 120 && im3.len >= 120 else { return; }
-
+// Specialized `checkfree` final radix-4 stage for `n == 480` (`m == 120`, `step == 1`, single-buffer SSE2 loop).
+checkfree fn celt_fft_radix4_m120_s1(buf: f32[:]) {
+    guard buf.len >= 960 else { return; }
     for k in 120 {
-        let w1r = CELT_FFT_TWIDDLES_RE[k];
-        let w1i = CELT_FFT_TWIDDLES_IM[k];
-        let w2r = CELT_TW_R4_M120_W2R[k];
-        let w2i = CELT_TW_R4_M120_W2I[k];
-        let w3r = CELT_TW_R4_M120_W3R[k];
-        let w3i = CELT_TW_R4_M120_W3I[k];
+        let w1r = CELT_FFT_TWIDDLES_RE[k]; let w1i = CELT_FFT_TWIDDLES_IM[k];
+        let w2r = CELT_TW_R4_M120_W2R[k];  let w2i = CELT_TW_R4_M120_W2I[k];
+        let w3r = CELT_TW_R4_M120_W3R[k];  let w3i = CELT_TW_R4_M120_W3I[k];
 
-        let r0 = re0[k];
-        let m0 = im0[k];
-        let r1 = re1[k] * w1r - im1[k] * w1i;
-        let m1 = re1[k] * w1i + im1[k] * w1r;
-        let r2 = re2[k] * w2r - im2[k] * w2i;
-        let m2 = re2[k] * w2i + im2[k] * w2r;
-        let r3 = re3[k] * w3r - im3[k] * w3i;
-        let m3 = re3[k] * w3i + im3[k] * w3r;
+        let b0r = buf[k];       let b0i = buf[480 + k];
+        let b1r = buf[120 + k]; let b1i = buf[600 + k];
+        let b2r = buf[240 + k]; let b2i = buf[720 + k];
+        let b3r = buf[360 + k]; let b3i = buf[840 + k];
 
-        let s0r = r0 + r2;
-        let s0i = m0 + m2;
-        let s1r = r0 - r2;
-        let s1i = m0 - m2;
-        let s2r = r1 + r3;
-        let s2i = m1 + m3;
-        let s3r = r1 - r3;
-        let s3i = m1 - m3;
+        let r1 = b1r * w1r - b1i * w1i; let m1 = b1r * w1i + b1i * w1r;
+        let r2 = b2r * w2r - b2i * w2i; let m2 = b2r * w2i + b2i * w2r;
+        let r3 = b3r * w3r - b3i * w3i; let m3 = b3r * w3i + b3i * w3r;
 
-        re0[k] = s0r + s2r;
-        im0[k] = s0i + s2i;
-        re2[k] = s0r - s2r;
-        im2[k] = s0i - s2i;
-        re1[k] = s1r + s3i;
-        im1[k] = s1i - s3r;
-        re3[k] = s1r - s3i;
-        im3[k] = s1i + s3r;
+        let s0r = b0r + r2; let s0i = b0i + m2;
+        let s1r = b0r - r2; let s1i = b0i - m2;
+        let s2r = r1 + r3;  let s2i = m1 + m3;
+        let s3r = r1 - r3;  let s3i = m1 - m3;
+
+        buf[k] = s0r + s2r;       buf[480 + k] = s0i + s2i;
+        buf[240 + k] = s0r - s2r; buf[720 + k] = s0i - s2i;
+        buf[120 + k] = s1r + s3i; buf[600 + k] = s1i - s3r;
+        buf[360 + k] = s1r - s3i; buf[840 + k] = s1i + s3r;
     }
 }
 
 // Forward complex mixed-radix Kiss-FFT for CELT sizes `60, 120, 240, 480`.
-fn celt_fft_forward(re: f32[:], im: f32[:], n: i64) {
-    celt_fft_radix5(re, im, n);
-    celt_fft_radix3(re, im, n);
+fn celt_fft_forward(buf: f32[:], n: i64) {
+    celt_fft_radix5(buf, n);
+    celt_fft_radix3(buf, n);
     if n == 480 {
-        celt_fft_radix4_m15_s8(re, im, 480);
-        celt_fft_radix2_m60_s4(re, im, 480);
-        celt_fft_radix4_m120_s1(re, im);
+        celt_fft_radix4_m15_s8(buf, 480);
+        celt_fft_radix2_m60_s4(buf, 480);
+        celt_fft_radix4_m120_s1(buf);
     } else if n == 60 {
-        celt_fft_radix4_m15_s8(re, im, 60);
+        celt_fft_radix4_m15_s8(buf, 60);
     } else if n == 120 {
-        celt_fft_radix2(re, im, n, 15, 16);
-        celt_fft_radix4(re, im, n, 30, 4);
+        celt_fft_radix2(buf, n, 15, 16);
+        celt_fft_radix4(buf, n, 30, 4);
     } else {
-        celt_fft_radix4_m15_s8(re, im, 240);
-        celt_fft_radix4(re, im, n, 60, 2);
+        celt_fft_radix4_m15_s8(buf, 240);
+        celt_fft_radix4(buf, n, 60, 2);
     }
 }
 
 // RFC 6716 / libopus `clt_mdct_backward` with fused post-rotate + TDAC windowing directly into
-// `out[out_off .. out_off + n2 + CELT_OVERLAP]`. Uses caller-supplied `re`/`im` (`>= n4`) scratch buffers.
+// `out[out_off .. out_off + n2 + CELT_OVERLAP]`. Uses caller-supplied single `buf[0..960]` (`[0..480]` re, `[480..960]` im).
 checkfree fn celt_mdct_backward(
     in_spec: const f32[:],
     in_off:  i64,
     stride:  i64,
     n2:      i64,
-    re:      f32[:],
-    im:      f32[:],
+    buf:     f32[:],
     out:     f32[:],
     out_off: i64,
 ) {
@@ -3045,7 +3061,7 @@ checkfree fn celt_mdct_backward(
     guard m2 >= 30 && m2 <= 240 && n4 >= 60 && n4 <= 480 && n2 >= 120 && n2 <= 960 else { return; }
     guard m2 * 2 == n4 && n4 * 2 == n2 else { return; }
     let w_len = n2 + CELT_OVERLAP;
-    guard re.len >= n4 && im.len >= n4 && out_off + w_len <= out.len else { return; }
+    guard buf.len >= 960 && out_off + w_len <= out.len else { return; }
     guard in_off + (n2 - 1) * stride < in_spec.len else { return; }
 
     let tw0 = if n2 == 960 {
@@ -3106,16 +3122,16 @@ checkfree fn celt_mdct_backward(
             let j2 = j * 2;
             let ji = n2 - 1 - j2;
             guard j2 >= 0 && j2 < n2 && ji >= 0 && ji < n2 else { return; }
-            re[i] = s_in[j2];
-            im[i] = s_in[ji];
+            buf[i] = s_in[j2];
+            buf[480 + i] = s_in[ji];
         }
         for i in n4 {
-            let xr = re[i];
-            let xi = im[i];
+            let xr = buf[i];
+            let xi = buf[480 + i];
             let t0 = tw0_br[i];
             let t1 = tw1_br[i];
-            re[i] = xr * t0 - xi * t1;
-            im[i] = xr * t1 + xi * t0;
+            buf[i] = xr * t0 - xi * t1;
+            buf[480 + i] = xr * t1 + xi * t0;
         }
     } else {
         for i in n4 {
@@ -3128,21 +3144,21 @@ checkfree fn celt_mdct_backward(
             let xi = in_spec[i_im];
             let t0 = tw0[j];
             let t1 = tw1[j];
-            re[i] = xr * t0 - xi * t1;
-            im[i] = xr * t1 + xi * t0;
+            buf[i] = xr * t0 - xi * t1;
+            buf[480 + i] = xr * t1 + xi * t0;
         }
     }
 
-    celt_fft_forward(re[..], im[..], n4);
+    celt_fft_forward(buf, n4);
 
     // Decoupled unit-stride post-rotate (`for r in n4` -> SSE2) followed by TDAC windowing into `dst_w[0..w_len]`.
     for r in n4 {
         let t0 = tw0[r];
         let t1 = tw1[r];
-        let rr = re[r];
-        let ii = im[r];
-        re[r] = rr * t0 - ii * t1;
-        im[r] = rr * t1 + ii * t0;
+        let rr = buf[r];
+        let ii = buf[480 + r];
+        buf[r] = rr * t0 - ii * t1;
+        buf[480 + r] = rr * t1 + ii * t0;
     }
 
     let out_end = out_off + w_len;
@@ -3153,8 +3169,8 @@ checkfree fn celt_mdct_backward(
     // Half 1a (`r in 0..30`): both ends fall inside the 120-sample TDAC windows (4 windowed writes).
     for r in 30 {
         guard r < n4 else { return; }
-        let cr = re[r];
-        let ci = im[r];
+        let cr = buf[r];
+        let ci = buf[480 + r];
         let r2 = r * 2;
         let k0 = 59 - r2;
         let k1 = 60 + r2;
@@ -3172,8 +3188,8 @@ checkfree fn celt_mdct_backward(
     // Half 1b (`r in 30..m2`): interior flat-window region (2 direct writes, 2 dead stores skipped).
     for r in 30..m2 {
         guard r < n4 else { return; }
-        let cr = re[r];
-        let ci = im[r];
+        let cr = buf[r];
+        let ci = buf[480 + r];
         let r2 = r * 2;
         let k1 = 60 + r2;
         let k2 = n2 + 59 - r2;
@@ -3188,8 +3204,8 @@ checkfree fn celt_mdct_backward(
     for j in split {
         let r = m2 + j;
         guard r >= 0 && r < n4 else { return; }
-        let cr = re[r];
-        let ci = im[r];
+        let cr = buf[r];
+        let ci = buf[480 + r];
         let rev = n4 - 1 - j * 2;
         let k1 = 60 + rev;
         let k2 = n2 + 59 - rev;
@@ -3201,8 +3217,8 @@ checkfree fn celt_mdct_backward(
     for j in split..m2 {
         let r = m2 + j;
         guard r >= 0 && r < n4 else { return; }
-        let cr = re[r];
-        let ci = im[r];
+        let cr = buf[r];
+        let ci = buf[480 + r];
         let rev = n4 - 1 - j * 2;
         let k0 = 59 - rev;
         let k1 = 60 + rev;
@@ -4159,7 +4175,7 @@ fn celt_decode_frame(
             let short_n = CELT_SHORT_MDCT_SIZE;
             var sb_tmp: f32[240] = [0.0; 240];
             for b in short_blocks {
-                celt_mdct_backward(st.freq[..], b, short_blocks, short_n, st.mdct_re[..], st.mdct_im[..], sb_tmp[..], 0);
+                celt_mdct_backward(st.freq[..], b, short_blocks, short_n, st.mdct_buf[..], sb_tmp[..], 0);
                 let b_off = b * short_n;
                 let pf_b = pf_s[b_off..b_off + short_n + CELT_OVERLAP];
                 for i in (short_n + CELT_OVERLAP) {
@@ -4168,7 +4184,7 @@ fn celt_decode_frame(
             }
         } else {
             // Long block: write IMDCT output directly into `st.postfilter_mem[pf_cur..]` and add TDAC overlap head in-place.
-            celt_mdct_backward(st.freq[..], 0, 1, frame_size, st.mdct_re[..], st.mdct_im[..], st.postfilter_mem[..], pf_cur);
+            celt_mdct_backward(st.freq[..], 0, 1, frame_size, st.mdct_buf[..], st.postfilter_mem[..], pf_cur);
             for i in CELT_OVERLAP {
                 pf_s[i] += ov_s[i];
             }

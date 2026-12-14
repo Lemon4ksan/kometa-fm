@@ -845,13 +845,15 @@ inline fn ac3_dither_next(lfsr: u32&) -> f32 {
     return s16 * (0.70710678 / 32768.0);
 }
 
-// ATSC A/52A Section 7.2.2.1 log-addition of two PSD values (`AC3_LATAB`).
+// ATSC A/52A Section 7.2.2.1 log-addition of two PSD values (`AC3_LATAB`, branchless via `AC3_LATAB[259] == 0`).
 inline fn ac3_logadd(a: i16, b: i16) -> i16 {
-    let diff = if a >= b { a - b } else { b - a };
-    let idx: i64 = (diff as i64) >> 1;
+    let ai: i64 = a;
+    let diff = ai - b;
+    let ad = if diff < 0 { -diff } else { diff };
     let mx = if a >= b { a } else { b };
-    guard idx >= 0 else { return mx + AC3_LATAB[0]; }
-    if idx > 259 { return mx; }
+    var idx: i64 = ad >> 1;
+    if idx > 259 { idx = 259; }
+    guard idx >= 0 && idx < AC3_LATAB.len else { return mx; }
     return mx + AC3_LATAB[idx];
 }
 
@@ -1180,11 +1182,10 @@ checkfree fn ac3_imdct_512_lfe_ola(spec: const f32[:], ola_256: f32[:], out_256:
     }
 }
 
-// Fuses 512-point AC-3 IMDCT + KBD window + OLA directly into `ola_256` and `out_pcm` (`checkfree`).
+// Fuses 512-point AC-3 IMDCT + KBD window + OLA directly into `ola_256` and `out_pcm` (`checkfree`, single `fft_buf[256]`).
 checkfree fn ac3_imdct_512_ola(
     spec:       const f32[:],
-    fft_re:     f32[:],
-    fft_im:     f32[:],
+    fft_buf:    f32[:],
     time_tmp:   f32[:],
     ola_256:    f32[:],
     out_pcm:    f32[:],
@@ -1192,7 +1193,7 @@ checkfree fn ac3_imdct_512_ola(
     out_ch:     i64,
     post_scale: f32,
 ) {
-    guard spec.len >= 256 && fft_re.len >= 128 && fft_im.len >= 128 && time_tmp.len >= 256 && ola_256.len >= 256 else {
+    guard spec.len >= 256 && fft_buf.len >= 256 && time_tmp.len >= 256 && ola_256.len >= 256 else {
         return;
     }
     guard out_ch > 0 && ch_slot >= 0 && ch_slot < out_ch && out_pcm.len >= 256 * out_ch else { return; }
@@ -1200,31 +1201,32 @@ checkfree fn ac3_imdct_512_ola(
     for j in 128 {
         let r: i64 = (AC3_BITREV_128[j] as i64) & 127;
         let r2 = r << 1;
-        fft_re[j] = spec[r2];
-        fft_im[j] = -spec[(255 - r2) & 255];
+        fft_buf[j] = spec[r2];
+        fft_buf[128 + j] = -spec[(255 - r2) & 255];
     }
     for j in 128 {
-        let xr = fft_re[j];
-        let xi = fft_im[j];
+        let xr = fft_buf[j];
+        let xi = fft_buf[128 + j];
         let tr = AC3_TW_RE_128_BR[j];
         let ti = AC3_TW_IM_128_BR[j];
-        fft_re[j] = xr * tr - xi * ti;
-        fft_im[j] = xr * ti + xi * tr;
+        fft_buf[j] = xr * tr - xi * ti;
+        fft_buf[128 + j] = xr * ti + xi * tr;
     }
     for grp in 32 {
         let j = grp * 4;
-        let x0r = fft_re[j];     let x0i = fft_im[j];
-        let x1r = fft_re[j + 1]; let x1i = fft_im[j + 1];
-        let x2r = fft_re[j + 2]; let x2i = fft_im[j + 2];
-        let x3r = fft_re[j + 3]; let x3i = fft_im[j + 3];
+        let ij = 128 + j;
+        let x0r = fft_buf[j];     let x0i = fft_buf[ij];
+        let x1r = fft_buf[j + 1]; let x1i = fft_buf[ij + 1];
+        let x2r = fft_buf[j + 2]; let x2i = fft_buf[ij + 2];
+        let x3r = fft_buf[j + 3]; let x3i = fft_buf[ij + 3];
         let a0r = x0r + x1r; let a0i = x0i + x1i;
         let a1r = x0r - x1r; let a1i = x0i - x1i;
         let a2r = x2r + x3r; let a2i = x2i + x3i;
         let a3r = x2r - x3r; let a3i = x2i - x3i;
-        fft_re[j] = a0r + a2r;     fft_im[j] = a0i + a2i;
-        fft_re[j + 1] = a1r - a3i; fft_im[j + 1] = a1i + a3r;
-        fft_re[j + 2] = a0r - a2r; fft_im[j + 2] = a0i - a2i;
-        fft_re[j + 3] = a1r + a3i; fft_im[j + 3] = a1i - a3r;
+        fft_buf[j] = a0r + a2r;     fft_buf[ij] = a0i + a2i;
+        fft_buf[j + 1] = a1r - a3i; fft_buf[ij + 1] = a1i + a3r;
+        fft_buf[j + 2] = a0r - a2r; fft_buf[ij + 2] = a0i - a2i;
+        fft_buf[j + 3] = a1r + a3i; fft_buf[ij + 3] = a1i - a3r;
     }
 
     // Inline Stage 3+4 (`half = 4, grp = 16`): 8 blocks x 4 contiguous lanes.
@@ -1234,10 +1236,14 @@ checkfree fn ac3_imdct_512_ola(
             let w1r = AC3_S34_W1R[k]; let w1i = AC3_S34_W1I[k];
             let w2r = AC3_S34_W2R[k]; let w2i = AC3_S34_W2I[k];
             let w3r = AC3_S34_W3R[k]; let w3i = AC3_S34_W3I[k];
-            let u0r = fft_re[b16 + k];      let u0i = fft_im[b16 + k];
-            let v1r = fft_re[b16 + 4 + k];  let v1i = fft_im[b16 + 4 + k];
-            let v2r = fft_re[b16 + 8 + k];  let v2i = fft_im[b16 + 8 + k];
-            let v3r = fft_re[b16 + 12 + k]; let v3i = fft_im[b16 + 12 + k];
+            let i0 = b16 + k; let m0 = 128 + i0;
+            let i1 = i0 + 4;  let m1 = m0 + 4;
+            let i2 = i0 + 8;  let m2 = m0 + 8;
+            let i3 = i0 + 12; let m3 = m0 + 12;
+            let u0r = fft_buf[i0]; let u0i = fft_buf[m0];
+            let v1r = fft_buf[i1]; let v1i = fft_buf[m1];
+            let v2r = fft_buf[i2]; let v2i = fft_buf[m2];
+            let v3r = fft_buf[i3]; let v3i = fft_buf[m3];
             let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
             let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
             let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
@@ -1245,31 +1251,28 @@ checkfree fn ac3_imdct_512_ola(
             let c1r = u0r - t2r; let c1i = u0i - t2i;
             let c2r = t1r + t3r; let c2i = t1i + t3i;
             let c3r = t1r - t3r; let c3i = t1i - t3i;
-            fft_re[b16 + k] = c0r + c2r;      fft_im[b16 + k] = c0i + c2i;
-            fft_re[b16 + 8 + k] = c0r - c2r;  fft_im[b16 + 8 + k] = c0i - c2i;
-            fft_re[b16 + 4 + k] = c1r - c3i;  fft_im[b16 + 4 + k] = c1i + c3r;
-            fft_re[b16 + 12 + k] = c1r + c3i; fft_im[b16 + 12 + k] = c1i - c3r;
+            fft_buf[i0] = c0r + c2r; fft_buf[m0] = c0i + c2i;
+            fft_buf[i2] = c0r - c2r; fft_buf[m2] = c0i - c2i;
+            fft_buf[i1] = c1r - c3i; fft_buf[m1] = c1i + c3r;
+            fft_buf[i3] = c1r + c3i; fft_buf[m3] = c1i - c3r;
         }
     }
 
     // Inline Stage 5+6 (`half = 16, grp = 64`): 2 blocks x 16 contiguous lanes.
     for blk in 2 {
         let base = blk * 64;
-        let b16 = base + 16;
-        let b32 = base + 32;
-        let b48 = base + 48;
         for k in 16 {
             let w1r = AC3_R4_TW64[k];      let w1i = AC3_R4_TW64[16 + k];
             let w2r = AC3_R4_TW64[32 + k]; let w2i = AC3_R4_TW64[48 + k];
             let w3r = AC3_R4_TW64[64 + k]; let w3i = AC3_R4_TW64[80 + k];
-            let i0 = base + k;
-            let i1 = b16 + k;
-            let i2 = b32 + k;
-            let i3 = b48 + k;
-            let u0r = fft_re[i0]; let u0i = fft_im[i0];
-            let v1r = fft_re[i1]; let v1i = fft_im[i1];
-            let v2r = fft_re[i2]; let v2i = fft_im[i2];
-            let v3r = fft_re[i3]; let v3i = fft_im[i3];
+            let i0 = base + k; let m0 = 128 + i0;
+            let i1 = i0 + 16;  let m1 = m0 + 16;
+            let i2 = i0 + 32;  let m2 = m0 + 32;
+            let i3 = i0 + 48;  let m3 = m0 + 48;
+            let u0r = fft_buf[i0]; let u0i = fft_buf[m0];
+            let v1r = fft_buf[i1]; let v1i = fft_buf[m1];
+            let v2r = fft_buf[i2]; let v2i = fft_buf[m2];
+            let v3r = fft_buf[i3]; let v3i = fft_buf[m3];
             let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
             let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
             let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
@@ -1277,18 +1280,18 @@ checkfree fn ac3_imdct_512_ola(
             let c1r = u0r - t2r; let c1i = u0i - t2i;
             let c2r = t1r + t3r; let c2i = t1i + t3i;
             let c3r = t1r - t3r; let c3i = t1i - t3i;
-            fft_re[i0] = c0r + c2r; fft_im[i0] = c0i + c2i;
-            fft_re[i2] = c0r - c2r; fft_im[i2] = c0i - c2i;
-            fft_re[i1] = c1r - c3i; fft_im[i1] = c1i + c3r;
-            fft_re[i3] = c1r + c3i; fft_im[i3] = c1i - c3r;
+            fft_buf[i0] = c0r + c2r; fft_buf[m0] = c0i + c2i;
+            fft_buf[i2] = c0r - c2r; fft_buf[m2] = c0i - c2i;
+            fft_buf[i1] = c1r - c3i; fft_buf[m1] = c1i + c3r;
+            fft_buf[i3] = c1r + c3i; fft_buf[m3] = c1i - c3r;
         }
     }
 
     // Decoupled unit-stride Stage 7 + Post-Twiddle (`for r in 64` -> 16x 4-wide SSE2 vectors).
-    let u_re = fft_re[0..64];
-    let u_im = fft_im[0..64];
-    let v_re = fft_re[64..128];
-    let v_im = fft_im[64..128];
+    let u_re = fft_buf[0..64];
+    let v_re = fft_buf[64..128];
+    let u_im = fft_buf[128..192];
+    let v_im = fft_buf[192..256];
     let is_neg2 = post_scale == -2.0;
     let w_tab = if is_neg2 { AC3_WIN_256_NEG2[..] } else { AC3_WIN_256[..] };
     let w_rev = if is_neg2 { AC3_WIN_256_NEG2_REV[..] } else { AC3_WIN_256_REV[..] };
@@ -1347,27 +1350,14 @@ checkfree fn ac3_imdct_512_ola(
         for r in 64 {
             let r2 = (r << 1) & 126;
             let k = (63 - r) & 63;
-            let i = 128 + r2;
-            let i1 = i + 1;
-            guard r2 >= 0 && r2 < 127 && i >= 128 && i1 < 256 && k >= 0 && k < 64 else { return; }
-            let vr_r = v_re[r];
-            let vr_k = v_re[k];
-            let vi_r = v_im[r];
-            let vi_k = v_im[k];
-            let ur_r = u_re[r];
-            let ur_k = u_re[k];
-            let ui_r = u_im[r];
-            let ui_k = u_im[k];
-            out_pcm[r2] = ola_256[r2] + vr_r * w_tab[r2];
-            out_pcm[r2 + 1] = ola_256[r2 + 1] + ui_k * w_tab[r2 + 1];
-            out_pcm[i] = ola_256[i] - ui_r * w_tab[i];
-            out_pcm[i1] = ola_256[i1] - vr_k * w_tab[i1];
-            ola_256[r2] = -vi_r * w_rev[r2];
-            ola_256[r2 + 1] = -ur_k * w_rev[r2 + 1];
-            ola_256[i] = -ur_r * w_rev[i];
-            ola_256[i1] = -vi_k * w_rev[i1];
+            out_pcm[r2] = v_re[r];
+            out_pcm[r2 + 1] = u_im[k];
+            out_pcm[128 + r2] = -u_im[r];
+            out_pcm[128 + r2 + 1] = -v_re[k];
         }
-        return;
+        for i in 256 {
+            out_pcm[i] = ola_256[i] + out_pcm[i] * w_tab[i];
+        }
     } else {
         for r in 64 {
             let r2 = (r << 1) & 126;
@@ -1555,19 +1545,17 @@ checkfree fn ac3_imdct_512_ola_4ch(
         let ri = (255 - r2) & 255;
         let tr = AC3_TW_RE_128_BR[j];
         let ti = AC3_TW_IM_128_BR[j];
-        let x0r = sp0[r2]; let x0i = -sp0[ri];
-        let x1r = sp1[r2]; let x1i = -sp1[ri];
-        let x2r = sp2[r2]; let x2i = -sp2[ri];
-        let x3r = sp3[r2]; let x3i = -sp3[ri];
+        let xr: f32[4] = [sp0[r2], sp1[r2], sp2[r2], sp3[r2]];
+        let xi: f32[4] = [-sp0[ri], -sp1[ri], -sp2[ri], -sp3[ri]];
         let j8 = j * 8;
         let j8_e = j8 + 8;
         guard j8 >= 0 && j8 <= j8_e && j8_e <= work.len else { break; }
         let w = work[j8..j8_e];
         guard w.len >= 8 else { break; }
-        w[0] = x0r * tr - x0i * ti; w[4] = x0r * ti + x0i * tr;
-        w[1] = x1r * tr - x1i * ti; w[5] = x1r * ti + x1i * tr;
-        w[2] = x2r * tr - x2i * ti; w[6] = x2r * ti + x2i * tr;
-        w[3] = x3r * tr - x3i * ti; w[7] = x3r * ti + x3i * tr;
+        for c in 4 {
+            w[c] = xr[c] * tr - xi[c] * ti;
+            w[4 + c] = xr[c] * ti + xi[c] * tr;
+        }
     }
 
     ac3_imdct_512_4ch_fft(work);
@@ -1596,50 +1584,60 @@ checkfree fn ac3_imdct_512_ola_4ch(
         guard ur >= 0 && ur + 8 <= work.len && vr >= 0 && vr + 8 <= work.len else { break; }
         guard uk >= 0 && uk + 8 <= work.len && vk >= 0 && vk + 8 <= work.len else { break; }
 
-        let w0 = AC3_WIN_256_NEG2[r2];
-        let w1 = AC3_WIN_256_NEG2[r2 + 1];
-        let w2 = AC3_WIN_256_NEG2[i];
-        let w3 = AC3_WIN_256_NEG2[i1];
-        let wr0 = AC3_WIN_256_NEG2_REV[r2];
-        let wr1 = AC3_WIN_256_NEG2_REV[r2 + 1];
-        let wr2 = AC3_WIN_256_NEG2_REV[i];
-        let wr3 = AC3_WIN_256_NEG2_REV[i1];
+        let a0 = work[vr];     let b0 = work[uk + 4]; let c0 = -work[ur + 4]; let e0 = -work[vk];
+        let a1 = work[vr + 1]; let b1 = work[uk + 5]; let c1 = -work[ur + 5]; let e1 = -work[vk + 1];
+        let a2 = work[vr + 2]; let b2 = work[uk + 6]; let c2 = -work[ur + 6]; let e2 = -work[vk + 2];
+        let a3 = work[vr + 3]; let b3 = work[uk + 7]; let c3 = -work[ur + 7]; let e3 = -work[vk + 3];
+        out0[r2] = a0; out0[r2 + 1] = b0; out0[i] = c0; out0[i1] = e0;
+        out1[r2] = a1; out1[r2 + 1] = b1; out1[i] = c1; out1[i1] = e1;
+        out2[r2] = a2; out2[r2 + 1] = b2; out2[i] = c2; out2[i1] = e2;
+        out3[r2] = a3; out3[r2 + 1] = b3; out3[i] = c3; out3[i1] = e3;
+    }
+    for i in 256 {
+        out0[i] = ola0[i] + out0[i] * AC3_WIN_256_NEG2[i];
+    }
+    for i in 256 {
+        out1[i] = ola1[i] + out1[i] * AC3_WIN_256_NEG2[i];
+    }
+    for i in 256 {
+        out2[i] = ola2[i] + out2[i] * AC3_WIN_256_NEG2[i];
+    }
+    for i in 256 {
+        out3[i] = ola3[i] + out3[i] * AC3_WIN_256_NEG2[i];
+    }
+    for r in 64 {
+        let r2 = (r << 1) & 126;
+        let i = 128 + r2;
+        let i1 = i + 1;
+        let k = (63 - r) & 63;
+        let ur = r * 8;
+        let vr = (64 + r) * 8;
+        let uk = k * 8;
+        let vk = (64 + k) * 8;
+        guard r2 >= 0 && r2 < 255 && i >= 0 && i1 >= 0 && i1 < 256 else { break; }
+        guard ur >= 0 && ur + 8 <= work.len && vr >= 0 && vr + 8 <= work.len else { break; }
+        guard uk >= 0 && uk + 8 <= work.len && vk >= 0 && vk + 8 <= work.len else { break; }
 
-        let vr0r = work[vr];     let vr0i = work[vr + 4];
-        let uk0r = work[uk];     let uk0i = work[uk + 4];
-        let ur0r = work[ur];     let ur0i = work[ur + 4];
-        let vk0r = work[vk];     let vk0i = work[vk + 4];
-        out0[r2] = ola0[r2] + vr0r * w0;         ola0[r2] = -vr0i * wr0;
-        out0[r2 + 1] = ola0[r2 + 1] + uk0i * w1; ola0[r2 + 1] = -uk0r * wr1;
-        out0[i] = ola0[i] - ur0i * w2;           ola0[i] = -ur0r * wr2;
-        out0[i1] = ola0[i1] - vk0r * w3;         ola0[i1] = -vk0i * wr3;
-
-        let vr1r = work[vr + 1]; let vr1i = work[vr + 5];
-        let uk1r = work[uk + 1]; let uk1i = work[uk + 5];
-        let ur1r = work[ur + 1]; let ur1i = work[ur + 5];
-        let vk1r = work[vk + 1]; let vk1i = work[vk + 5];
-        out1[r2] = ola1[r2] + vr1r * w0;         ola1[r2] = -vr1i * wr0;
-        out1[r2 + 1] = ola1[r2 + 1] + uk1i * w1; ola1[r2 + 1] = -uk1r * wr1;
-        out1[i] = ola1[i] - ur1i * w2;           ola1[i] = -ur1r * wr2;
-        out1[i1] = ola1[i1] - vk1r * w3;         ola1[i1] = -vk1i * wr3;
-
-        let vr2r = work[vr + 2]; let vr2i = work[vr + 6];
-        let uk2r = work[uk + 2]; let uk2i = work[uk + 6];
-        let ur2r = work[ur + 2]; let ur2i = work[ur + 6];
-        let vk2r = work[vk + 2]; let vk2i = work[vk + 6];
-        out2[r2] = ola2[r2] + vr2r * w0;         ola2[r2] = -vr2i * wr0;
-        out2[r2 + 1] = ola2[r2 + 1] + uk2i * w1; ola2[r2 + 1] = -uk2r * wr1;
-        out2[i] = ola2[i] - ur2i * w2;           ola2[i] = -ur2r * wr2;
-        out2[i1] = ola2[i1] - vk2r * w3;         ola2[i1] = -vk2i * wr3;
-
-        let vr3r = work[vr + 3]; let vr3i = work[vr + 7];
-        let uk3r = work[uk + 3]; let uk3i = work[uk + 7];
-        let ur3r = work[ur + 3]; let ur3i = work[ur + 7];
-        let vk3r = work[vk + 3]; let vk3i = work[vk + 7];
-        out3[r2] = ola3[r2] + vr3r * w0;         ola3[r2] = -vr3i * wr0;
-        out3[r2 + 1] = ola3[r2 + 1] + uk3i * w1; ola3[r2 + 1] = -uk3r * wr1;
-        out3[i] = ola3[i] - ur3i * w2;           ola3[i] = -ur3r * wr2;
-        out3[i1] = ola3[i1] - vk3r * w3;         ola3[i1] = -vk3i * wr3;
+        let a0 = -work[vr + 4]; let b0 = -work[uk];     let c0 = -work[ur];     let e0 = -work[vk + 4];
+        let a1 = -work[vr + 5]; let b1 = -work[uk + 1]; let c1 = -work[ur + 1]; let e1 = -work[vk + 5];
+        let a2 = -work[vr + 6]; let b2 = -work[uk + 2]; let c2 = -work[ur + 2]; let e2 = -work[vk + 6];
+        let a3 = -work[vr + 7]; let b3 = -work[uk + 3]; let c3 = -work[ur + 3]; let e3 = -work[vk + 7];
+        ola0[r2] = a0; ola0[r2 + 1] = b0; ola0[i] = c0; ola0[i1] = e0;
+        ola1[r2] = a1; ola1[r2 + 1] = b1; ola1[i] = c1; ola1[i1] = e1;
+        ola2[r2] = a2; ola2[r2 + 1] = b2; ola2[i] = c2; ola2[i1] = e2;
+        ola3[r2] = a3; ola3[r2 + 1] = b3; ola3[i] = c3; ola3[i1] = e3;
+    }
+    for i in 256 {
+        ola0[i] *= AC3_WIN_256_NEG2_REV[i];
+    }
+    for i in 256 {
+        ola1[i] *= AC3_WIN_256_NEG2_REV[i];
+    }
+    for i in 256 {
+        ola2[i] *= AC3_WIN_256_NEG2_REV[i];
+    }
+    for i in 256 {
+        ola3[i] *= AC3_WIN_256_NEG2_REV[i];
     }
 }
 
@@ -2049,8 +2047,7 @@ checkfree fn ac3_bit_alloc(
     if start == 0 {
         guard lim28 >= 0 && lim28 <= mask.len && lim28 <= psd.len && lim28 <= bap.len else { return; }
         for bnd in lim28 {
-            var mv: i32 = mask[bnd] - snroffst - floor;
-            if mv < 0 { mv = 0; }
+            let mv = max(mask[bnd] - snroffst - floor, 0);
             let qm: i32 = (mv & 0x1FE0) + floor;
             var addr: i64 = (psd[bnd] - qm) >> 5;
             if addr < 0 { addr = 0; }
@@ -2064,8 +2061,7 @@ checkfree fn ac3_bit_alloc(
         let k0 = if start > b_s { start } else { b_s };
         let k1 = if end_bin < b_e { end_bin } else { b_e };
         guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
-        var mv: i32 = mask[bnd] - snroffst - floor;
-        if mv < 0 { mv = 0; }
+        let mv = max(mask[bnd] - snroffst - floor, 0);
         let qm: i32 = (mv & 0x1FE0) + floor;
         for k in k0..k1 {
             var addr: i64 = (psd[k] - qm) >> 5;
@@ -2151,6 +2147,21 @@ fn ac3_read_mant(br: BitReader&, src: const u8[:], mg: Ac3MantGroups&, bap: u8) 
     return sval / denom, CodecError.None;
 }
 
+// Cold EOF byte-by-byte refill helper extracted to keep `ac3_leaf_refill` tiny and single-block.
+checkfree fn ac3_leaf_refill_tail(bpos: i64&, bbuf: u64&, bcnt: i32&, src: const u8[:]) {
+    var bp2 = bpos;
+    while bcnt <= 56 {
+        if bp2 < 0 || bp2 >= src.len {
+            break;
+        }
+        let b: u64 = src[bp2];
+        bbuf |= b << ((56 - bcnt) as! u64);
+        bcnt += 8;
+        bp2 += 1;
+    }
+    bpos = bp2;
+}
+
 // Inline zero-call MSB-first refill helper for leaf mantissa/exponent loops.
 checkfree inline fn ac3_leaf_refill(bpos: i64&, bbuf: u64&, bcnt: i32&, src: const u8[:]) {
     let bp = bpos;
@@ -2161,17 +2172,7 @@ checkfree inline fn ac3_leaf_refill(bpos: i64&, bbuf: u64&, bcnt: i32&, src: con
         bcnt += 32;
         bpos = bp + 4;
     } else {
-        var bp2 = bp;
-        while bcnt <= 56 {
-            if bp2 < 0 || bp2 >= src.len {
-                break;
-            }
-            let b: u64 = src[bp2];
-            bbuf |= b << ((56 - bcnt) as! u64);
-            bcnt += 8;
-            bp2 += 1;
-        }
-        bpos = bp2;
+        ac3_leaf_refill_tail(bpos, bbuf, bcnt, src);
     }
 }
 
@@ -2242,10 +2243,7 @@ checkfree fn ac3_decode_mantissas_ch(
         }
         match b {
             1 => {
-                while b1_c == 0 && k >= 0 && k + 2 < end_bin && k < 254 && bap[k] == 1 && bap[k + 1] == 1 && bap[k + 2] == 1 {
-                    if bcnt < 5 {
-                        ac3_leaf_refill(bpos, bbuf, bcnt, src);
-                    }
+                if b1_c == 0 && k + 2 < end_bin && k + 2 < 256 && bap[k + 1] == 1 && bap[k + 2] == 1 {
                     guard bcnt >= 5 else { return CodecError.NeedMoreInput; }
                     let v: i64 = (bbuf >> 59) as! i64;
                     bbuf <<= 5;
@@ -2255,12 +2253,7 @@ checkfree fn ac3_decode_mantissas_ch(
                     specs[k + 1] = AC3_BAP1_1[v] * AC3_INV_POW2[(exps[k + 1] as i64) & 31];
                     specs[k + 2] = AC3_BAP1_2[v] * AC3_INV_POW2[(exps[k + 2] as i64) & 31];
                     k += 3;
-                }
-                if k < 0 || k >= end_bin || k >= 256 || bap[k] != 1 {
                     continue;
-                }
-                if bcnt < 5 {
-                    ac3_leaf_refill(bpos, bbuf, bcnt, src);
                 }
                 var m: f32 = 0.0;
                 if b1_c == 0 {
@@ -2284,10 +2277,7 @@ checkfree fn ac3_decode_mantissas_ch(
                 k += 1;
             },
             2 => {
-                while b2_c == 0 && k >= 0 && k + 2 < end_bin && k < 254 && bap[k] == 2 && bap[k + 1] == 2 && bap[k + 2] == 2 {
-                    if bcnt < 7 {
-                        ac3_leaf_refill(bpos, bbuf, bcnt, src);
-                    }
+                if b2_c == 0 && k + 2 < end_bin && k + 2 < 256 && bap[k + 1] == 2 && bap[k + 2] == 2 {
                     guard bcnt >= 7 else { return CodecError.NeedMoreInput; }
                     let v: i64 = (bbuf >> 57) as! i64;
                     bbuf <<= 7;
@@ -2297,12 +2287,7 @@ checkfree fn ac3_decode_mantissas_ch(
                     specs[k + 1] = AC3_BAP2_1[v] * AC3_INV_POW2[(exps[k + 1] as i64) & 31];
                     specs[k + 2] = AC3_BAP2_2[v] * AC3_INV_POW2[(exps[k + 2] as i64) & 31];
                     k += 3;
-                }
-                if k < 0 || k >= end_bin || k >= 256 || bap[k] != 2 {
                     continue;
-                }
-                if bcnt < 7 {
-                    ac3_leaf_refill(bpos, bbuf, bcnt, src);
                 }
                 var m: f32 = 0.0;
                 if b2_c == 0 {
@@ -2335,10 +2320,7 @@ checkfree fn ac3_decode_mantissas_ch(
                 k += 1;
             },
             4 => {
-                while b4_c == 0 && k >= 0 && k + 1 < end_bin && k < 255 && bap[k] == 4 && bap[k + 1] == 4 {
-                    if bcnt < 7 {
-                        ac3_leaf_refill(bpos, bbuf, bcnt, src);
-                    }
+                if b4_c == 0 && k + 1 < end_bin && k + 1 < 256 && bap[k + 1] == 4 {
                     guard bcnt >= 7 else { return CodecError.NeedMoreInput; }
                     let v: i64 = (bbuf >> 57) as! i64;
                     bbuf <<= 7;
@@ -2347,12 +2329,7 @@ checkfree fn ac3_decode_mantissas_ch(
                     specs[k] = AC3_BAP4_0[v] * AC3_INV_POW2[(exps[k] as i64) & 31];
                     specs[k + 1] = AC3_BAP4_1[v] * AC3_INV_POW2[(exps[k + 1] as i64) & 31];
                     k += 2;
-                }
-                if k < 0 || k >= end_bin || k >= 256 || bap[k] != 4 {
                     continue;
-                }
-                if bcnt < 7 {
-                    ac3_leaf_refill(bpos, bbuf, bcnt, src);
                 }
                 var m: f32 = 0.0;
                 if b4_c == 0 {
@@ -2383,22 +2360,14 @@ checkfree fn ac3_decode_mantissas_ch(
             _ => {
                 let b_i64: i64 = b;
                 guard b_i64 >= 6 && b_i64 <= 15 else { return CodecError.CorruptedBitstream; }
-                let bits:  i32 = AC3_QNT_BITS[b_i64];
-                let shift: u64 = (64 - bits) as! u64;
-                let b_u64: u64 = bits as! u64;
-                let bias:  i64 = bits - 1;
-                while k < end_bin && k >= 0 && k < 256 && bap[k] == b {
-                    if bcnt < bits {
-                        ac3_leaf_refill(bpos, bbuf, bcnt, src);
-                    }
-                    guard bcnt >= bits else { return CodecError.NeedMoreInput; }
-                    let sval = ((bbuf as! i64) >> shift) as! i32;
-                    bbuf <<= b_u64;
-                    bcnt -= bits;
-                    let e: i64 = exps[k];
-                    specs[k] = sval * AC3_MANT_POW2[(e + bias) & 63];
-                    k += 1;
-                }
+                let bits: i32 = AC3_QNT_BITS[b_i64];
+                guard bcnt >= bits else { return CodecError.NeedMoreInput; }
+                let sval = ((bbuf as! i64) >> ((64 - bits) as! u64)) as! i32;
+                bbuf <<= (bits as! u64);
+                bcnt -= bits;
+                let e: i64 = exps[k];
+                specs[k] = sval * AC3_MANT_POW2[(e + bits - 1) & 63];
+                k += 1;
             },
         }
     }
@@ -3044,7 +3013,7 @@ checkfree fn ac3_render_block_to_pcm(
                 } else {
                     ac3_imdct_512_ola(
                         sp,
-                        dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..],
+                        dec.blk_pcm[0..256], dec.time_tmp[..],
                         dec.ola[ola_off..ola_end],
                         dec.blk_planar[dst_off..dst_end],
                         0,
@@ -3099,7 +3068,7 @@ checkfree fn ac3_render_block_to_pcm(
         } else {
             ac3_imdct_512_ola(
                 sp,
-                dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..],
+                dec.blk_pcm[0..256], dec.time_tmp[..],
                 dec.ola[ola_off..ola_end],
                 out_pcm,
                 ch_slots[c_idx],
