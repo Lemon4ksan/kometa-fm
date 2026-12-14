@@ -117,8 +117,8 @@ struct WmaDecoder {
     frame_len_bits: i64                   = 11,
     frame_len:      i64                   = 2048,
     imdct_cur:      WmaImdctTables        = WmaImdctTables {},
-    imdct_re:       f64[WMA_IMDCT_MAX_N4] = [0.0; WMA_IMDCT_MAX_N4],
-    imdct_im:       f64[WMA_IMDCT_MAX_N4] = [0.0; WMA_IMDCT_MAX_N4],
+    imdct_re:       f32[WMA_IMDCT_MAX_N4] = [0.0; WMA_IMDCT_MAX_N4],
+    imdct_im:       f32[WMA_IMDCT_MAX_N4] = [0.0; WMA_IMDCT_MAX_N4],
     imdct_out:      f32[WMA_IMDCT_MAX_N]  = [0.0; WMA_IMDCT_MAX_N],
     sine_wins:      f32[8192]             = [0.0; 8192],
 
@@ -809,30 +809,139 @@ fn wma_v1_run_level_decode(
     let data_off:  i64 = WMA_COEF_DATA_OFF[vlc_idx];
     let data_n:    i64 = WMA_COEF_DATA_N[vlc_idx];
     let coef_mask: i64 = block_len - 1;
+    guard block_len > 0 && (block_len & coef_mask) == 0 && out_coefs.len >= block_len else { return false; }
+    guard lut_off >= 0 && lut_off + 128 <= WMA_COEF_HUF_LUT.len else { return false; }
+    guard data_off >= 0 && data_n >= 0 && data_off + data_n <= WMA_COEF_RUN.len && data_off + data_n <= WMA_COEF_LEVEL.len else {
+        return false;
+    }
+    let slen = src.len;
+    var bpos = r.byte_pos;
+    var bbuf = r.bit_buf;
+    var bcnt = r.bit_count;
+    defer {
+        r.byte_pos = bpos;
+        r.bit_buf = bbuf;
+        r.bit_count = bcnt;
+    }
     var offset: i64 = 0;
 
     while offset < num_coefs {
-        let code, ok_h = wma_read_huff(r, src, WMA_COEF_HUF_LUT, lut_off);
-        guard ok_h else { return false; }
-        let c_i: i64 = code;
-        if c_i > 1 {
-            guard c_i < data_n else { return false; }
-            offset += WMA_COEF_RUN[data_off + c_i];
-            let lvl: i32 = WMA_COEF_LEVEL[data_off + c_i];
-            let sbit, ok_s = r.read_u32(src, 1);
-            guard ok_s else { return false; }
-            out_coefs[offset & coef_mask] = if sbit != 0 { lvl } else { -lvl };
-        } else if c_i == 1 {
-            break;
-        } else {
-            let esc_lvl, ok_l = r.read_u32(src, coef_nb_bits);
-            let esc_run, ok_r = r.read_u32(src, frame_len_bits);
-            let sbit, ok_s = r.read_u32(src, 1);
-            guard ok_l && ok_r && ok_s else { return false; }
-            offset += esc_run;
-            let lvl_i: i32 = esc_lvl as! i32;
-            out_coefs[offset & coef_mask] = if sbit != 0 { lvl_i } else { -lvl_i };
+        if bcnt < 8 {
+            if bpos >= 0 && bpos + 3 < slen {
+                let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                    ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                bbuf |= w << ((32 - bcnt) as! u64);
+                bcnt += 32;
+                bpos += 4;
+            } else {
+                while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                    bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                    bcnt += 8;
+                    bpos += 1;
+                }
+            }
         }
+        var c_i: i64 = 0;
+        if bcnt >= 8 {
+            let peek7: i64 = (bbuf >> 57) as! i64;
+            let entry: u32 = WMA_COEF_HUF_LUT[lut_off + peek7];
+            if entry == 0 {
+                return false;
+            }
+            if (entry & 0x80000000) == 0 {
+                let stage_bits: i32 = ((entry >> 24) & 0x7F) as! i32;
+                guard stage_bits > 0 && stage_bits <= 7 else { return false; }
+                c_i = entry & 0x00FFFFFF;
+                bbuf <<= (stage_bits as! u64);
+                bcnt -= stage_bits;
+                if c_i > 1 {
+                    guard c_i < data_n else { return false; }
+                    offset += WMA_COEF_RUN[data_off + c_i];
+                    let lvl: i32 = WMA_COEF_LEVEL[data_off + c_i];
+                    let sbit = bbuf >> 63;
+                    bbuf <<= 1;
+                    bcnt -= 1;
+                    out_coefs[offset & coef_mask] = if sbit != 0 { lvl } else { -lvl };
+                    offset += 1;
+                    continue;
+                }
+            } else {
+                r.byte_pos = bpos;
+                r.bit_buf = bbuf;
+                r.bit_count = bcnt;
+                let code, ok_h = wma_read_huff(r, src, WMA_COEF_HUF_LUT, lut_off);
+                bpos = r.byte_pos;
+                bbuf = r.bit_buf;
+                bcnt = r.bit_count;
+                guard ok_h else { return false; }
+                c_i = code;
+                if c_i > 1 {
+                    guard c_i < data_n else { return false; }
+                    offset += WMA_COEF_RUN[data_off + c_i];
+                    let lvl: i32 = WMA_COEF_LEVEL[data_off + c_i];
+                    if bcnt < 1 {
+                        r.byte_pos = bpos;
+                        r.bit_buf = bbuf;
+                        r.bit_count = bcnt;
+                        let sbit, ok_s = r.read_u32(src, 1);
+                        bpos = r.byte_pos;
+                        bbuf = r.bit_buf;
+                        bcnt = r.bit_count;
+                        guard ok_s else { return false; }
+                        out_coefs[offset & coef_mask] = if sbit != 0 { lvl } else { -lvl };
+                    } else {
+                        let sbit = bbuf >> 63;
+                        bbuf <<= 1;
+                        bcnt -= 1;
+                        out_coefs[offset & coef_mask] = if sbit != 0 { lvl } else { -lvl };
+                    }
+                    offset += 1;
+                    continue;
+                }
+            }
+        } else {
+            r.byte_pos = bpos;
+            r.bit_buf = bbuf;
+            r.bit_count = bcnt;
+            let code, ok_h = wma_read_huff(r, src, WMA_COEF_HUF_LUT, lut_off);
+            bpos = r.byte_pos;
+            bbuf = r.bit_buf;
+            bcnt = r.bit_count;
+            guard ok_h else { return false; }
+            c_i = code;
+            if c_i > 1 {
+                guard c_i < data_n else { return false; }
+                offset += WMA_COEF_RUN[data_off + c_i];
+                let lvl: i32 = WMA_COEF_LEVEL[data_off + c_i];
+                r.byte_pos = bpos;
+                r.bit_buf = bbuf;
+                r.bit_count = bcnt;
+                let sbit, ok_s = r.read_u32(src, 1);
+                bpos = r.byte_pos;
+                bbuf = r.bit_buf;
+                bcnt = r.bit_count;
+                guard ok_s else { return false; }
+                out_coefs[offset & coef_mask] = if sbit != 0 { lvl } else { -lvl };
+                offset += 1;
+                continue;
+            }
+        }
+        if c_i == 1 {
+            break;
+        }
+        r.byte_pos = bpos;
+        r.bit_buf = bbuf;
+        r.bit_count = bcnt;
+        let esc_lvl, ok_l = r.read_u32(src, coef_nb_bits);
+        let esc_run, ok_r = r.read_u32(src, frame_len_bits);
+        let sbit, ok_s = r.read_u32(src, 1);
+        bpos = r.byte_pos;
+        bbuf = r.bit_buf;
+        bcnt = r.bit_count;
+        guard ok_l && ok_r && ok_s else { return false; }
+        offset += esc_run;
+        let lvl_i: i32 = esc_lvl as! i32;
+        out_coefs[offset & coef_mask] = if sbit != 0 { lvl_i } else { -lvl_i };
         offset += 1;
     }
     return offset <= num_coefs;
@@ -840,46 +949,59 @@ fn wma_v1_run_level_decode(
 
 fn wma_v1_window(dec: WmaDecoder&, out_off: i64) {
     let blen: i64 = dec.block_len;
+    guard out_off >= 0 && blen > 0 && out_off + blen * 2 <= dec.frame_out.len && blen * 2 <= dec.imdct_out.len else {
+        return;
+    }
+    let fo = dec.frame_out[out_off..out_off + blen * 2];
+    let io = dec.imdct_out[0..blen * 2];
     if dec.block_len_bits <= dec.prev_block_len_bits {
         let bsize: i64 = dec.frame_len_bits - dec.block_len_bits;
         let woff:  i64 = wma_v1_sine_win_offset(dec, bsize);
+        guard woff >= 0 && woff + blen <= dec.sine_wins.len else { return; }
+        let sw = dec.sine_wins[woff..woff + blen];
         for i in blen {
-            dec.frame_out[out_off + i] += dec.imdct_out[i] * dec.sine_wins[woff + i];
+            fo[i] += io[i] * sw[i];
         }
     } else {
         let plen:  i64 = 1 << dec.prev_block_len_bits;
         let n:     i64 = (blen - plen) / 2;
         let bsize: i64 = dec.frame_len_bits - dec.prev_block_len_bits;
         let woff:  i64 = wma_v1_sine_win_offset(dec, bsize);
+        guard n >= 0 && plen >= 0 && n + plen <= blen && woff >= 0 && woff + plen <= dec.sine_wins.len else { return; }
+        let sw = dec.sine_wins[woff..woff + plen];
         for i in plen {
-            dec.frame_out[out_off + n + i] += dec.imdct_out[n + i] * dec.sine_wins[woff + i];
+            fo[n + i] += io[n + i] * sw[i];
         }
         for i in n {
-            dec.frame_out[out_off + n + plen + i] = dec.imdct_out[n + plen + i];
+            fo[n + plen + i] = io[n + plen + i];
         }
     }
 
-    let r_out: i64 = out_off + blen;
+    let r_out: i64 = blen;
     let r_in:  i64 = blen;
     if dec.block_len_bits <= dec.next_block_len_bits {
         let bsize: i64 = dec.frame_len_bits - dec.block_len_bits;
         let woff:  i64 = wma_v1_sine_win_offset(dec, bsize);
+        guard woff >= 0 && woff + blen <= dec.sine_wins.len else { return; }
+        let sw = dec.sine_wins[woff..woff + blen];
         for i in blen {
-            dec.frame_out[r_out + i] = dec.imdct_out[r_in + i] * dec.sine_wins[woff + blen - 1 - i];
+            fo[r_out + i] = io[r_in + i] * sw[blen - 1 - i];
         }
     } else {
         let nlen:  i64 = 1 << dec.next_block_len_bits;
         let n:     i64 = (blen - nlen) / 2;
         let bsize: i64 = dec.frame_len_bits - dec.next_block_len_bits;
         let woff:  i64 = wma_v1_sine_win_offset(dec, bsize);
+        guard n >= 0 && nlen >= 0 && n + nlen <= blen && woff >= 0 && woff + nlen <= dec.sine_wins.len else { return; }
+        let sw = dec.sine_wins[woff..woff + nlen];
         for i in n {
-            dec.frame_out[r_out + i] = dec.imdct_out[r_in + i];
+            fo[r_out + i] = io[r_in + i];
         }
         for i in nlen {
-            dec.frame_out[r_out + n + i] = dec.imdct_out[r_in + n + i] * dec.sine_wins[woff + nlen - 1 - i];
+            fo[r_out + n + i] = io[r_in + n + i] * sw[nlen - 1 - i];
         }
         for i in n {
-            dec.frame_out[r_out + n + nlen + i] = 0.0;
+            fo[r_out + n + nlen + i] = 0.0;
         }
     }
 }
@@ -1180,17 +1302,27 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
                     guard dec.coefs_start >= 0 && n_c >= 0 && nhigh >= 0 && dec.coefs_start + n_c + nhigh <= dec.block_len else {
                         return -1;
                     }
+                    let mult_f: f32 = mult as f32;
                     for i in dec.coefs_start {
-                        ch.coefs[ci] = 0.0;
+                        coefs[ci] = 0.0;
                         ci += 1;
                     }
-                    for i in n_c {
-                        let ev: f64 = ch.exponents[(i << bsize) >> esize];
-                        ch.coefs[ci] = (ch.coefs1[i] * ev * mult) as f32;
-                        ci += 1;
+                    if bsize == esize {
+                        guard n_c <= exps.len && n_c <= cf1.len && ci + n_c <= coefs.len else { return -1; }
+                        for i in n_c {
+                            coefs[ci] = cf1[i] * exps[i] * mult_f;
+                            ci += 1;
+                        }
+                    } else {
+                        for i in n_c {
+                            let e_idx = (i << bsize) >> esize;
+                            guard e_idx >= 0 && e_idx < exps.len && ci < coefs.len else { return -1; }
+                            coefs[ci] = cf1[i] * exps[e_idx] * mult_f;
+                            ci += 1;
+                        }
                     }
                     for i in nhigh {
-                        ch.coefs[ci] = 0.0;
+                        coefs[ci] = 0.0;
                         ci += 1;
                     }
                 }
@@ -1262,6 +1394,7 @@ fn wma_v1_decode_frame(dec: WmaDecoder&, r: BitReader&, src: const u8[:], out: f
     guard sample_off >= 0 && (sample_off + flen) * ch_cnt <= out.len else {
         return false;
     }
+    guard ch_cnt * WMA_MAX_FRAME_OUT_LEN * 2 <= dec.frame_out.len else { return false; }
     if ch_cnt == 2 {
         let l = dec.frame_out[0..flen];
         let r = dec.frame_out[WMA_MAX_FRAME_OUT_LEN * 2..WMA_MAX_FRAME_OUT_LEN * 2 + flen];
