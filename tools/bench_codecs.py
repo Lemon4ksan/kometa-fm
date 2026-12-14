@@ -524,6 +524,122 @@ def generate_fixtures() -> dict[str, Path]:
                 "asf",
             ],
         ),
+        (
+            "wma_v1",
+            DATA_DIR / "bench_wma_v1.wma",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-i",
+                str(raw44),
+                "-c:a",
+                "wmav1",
+                "-b:a",
+                "128k",
+                "-f",
+                "asf",
+            ],
+        ),
+        (
+            "flac_51",
+            DATA_DIR / "bench_flac_51.flac",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "6",
+                "-i",
+                str(raw48_51),
+                "-c:a",
+                "flac",
+                "-sample_fmt",
+                "s16",
+            ],
+        ),
+        (
+            "ogg_vorbis_51",
+            DATA_DIR / "bench_ogg_vorbis_51.ogg",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "6",
+                "-i",
+                str(raw48_51),
+                "-c:a",
+                "libvorbis",
+                "-q:a",
+                "5",
+            ],
+        ),
+        (
+            "ogg_opus_51",
+            DATA_DIR / "bench_ogg_opus_51.opus",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "6",
+                "-i",
+                str(raw48_51),
+                "-c:a",
+                "libopus",
+                "-b:a",
+                "256k",
+                "-application",
+                "audio",
+            ],
+        ),
+        (
+            "ac3_51",
+            DATA_DIR / "bench_ac3_51.ac3",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "6",
+                "-i",
+                str(raw48_51),
+                "-c:a",
+                "ac3",
+                "-b:a",
+                "448k",
+                "-f",
+                "ac3",
+            ],
+        ),
+        (
+            "eac3_51",
+            DATA_DIR / "bench_eac3_51.eac3",
+            [
+                "-f",
+                "f32le",
+                "-ar",
+                "48000",
+                "-ac",
+                "6",
+                "-i",
+                str(raw48_51),
+                "-c:a",
+                "eac3",
+                "-b:a",
+                "448k",
+                "-f",
+                "eac3",
+            ],
+        ),
     ]
 
     files: dict[str, Path] = {}
@@ -533,34 +649,67 @@ def generate_fixtures() -> dict[str, Path]:
         files[key] = out_path
     dsf_path = DATA_DIR / "bench_dsd_dsf.dsf"
     if not dsf_path.exists():
-        # 10.0s mono DSD64 (2.8224 MHz = 352,800 B/s) via tiled 10ms 1st-order delta-sigma tile.
-        sr_dsd = 2_822_400
-        total_samples = int(sr_dsd * DURATION_SEC)
-        tile_bits = 28_224
-        tile_bytes = bytearray(tile_bits // 8)
-        err = 0.0
-        for i in range(tile_bits):
-            x = 0.4 * math.sin(2.0 * math.pi * 200.0 * (i / sr_dsd))
-            bit = 1 if (x + err) >= 0.0 else 0
-            err += x - (1.0 if bit else -1.0)
-            if bit:
-                tile_bytes[i // 8] |= 1 << (i % 8)
-        raw_dsd = (bytes(tile_bytes) * ((total_samples // tile_bits) + 1))[: (total_samples // 8)]
-        blk_sz = 4096
-        padded_len = ((len(raw_dsd) + blk_sz - 1) // blk_sz) * blk_sz
-        data_body = raw_dsd + (b"\x69" * (padded_len - len(raw_dsd)))
-        data_hdr = b"data" + struct.pack("<Q", 12 + len(data_body))
-        fmt_chunk = (
-            b"fmt "
-            + struct.pack("<QIIIIIIQI", 52, 1, 0, 1, 1, sr_dsd, 1, total_samples, blk_sz)
-            + b"\x00\x00\x00\x00"
-        )
-        file_sz = 28 + len(fmt_chunk) + len(data_hdr) + len(data_body)
-        dsd_hdr = b"DSD " + struct.pack("<QQQ", 28, file_sz, 0)
-        dsf_path.write_bytes(dsd_hdr + fmt_chunk + data_hdr + data_body)
+        _write_dsf(dsf_path, 2_822_400, 28_224)
     files["dsd_dsf"] = dsf_path
+
+    dsf128_path = DATA_DIR / "bench_dsd128_dsf.dsf"
+    if not dsf128_path.exists():
+        _write_dsf(dsf128_path, 5_644_800, 56_448)
+    files["dsd128_dsf"] = dsf128_path
+
+    dff_path = DATA_DIR / "bench_dsd_dff.dff"
+    if not dff_path.exists():
+        _write_dff(dff_path, 2_822_400, 28_224)
+    files["dsd_dff"] = dff_path
+
     files["pipeline_mp4_aac"] = files["mp4_aac_lc"]
     return files
+
+
+def _generate_dsd_bytes(sr_dsd: int, tile_bits: int, msb_first: bool) -> tuple[int, bytes]:
+    """Synthesizes `DURATION_SEC` mono DSD bitstream via tiled 10ms 1st-order delta-sigma tile."""
+    total_samples = int(sr_dsd * DURATION_SEC)
+    tile_bytes = bytearray(tile_bits // 8)
+    err = 0.0
+    for i in range(tile_bits):
+        x = 0.4 * math.sin(2.0 * math.pi * 200.0 * (i / sr_dsd))
+        bit = 1 if (x + err) >= 0.0 else 0
+        err += x - (1.0 if bit else -1.0)
+        if bit:
+            shift = (7 - (i % 8)) if msb_first else (i % 8)
+            tile_bytes[i // 8] |= 1 << shift
+    raw_dsd = (bytes(tile_bytes) * ((total_samples // tile_bits) + 1))[: (total_samples // 8)]
+    return total_samples, raw_dsd
+
+
+def _write_dsf(path: Path, sr_dsd: int, tile_bits: int) -> None:
+    total_samples, raw_dsd = _generate_dsd_bytes(sr_dsd, tile_bits, msb_first=False)
+    blk_sz = 4096
+    padded_len = ((len(raw_dsd) + blk_sz - 1) // blk_sz) * blk_sz
+    data_body = raw_dsd + (b"\x69" * (padded_len - len(raw_dsd)))
+    data_hdr = b"data" + struct.pack("<Q", 12 + len(data_body))
+    fmt_chunk = (
+        b"fmt "
+        + struct.pack("<QIIIIIIQI", 52, 1, 0, 1, 1, sr_dsd, 1, total_samples, blk_sz)
+        + b"\x00\x00\x00\x00"
+    )
+    file_sz = 28 + len(fmt_chunk) + len(data_hdr) + len(data_body)
+    dsd_hdr = b"DSD " + struct.pack("<QQQ", 28, file_sz, 0)
+    path.write_bytes(dsd_hdr + fmt_chunk + data_hdr + data_body)
+
+
+def _write_dff(path: Path, sr_dsd: int, tile_bits: int) -> None:
+    _, raw_dsd = _generate_dsd_bytes(sr_dsd, tile_bits, msb_first=True)
+    fver_chunk = b"FVER" + struct.pack(">Q", 4) + b"\x01\x05\x00\x00"
+    fs_chunk = b"FS  " + struct.pack(">QI", 4, sr_dsd)
+    chnl_chunk = b"CHNL" + struct.pack(">QH", 6, 1) + b"SLFT"
+    cmpr_chunk = b"CMPR" + struct.pack(">Q", 19) + b"DSD \x0enot compressed\x00"
+    prop_body = b"SND " + fs_chunk + chnl_chunk + cmpr_chunk
+    prop_chunk = b"PROP" + struct.pack(">Q", len(prop_body)) + prop_body
+    pad = b"\x00" if (len(raw_dsd) & 1) else b""
+    dsd_chunk = b"DSD " + struct.pack(">Q", len(raw_dsd)) + raw_dsd + pad
+    frm8_body = b"DSD " + fver_chunk + prop_chunk + dsd_chunk
+    path.write_bytes(b"FRM8" + struct.pack(">Q", len(frm8_body)) + frm8_body)
 
 
 def bench_ffmpeg_single_thread(path: Path, loops: int = BENCH_LOOPS) -> float:

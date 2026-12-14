@@ -20,7 +20,7 @@ var g_pipe:     kometa::AudioStreamPipeline  = kometa::AudioStreamPipeline { .. 
 var g_fft_plan: kometa_dsp::FftWidePlan      = kometa_dsp::FftWidePlan { .. };
 var g_fft_ws:   kometa_dsp::FftWideWorkspace = kometa_dsp::FftWideWorkspace { .. };
 var g_delay:    kometa_dsp::StereoDelayLine  = kometa_dsp::StereoDelayLine { .. };
-var g_pcm_out:  f32[24576]                   = [0.0; 24576];
+var g_pcm_out:  f32[49152]                   = [0.0; 49152];
 var g_dsp_src:  f32[8192]                    = [0.0; 8192];
 var g_dsp_work: f32[8192]                    = [0.0; 8192];
 var g_dsp_mono: f32[16384]                   = [0.0; 16384];
@@ -134,10 +134,9 @@ fn run_flac_pass(dec: kometa_codec::FlacDecoder&, data: const u8[:], out: f32[:]
     return frames, dec.stream_info.sample_rate, dec.stream_info.channels, sink;
 }
 
-fn bench_flac(data: const u8[:], loops: i64) {
+fn bench_flac(name: const u8[:], data: const u8[:], loops: i64) {
     var dec = kometa_codec::FlacDecoder { .. };
-    var out: f32[9216] = [0.0; 9216];
-    let _, _, _, _ = run_flac_pass(dec, data, out[..]);
+    let _, _, _, _ = run_flac_pass(dec, data, g_pcm_out[..]);
 
     var total_frames: i64 = 0;
     var sr:           i64 = 44100;
@@ -145,14 +144,14 @@ fn bench_flac(data: const u8[:], loops: i64) {
     var sink:         f64 = 0.0;
     let t0 = clock_ns();
     for _ in loops {
-        let f, s, c, sk = run_flac_pass(dec, data, out[..]);
+        let f, s, c, sk = run_flac_pass(dec, data, g_pcm_out[..]);
         total_frames += f;
         sr = s;
         ch = c;
         sink += sk;
     }
     let elapsed = clock_ns() - t0;
-    report_bench("flac", total_frames, sr, ch, elapsed, sink);
+    report_bench(name, total_frames, sr, ch, elapsed, sink);
 }
 
 fn run_mp3_pass(dec: kometa_codec::Mp3Decoder&, data: const u8[:], out: f32[:]) -> i64, i64, i64, f64 {
@@ -270,10 +269,9 @@ fn run_ogg_vorbis_pass(dec: kometa_codec::OggVorbisDecoder&, data: const u8[:], 
     return frames, info.sample_rate, info.channels, sink;
 }
 
-fn bench_ogg_vorbis(data: const u8[:], loops: i64) {
+fn bench_ogg_vorbis(name: const u8[:], data: const u8[:], loops: i64) {
     var dec = kometa_codec::OggVorbisDecoder { .. };
-    var out: f32[16384] = [0.0; 16384];
-    let _, _, _, _ = run_ogg_vorbis_pass(dec, data, out[..]);
+    let _, _, _, _ = run_ogg_vorbis_pass(dec, data, g_pcm_out[..]);
 
     var total_frames: i64 = 0;
     var sr:           i64 = 44100;
@@ -281,14 +279,14 @@ fn bench_ogg_vorbis(data: const u8[:], loops: i64) {
     var sink:         f64 = 0.0;
     let t0 = clock_ns();
     for _ in loops {
-        let f, s, c, sk = run_ogg_vorbis_pass(dec, data, out[..]);
+        let f, s, c, sk = run_ogg_vorbis_pass(dec, data, g_pcm_out[..]);
         total_frames += f;
         sr = s;
         ch = c;
         sink += sk;
     }
     let elapsed = clock_ns() - t0;
-    report_bench("ogg_vorbis", total_frames, sr, ch, elapsed, sink);
+    report_bench(name, total_frames, sr, ch, elapsed, sink);
 }
 
 fn run_ogg_opus_pass(dec: kometa_codec::OggOpusDecoder&, data: const u8[:], out: f32[:]) -> i64, i64, i64, f64 {
@@ -317,8 +315,7 @@ fn run_ogg_opus_pass(dec: kometa_codec::OggOpusDecoder&, data: const u8[:], out:
 
 fn bench_ogg_opus(name: const u8[:], data: const u8[:], loops: i64) {
     var dec = kometa_codec::OggOpusDecoder { .. };
-    var out: f32[11520] = [0.0; 11520];
-    let _, _, _, _ = run_ogg_opus_pass(dec, data, out[..]);
+    let _, _, _, _ = run_ogg_opus_pass(dec, data, g_pcm_out[..]);
 
     var total_frames: i64 = 0;
     var sr:           i64 = 48000;
@@ -326,7 +323,7 @@ fn bench_ogg_opus(name: const u8[:], data: const u8[:], loops: i64) {
     var sink:         f64 = 0.0;
     let t0 = clock_ns();
     for _ in loops {
-        let f, s, c, sk = run_ogg_opus_pass(dec, data, out[..]);
+        let f, s, c, sk = run_ogg_opus_pass(dec, data, g_pcm_out[..]);
         total_frames += f;
         sr = s;
         ch = c;
@@ -868,7 +865,13 @@ fn main() {
     join_path(data_dir[..], "bench_flac.flac", p);
     buf.clear();
     if read_file(p[..], buf) {
-        bench_flac(buf[..], loops);
+        bench_flac("flac", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_flac_51.flac", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_flac("flac_51", buf[..], loops);
     }
 
     join_path(data_dir[..], "bench_mp3_128k.mp3", p);
@@ -886,7 +889,13 @@ fn main() {
     join_path(data_dir[..], "bench_ogg_vorbis.ogg", p);
     buf.clear();
     if read_file(p[..], buf) {
-        bench_ogg_vorbis(buf[..], loops);
+        bench_ogg_vorbis("ogg_vorbis", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_ogg_vorbis_51.ogg", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_ogg_vorbis("ogg_vorbis_51", buf[..], loops);
     }
 
     join_path(data_dir[..], "bench_ogg_opus_celt.opus", p);
@@ -899,6 +908,12 @@ fn main() {
     buf.clear();
     if read_file(p[..], buf) {
         bench_ogg_opus("ogg_opus_silk", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_ogg_opus_51.opus", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_ogg_opus("ogg_opus_51", buf[..], loops);
     }
 
     join_path(data_dir[..], "bench_aac_adts_128k.aac", p);
@@ -968,6 +983,18 @@ fn main() {
         bench_audio_decoder("dsd_dsf", buf[..], loops);
     }
 
+    join_path(data_dir[..], "bench_dsd128_dsf.dsf", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("dsd128_dsf", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_dsd_dff.dff", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("dsd_dff", buf[..], loops);
+    }
+
     join_path(data_dir[..], "bench_mp4_alac.mp4", p);
     buf.clear();
     if read_file(p[..], buf) {
@@ -980,10 +1007,22 @@ fn main() {
         bench_audio_decoder("ac3", buf[..], loops);
     }
 
+    join_path(data_dir[..], "bench_ac3_51.ac3", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("ac3_51", buf[..], loops);
+    }
+
     join_path(data_dir[..], "bench_eac3.eac3", p);
     buf.clear();
     if read_file(p[..], buf) {
         bench_audio_decoder("eac3", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_eac3_51.eac3", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("eac3_51", buf[..], loops);
     }
 
     join_path(data_dir[..], "bench_wavpack.wv", p);
@@ -996,6 +1035,12 @@ fn main() {
     buf.clear();
     if read_file(p[..], buf) {
         bench_asf("wma_v2", buf[..], loops);
+    }
+
+    join_path(data_dir[..], "bench_wma_v1.wma", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_asf("wma_v1", buf[..], loops);
     }
 
     bench_dsp_all(loops);
