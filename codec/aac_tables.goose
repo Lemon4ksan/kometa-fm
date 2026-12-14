@@ -1444,25 +1444,29 @@ const AAC_BITREV_256: u16[64] = [
     3, 35, 19, 51, 11, 43, 27, 59, 7, 39, 23, 55, 15, 47, 31, 63,
 ];
 
-// Computes `sign(q) * |q|^(4/3)` using `AAC_POW43` for `|q| <= 1024` and 4 Halley cube-root steps above.
+// Computes `|a|^(4/3)` for large escape values (`a > 1024`) via 4 Halley cube-root steps.
+fn aac_pow43_large(a: i32) -> f32 {
+    let x: f64 = a;
+    var y: f64 = if a < 2700 { 12.0 } else if a < 5000 { 16.0 } else { 19.0 };
+    for _ in 4 {
+        let y3 = y * y * y;
+        y = y * (y3 + 2.0 * x) / (2.0 * y3 + x);
+    }
+    return (x * y) as f32;
+}
+
+// Computes `sign(q) * |q|^(4/3)` using `AAC_POW43` for `|q| <= 1024` and non-inline Halley fallback above.
 inline fn aac_pow43_signed(q: i32) -> f32 {
     if q == 0 {
         return 0.0;
     }
     let neg = q < 0;
     let a = if neg { -q } else { q };
-    var mag: f32 = 0.0;
-    if a >= 0 && a <= 1024 {
-        mag = AAC_POW43[a];
+    let mag: f32 = if a >= 0 && a <= 1024 {
+        AAC_POW43[a]
     } else {
-        let x: f64 = a;
-        var y: f64 = if a < 2700 { 12.0 } else if a < 5000 { 16.0 } else { 19.0 };
-        for _ in 4 {
-            let y3 = y * y * y;
-            y = y * (y3 + 2.0 * x) / (2.0 * y3 + x);
-        }
-        mag = (x * y) as f32;
-    }
+        aac_pow43_large(a)
+    };
     return if neg { -mag } else { mag };
 }
 
@@ -1861,6 +1865,208 @@ checkfree fn aac_imdct(
         out1[rev] = -cr;
         out3[rev] = -ci;
         out2[idx] = -ci;
+    }
+}
+
+// Fused AAC-2048 IMDCT + previous/current long window + overlap-add straight into `out_pcm` and `overlap` (`checkfree`).
+checkfree fn aac_imdct_2048_ola(
+    spec:      const f32[:],
+    tw_re:     const f32[:],
+    tw_im:     const f32[:],
+    fft_re:    const f32[:],
+    fft_im:    const f32[:],
+    r4_tw:     const f32[:],
+    bitrev:    const u16[:],
+    work_re:   f32[:],
+    work_im:   f32[:],
+    lwin_prev: const f32[:],
+    lwin_cur:  const f32[:],
+    overlap:   f32[:],
+    out_pcm:   f32[:],
+    ch:        i64,
+    nch:       i64,
+) {
+    guard spec.len >= 1024 && overlap.len >= 1024 && lwin_prev.len >= 1024 && lwin_cur.len >= 1024 else { return; }
+    guard tw_re.len >= 512 && tw_im.len >= 512 && bitrev.len >= 512 else { return; }
+    guard fft_re.len >= 256 && fft_im.len >= 256 && work_re.len >= 512 && work_im.len >= 512 else { return; }
+    guard r4_tw.len >= 768 && nch >= 1 && nch <= 8 && ch >= 0 && ch < nch && out_pcm.len >= 1024 * nch else { return; }
+
+    for j in 512 {
+        let r: i64 = bitrev[j];
+        guard r >= 0 && r < 512 else { return; }
+        let r2 = r * 2;
+        let ri = 1023 - r2;
+        let xr = spec[r2];
+        let xi = -spec[ri];
+        let tr = tw_re[r];
+        let ti = tw_im[r];
+        work_re[j] = xr * tr - xi * ti;
+        work_im[j] = xr * ti + xi * tr;
+    }
+
+    aac_dit_ifft_r4(work_re, work_im, 512, r4_tw, 128);
+
+    let u_re = work_re[0..256];
+    let u_im = work_im[0..256];
+    let v_re = work_re[256..512];
+    let v_im = work_im[256..512];
+    let u0r = u_re[0];
+    let u0i = u_im[0];
+    let v0r = v_re[0];
+    let v0i = v_im[0];
+    u_re[0] = u0r + v0r;
+    u_im[0] = u0i + v0i;
+    v_re[0] = u0r - v0r;
+    v_im[0] = u0i - v0i;
+    for k in 1..256 {
+        let wr = fft_re[k];
+        let wi = fft_im[k];
+        let ur = u_re[k];
+        let ui = u_im[k];
+        let vr = v_re[k];
+        let vi = v_im[k];
+        let tr = wr * vr - wi * vi;
+        let ti = wr * vi + wi * vr;
+        u_re[k] = ur + tr;
+        u_im[k] = ui + ti;
+        v_re[k] = ur - tr;
+        v_im[k] = ui - ti;
+    }
+
+    let scale: f32 = 1.0 / 1024.0;
+    if nch == 1 {
+        guard out_pcm.len >= 1024 else { return; }
+        for r in 256 {
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+            let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+            let r2 = (r << 1) & 511;
+            let i_a = (511 - r2) & 1023;
+            let i_b = (512 + r2) & 1023;
+            out_pcm[i_a] = overlap[i_a] + ci * lwin_prev[i_a];
+            overlap[i_a] = -cr * lwin_cur[i_b];
+            out_pcm[i_b] = overlap[i_b] - ci * lwin_prev[i_b];
+            overlap[i_b] = -cr * lwin_cur[i_a];
+        }
+        for j in 256 {
+            let r = 256 + j;
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+            let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+            let i_a = (j << 1) & 511;
+            let i_b = (1023 - i_a) & 1023;
+            out_pcm[i_a] = overlap[i_a] + cr * lwin_prev[i_a];
+            overlap[i_a] = -ci * lwin_cur[i_b];
+            out_pcm[i_b] = overlap[i_b] - cr * lwin_prev[i_b];
+            overlap[i_b] = -ci * lwin_cur[i_a];
+        }
+        return;
+    }
+    if nch == 2 {
+        guard out_pcm.len >= 2048 && (ch == 0 || ch == 1) else { return; }
+        for r in 256 {
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+            let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+            let r2 = (r << 1) & 511;
+            let i_a = (511 - r2) & 1023;
+            let i_b = (512 + r2) & 1023;
+            let da = i_a * 2 + ch;
+            let db = i_b * 2 + ch;
+            guard da >= 0 && da < 2048 && db >= 0 && db < 2048 else { break; }
+            out_pcm[da] = overlap[i_a] + ci * lwin_prev[i_a];
+            overlap[i_a] = -cr * lwin_cur[i_b];
+            out_pcm[db] = overlap[i_b] - ci * lwin_prev[i_b];
+            overlap[i_b] = -cr * lwin_cur[i_a];
+        }
+        for j in 256 {
+            let r = 256 + j;
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+            let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+            let i_a = (j << 1) & 511;
+            let i_b = (1023 - i_a) & 1023;
+            let da = i_a * 2 + ch;
+            let db = i_b * 2 + ch;
+            guard da >= 0 && da < 2048 && db >= 0 && db < 2048 else { break; }
+            out_pcm[da] = overlap[i_a] + cr * lwin_prev[i_a];
+            overlap[i_a] = -ci * lwin_cur[i_b];
+            out_pcm[db] = overlap[i_b] - cr * lwin_prev[i_b];
+            overlap[i_b] = -ci * lwin_cur[i_a];
+        }
+        return;
+    }
+    if nch == 6 {
+        guard out_pcm.len >= 6144 && ch >= 0 && ch < 6 else { return; }
+        for r in 256 {
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+            let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+            let r2 = (r << 1) & 511;
+            let i_a = (511 - r2) & 1023;
+            let i_b = (512 + r2) & 1023;
+            let da = i_a * 6 + ch;
+            let db = i_b * 6 + ch;
+            guard da >= 0 && da < 6144 && db >= 0 && db < 6144 else { break; }
+            out_pcm[da] = overlap[i_a] + ci * lwin_prev[i_a];
+            overlap[i_a] = -cr * lwin_cur[i_b];
+            out_pcm[db] = overlap[i_b] - ci * lwin_prev[i_b];
+            overlap[i_b] = -cr * lwin_cur[i_a];
+        }
+        for j in 256 {
+            let r = 256 + j;
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+            let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+            let i_a = (j << 1) & 511;
+            let i_b = (1023 - i_a) & 1023;
+            let da = i_a * 6 + ch;
+            let db = i_b * 6 + ch;
+            guard da >= 0 && da < 6144 && db >= 0 && db < 6144 else { break; }
+            out_pcm[da] = overlap[i_a] + cr * lwin_prev[i_a];
+            overlap[i_a] = -ci * lwin_cur[i_b];
+            out_pcm[db] = overlap[i_b] - cr * lwin_prev[i_b];
+            overlap[i_b] = -ci * lwin_cur[i_a];
+        }
+        return;
+    }
+    for r in 256 {
+        let tr = tw_re[r];
+        let ti = tw_im[r];
+        let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+        let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+        let r2 = (r << 1) & 511;
+        let i_a = (511 - r2) & 1023;
+        let i_b = (512 + r2) & 1023;
+        let da = i_a * nch + ch;
+        let db = i_b * nch + ch;
+        guard da >= 0 && da < out_pcm.len && db >= 0 && db < out_pcm.len else { break; }
+        out_pcm[da] = overlap[i_a] + ci * lwin_prev[i_a];
+        overlap[i_a] = -cr * lwin_cur[i_b];
+        out_pcm[db] = overlap[i_b] - ci * lwin_prev[i_b];
+        overlap[i_b] = -cr * lwin_cur[i_a];
+    }
+    for j in 256 {
+        let r = 256 + j;
+        let tr = tw_re[r];
+        let ti = tw_im[r];
+        let cr = (work_re[r] * tr - work_im[r] * ti) * scale;
+        let ci = (work_re[r] * ti + work_im[r] * tr) * scale;
+        let i_a = (j << 1) & 511;
+        let i_b = (1023 - i_a) & 1023;
+        let da = i_a * nch + ch;
+        let db = i_b * nch + ch;
+        guard da >= 0 && da < out_pcm.len && db >= 0 && db < out_pcm.len else { break; }
+        out_pcm[da] = overlap[i_a] + cr * lwin_prev[i_a];
+        overlap[i_a] = -ci * lwin_cur[i_b];
+        out_pcm[db] = overlap[i_b] - cr * lwin_prev[i_b];
+        overlap[i_b] = -ci * lwin_cur[i_a];
     }
 }
 
