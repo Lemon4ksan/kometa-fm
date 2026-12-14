@@ -158,6 +158,9 @@ inline fn celt_bitexact_log2tan(isin_in: i32, icos_in: i32) -> i32 {
 // Exact integer floor(sqrt(val)) for `val > 0` (used by triangular theta PDF and PVQ n==3).
 checkfree inline fn celt_isqrt32(val_in: u32) -> u32 {
     guard val_in > 0 else { return 0; }
+    if val_in < 256 {
+        return CELT_ISQRT_256[val_in];
+    }
     var val = val_in;
     var g:      u32 = 0;
     var bshift: i32 = (ec_ilog(val) - 1) >> 1;
@@ -930,7 +933,7 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
     return yy_i;
 }
 
-checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:], nz_val: i32[:]) -> i64, i64 {
+checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: i32[:], nz_val: i32[:]) -> i64, i64 {
     guard n_in >= 2 && n_in <= 176 && k_in >= 1 && k_in <= 32 && nz_pos.len >= 32 && nz_val.len >= 32 else {
         return 0, 0;
     }
@@ -950,7 +953,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
             let dst = if idx_i < n { pos + idx_i } else { pos + (2 * n - 1 - idx_i) };
             let val: i32 = if idx_i < n { 1 } else { -1 };
             if dst >= 0 && dst < n_in && cnt >= 0 && cnt < 32 {
-                nz_pos[cnt] = dst as! u8;
+                nz_pos[cnt] = dst as! i32;
                 nz_val[cnt] = val;
                 cnt += 1;
             }
@@ -967,14 +970,14 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
             let p1 = pos + (n - d);
             if rem == 0 {
                 if p1 >= 0 && p1 < n_in && cnt >= 0 && cnt < 32 {
-                    nz_pos[cnt] = p1 as! u8;
+                    nz_pos[cnt] = p1 as! i32;
                     nz_val[cnt] = if neg1 { -2 } else { 2 };
                     cnt += 1;
                 }
                 return cnt, yy_i + 4;
             }
             if p1 >= 0 && p1 < n_in && cnt >= 0 && cnt < 32 {
-                nz_pos[cnt] = p1 as! u8;
+                nz_pos[cnt] = p1 as! i32;
                 nz_val[cnt] = if neg1 { -1 } else { 1 };
                 cnt += 1;
             }
@@ -983,7 +986,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
             let p2 = if idx2 < rem_d { p1 + 1 + idx2 } else { p1 + 1 + (2 * rem_d - 1 - idx2) };
             let v2: i32 = if idx2 < rem_d { 1 } else { -1 };
             if p2 >= 0 && p2 < n_in && cnt >= 0 && cnt < 32 {
-                nz_pos[cnt] = p2 as! u8;
+                nz_pos[cnt] = p2 as! i32;
                 nz_val[cnt] = v2;
                 cnt += 1;
             }
@@ -1030,7 +1033,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
             idx -= p;
             let mag: i64 = k0 - k;
             if mag != 0 && cnt >= 0 && cnt < 32 {
-                nz_pos[cnt] = pos as! u8;
+                nz_pos[cnt] = pos as! i32;
                 nz_val[cnt] = if neg { -(mag as! i32) } else { mag as! i32 };
                 cnt += 1;
             }
@@ -1096,7 +1099,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
             idx -= p;
             let mag: i64 = k0 - k;
             if mag != 0 && pos >= 0 && pos < n_in && cnt >= 0 && cnt < 32 {
-                nz_pos[cnt] = pos as! u8;
+                nz_pos[cnt] = pos as! i32;
                 nz_val[cnt] = if neg { -(mag as! i32) } else { mag as! i32 };
                 cnt += 1;
             }
@@ -1123,7 +1126,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
         k = kp;
         let mag3: i64 = k0_3 - kp;
         if mag3 != 0 && pos >= 0 && pos < n_in && cnt >= 0 && cnt < 32 {
-            nz_pos[cnt] = pos as! u8;
+            nz_pos[cnt] = pos as! i32;
             nz_val[cnt] = if neg3 { -(mag3 as! i32) } else { mag3 as! i32 };
             cnt += 1;
         }
@@ -1146,7 +1149,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
     }
     let mag2: i64 = k0_2 - k;
     if mag2 != 0 && pos >= 0 && pos < n_in && cnt >= 0 && cnt < 32 {
-        nz_pos[cnt] = pos as! u8;
+        nz_pos[cnt] = pos as! i32;
         nz_val[cnt] = if neg2 { -(mag2 as! i32) } else { mag2 as! i32 };
         cnt += 1;
     }
@@ -1154,7 +1157,7 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: u8[:],
 
     // n == 1
     if k != 0 && p2_idx >= 0 && p2_idx < n_in && cnt >= 0 && cnt < 32 {
-        nz_pos[cnt] = p2_idx as! u8;
+        nz_pos[cnt] = p2_idx as! i32;
         nz_val[cnt] = if idx != 0 { -(k as! i32) } else { k as! i32 };
         cnt += 1;
     }
@@ -1324,7 +1327,17 @@ fn celt_exp_rotation(x: f32[:], len_in: i64, dir: i32, stride: i64, k: i64, spre
         }
         return;
     }
-    let sub_len = len_in / stride;
+    let sub_len = if stride == 2 {
+        len_in >> 1
+    } else if stride == 4 {
+        len_in >> 2
+    } else if stride == 8 {
+        len_in >> 3
+    } else if stride > 0 {
+        len_in / stride
+    } else {
+        0
+    };
     for i in stride {
         let off = i * sub_len;
         if dir < 0 {
@@ -1373,8 +1386,10 @@ checkfree fn celt_extract_collapse_mask(iy: const i32[:], n: i64, b_blocks: i64)
         n >> 2
     } else if b_blocks == 8 {
         n >> 3
-    } else {
+    } else if b_blocks > 0 {
         n / b_blocks
+    } else {
+        n
     };
     guard n0 >= 0 else { return 0; }
     var mask: u32 = 0;
@@ -1392,6 +1407,41 @@ checkfree fn celt_extract_collapse_mask(iy: const i32[:], n: i64, b_blocks: i64)
         }
     }
     return mask;
+}
+
+inline fn celt_block_idx(p: i64, n0: i64, b_blocks: i64) -> i64 {
+    if b_blocks == 2 {
+        return if p < n0 { 0 } else { 1 };
+    }
+    if b_blocks == 4 {
+        let n2 = n0 << 1;
+        return if p < n2 {
+            if p < n0 { 0 } else { 1 }
+        } else {
+            if p < n2 + n0 { 2 } else { 3 }
+        };
+    }
+    if b_blocks == 8 {
+        let n4 = n0 << 2;
+        if p < n4 {
+            let n2 = n0 << 1;
+            return if p < n2 {
+                if p < n0 { 0 } else { 1 }
+            } else {
+                if p < n2 + n0 { 2 } else { 3 }
+            };
+        } else {
+            let q = p - n4;
+            let n2 = n0 << 1;
+            let off = if q < n2 {
+                if q < n0 { 0 } else { 1 }
+            } else {
+                if q < n2 + n0 { 2 } else { 3 }
+            };
+            return 4 + off;
+        }
+    }
+    return if n0 > 0 { p / n0 } else { 0 };
 }
 
 fn celt_alg_unquant(
@@ -1432,7 +1482,8 @@ fn celt_alg_unquant(
             return 1;
         }
         let one: u32 = 1;
-        return one << ((dst / n0) as! u32);
+        let blk = celt_block_idx(dst, n0, b_blocks);
+        return if blk >= 0 && blk < 32 { one << (blk as! u32) } else { 1 };
     }
     if k == 2 {
         // Closed-form 2-pulse PVQ (`V(n, 2) = 2 * n * n`): exact energy norms (`1` or `1/sqrt(2)`), zero `iy`/`rsqrt`.
@@ -1479,22 +1530,22 @@ fn celt_alg_unquant(
             return 1;
         }
         let one: u32 = 1;
-        let b1 = pos1 / n0;
+        let b1 = celt_block_idx(pos1, n0, b_blocks);
         var cm: u32 = if b1 >= 0 && b1 < 32 { one << (b1 as! u32) } else { 0 };
         if rem != 0 {
-            let b2 = pos2 / n0;
+            let b2 = celt_block_idx(pos2, n0, b_blocks);
             if b2 >= 0 && b2 < 32 {
                 cm |= one << (b2 as! u32);
             }
         }
         return cm;
     }
-    if k <= 32 {
+    if k <= 32 && iy.len >= 64 {
         let v = celt_pvq_v(n, k);
         let idx = ec.ec_dec_uint(pkt, v);
-        var nz_pos: u8[32]  = [0; 32];
-        var nz_val: i32[32] = [0; 32];
-        let cnt, yy_i = celt_cwrsi_sparse(n, k, idx, nz_pos[..], nz_val[..]);
+        let nz_pos = iy[0..32];
+        let nz_val = iy[32..64];
+        let cnt, yy_i = celt_cwrsi_sparse(n, k, idx, nz_pos, nz_val);
         celt_zero_f32(x, n);
         var cm: u32 = 0;
         if yy_i > 0 {
@@ -1524,7 +1575,7 @@ fn celt_alg_unquant(
                     if p >= 0 && p < n {
                         x[p] = g * nz_val[i];
                         if n0 > 0 {
-                            let blk = p / n0;
+                            let blk = celt_block_idx(p, n0, b_blocks);
                             if blk >= 0 && blk < b_blocks && blk < 32 {
                                 cm |= one << (blk as! u32);
                             }
@@ -2122,6 +2173,7 @@ fn celt_quant_band_stereo(
     var cm: u32 = 0;
 
     if n == 2 {
+        guard x.len >= 2 && y.len >= 2 else { return 0; }
         var mbits = b;
         var sbits: i32 = 0;
         if sctx.itheta != 0 && sctx.itheta != 16384 {
@@ -2201,6 +2253,7 @@ fn celt_quant_band_stereo(
     }
 
     if sctx.inv {
+        guard n >= 0 && n <= y.len else { return cm; }
         for j in n {
             y[j] = -y[j];
         }

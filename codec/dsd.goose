@@ -1472,8 +1472,16 @@ checkfree fn dsd_fin95_batch_split(
     }
 }
 
+checkfree fn dsd_interleave_2ch(c0: const f32[:], c1: const f32[:], dst: f32[:], n: i64) {
+    guard n >= 0 && n <= c0.len && n <= c1.len && n * 2 <= dst.len else { return; }
+    for f in n {
+        dst[f * 2] = c0[f];
+        dst[f * 2 + 1] = c1[f];
+    }
+}
+
 // Dedicated 1024-byte split-phase unit-stride FIR batch path for DSD64 -> 88.2/96 kHz (`num_hb == 1 && !use_44k`).
-fn dsd_decode_dsf_batch_hb1(
+checkfree fn dsd_decode_dsf_batch_hb1(
     dec:        DsdDecoder&,
     dsd_bytes:  const u8[:],
     src_off:    i64,
@@ -1485,84 +1493,137 @@ fn dsd_decode_dsf_batch_hb1(
     out_f32:    f32[:],
     frames_off: i64,
 ) {
+    guard (ch == 1 || ch == 2) && n_bytes >= 16 && n_bytes <= DSD_HB1_BATCH_BYTES && (n_bytes & 3) == 0 else { return; }
+    let n_half = n_bytes >> 1;
+    guard n_frames == (n_bytes >> 2) && n_half + 16 <= 528 && n_frames + 32 <= 288 else { return; }
+    let out_start = frames_off * ch;
+    let out_end = (frames_off + n_frames) * ch;
+    guard src_off >= 0 && blk_sz >= n_bytes && frames_off >= 0 && out_start >= 0 && out_start <= out_end && out_end <= out_f32.len else {
+        return;
+    }
+    if is_dsf {
+        guard dec.byte_in_block >= 0 && dec.byte_in_block + n_bytes <= blk_sz else { return; }
+        guard src_off + (ch - 1) * blk_sz + dec.byte_in_block + n_bytes <= dsd_bytes.len else { return; }
+    } else {
+        guard src_off + n_bytes * ch <= dsd_bytes.len else { return; }
+    }
+
     let is_lsb = dec.header.bit_order == DsdBitOrder.LsbFirst;
     let s0_p = dec.s0_pos;
     let hb_p = dec.hb_pos[0];
     let fin63_p = dec.fin63_pos;
-    let n_half = n_bytes >> 1;
 
-    var dff_ch:     u8[DSD_HB1_BATCH_BYTES] = [0; DSD_HB1_BATCH_BYTES];
+    var dff_ch0:    u8[DSD_HB1_BATCH_BYTES] = [0; DSD_HB1_BATCH_BYTES];
+    var dff_ch1:    u8[DSD_HB1_BATCH_BYTES] = [0; DSD_HB1_BATCH_BYTES];
     var bridge32:   u8[32]                  = [0; 32];
     var hb_even:    f32[16 + 512]           = [0.0; 16 + 512];
     var hb_odd:     f32[16 + 512]           = [0.0; 16 + 512];
     var hb_out:     f32[512]                = [0.0; 512];
     var fin63_even: f32[32 + 256]           = [0.0; 32 + 256];
     var fin63_odd:  f32[32 + 256]           = [0.0; 32 + 256];
-    var ch_out:     f32[256]                = [0.0; 256];
+    var ch_out0:    f32[256]                = [0.0; 256];
+    var ch_out1:    f32[256]                = [0.0; 256];
+
+    if !is_dsf && ch == 2 {
+        let dff_end = src_off + n_bytes * 2;
+        guard src_off >= 0 && src_off <= dff_end && dff_end <= dsd_bytes.len else { return; }
+        let dff_s = dsd_bytes[src_off..dff_end];
+        guard dff_s.len >= n_bytes * 2 else { return; }
+        for i in n_bytes {
+            let p = i * 2;
+            dff_ch0[i] = dff_s[p];
+            dff_ch1[i] = dff_s[p + 1];
+        }
+    }
 
     for c in ch {
         let s0_off = c * 16;
         if is_lsb {
             for j in 16 {
-                bridge32[j] = dec.s0_ring_rev[s0_off + ((s0_p + j) & 15)];
+                let ri = s0_off + ((s0_p + j) & 15);
+                guard ri >= 0 && ri < dec.s0_ring_rev.len else { return; }
+                bridge32[j] = dec.s0_ring_rev[ri];
             }
         } else {
             for j in 16 {
-                bridge32[j] = dec.s0_ring[s0_off + ((s0_p + j) & 15)];
+                let ri = s0_off + ((s0_p + j) & 15);
+                guard ri >= 0 && ri < dec.s0_ring.len else { return; }
+                bridge32[j] = dec.s0_ring[ri];
             }
         }
         let ch_src = if is_dsf || ch == 1 {
             let off = if is_dsf { src_off + c * blk_sz + dec.byte_in_block } else { src_off };
-            dsd_bytes[off..off + n_bytes]
+            let off_e = off + n_bytes;
+            guard off >= 0 && off <= off_e && off_e <= dsd_bytes.len else { return; }
+            dsd_bytes[off..off_e]
+        } else if c == 0 {
+            dff_ch0[0..n_bytes]
         } else {
-            for i in n_bytes {
-                dff_ch[i] = dsd_bytes[src_off + i * ch + c];
-            }
-            dff_ch[0..n_bytes]
+            dff_ch1[0..n_bytes]
         };
+        guard ch_src.len >= n_bytes else { return; }
         dsd_stage0_batch_split(ch_src, n_bytes, is_lsb, bridge32[..], hb_even[16..], hb_odd[16..]);
 
         let tail_off = n_bytes - 16;
+        guard tail_off >= 0 && tail_off + 16 <= ch_src.len else { return; }
         for j in 16 {
             let b = ch_src[tail_off + j];
             let dst_idx = s0_off + ((s0_p + n_bytes + j) & 15);
-            dec.s0_ring[dst_idx] = if is_lsb { DSD_BIT_REV[b] } else { b };
-            dec.s0_ring_rev[dst_idx] = if is_lsb { b } else { DSD_BIT_REV[b] };
+            guard dst_idx >= 0 && dst_idx < dec.s0_ring.len && dst_idx < dec.s0_ring_rev.len else { return; }
+            let bi: i64 = b;
+            dec.s0_ring[dst_idx] = if is_lsb { DSD_BIT_REV[bi] } else { b };
+            dec.s0_ring_rev[dst_idx] = if is_lsb { b } else { DSD_BIT_REV[bi] };
         }
 
         let ch_hb_off = c * 32;
         for q in 16 {
-            hb_even[q] = dec.hb_ring[ch_hb_off + ((hb_p + q * 2) & 31)];
-            hb_odd[q] = dec.hb_ring[ch_hb_off + ((hb_p + q * 2 + 1) & 31)];
+            let i0 = ch_hb_off + ((hb_p + q * 2) & 31);
+            let i1 = ch_hb_off + ((hb_p + q * 2 + 1) & 31);
+            guard i0 >= 0 && i0 < dec.hb_ring.len && i1 >= 0 && i1 < dec.hb_ring.len else { return; }
+            hb_even[q] = dec.hb_ring[i0];
+            hb_odd[q] = dec.hb_ring[i1];
         }
         for q in 16 {
-            dec.hb_ring[ch_hb_off + ((hb_p + n_bytes + q * 2) & 31)] = hb_even[n_half + q];
-            dec.hb_ring[ch_hb_off + ((hb_p + n_bytes + q * 2 + 1) & 31)] = hb_odd[n_half + q];
+            let i0 = ch_hb_off + ((hb_p + n_bytes + q * 2) & 31);
+            let i1 = ch_hb_off + ((hb_p + n_bytes + q * 2 + 1) & 31);
+            guard i0 >= 0 && i0 < dec.hb_ring.len && i1 >= 0 && i1 < dec.hb_ring.len else { return; }
+            dec.hb_ring[i0] = hb_even[n_half + q];
+            dec.hb_ring[i1] = hb_odd[n_half + q];
         }
         dsd_hb27_batch_split(hb_even[..], hb_odd[..], n_half, hb_out[..]);
 
         let c63_off = c * 64;
         for q in 32 {
-            fin63_even[q] = dec.fin63_ring[c63_off + ((fin63_p + q * 2) & 63)];
-            fin63_odd[q] = dec.fin63_ring[c63_off + ((fin63_p + q * 2 + 1) & 63)];
+            let i0 = c63_off + ((fin63_p + q * 2) & 63);
+            let i1 = c63_off + ((fin63_p + q * 2 + 1) & 63);
+            guard i0 >= 0 && i0 < dec.fin63_ring.len && i1 >= 0 && i1 < dec.fin63_ring.len else { return; }
+            fin63_even[q] = dec.fin63_ring[i0];
+            fin63_odd[q] = dec.fin63_ring[i1];
         }
         for q in n_frames {
             fin63_even[32 + q] = hb_out[q * 2];
             fin63_odd[32 + q] = hb_out[q * 2 + 1];
         }
         for q in 32 {
-            dec.fin63_ring[c63_off + ((fin63_p + n_half + q * 2) & 63)] = fin63_even[n_frames + q];
-            dec.fin63_ring[c63_off + ((fin63_p + n_half + q * 2 + 1) & 63)] = fin63_odd[n_frames + q];
+            let i0 = c63_off + ((fin63_p + n_half + q * 2) & 63);
+            let i1 = c63_off + ((fin63_p + n_half + q * 2 + 1) & 63);
+            guard i0 >= 0 && i0 < dec.fin63_ring.len && i1 >= 0 && i1 < dec.fin63_ring.len else { return; }
+            dec.fin63_ring[i0] = fin63_even[n_frames + q];
+            dec.fin63_ring[i1] = fin63_odd[n_frames + q];
         }
 
         if ch == 1 {
-            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, out_f32[frames_off..frames_off + n_frames]);
+            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, out_f32[out_start..out_end]);
+        } else if c == 0 {
+            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, ch_out0[..]);
         } else {
-            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, ch_out[..]);
-            for f in n_frames {
-                out_f32[(frames_off + f) * ch + c] = ch_out[f];
-            }
+            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, ch_out1[..]);
         }
+    }
+
+    if ch == 2 {
+        let dst = out_f32[out_start..out_end];
+        dsd_interleave_2ch(ch_out0[..], ch_out1[..], dst, n_frames);
     }
 
     dec.s0_pos = (s0_p + n_bytes) & 15;

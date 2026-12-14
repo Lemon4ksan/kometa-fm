@@ -1202,9 +1202,24 @@ checkfree fn vorbis_deinterleave_r2(
         let s3 = spec[b3..e3];
         let s4 = spec[b4..e4];
         guard s0.len >= n && s1.len >= n && s2.len >= n && s3.len >= n && s4.len >= n else { return; }
+        let cnt = end_i - start_i;
+        let n4 = cnt >> 2;
+        let mid_i = start_i + n4 * 4;
         var base = start_i * 5;
-        for i in start_i..end_i {
-            guard base >= 0 && base < r2_buf.len - 4 else { break; }
+        for g in n4 {
+            let i = start_i + g * 4;
+            let r_end = base + 20;
+            guard i >= 0 && i + 3 < end_i && base >= 0 && base <= r_end && r_end <= r2_buf.len else { break; }
+            let r = r2_buf[base..r_end];
+            s0[i] = r[0];  s1[i] = r[1];  s2[i] = r[2];  s3[i] = r[3];  s4[i] = r[4];
+            s0[i + 1] = r[5];  s1[i + 1] = r[6];  s2[i + 1] = r[7];  s3[i + 1] = r[8];  s4[i + 1] = r[9];
+            s0[i + 2] = r[10]; s1[i + 2] = r[11]; s2[i + 2] = r[12]; s3[i + 2] = r[13]; s4[i + 2] = r[14];
+            s0[i + 3] = r[15]; s1[i + 3] = r[16]; s2[i + 3] = r[17]; s3[i + 3] = r[18]; s4[i + 3] = r[19];
+            base = r_end;
+        }
+        guard mid_i >= 0 && mid_i <= end_i else { return; }
+        for i in mid_i..end_i {
+            guard base >= 0 && base + 5 <= r2_buf.len else { break; }
             s0[i] = r2_buf[base];
             s1[i] = r2_buf[base + 1];
             s2[i] = r2_buf[base + 2];
@@ -1224,9 +1239,24 @@ checkfree fn vorbis_deinterleave_r2(
         let s0 = spec[b0..e0];
         let s1 = spec[b1..e1];
         guard s0.len >= n && s1.len >= n else { return; }
+        let cnt = end_i - start_i;
+        let n4 = cnt >> 2;
+        let mid_i = start_i + n4 * 4;
         var base = start_i * 2;
-        for i in start_i..end_i {
-            guard base >= 0 && base < r2_buf.len - 1 else { break; }
+        for g in n4 {
+            let i = start_i + g * 4;
+            let r_end = base + 8;
+            guard i >= 0 && i + 3 < end_i && base >= 0 && base <= r_end && r_end <= r2_buf.len else { break; }
+            let r = r2_buf[base..r_end];
+            s0[i] = r[0];     s1[i] = r[1];
+            s0[i + 1] = r[2]; s1[i + 1] = r[3];
+            s0[i + 2] = r[4]; s1[i + 2] = r[5];
+            s0[i + 3] = r[6]; s1[i + 3] = r[7];
+            base = r_end;
+        }
+        guard mid_i >= 0 && mid_i <= end_i else { return; }
+        for i in mid_i..end_i {
+            guard base >= 0 && base + 2 <= r2_buf.len else { break; }
             s0[i] = r2_buf[base];
             s1[i] = r2_buf[base + 1];
             base += 2;
@@ -1255,9 +1285,24 @@ checkfree fn vorbis_deinterleave_r2(
         let s4 = spec[b4..e4];
         let s5 = spec[b5..e5];
         guard s0.len >= n && s1.len >= n && s2.len >= n && s3.len >= n && s4.len >= n && s5.len >= n else { return; }
+        let cnt = end_i - start_i;
+        let n4 = cnt >> 2;
+        let mid_i = start_i + n4 * 4;
         var base = start_i * 6;
-        for i in start_i..end_i {
-            guard base >= 0 && base < r2_buf.len - 5 else { break; }
+        for g in n4 {
+            let i = start_i + g * 4;
+            let r_end = base + 24;
+            guard i >= 0 && i + 3 < end_i && base >= 0 && base <= r_end && r_end <= r2_buf.len else { break; }
+            let r = r2_buf[base..r_end];
+            s0[i] = r[0];      s1[i] = r[1];      s2[i] = r[2];      s3[i] = r[3];      s4[i] = r[4];      s5[i] = r[5];
+            s0[i + 1] = r[6];  s1[i + 1] = r[7];  s2[i + 1] = r[8];  s3[i + 1] = r[9];  s4[i + 1] = r[10]; s5[i + 1] = r[11];
+            s0[i + 2] = r[12]; s1[i + 2] = r[13]; s2[i + 2] = r[14]; s3[i + 2] = r[15]; s4[i + 2] = r[16]; s5[i + 2] = r[17];
+            s0[i + 3] = r[18]; s1[i + 3] = r[19]; s2[i + 3] = r[20]; s3[i + 3] = r[21]; s4[i + 3] = r[22]; s5[i + 3] = r[23];
+            base = r_end;
+        }
+        guard mid_i >= 0 && mid_i <= end_i else { return; }
+        for i in mid_i..end_i {
+            guard base >= 0 && base + 6 <= r2_buf.len else { break; }
             s0[i] = r2_buf[base];
             s1[i] = r2_buf[base + 1];
             s2[i] = r2_buf[base + 2];

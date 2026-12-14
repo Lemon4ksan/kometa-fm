@@ -1369,7 +1369,7 @@ inline fn wv_decode_word_lossless_local(
         hzero = false;
     } else {
         var raw_oc: u32 = 0;
-        if bcnt == 0 {
+        if bcnt < 17 {
             wv_refill_local(src, lim, bpos, bbuf, bcnt);
         }
         let inv = ~bbuf;
@@ -1802,6 +1802,130 @@ checkfree fn wv_finalize_batch_f32(
     blk.crc_acc = crc;
 }
 
+// Register-cached float32 reconstruction for lossless/hybrid float batches (`wv_finalize_batch_float`).
+inline fn wv_reconstruct_float_local(
+    src:     const u8[:],
+    lim:     i64,
+    bpos:    i64&,
+    bbuf:    u64&,
+    bcnt:    i32&,
+    has_wvx: bool,
+    ff:      u8,
+    fs:      u32,
+    max_exp: u32,
+    raw_val: i32,
+    out_f:   f32&,
+) -> bool {
+    if raw_val == 0 {
+        if (ff & WV_FLT_ZEROS_SENT) != 0 && has_wvx {
+            if bcnt == 0 {
+                wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                guard bcnt > 0 else { return false; }
+            }
+            let b = bbuf & 1;
+            bbuf >>= 1;
+            bcnt -= 1;
+            if b != 0 {
+                if bcnt < 32 {
+                    wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                    guard bcnt >= 32 else { return false; }
+                }
+                let mant = (bbuf & 0x7F_FFFF) as! u32;
+                let exp = ((bbuf >> 23) & 0xFF) as! u32;
+                let neg = ((bbuf >> 31) & 1) as! u32;
+                bbuf >>= 32;
+                bcnt -= 32;
+                let bits = (neg << 31) | (exp << 23) | mant;
+                out_f = if (bits & 0x7F80_0000) == 0x7F80_0000 { 0.0 } else { binary::f32_of_bits(bits) };
+                return true;
+            }
+        }
+        var neg: u32 = 0;
+        if (ff & WV_FLT_NEG_ZEROS) != 0 && has_wvx {
+            if bcnt == 0 {
+                wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                guard bcnt > 0 else { return false; }
+            }
+            neg = (bbuf & 1) as! u32;
+            bbuf >>= 1;
+            bcnt -= 1;
+        }
+        out_f = binary::f32_of_bits(neg << 31);
+        return true;
+    }
+
+    let neg: u32 = if raw_val < 0 { 1 } else { 0 };
+    var mag: u32 = if raw_val < 0 { 0 - (raw_val as! u32) } else { raw_val as! u32 };
+
+    if fs > 0 {
+        mag <<= fs;
+        let fill_mask: u32 = ((1 as u32) << fs) - 1;
+        if (ff & WV_FLT_SHIFT_ONES) != 0 {
+            mag |= fill_mask;
+        } else if (ff & WV_FLT_SHIFT_SAME) != 0 {
+            if (mag & ((1 as u32) << fs)) != 0 {
+                mag |= fill_mask;
+            }
+        } else if (ff & WV_FLT_SHIFT_SENT) != 0 && has_wvx {
+            let fsi = fs as! i32;
+            if bcnt < fsi {
+                wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                guard bcnt >= fsi else { return false; }
+            }
+            let mask: u64 = if fsi >= 32 { 0xFFFF_FFFF } else { ((1 as u64) << (fsi as! u64)) - 1 };
+            mag |= (bbuf & mask) as! u32;
+            bbuf >>= (fsi as! u64);
+            bcnt -= fsi;
+        }
+    }
+
+    if mag >= 0x0100_0000 {
+        if (ff & WV_FLT_EXCEPTIONS) != 0 && has_wvx {
+            if bcnt == 0 {
+                wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                guard bcnt > 0 else { return false; }
+            }
+            bbuf >>= 1;
+            bcnt -= 1;
+        }
+        out_f = 0.0;
+        return true;
+    }
+
+    var exp: u32 = max_exp;
+    if exp > 0 && mag > 0 && (mag & 0x0080_0000) == 0 {
+        let lz:   i32 = (clz(mag) as! i32) - 40;
+        let scnt: i32 = if lz > (exp as! i32) { exp as! i32 } else { lz };
+        if scnt > 0 {
+            exp -= scnt as! u32;
+            let sh:        u32 = scnt as! u32;
+            let fill_mask: u32 = ((1 as u32) << sh) - 1;
+            if (ff & WV_FLT_SHIFT_ONES) != 0 {
+                mag = (mag << sh) | fill_mask;
+            } else if (ff & WV_FLT_SHIFT_SAME) != 0 {
+                let fill: u32 = if (mag & 1) != 0 { fill_mask } else { 0 };
+                mag = (mag << sh) | fill;
+            } else {
+                mag <<= sh;
+            }
+            if (ff & WV_FLT_SHIFT_SENT) != 0 && has_wvx {
+                if bcnt < scnt {
+                    wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                    guard bcnt >= scnt else { return false; }
+                }
+                let mask: u64 = if scnt >= 32 { 0xFFFF_FFFF } else { ((1 as u64) << (scnt as! u64)) - 1 };
+                mag |= (bbuf & mask) as! u32;
+                bbuf >>= (scnt as! u64);
+                bcnt -= scnt;
+            }
+        }
+    }
+
+    let fbits = (neg << 31) | (exp << 23) | (mag & 0x007F_FFFF);
+    out_f = if (fbits & 0x7F80_0000) == 0x7F80_0000 { 0.0 } else { binary::f32_of_bits(fbits) };
+    return true;
+}
+
 // Finalizes joint-stereo unmix, CRC32, and float32 reconstruction for a batch (`n <= 256`).
 fn wv_finalize_batch_float(
     blk:     WvBlockState&,
@@ -1814,6 +1938,20 @@ fn wv_finalize_batch_float(
     let blk_ch: i64 = blk.hdr.block_channels;
     guard n >= 0 && n <= s0.len && n <= s1.len && blk_ch > 0 && n * blk_ch <= out_f32.len else { return false; }
     var crc = blk.crc_acc;
+    let has_wvx = blk.has_wvx_bs;
+    let ff = blk.flt_flags;
+    let fs:      u32 = blk.flt_shift;
+    let max_exp: u32 = blk.flt_max_exp;
+    let lim = min(blk.brx.end_pos, src.len);
+    var bpos = blk.brx.byte_pos;
+    var bbuf = blk.brx.bit_buf;
+    var bcnt = blk.brx.bit_count;
+    defer {
+        blk.brx.byte_pos = bpos;
+        blk.brx.bit_buf = bbuf;
+        blk.brx.bit_count = bcnt;
+        blk.crc_acc = crc;
+    }
 
     if blk.hdr.coded_channels == 1 {
         if blk_ch == 1 {
@@ -1821,8 +1959,10 @@ fn wv_finalize_batch_float(
             for i in n {
                 let v0 = s0[i];
                 crc = crc * 3 + (v0 as! u32);
-                let f0, ok0 = wv_reconstruct_float(blk, src, v0);
-                guard ok0 else { return false; }
+                var f0: f32 = 0.0;
+                guard wv_reconstruct_float_local(src, lim, bpos, bbuf, bcnt, has_wvx, ff, fs, max_exp, v0, f0) else {
+                    return false;
+                }
                 out_f32[i] = f0;
             }
         } else if blk_ch == 2 {
@@ -1830,13 +1970,14 @@ fn wv_finalize_batch_float(
             for i in n {
                 let v0 = s0[i];
                 crc = crc * 3 + (v0 as! u32);
-                let f0, ok0 = wv_reconstruct_float(blk, src, v0);
-                guard ok0 else { return false; }
+                var f0: f32 = 0.0;
+                guard wv_reconstruct_float_local(src, lim, bpos, bbuf, bcnt, has_wvx, ff, fs, max_exp, v0, f0) else {
+                    return false;
+                }
                 out_f32[i * 2] = f0;
                 out_f32[i * 2 + 1] = f0;
             }
         }
-        blk.crc_acc = crc;
         return true;
     }
 
@@ -1851,14 +1992,17 @@ fn wv_finalize_batch_float(
         }
         crc = crc * 3 + (v0 as! u32);
         crc = crc * 3 + (v1 as! u32);
-        let f0, ok0 = wv_reconstruct_float(blk, src, v0);
-        guard ok0 else { return false; }
-        let f1, ok1 = wv_reconstruct_float(blk, src, v1);
-        guard ok1 else { return false; }
+        var f0: f32 = 0.0;
+        var f1: f32 = 0.0;
+        guard wv_reconstruct_float_local(src, lim, bpos, bbuf, bcnt, has_wvx, ff, fs, max_exp, v0, f0) else {
+            return false;
+        }
+        guard wv_reconstruct_float_local(src, lim, bpos, bbuf, bcnt, has_wvx, ff, fs, max_exp, v1, f1) else {
+            return false;
+        }
         out_f32[i * 2] = f0;
         out_f32[i * 2 + 1] = f1;
     }
-    blk.crc_acc = crc;
     return true;
 }
 
