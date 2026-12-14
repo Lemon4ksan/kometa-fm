@@ -1049,101 +1049,42 @@ checkfree fn ac3_dit_ifft_r2(re: f32[:], im: f32[:], m: i64) {
     }
 }
 
-// Stages 3..6 of the specialized checkfree 128-point DIT unscaled IFFT.
+// Stages 3..6 of the specialized checkfree 128-point DIT unscaled IFFT (vectorized loops).
 checkfree fn ac3_dit_ifft_128_s3_6(re: f32[:], im: f32[:]) {
     guard re.len >= 128 && im.len >= 128 else { return; }
 
-    // Stage 3+4 (`half = 4, grp = 16`): 8 blocks, unrolled k = 0..3 with constant twiddles.
-    let C8:  f32 = 0.923879504;
-    let S8:  f32 = 0.382683426;
-    let C16: f32 = 0.707106769;
+    // Stage 3+4 (`half = 4, grp = 16`): 8 blocks x 4 contiguous lanes.
     for blk in 8 {
         let b16 = blk * 16;
-        let u0r = re[b16];      let u0i = im[b16];
-        let v1r = re[b16 + 4];  let v1i = im[b16 + 4];
-        let v2r = re[b16 + 8];  let v2i = im[b16 + 8];
-        let v3r = re[b16 + 12]; let v3i = im[b16 + 12];
-        let c0r = u0r + v1r; let c0i = u0i + v1i;
-        let c1r = u0r - v1r; let c1i = u0i - v1i;
-        let c2r = v2r + v3r; let c2i = v2i + v3i;
-        let c3r = v2r - v3r; let c3i = v2i - v3i;
-        re[b16] = c0r + c2r;      im[b16] = c0i + c2i;
-        re[b16 + 8] = c0r - c2r;  im[b16 + 8] = c0i - c2i;
-        re[b16 + 4] = c1r - c3i;  im[b16 + 4] = c1i + c3r;
-        re[b16 + 12] = c1r + c3i; im[b16 + 12] = c1i - c3r;
-
-        // k = 1: w1=(C8, S8), w2=(C16, C16), w3=(S8, C8)
-        let u1r = re[b16 + 1];  let u1i = im[b16 + 1];
-        let p1r = re[b16 + 5];  let p1i = im[b16 + 5];
-        let p2r = re[b16 + 9];  let p2i = im[b16 + 9];
-        let p3r = re[b16 + 13]; let p3i = im[b16 + 13];
-        let q2r = C16 * (p1r - p1i); let q2i = C16 * (p1r + p1i);
-        let q1r = C8 * p2r - S8 * p2i; let q1i = C8 * p2i + S8 * p2r;
-        let q3r = S8 * p3r - C8 * p3i; let q3i = S8 * p3i + C8 * p3r;
-        let d0r = u1r + q2r; let d0i = u1i + q2i;
-        let d1r = u1r - q2r; let d1i = u1i - q2i;
-        let d2r = q1r + q3r; let d2i = q1i + q3i;
-        let d3r = q1r - q3r; let d3i = q1i - q3i;
-        re[b16 + 1] = d0r + d2r;  im[b16 + 1] = d0i + d2i;
-        re[b16 + 9] = d0r - d2r;  im[b16 + 9] = d0i - d2i;
-        re[b16 + 5] = d1r - d3i;  im[b16 + 5] = d1i + d3r;
-        re[b16 + 13] = d1r + d3i; im[b16 + 13] = d1i - d3r;
-
-        // k = 2: w1=(C16, C16), w2=(6.12e-17, 1.0), w3=(-C16, C16)
-        let u2r = re[b16 + 2];  let u2i = im[b16 + 2];
-        let r1r = re[b16 + 6];  let r1i = im[b16 + 6];
-        let r2r = re[b16 + 10]; let r2i = im[b16 + 10];
-        let r3r = re[b16 + 14]; let r3i = im[b16 + 14];
-        let s2r = -r1i;              let s2i = r1r;
-        let s1r = C16 * (r2r - r2i); let s1i = C16 * (r2r + r2i);
-        let s3r = -C16 * (r3r + r3i); let s3i = C16 * (r3r - r3i);
-        let e0r = u2r + s2r; let e0i = u2i + s2i;
-        let e1r = u2r - s2r; let e1i = u2i - s2i;
-        let e2r = s1r + s3r; let e2i = s1i + s3i;
-        let e3r = s1r - s3r; let e3i = s1i - s3i;
-        re[b16 + 2] = e0r + e2r;  im[b16 + 2] = e0i + e2i;
-        re[b16 + 10] = e0r - e2r; im[b16 + 10] = e0i - e2i;
-        re[b16 + 6] = e1r - e3i;  im[b16 + 6] = e1i + e3r;
-        re[b16 + 14] = e1r + e3i; im[b16 + 14] = e1i - e3r;
-
-        // k = 3: w1=(S8, C8), w2=(-C16, C16), w3=(-C8, -S8)
-        let u3r = re[b16 + 3];  let u3i = im[b16 + 3];
-        let t1r = re[b16 + 7];  let t1i = im[b16 + 7];
-        let t2r = re[b16 + 11]; let t2i = im[b16 + 11];
-        let t3r = re[b16 + 15]; let t3i = im[b16 + 15];
-        let y2r = -C16 * (t1r + t1i); let y2i = C16 * (t1r - t1i);
-        let y1r = S8 * t2r - C8 * t2i; let y1i = S8 * t2i + C8 * t2r;
-        let y3r = -C8 * t3r + S8 * t3i; let y3i = -C8 * t3i - S8 * t3r;
-        let f0r = u3r + y2r; let f0i = u3i + y2i;
-        let f1r = u3r - y2r; let f1i = u3i - y2i;
-        let f2r = y1r + y3r; let f2i = y1i + y3i;
-        let f3r = y1r - y3r; let f3i = y1i - y3i;
-        re[b16 + 3] = f0r + f2r;  im[b16 + 3] = f0i + f2i;
-        re[b16 + 11] = f0r - f2r; im[b16 + 11] = f0i - f2i;
-        re[b16 + 7] = f1r - f3i;  im[b16 + 7] = f1i + f3r;
-        re[b16 + 15] = f1r + f3i; im[b16 + 15] = f1i - f3r;
+        for k in 4 {
+            let w1r = AC3_S34_W1R[k]; let w1i = AC3_S34_W1I[k];
+            let w2r = AC3_S34_W2R[k]; let w2i = AC3_S34_W2I[k];
+            let w3r = AC3_S34_W3R[k]; let w3i = AC3_S34_W3I[k];
+            let u0r = re[b16 + k];      let u0i = im[b16 + k];
+            let v1r = re[b16 + 4 + k];  let v1i = im[b16 + 4 + k];
+            let v2r = re[b16 + 8 + k];  let v2i = im[b16 + 8 + k];
+            let v3r = re[b16 + 12 + k]; let v3i = im[b16 + 12 + k];
+            let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+            let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+            let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+            let c0r = u0r + t2r; let c0i = u0i + t2i;
+            let c1r = u0r - t2r; let c1i = u0i - t2i;
+            let c2r = t1r + t3r; let c2i = t1i + t3i;
+            let c3r = t1r - t3r; let c3i = t1i - t3i;
+            re[b16 + k] = c0r + c2r;      im[b16 + k] = c0i + c2i;
+            re[b16 + 8 + k] = c0r - c2r;  im[b16 + 8 + k] = c0i - c2i;
+            re[b16 + 4 + k] = c1r - c3i;  im[b16 + 4 + k] = c1i + c3r;
+            re[b16 + 12 + k] = c1r + c3i; im[b16 + 12 + k] = c1i - c3r;
+        }
     }
 
-    // Stage 5+6 (`half = 16, grp = 64`): 2 blocks, k = 0 unrolled + k in 1..16 via AC3_R4_TW64.
+    // Stage 5+6 (`half = 16, grp = 64`): 2 blocks x 16 contiguous lanes.
     for blk in 2 {
         let base = blk * 64;
-        guard base >= 0 && base + 64 <= 128 else { return; }
         let b16 = base + 16;
         let b32 = base + 32;
         let b48 = base + 48;
-        let z0r = re[base]; let z0i = im[base];
-        let z1r = re[b16];  let z1i = im[b16];
-        let z2r = re[b32];  let z2i = im[b32];
-        let z3r = re[b48];  let z3i = im[b48];
-        let b0r = z0r + z1r; let b0i = z0i + z1i;
-        let b1r = z0r - z1r; let b1i = z0i - z1i;
-        let b2r = z2r + z3r; let b2i = z2i + z3i;
-        let b3r = z2r - z3r; let b3i = z2i - z3i;
-        re[base] = b0r + b2r; im[base] = b0i + b2i;
-        re[b32] = b0r - b2r;  im[b32] = b0i - b2i;
-        re[b16] = b1r - b3i;  im[b16] = b1i + b3r;
-        re[b48] = b1r + b3i;  im[b48] = b1i - b3r;
-        for k in 1..16 {
+        for k in 16 {
             let w1r = AC3_R4_TW64[k];      let w1i = AC3_R4_TW64[16 + k];
             let w2r = AC3_R4_TW64[32 + k]; let w2i = AC3_R4_TW64[48 + k];
             let w3r = AC3_R4_TW64[64 + k]; let w3i = AC3_R4_TW64[80 + k];
@@ -1406,138 +1347,81 @@ checkfree fn ac3_imdct_512_ola(
     }
     ac3_dit_ifft_128_s3_6(fft_re, fft_im);
 
+    // Decoupled unit-stride Stage 7 + Post-Twiddle (`for r in 64` -> 16x 4-wide SSE2 vectors).
+    let u_re = fft_re[0..64];
+    let u_im = fft_im[0..64];
+    let v_re = fft_re[64..128];
+    let v_im = fft_im[64..128];
+    let scale = if post_scale == -2.0 { 1.0 } else { post_scale };
+    let w_tab = if post_scale == -2.0 { AC3_WIN_256_NEG2[..] } else { AC3_WIN_256[..] };
+    guard w_tab.len >= 256 else { return; }
+
+    for r in 64 {
+        let wr = AC3_IFFT_COS_128[r];
+        let wi = AC3_IFFT_SIN_128[r];
+        let ur = u_re[r];
+        let ui = u_im[r];
+        let vr = v_re[r];
+        let vi = v_im[r];
+        let sr = vr * wr - vi * wi;
+        let si = vr * wi + vi * wr;
+        let a0r = ur + sr;
+        let a0i = ui + si;
+        let a1r = ur - sr;
+        let a1i = ui - si;
+        let tr0 = AC3_TW_RE_128[r];
+        let ti0 = AC3_TW_IM_128[r];
+        let tr1 = AC3_TW_RE_128[r + 64];
+        let ti1 = AC3_TW_IM_128[r + 64];
+        u_re[r] = (a0r * tr0 - a0i * ti0) * scale;
+        u_im[r] = (a0r * ti0 + a0i * tr0) * scale;
+        v_re[r] = (a1r * tr1 - a1i * ti1) * scale;
+        v_im[r] = (a1r * ti1 + a1i * tr1) * scale;
+    }
+
     if out_ch == 2 {
         guard (ch_slot == 0 || ch_slot == 1) && out_pcm.len >= 512 else { return; }
         let dst = out_pcm[ch_slot..];
         guard dst.len >= 511 else { return; }
-        if post_scale == -2.0 {
-            for r in 64 {
-                let wr = AC3_IFFT_COS_128[r];
-                let wi = AC3_IFFT_SIN_128[r];
-                let ur = fft_re[r];
-                let ui = fft_im[r];
-                let r_hi = r + 64;
-                let vr = fft_re[r_hi];
-                let vi = fft_im[r_hi];
-                let sr = vr * wr - vi * wi;
-                let si = vr * wi + vi * wr;
-                let a0r = ur + sr;
-                let a0i = ui + si;
-                let a1r = ur - sr;
-                let a1i = ui - si;
-
-                let tr0 = AC3_TW_RE_128[r];
-                let ti0 = AC3_TW_IM_128[r];
-                let cr0 = a0r * tr0 - a0i * ti0;
-                let ci0 = a0r * ti0 + a0i * tr0;
-                let r2 = (r << 1) & 127;
-                let i_a0 = (127 - r2) & 255;
-                let i_b0 = (128 + r2) & 255;
-                let wa0 = AC3_WIN_256_NEG2[i_a0];
-                let wb0 = AC3_WIN_256_NEG2[i_b0];
-                dst[i_a0 * 2] = ci0 * wa0 + ola_256[i_a0];
-                ola_256[i_a0] = -cr0 * wb0;
-                dst[i_b0 * 2] = -ci0 * wb0 + ola_256[i_b0];
-                ola_256[i_b0] = -cr0 * wa0;
-
-                let tr1 = AC3_TW_RE_128[r_hi];
-                let ti1 = AC3_TW_IM_128[r_hi];
-                let cr1 = a1r * tr1 - a1i * ti1;
-                let ci1 = a1r * ti1 + a1i * tr1;
-                let i_a1 = r2;
-                let i_b1 = (255 - i_a1) & 255;
-                let wa1 = AC3_WIN_256_NEG2[i_a1];
-                let wb1 = AC3_WIN_256_NEG2[i_b1];
-                dst[i_a1 * 2] = cr1 * wa1 + ola_256[i_a1];
-                ola_256[i_a1] = -ci1 * wb1;
-                dst[i_b1 * 2] = -cr1 * wb1 + ola_256[i_b1];
-                ola_256[i_b1] = -ci1 * wa1;
-            }
-            return;
+        for r in 64 {
+            let r2 = (r << 1) & 126;
+            let d2 = (r2 << 1) & 252;
+            let k = (63 - r) & 63;
+            dst[d2] = v_re[r] * w_tab[r2] + ola_256[r2];
+            dst[d2 + 2] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
+            ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
+            ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
         }
         for r in 64 {
-            let wr = AC3_IFFT_COS_128[r];
-            let wi = AC3_IFFT_SIN_128[r];
-            let ur = fft_re[r];
-            let ui = fft_im[r];
-            let r_hi = r + 64;
-            let vr = fft_re[r_hi];
-            let vi = fft_im[r_hi];
-            let sr = vr * wr - vi * wi;
-            let si = vr * wi + vi * wr;
-            let a0r = ur + sr;
-            let a0i = ui + si;
-            let a1r = ur - sr;
-            let a1i = ui - si;
-
-            let tr0 = AC3_TW_RE_128[r];
-            let ti0 = AC3_TW_IM_128[r];
-            let cr0 = (a0r * tr0 - a0i * ti0) * post_scale;
-            let ci0 = (a0r * ti0 + a0i * tr0) * post_scale;
-            let r2 = (r << 1) & 127;
-            let i_a0 = (127 - r2) & 255;
-            let i_b0 = (128 + r2) & 255;
-            let wa0 = AC3_WIN_256[i_a0];
-            let wb0 = AC3_WIN_256[i_b0];
-            dst[i_a0 * 2] = ci0 * wa0 + ola_256[i_a0];
-            ola_256[i_a0] = -cr0 * wb0;
-            dst[i_b0 * 2] = -ci0 * wb0 + ola_256[i_b0];
-            ola_256[i_b0] = -cr0 * wa0;
-
-            let tr1 = AC3_TW_RE_128[r_hi];
-            let ti1 = AC3_TW_IM_128[r_hi];
-            let cr1 = (a1r * tr1 - a1i * ti1) * post_scale;
-            let ci1 = (a1r * ti1 + a1i * tr1) * post_scale;
-            let i_a1 = r2;
-            let i_b1 = (255 - i_a1) & 255;
-            let wa1 = AC3_WIN_256[i_a1];
-            let wb1 = AC3_WIN_256[i_b1];
-            dst[i_a1 * 2] = cr1 * wa1 + ola_256[i_a1];
-            ola_256[i_a1] = -ci1 * wb1;
-            dst[i_b1 * 2] = -cr1 * wb1 + ola_256[i_b1];
-            ola_256[i_b1] = -ci1 * wa1;
+            let r2 = (r << 1) & 126;
+            let i = 128 + r2;
+            let d2 = (i << 1) & 508;
+            let k = (63 - r) & 63;
+            dst[d2] = -u_im[r] * w_tab[i] + ola_256[i];
+            dst[d2 + 2] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
+            ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
+            ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
         }
         return;
     }
     if out_ch == 1 {
         guard out_pcm.len >= 256 else { return; }
         for r in 64 {
-            let wr = AC3_IFFT_COS_128[r];
-            let wi = AC3_IFFT_SIN_128[r];
-            let ur = fft_re[r];
-            let ui = fft_im[r];
-            let r_hi = r + 64;
-            let vr = fft_re[r_hi];
-            let vi = fft_im[r_hi];
-            let sr = vr * wr - vi * wi;
-            let si = vr * wi + vi * wr;
-            let a0r = ur + sr;
-            let a0i = ui + si;
-            let a1r = ur - sr;
-            let a1i = ui - si;
-
-            let tr0 = AC3_TW_RE_128[r];
-            let ti0 = AC3_TW_IM_128[r];
-            let cr0 = (a0r * tr0 - a0i * ti0) * post_scale;
-            let ci0 = (a0r * ti0 + a0i * tr0) * post_scale;
-            let r2 = (r << 1) & 127;
-            let i_a0 = (127 - r2) & 255;
-            let i_b0 = (128 + r2) & 255;
-            out_pcm[i_a0] = ci0 * AC3_WIN_256[i_a0] + ola_256[i_a0];
-            ola_256[i_a0] = -cr0 * AC3_WIN_256[i_b0];
-            out_pcm[i_b0] = -ci0 * AC3_WIN_256[i_b0] + ola_256[i_b0];
-            ola_256[i_b0] = -cr0 * AC3_WIN_256[i_a0];
-
-            let tr1 = AC3_TW_RE_128[r_hi];
-            let ti1 = AC3_TW_IM_128[r_hi];
-            let cr1 = (a1r * tr1 - a1i * ti1) * post_scale;
-            let ci1 = (a1r * ti1 + a1i * tr1) * post_scale;
-            let i_a1 = r2;
-            let i_b1 = (255 - i_a1) & 255;
-            out_pcm[i_a1] = cr1 * AC3_WIN_256[i_a1] + ola_256[i_a1];
-            ola_256[i_a1] = -ci1 * AC3_WIN_256[i_b1];
-            out_pcm[i_b1] = -cr1 * AC3_WIN_256[i_b1] + ola_256[i_b1];
-            ola_256[i_b1] = -ci1 * AC3_WIN_256[i_a1];
+            let r2 = (r << 1) & 126;
+            let k = (63 - r) & 63;
+            out_pcm[r2] = v_re[r] * w_tab[r2] + ola_256[r2];
+            out_pcm[r2 + 1] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
+            ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
+            ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
+        }
+        for r in 64 {
+            let r2 = (r << 1) & 126;
+            let i = 128 + r2;
+            let k = (63 - r) & 63;
+            out_pcm[i] = -u_im[r] * w_tab[i] + ola_256[i];
+            out_pcm[i + 1] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
+            ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
+            ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
         }
         return;
     }
@@ -1546,92 +1430,50 @@ checkfree fn ac3_imdct_512_ola(
         let dst = out_pcm[ch_slot..];
         guard dst.len >= 1531 else { return; }
         for r in 64 {
-            let wr = AC3_IFFT_COS_128[r];
-            let wi = AC3_IFFT_SIN_128[r];
-            let ur = fft_re[r];
-            let ui = fft_im[r];
-            let r_hi = r + 64;
-            let vr = fft_re[r_hi];
-            let vi = fft_im[r_hi];
-            let sr = vr * wr - vi * wi;
-            let si = vr * wi + vi * wr;
-            let a0r = ur + sr;
-            let a0i = ui + si;
-            let a1r = ur - sr;
-            let a1i = ui - si;
-
-            let tr0 = AC3_TW_RE_128[r];
-            let ti0 = AC3_TW_IM_128[r];
-            let cr0 = (a0r * tr0 - a0i * ti0) * post_scale;
-            let ci0 = (a0r * ti0 + a0i * tr0) * post_scale;
-            let r2 = (r << 1) & 127;
-            let i_a0 = (127 - r2) & 255;
-            let i_b0 = (128 + r2) & 255;
-            let wa0 = AC3_WIN_256[i_a0];
-            let wb0 = AC3_WIN_256[i_b0];
-            dst[i_a0 * 6] = ci0 * wa0 + ola_256[i_a0];
-            ola_256[i_a0] = -cr0 * wb0;
-            dst[i_b0 * 6] = -ci0 * wb0 + ola_256[i_b0];
-            ola_256[i_b0] = -cr0 * wa0;
-
-            let tr1 = AC3_TW_RE_128[r_hi];
-            let ti1 = AC3_TW_IM_128[r_hi];
-            let cr1 = (a1r * tr1 - a1i * ti1) * post_scale;
-            let ci1 = (a1r * ti1 + a1i * tr1) * post_scale;
-            let i_a1 = r2;
-            let i_b1 = (255 - i_a1) & 255;
-            let wa1 = AC3_WIN_256[i_a1];
-            let wb1 = AC3_WIN_256[i_b1];
-            dst[i_a1 * 6] = cr1 * wa1 + ola_256[i_a1];
-            ola_256[i_a1] = -ci1 * wb1;
-            dst[i_b1 * 6] = -cr1 * wb1 + ola_256[i_b1];
-            ola_256[i_b1] = -ci1 * wa1;
+            let r2 = (r << 1) & 126;
+            let d2 = r2 * 6;
+            let k = (63 - r) & 63;
+            guard d2 >= 0 && d2 + 6 < dst.len else { break; }
+            dst[d2] = v_re[r] * w_tab[r2] + ola_256[r2];
+            dst[d2 + 6] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
+            ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
+            ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
+        }
+        for r in 64 {
+            let r2 = (r << 1) & 126;
+            let i = 128 + r2;
+            let d2 = i * 6;
+            let k = (63 - r) & 63;
+            guard d2 >= 0 && d2 + 6 < dst.len else { break; }
+            dst[d2] = -u_im[r] * w_tab[i] + ola_256[i];
+            dst[d2 + 6] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
+            ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
+            ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
         }
         return;
     }
     for r in 64 {
-        let wr = AC3_IFFT_COS_128[r];
-        let wi = AC3_IFFT_SIN_128[r];
-        let ur = fft_re[r];
-        let ui = fft_im[r];
-        let r_hi = r + 64;
-        let vr = fft_re[r_hi];
-        let vi = fft_im[r_hi];
-        let sr = vr * wr - vi * wi;
-        let si = vr * wi + vi * wr;
-        let a0r = ur + sr;
-        let a0i = ui + si;
-        let a1r = ur - sr;
-        let a1i = ui - si;
-
-        let tr0 = AC3_TW_RE_128[r];
-        let ti0 = AC3_TW_IM_128[r];
-        let cr0 = (a0r * tr0 - a0i * ti0) * post_scale;
-        let ci0 = (a0r * ti0 + a0i * tr0) * post_scale;
-        let r2 = (r << 1) & 127;
-        let i_a0 = (127 - r2) & 255;
-        let i_b0 = (128 + r2) & 255;
-        let da0 = i_a0 * out_ch + ch_slot;
-        let db0 = i_b0 * out_ch + ch_slot;
-        guard da0 >= 0 && da0 < out_pcm.len && db0 >= 0 && db0 < out_pcm.len else { break; }
-        out_pcm[da0] = ci0 * AC3_WIN_256[i_a0] + ola_256[i_a0];
-        ola_256[i_a0] = -cr0 * AC3_WIN_256[i_b0];
-        out_pcm[db0] = -ci0 * AC3_WIN_256[i_b0] + ola_256[i_b0];
-        ola_256[i_b0] = -cr0 * AC3_WIN_256[i_a0];
-
-        let tr1 = AC3_TW_RE_128[r_hi];
-        let ti1 = AC3_TW_IM_128[r_hi];
-        let cr1 = (a1r * tr1 - a1i * ti1) * post_scale;
-        let ci1 = (a1r * ti1 + a1i * tr1) * post_scale;
-        let i_a1 = r2;
-        let i_b1 = (255 - i_a1) & 255;
-        let da1 = i_a1 * out_ch + ch_slot;
-        let db1 = i_b1 * out_ch + ch_slot;
-        guard da1 >= 0 && da1 < out_pcm.len && db1 >= 0 && db1 < out_pcm.len else { break; }
-        out_pcm[da1] = cr1 * AC3_WIN_256[i_a1] + ola_256[i_a1];
-        ola_256[i_a1] = -ci1 * AC3_WIN_256[i_b1];
-        out_pcm[db1] = -cr1 * AC3_WIN_256[i_b1] + ola_256[i_b1];
-        ola_256[i_b1] = -ci1 * AC3_WIN_256[i_a1];
+        let r2 = (r << 1) & 126;
+        let k = (63 - r) & 63;
+        let d0 = r2 * out_ch + ch_slot;
+        let d1 = d0 + out_ch;
+        guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
+        out_pcm[d0] = v_re[r] * w_tab[r2] + ola_256[r2];
+        out_pcm[d1] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
+        ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
+        ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
+    }
+    for r in 64 {
+        let r2 = (r << 1) & 126;
+        let i = 128 + r2;
+        let k = (63 - r) & 63;
+        let d0 = i * out_ch + ch_slot;
+        let d1 = d0 + out_ch;
+        guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
+        out_pcm[d0] = -u_im[r] * w_tab[i] + ola_256[i];
+        out_pcm[d1] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
+        ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
+        ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
     }
 }
 
