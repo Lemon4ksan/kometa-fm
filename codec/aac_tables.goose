@@ -3191,20 +3191,23 @@ checkfree fn aac_imdct_2048_ola(
 // Planar in-place AAC-2048 IMDCT + Stage 9 + sequential window + OLA writing linearly into `buf[0..1024]`.
 checkfree fn aac_imdct_2048_ola_inplace(
     buf:          f32[:],
+    work_re:      f32[:],
+    work_im:      f32[:],
     lwin_prev_sc: const f32[:],
     lwin_cur_rev: const f32[:],
     overlap:      f32[:],
     max_nz:       i64 = 1024,
 ) {
-    guard buf.len >= 1024 && overlap.len >= 1024 && lwin_prev_sc.len >= 1024 && lwin_cur_rev.len >= 1024 else { return; }
+    guard buf.len >= 1024 && work_re.len >= 512 && work_im.len >= 512 &&
+          overlap.len >= 1024 && lwin_prev_sc.len >= 1024 && lwin_cur_rev.len >= 1024 else {
+        return;
+    }
 
-    var w_re: f32[512] = [0.0; 512];
-    var w_im: f32[512] = [0.0; 512];
-    aac_imdct_2048_fft_post(buf, w_re[..], w_im[..], max_nz);
-    let u_re = w_re[0..256];
-    let u_im = w_im[0..256];
-    let v_re = w_re[256..512];
-    let v_im = w_im[256..512];
+    aac_imdct_2048_fft_post(buf, work_re, work_im, max_nz);
+    let u_re = work_re[0..256];
+    let u_im = work_im[0..256];
+    let v_re = work_re[256..512];
+    let v_im = work_im[256..512];
 
     for r in 256 {
         let r2 = (r << 1) & 510;

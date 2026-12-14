@@ -6447,7 +6447,7 @@ fn aac_decode_rdb(
                         let lwin_prev = if dec.prev_win_shape[c] != 0 { AAC_KBD_1024_SC[..] } else { AAC_SINE_1024_SC[..] };
                         let lwin_cur_rev = if dec.chan_wshp[c] != 0 { AAC_KBD_1024_SC_REV[..] } else { AAC_SINE_1024_SC_REV[..] };
                         aac_imdct_2048_ola_inplace(
-                            buf, lwin_prev, lwin_cur_rev, ovl, chan_max_nz[c],
+                            buf, dec.work_re[..], dec.work_im[..], lwin_prev, lwin_cur_rev, ovl, chan_max_nz[c],
                         );
                     }
                 } else {
