@@ -1388,6 +1388,7 @@ fn wma_v1_decode_block(dec: WmaDecoder&, r: BitReader&, src: const u8[:]) -> i32
                     dec.imdct_cur,
                     dec.v1_ch[c].coefs[0..dec.block_len],
                     dec.imdct_re[..], dec.imdct_im[..],
+                    dec.imdct_out[0..dec.block_len],
                     dec.sine_wins[sw_off..sw_off + dec.block_len],
                     dec.frame_out[fo_off..fo_off + imdct_n],
                     scale_v1,
