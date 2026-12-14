@@ -866,13 +866,30 @@ checkfree fn eac3_downmix_to_stereo(
     ac3_mix_pcm_stereo(in_pcm, in_ch, frames, c_lvl, s_lvl, acmod, lfe_on, out_st);
 }
 
-// In-place radix-2 DIT unscaled IFFT of length `m` (`64` or `128`) assuming bit-reversed input.
+// In-place radix-4/radix-2 DIT unscaled IFFT of length `m` (`64` or `128`) assuming bit-reversed input.
 checkfree fn ac3_dit_ifft_r2(re: f32[:], im: f32[:], m: i64) {
     guard (m == 64 || m == 128) && re.len >= m && im.len >= m else { return; }
-    var stage_sz: i64 = 2;
+    var r4_base: i64 = 0;
+    while r4_base + 3 < m {
+        guard r4_base >= 0 else { break; }
+        let x0r = re[r4_base];     let x0i = im[r4_base];
+        let x1r = re[r4_base + 1]; let x1i = im[r4_base + 1];
+        let x2r = re[r4_base + 2]; let x2i = im[r4_base + 2];
+        let x3r = re[r4_base + 3]; let x3i = im[r4_base + 3];
+        let a0r = x0r + x1r; let a0i = x0i + x1i;
+        let a1r = x0r - x1r; let a1i = x0i - x1i;
+        let a2r = x2r + x3r; let a2i = x2i + x3i;
+        let a3r = x2r - x3r; let a3i = x2i - x3i;
+        re[r4_base]     = a0r + a2r; im[r4_base]     = a0i + a2i;
+        re[r4_base + 1] = a1r - a3i; im[r4_base + 1] = a1i + a3r;
+        re[r4_base + 2] = a0r - a2r; im[r4_base + 2] = a0i - a2i;
+        re[r4_base + 3] = a1r + a3i; im[r4_base + 3] = a1i - a3r;
+        r4_base += 4;
+    }
+    var stage_sz: i64 = 8;
+    var stride:   i64 = 16;
     while stage_sz <= m {
         let half = stage_sz >> 1;
-        let stride = 128 / stage_sz;
         var base: i64 = 0;
         while base + stage_sz <= m {
             for k in half {
@@ -881,22 +898,22 @@ checkfree fn ac3_dit_ifft_r2(re: f32[:], im: f32[:], m: i64) {
                 let wi = AC3_IFFT_SIN_128[tw_idx];
                 let i0 = base + k;
                 let i1 = i0 + half;
-                if i0 >= 0 && i1 >= 0 && i0 < re.len && i0 < im.len && i1 < re.len && i1 < im.len {
-                    let ur = re[i0];
-                    let ui = im[i0];
-                    let vr = re[i1];
-                    let vi = im[i1];
-                    let tr = vr * wr - vi * wi;
-                    let ti = vr * wi + vi * wr;
-                    re[i0] = ur + tr;
-                    im[i0] = ui + ti;
-                    re[i1] = ur - tr;
-                    im[i1] = ui - ti;
-                }
+                guard i0 >= 0 && i1 >= 0 && i0 < m && i1 < m else { break; }
+                let ur = re[i0];
+                let ui = im[i0];
+                let vr = re[i1];
+                let vi = im[i1];
+                let tr = vr * wr - vi * wi;
+                let ti = vr * wi + vi * wr;
+                re[i0] = ur + tr;
+                im[i0] = ui + ti;
+                re[i1] = ur - tr;
+                im[i1] = ui - ti;
             }
             base += stage_sz;
         }
         stage_sz <<= 1;
+        stride >>= 1;
     }
 }
 
@@ -1046,13 +1063,31 @@ checkfree fn ac3_window_ola_channel(
 ) {
     guard time_512.len >= 512 && ola_256.len >= 256 else { return; }
     guard out_ch > 0 && ch_slot >= 0 && ch_slot < out_ch && out_pcm.len >= 256 * out_ch else { return; }
-    var dst_idx = ch_slot;
+    if out_ch == 2 {
+        guard ch_slot == 0 || ch_slot == 1 else { return; }
+        guard out_pcm.len >= 512 else { return; }
+        for i in 256 {
+            let pcm = time_512[i] * AC3_WIN_256[i] + ola_256[i];
+            ola_256[i] = time_512[256 + i] * AC3_WIN_256[255 - i];
+            out_pcm[i * 2 + ch_slot] = pcm;
+        }
+        return;
+    }
+    if out_ch == 1 {
+        guard out_pcm.len >= 256 else { return; }
+        for i in 256 {
+            let pcm = time_512[i] * AC3_WIN_256[i] + ola_256[i];
+            ola_256[i] = time_512[256 + i] * AC3_WIN_256[255 - i];
+            out_pcm[i] = pcm;
+        }
+        return;
+    }
     for i in 256 {
         let pcm = time_512[i] * AC3_WIN_256[i] + ola_256[i];
         ola_256[i] = time_512[256 + i] * AC3_WIN_256[255 - i];
+        let dst_idx = i * out_ch + ch_slot;
         guard dst_idx >= 0 && dst_idx < out_pcm.len else { break; }
         out_pcm[dst_idx] = pcm;
-        dst_idx += out_ch;
     }
 }
 
@@ -1171,6 +1206,7 @@ fn ac3_bit_alloc(
     cplsleak: i32,
     is_aht:   bool,
 ) {
+    guard fscod >= 0 && fscod < 4 else { return; }
     guard start >= 0 && end_bin > start && end_bin <= 253 else { return; }
     guard ch_off >= 0 && ch_off + 256 <= dec.ch_exps.len && ch_off + 256 <= dec.ch_bap.len else { return; }
 
@@ -1191,12 +1227,14 @@ fn ac3_bit_alloc(
 
     let bnd_start: i64 = AC3_BIN_TO_BAND[start];
     let bnd_end:   i64 = (AC3_BIN_TO_BAND[end_bin - 1] as i64) + 1;
+    guard bnd_start >= 0 && bnd_start <= bnd_end && bnd_end <= 50 else { return; }
     let bndpsd = dec.bndpsd_tmp[..];
     for bnd in bnd_start..bnd_end {
         let b_s: i64 = AC3_BAND_START[bnd];
         let b_e: i64 = AC3_BAND_START[bnd + 1];
         let k0 = if start > b_s { start } else { b_s };
         let k1 = if end_bin < b_e { end_bin } else { b_e };
+        guard k0 >= 0 && k0 < k1 && k1 <= 256 else { continue; }
         var v = psd[k0];
         for k in (k0 + 1)..k1 {
             v = ac3_logadd(v, psd[k]);
@@ -1311,6 +1349,7 @@ fn ac3_bit_alloc(
         let b_e: i64 = AC3_BAND_START[bnd + 1];
         let k0 = if start > b_s { start } else { b_s };
         let k1 = if end_bin < b_e { end_bin } else { b_e };
+        guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
         var mv: i32 = mask[bnd] - snroffst - floor;
         if mv < 0 { mv = 0; }
         let qm: i32 = (mv & 0x1FE0) + floor;
@@ -1414,18 +1453,233 @@ fn ac3_decode_mantissas_ch(
     dither:  bool,
 ) -> CodecError {
     guard ch_slot >= 0 && ch_slot < AC3_MAX_CHANNELS else { return CodecError.InvalidHeader; }
+    guard start >= 0 && start <= end_bin && end_bin <= 256 else { return CodecError.CorruptedBitstream; }
     let off = ch_slot * 256;
-    for k in start..end_bin {
-        let b = dec.ch_bap[off + k];
-        let exp: i64 = dec.ch_exps[off + k];
-        let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
-        if b == 0 {
-            dec.specs[off + k] = if dither { ac3_dither_next(dec.dith_lfsr) * sc } else { 0.0 };
-        } else {
-            let m, err = ac3_read_mant(br, src, mg, b);
-            if !err.ok() { return err; }
-            dec.specs[off + k] = m * sc;
+    let bap = dec.ch_bap[off..off + 256];
+    let exps = dec.ch_exps[off..off + 256];
+    let specs = dec.specs[off..off + 256];
+    let slen = src.len;
+
+    var bpos = br.byte_pos;
+    var bbuf = br.bit_buf;
+    var bcnt = br.bit_count;
+    var b1_c = mg.b1_cnt;
+    var b1_f0: f32 = if b1_c == 2 && mg.b1_0 < 3 { AC3_QNT_3[mg.b1_0] } else { 0.0 };
+    var b1_f1: f32 = if b1_c >= 1 && mg.b1_1 < 3 { AC3_QNT_3[mg.b1_1] } else { 0.0 };
+    var b1_last_v: i64 = -1;
+    var b2_c = mg.b2_cnt;
+    var b2_f0: f32 = if b2_c == 2 && mg.b2_0 < 5 { AC3_QNT_5[mg.b2_0] } else { 0.0 };
+    var b2_f1: f32 = if b2_c >= 1 && mg.b2_1 < 5 { AC3_QNT_5[mg.b2_1] } else { 0.0 };
+    var b2_last_v: i64 = -1;
+    var b4_c = mg.b4_cnt;
+    var b4_f0: f32 = if b4_c == 1 && mg.b4_0 < 11 { AC3_QNT_11[mg.b4_0] } else { 0.0 };
+    var b4_last_v: i64 = -1;
+
+    defer {
+        br.byte_pos = bpos;
+        br.bit_buf = bbuf;
+        br.bit_count = bcnt;
+        mg.b1_cnt = b1_c;
+        if b1_last_v >= 0 && b1_c > 0 {
+            let rem = b1_last_v % 9;
+            mg.b1_0 = (rem / 3) as! u8;
+            mg.b1_1 = (rem % 3) as! u8;
         }
+        mg.b2_cnt = b2_c;
+        if b2_last_v >= 0 && b2_c > 0 {
+            let rem = b2_last_v % 25;
+            mg.b2_0 = (rem / 5) as! u8;
+            mg.b2_1 = (rem % 5) as! u8;
+        }
+        mg.b4_cnt = b4_c;
+        if b4_last_v >= 0 && b4_c > 0 {
+            mg.b4_0 = (b4_last_v % 11) as! u8;
+        }
+    }
+
+    for k in start..end_bin {
+        let b = bap[k];
+        if b == 0 {
+            if !dither {
+                specs[k] = 0.0;
+            } else {
+                let exp: i64 = exps[k];
+                let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
+                specs[k] = ac3_dither_next(dec.dith_lfsr) * sc;
+            }
+            continue;
+        }
+        let exp: i64 = exps[k];
+        let sc:  f32 = if exp >= 0 && exp < 25 { AC3_INV_POW2[exp] } else { 0.0 };
+        var m: f32 = 0.0;
+        if b == 1 {
+            if b1_c == 0 {
+                if bcnt < 5 {
+                    if bpos >= 0 && bpos + 3 < slen {
+                        let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                            ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                        bbuf |= w << ((32 - bcnt) as! u64);
+                        bcnt += 32;
+                        bpos += 4;
+                    } else {
+                        while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                            bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                            bcnt += 8;
+                            bpos += 1;
+                        }
+                        guard bcnt >= 5 else { return CodecError.NeedMoreInput; }
+                    }
+                }
+                let v: i64 = (bbuf >> 59) as! i64;
+                bbuf <<= 5;
+                bcnt -= 5;
+                guard v < 27 else { return CodecError.CorruptedBitstream; }
+                b1_last_v = v;
+                b1_c = 2;
+                b1_f0 = AC3_BAP1_1[v];
+                b1_f1 = AC3_BAP1_2[v];
+                m = AC3_BAP1_0[v];
+            } else if b1_c == 2 {
+                b1_c = 1;
+                m = b1_f0;
+            } else {
+                b1_c = 0;
+                m = b1_f1;
+            }
+        } else if b == 2 {
+            if b2_c == 0 {
+                if bcnt < 7 {
+                    if bpos >= 0 && bpos + 3 < slen {
+                        let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                            ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                        bbuf |= w << ((32 - bcnt) as! u64);
+                        bcnt += 32;
+                        bpos += 4;
+                    } else {
+                        while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                            bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                            bcnt += 8;
+                            bpos += 1;
+                        }
+                        guard bcnt >= 7 else { return CodecError.NeedMoreInput; }
+                    }
+                }
+                let v: i64 = (bbuf >> 57) as! i64;
+                bbuf <<= 7;
+                bcnt -= 7;
+                guard v < 125 else { return CodecError.CorruptedBitstream; }
+                b2_last_v = v;
+                b2_c = 2;
+                b2_f0 = AC3_BAP2_1[v];
+                b2_f1 = AC3_BAP2_2[v];
+                m = AC3_BAP2_0[v];
+            } else if b2_c == 2 {
+                b2_c = 1;
+                m = b2_f0;
+            } else {
+                b2_c = 0;
+                m = b2_f1;
+            }
+        } else if b == 3 {
+            if bcnt < 3 {
+                if bpos >= 0 && bpos + 3 < slen {
+                    let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                        ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                    bbuf |= w << ((32 - bcnt) as! u64);
+                    bcnt += 32;
+                    bpos += 4;
+                } else {
+                    while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                        bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                        bcnt += 8;
+                        bpos += 1;
+                    }
+                    guard bcnt >= 3 else { return CodecError.NeedMoreInput; }
+                }
+            }
+            let v: i64 = (bbuf >> 61) as! i64;
+            bbuf <<= 3;
+            bcnt -= 3;
+            guard v < 7 else { return CodecError.CorruptedBitstream; }
+            m = AC3_QNT_7[v];
+        } else if b == 4 {
+            if b4_c == 0 {
+                if bcnt < 7 {
+                    if bpos >= 0 && bpos + 3 < slen {
+                        let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                            ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                        bbuf |= w << ((32 - bcnt) as! u64);
+                        bcnt += 32;
+                        bpos += 4;
+                    } else {
+                        while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                            bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                            bcnt += 8;
+                            bpos += 1;
+                        }
+                        guard bcnt >= 7 else { return CodecError.NeedMoreInput; }
+                    }
+                }
+                let v: i64 = (bbuf >> 57) as! i64;
+                bbuf <<= 7;
+                bcnt -= 7;
+                guard v < 121 else { return CodecError.CorruptedBitstream; }
+                b4_last_v = v;
+                b4_c = 1;
+                b4_f0 = AC3_BAP4_1[v];
+                m = AC3_BAP4_0[v];
+            } else {
+                b4_c = 0;
+                m = b4_f0;
+            }
+        } else if b == 5 {
+            if bcnt < 4 {
+                if bpos >= 0 && bpos + 3 < slen {
+                    let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                        ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                    bbuf |= w << ((32 - bcnt) as! u64);
+                    bcnt += 32;
+                    bpos += 4;
+                } else {
+                    while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                        bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                        bcnt += 8;
+                        bpos += 1;
+                    }
+                    guard bcnt >= 4 else { return CodecError.NeedMoreInput; }
+                }
+            }
+            let v: i64 = (bbuf >> 60) as! i64;
+            bbuf <<= 4;
+            bcnt -= 4;
+            guard v < 15 else { return CodecError.CorruptedBitstream; }
+            m = AC3_QNT_15[v];
+        } else {
+            let b_i64: i64 = b;
+            guard b_i64 >= 6 && b_i64 <= 15 else { return CodecError.CorruptedBitstream; }
+            let bits: i32 = AC3_QNT_BITS[b_i64];
+            if bcnt < bits {
+                if bpos >= 0 && bpos + 3 < slen {
+                    let w: u64 = ((src[bpos] as u64) << 24) | ((src[bpos + 1] as u64) << 16) |
+                        ((src[bpos + 2] as u64) << 8) | src[bpos + 3];
+                    bbuf |= w << ((32 - bcnt) as! u64);
+                    bcnt += 32;
+                    bpos += 4;
+                } else {
+                    while bcnt <= 56 && bpos >= 0 && bpos < slen {
+                        bbuf |= (src[bpos] as u64) << ((56 - bcnt) as! u64);
+                        bcnt += 8;
+                        bpos += 1;
+                    }
+                    guard bcnt >= bits else { return CodecError.NeedMoreInput; }
+                }
+            }
+            let sval = ((bbuf as! i64) >> ((64 - bits) as! u64)) as! i32;
+            bbuf <<= (bits as! u64);
+            bcnt -= bits;
+            m = sval * AC3_QNT_INV_SCALE[b_i64];
+        }
+        specs[k] = m * sc;
     }
     return CodecError.None;
 }
