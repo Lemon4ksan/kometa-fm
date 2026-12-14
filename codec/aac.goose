@@ -6454,6 +6454,8 @@ fn aac_decode_rdb(
                     dec.overlap[4096..5120],
                     lwin_prev4,
                     lwin_cur4,
+                    dec.time_buf[0..2048],
+                    dec.chan_spec[6144..8192],
                 );
                 dec.prev_win_shape[1] = dec.chan_wshp[1];
                 dec.prev_win_shape[2] = dec.chan_wshp[2];

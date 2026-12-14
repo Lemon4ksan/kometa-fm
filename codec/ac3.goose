@@ -1347,24 +1347,14 @@ checkfree fn ac3_imdct_512_ola(
         for r in 64 {
             let r2 = (r << 1) & 126;
             let k = (63 - r) & 63;
-            let vr = v_re[r];
-            let uik = u_im[k];
-            let uir = u_im[r];
-            let vrk = v_re[k];
-            let vir = v_im[r];
-            let urk = u_re[k];
-            let urr = u_re[r];
-            let vik = v_im[k];
-            out_pcm[r2] = ola_256[r2] + vr * w_tab[r2];
-            ola_256[r2] = -vir * w_rev[r2];
-            out_pcm[r2 + 1] = ola_256[r2 + 1] + uik * w_tab[r2 + 1];
-            ola_256[r2 + 1] = -urk * w_rev[r2 + 1];
-            out_pcm[128 + r2] = ola_256[128 + r2] - uir * w_tab[128 + r2];
-            ola_256[128 + r2] = -urr * w_rev[128 + r2];
-            out_pcm[128 + r2 + 1] = ola_256[128 + r2 + 1] - vrk * w_tab[128 + r2 + 1];
-            ola_256[128 + r2 + 1] = -vik * w_rev[128 + r2 + 1];
+            out_pcm[r2] = v_re[r];
+            out_pcm[r2 + 1] = u_im[k];
+            out_pcm[128 + r2] = -u_im[r];
+            out_pcm[128 + r2 + 1] = -v_re[k];
         }
-        return;
+        for i in 256 {
+            out_pcm[i] = ola_256[i] + out_pcm[i] * w_tab[i];
+        }
     } else {
         for r in 64 {
             let r2 = (r << 1) & 126;
@@ -1563,7 +1553,6 @@ checkfree fn ac3_imdct_512_ola_4ch(
 
     for r in 64 {
         let r2 = (r << 1) & 126;
-        let i = 128 + r2;
         let k = (63 - r) & 63;
         let ur = r * 4;
         let vr = (64 + r) * 4;
@@ -1571,28 +1560,38 @@ checkfree fn ac3_imdct_512_ola_4ch(
         let vk = (64 + k) * 4;
         guard ur + 4 <= 512 && vr + 4 <= 512 && uk + 4 <= 512 && vk + 4 <= 512 else { break; }
 
-        let w0 = AC3_WIN_256_NEG2[r2]; let w1 = AC3_WIN_256_NEG2[r2 + 1]; let w2 = AC3_WIN_256_NEG2[i]; let w3 = AC3_WIN_256_NEG2[i + 1];
-        let wr0 = AC3_WIN_256_NEG2_REV[r2]; let wr1 = AC3_WIN_256_NEG2_REV[r2 + 1]; let wr2 = AC3_WIN_256_NEG2_REV[i]; let wr3 = AC3_WIN_256_NEG2_REV[i + 1];
+        out0[r2] = re[vr];      out0[r2 + 1] = im[uk];      out0[128 + r2] = -im[ur];     out0[128 + r2 + 1] = -re[vk];
+        out1[r2] = re[vr + 1];  out1[r2 + 1] = im[uk + 1];  out1[128 + r2] = -im[ur + 1]; out1[128 + r2 + 1] = -re[vk + 1];
+        out2[r2] = re[vr + 2];  out2[r2 + 1] = im[uk + 2];  out2[128 + r2] = -im[ur + 2]; out2[128 + r2 + 1] = -re[vk + 2];
+        out3[r2] = re[vr + 3];  out3[r2 + 1] = im[uk + 3];  out3[128 + r2] = -im[ur + 3]; out3[128 + r2 + 1] = -re[vk + 3];
+    }
+    for i in 256 {
+        let w = AC3_WIN_256_NEG2[i];
+        out0[i] = ola0[i] + out0[i] * w;
+        out1[i] = ola1[i] + out1[i] * w;
+        out2[i] = ola2[i] + out2[i] * w;
+        out3[i] = ola3[i] + out3[i] * w;
+    }
+    for r in 64 {
+        let r2 = (r << 1) & 126;
+        let k = (63 - r) & 63;
+        let ur = r * 4;
+        let vr = (64 + r) * 4;
+        let uk = k * 4;
+        let vk = (64 + k) * 4;
+        guard ur + 4 <= 512 && vr + 4 <= 512 && uk + 4 <= 512 && vk + 4 <= 512 else { break; }
 
-        out0[r2] = ola0[r2] + re[vr] * w0;         ola0[r2] = -im[vr] * wr0;
-        out0[r2 + 1] = ola0[r2 + 1] + im[uk] * w1; ola0[r2 + 1] = -re[uk] * wr1;
-        out0[i] = ola0[i] - im[ur] * w2;           ola0[i] = -re[ur] * wr2;
-        out0[i + 1] = ola0[i + 1] - re[vk] * w3;   ola0[i + 1] = -im[vk] * wr3;
-
-        out1[r2] = ola1[r2] + re[vr + 1] * w0;         ola1[r2] = -im[vr + 1] * wr0;
-        out1[r2 + 1] = ola1[r2 + 1] + im[uk + 1] * w1; ola1[r2 + 1] = -re[uk + 1] * wr1;
-        out1[i] = ola1[i] - im[ur + 1] * w2;           ola1[i] = -re[ur + 1] * wr2;
-        out1[i + 1] = ola1[i + 1] - re[vk + 1] * w3;   ola1[i + 1] = -im[vk + 1] * wr3;
-
-        out2[r2] = ola2[r2] + re[vr + 2] * w0;         ola2[r2] = -im[vr + 2] * wr0;
-        out2[r2 + 1] = ola2[r2 + 1] + im[uk + 2] * w1; ola2[r2 + 1] = -re[uk + 2] * wr1;
-        out2[i] = ola2[i] - im[ur + 2] * w2;           ola2[i] = -re[ur + 2] * wr2;
-        out2[i + 1] = ola2[i + 1] - re[vk + 2] * w3;   ola2[i + 1] = -im[vk + 2] * wr3;
-
-        out3[r2] = ola3[r2] + re[vr + 3] * w0;         ola3[r2] = -im[vr + 3] * wr0;
-        out3[r2 + 1] = ola3[r2 + 1] + im[uk + 3] * w1; ola3[r2 + 1] = -re[uk + 3] * wr1;
-        out3[i] = ola3[i] - im[ur + 3] * w2;           ola3[i] = -re[ur + 3] * wr2;
-        out3[i + 1] = ola3[i + 1] - re[vk + 3] * w3;   ola3[i + 1] = -im[vk + 3] * wr3;
+        ola0[r2] = -im[vr];     ola0[r2 + 1] = -re[uk];     ola0[128 + r2] = -re[ur];     ola0[128 + r2 + 1] = -im[vk];
+        ola1[r2] = -im[vr + 1]; ola1[r2 + 1] = -re[uk + 1]; ola1[128 + r2] = -re[ur + 1]; ola1[128 + r2 + 1] = -im[vk + 1];
+        ola2[r2] = -im[vr + 2]; ola2[r2 + 1] = -re[uk + 2]; ola2[128 + r2] = -re[ur + 2]; ola2[128 + r2 + 1] = -im[vk + 2];
+        ola3[r2] = -im[vr + 3]; ola3[r2 + 1] = -re[uk + 3]; ola3[128 + r2] = -re[ur + 3]; ola3[128 + r2 + 1] = -im[vk + 3];
+    }
+    for i in 256 {
+        let wr = AC3_WIN_256_NEG2_REV[i];
+        ola0[i] *= wr;
+        ola1[i] *= wr;
+        ola2[i] *= wr;
+        ola3[i] *= wr;
     }
 }
 

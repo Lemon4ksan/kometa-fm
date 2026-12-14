@@ -3247,13 +3247,13 @@ checkfree fn aac_imdct_2048_ola_inplace_4ch(
     o3:           f32[:],
     lwin_prev_sc: const f32[:],
     lwin_cur_rev: const f32[:],
+    re:           f32[:],
+    im:           f32[:],
 ) {
     guard b0.len >= 1024 && b1.len >= 1024 && b2.len >= 1024 && b3.len >= 1024 else { return; }
     guard o0.len >= 1024 && o1.len >= 1024 && o2.len >= 1024 && o3.len >= 1024 else { return; }
     guard lwin_prev_sc.len >= 1024 && lwin_cur_rev.len >= 1024 else { return; }
-
-    var re: f32[2048] = [0.0; 2048];
-    var im: f32[2048] = [0.0; 2048];
+    guard re.len >= 2048 && im.len >= 2048 else { return; }
 
     // Bitrev gather + pre-twiddle across 4 channels simultaneously (`re[j*4 + c]`, `im[j*4 + c]`).
     for j in 512 {
