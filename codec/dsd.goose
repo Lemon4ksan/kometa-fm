@@ -7,6 +7,7 @@ namespace kometa_codec;
 
 import std;
 import .types;
+import .dsd_tables;
 
 const DSD_MAX_CHANNELS:       i64 = 8;
 const DSD_MAX_HB_STAGES:      i64 = 4;
@@ -1223,14 +1224,8 @@ fn dsd_decode_dsf_batch(
 
     for c in ch {
         let s0_off = c * 16;
-        if is_lsb {
-            for j in 16 {
-                bridge32[j] = dec.s0_ring_rev[s0_off + ((s0_p + j) & 15)];
-            }
-        } else {
-            for j in 16 {
-                bridge32[j] = dec.s0_ring[s0_off + ((s0_p + j) & 15)];
-            }
+        for j in 16 {
+            bridge32[j] = dec.s0_ring[s0_off + ((s0_p + j) & 15)];
         }
 
         let ch_src = if is_dsf || ch == 1 {
@@ -1346,66 +1341,143 @@ fn dsd_decode_dsf_batch(
     }
 }
 
-// Runs Stage-0 (/8 byte-LUT FIR) directly into split even/odd unit-stride buffers, halving source loads.
+// Runs Stage-0 (/8 sliding-window LUT FIR) directly into split even/odd unit-stride buffers.
 checkfree fn dsd_stage0_batch_split(
     src_ch:   const u8[:],
     n_bytes:  i64,
     is_lsb:   bool,
-    bridge32: u8[:],
+    bridge32: const u8[:],
     dst_even: f32[:],
     dst_odd:  f32[:],
 ) {
     guard n_bytes >= 16 && (n_bytes & 1) == 0 && n_bytes <= src_ch.len else { return; }
     let n_pairs = n_bytes >> 1;
-    guard n_pairs <= dst_even.len && n_pairs <= dst_odd.len && bridge32.len >= 32 else { return; }
-    for i in 16 {
-        bridge32[16 + i] = src_ch[i];
+    guard n_pairs <= dst_even.len && n_pairs <= dst_odd.len && bridge32.len >= 16 else { return; }
+    guard DSD_STAGE0_T.len >= 6144 && DSD_BIT_REV.len >= 256 else { return; }
+
+    var seed: f32[16] = [0.0; 16];
+    for h in 15 {
+        let hb: i64 = (bridge32[1 + h] as i64) & 255;
+        let base = hb * 24 + 3 + (15 - h);
+        let cnt = h + 1;
+        let bend = base + cnt;
+        guard base >= 0 && cnt >= 1 && cnt <= 15 && base <= bend && bend <= DSD_STAGE0_T.len else { break; }
+        let trow = DSD_STAGE0_T[base..bend];
+        guard trow.len >= cnt else { break; }
+        for j in cnt {
+            seed[j] += trow[j];
+        }
     }
-    let lut_o = if is_lsb { DSD_STAGE0_LUT_REV[..] } else { DSD_STAGE0_LUT[..] };
-    let lut_n = if is_lsb { DSD_STAGE0_LUT[..] } else { DSD_STAGE0_LUT_REV[..] };
-    guard lut_o.len >= 2048 && lut_n.len >= 2048 else { return; }
-    for q in 8 {
-        let i = q * 2;
-        guard i >= 0 && i <= 14 else { break; }
-        let br = bridge32[i + 1..i + 18];
-        let o0 = (br[0] as i64) & 255;  let o1 = (br[1] as i64) & 255;  let o2 = (br[2] as i64) & 255;  let o3 = (br[3] as i64) & 255;
-        let o4 = (br[4] as i64) & 255;  let o5 = (br[5] as i64) & 255;  let o6 = (br[6] as i64) & 255;  let o7 = (br[7] as i64) & 255;
-        let o8 = (br[8] as i64) & 255;
-        let n0 = (br[15] as i64) & 255; let n1 = (br[14] as i64) & 255; let n2 = (br[13] as i64) & 255; let n3 = (br[12] as i64) & 255;
-        let n4 = (br[11] as i64) & 255; let n5 = (br[10] as i64) & 255; let n6 = (br[9] as i64) & 255;
-        let n8 = (br[16] as i64) & 255;
-        let pe = ((lut_o[o0] + lut_n[n0]) + (lut_o[256 + o1] + lut_n[256 + n1])) +
-                 ((lut_o[512 + o2] + lut_n[512 + n2]) + (lut_o[768 + o3] + lut_n[768 + n3])) +
-                 ((lut_o[1024 + o4] + lut_n[1024 + n4]) + (lut_o[1280 + o5] + lut_n[1280 + n5])) +
-                 ((lut_o[1536 + o6] + lut_n[1536 + n6]) + (lut_o[1792 + o7] + lut_n[1792 + o8]));
-        let po = ((lut_o[o1] + lut_n[n8]) + (lut_o[256 + o2] + lut_n[256 + n0])) +
-                 ((lut_o[512 + o3] + lut_n[512 + n1]) + (lut_o[768 + o4] + lut_n[768 + n2])) +
-                 ((lut_o[1024 + o5] + lut_n[1024 + n3]) + (lut_o[1280 + o6] + lut_n[1280 + n4])) +
-                 ((lut_o[1536 + o7] + lut_n[1536 + n5]) + (lut_o[1792 + o8] + lut_n[1792 + n6]));
-        dst_even[q] = pe;
-        dst_odd[q] = po;
+    var a0: f32[4] = [seed[0], seed[1], seed[2], seed[3]];
+    var a1: f32[4] = [seed[4], seed[5], seed[6], seed[7]];
+    var a2: f32[4] = [seed[8], seed[9], seed[10], seed[11]];
+    var a3: f32[4] = [seed[12], seed[13], seed[14], seed[15]];
+
+    let n_quads = n_bytes >> 2;
+    if !is_lsb {
+        for g in n_quads {
+            let k = g * 4;
+            let o2 = g * 2;
+            guard k >= 0 && k + 3 < src_ch.len && o2 >= 0 && o2 + 1 < dst_even.len && o2 + 1 < dst_odd.len else {
+                break;
+            }
+            let b0 = (src_ch[k] as i64) & 255;
+            let b1 = (src_ch[k + 1] as i64) & 255;
+            let b2 = (src_ch[k + 2] as i64) & 255;
+            let b3 = (src_ch[k + 3] as i64) & 255;
+            let p0 = b0 * 24;
+            let p1 = b1 * 24;
+            let p2 = b2 * 24;
+            let p3 = b3 * 24;
+            let r0 = DSD_STAGE0_T[p0 + 3..p0 + 19];
+            let r1 = DSD_STAGE0_T[p1 + 2..p1 + 22];
+            let r2 = DSD_STAGE0_T[p2 + 1..p2 + 21];
+            let r3 = DSD_STAGE0_T[p3..p3 + 20];
+            guard r0.len >= 16 && r1.len >= 20 && r2.len >= 20 && r3.len >= 20 else { break; }
+            var n0:  f32[4] = [0.0; 4];
+            var n1:  f32[4] = [0.0; 4];
+            var n2:  f32[4] = [0.0; 4];
+            var n3:  f32[4] = [0.0; 4];
+            var na3: f32[4] = [0.0; 4];
+            for c in 4 {
+                n0[c] = a0[c] + r0[c] + r1[c] + r2[c] + r3[c];
+                n1[c] = a1[c] + r0[4 + c] + r1[4 + c] + r2[4 + c] + r3[4 + c];
+                n2[c] = a2[c] + r0[8 + c] + r1[8 + c] + r2[8 + c] + r3[8 + c];
+                n3[c] = a3[c] + r0[12 + c] + r1[12 + c] + r2[12 + c] + r3[12 + c];
+                na3[c] = r1[16 + c] + r2[16 + c] + r3[16 + c];
+            }
+            dst_even[o2] = n0[0];
+            dst_odd[o2] = n0[1];
+            dst_even[o2 + 1] = n0[2];
+            dst_odd[o2 + 1] = n0[3];
+            a0 = n1;
+            a1 = n2;
+            a2 = n3;
+            a3 = na3;
+        }
+    } else {
+        for g in n_quads {
+            let k = g * 4;
+            let o2 = g * 2;
+            guard k >= 0 && k + 3 < src_ch.len && o2 >= 0 && o2 + 1 < dst_even.len && o2 + 1 < dst_odd.len else {
+                break;
+            }
+            let b0 = (DSD_BIT_REV[(src_ch[k] as i64) & 255] as i64) & 255;
+            let b1 = (DSD_BIT_REV[(src_ch[k + 1] as i64) & 255] as i64) & 255;
+            let b2 = (DSD_BIT_REV[(src_ch[k + 2] as i64) & 255] as i64) & 255;
+            let b3 = (DSD_BIT_REV[(src_ch[k + 3] as i64) & 255] as i64) & 255;
+            let p0 = b0 * 24;
+            let p1 = b1 * 24;
+            let p2 = b2 * 24;
+            let p3 = b3 * 24;
+            let r0 = DSD_STAGE0_T[p0 + 3..p0 + 19];
+            let r1 = DSD_STAGE0_T[p1 + 2..p1 + 22];
+            let r2 = DSD_STAGE0_T[p2 + 1..p2 + 21];
+            let r3 = DSD_STAGE0_T[p3..p3 + 20];
+            guard r0.len >= 16 && r1.len >= 20 && r2.len >= 20 && r3.len >= 20 else { break; }
+            var n0:  f32[4] = [0.0; 4];
+            var n1:  f32[4] = [0.0; 4];
+            var n2:  f32[4] = [0.0; 4];
+            var n3:  f32[4] = [0.0; 4];
+            var na3: f32[4] = [0.0; 4];
+            for c in 4 {
+                n0[c] = a0[c] + r0[c] + r1[c] + r2[c] + r3[c];
+                n1[c] = a1[c] + r0[4 + c] + r1[4 + c] + r2[4 + c] + r3[4 + c];
+                n2[c] = a2[c] + r0[8 + c] + r1[8 + c] + r2[8 + c] + r3[8 + c];
+                n3[c] = a3[c] + r0[12 + c] + r1[12 + c] + r2[12 + c] + r3[12 + c];
+                na3[c] = r1[16 + c] + r2[16 + c] + r3[16 + c];
+            }
+            dst_even[o2] = n0[0];
+            dst_odd[o2] = n0[1];
+            dst_even[o2 + 1] = n0[2];
+            dst_odd[o2 + 1] = n0[3];
+            a0 = n1;
+            a1 = n2;
+            a2 = n3;
+            a3 = na3;
+        }
     }
-    let body_pairs = n_pairs - 8;
-    for q in body_pairs {
-        let k = 1 + q * 2;
-        guard k >= 1 && k + 17 <= src_ch.len && 8 + q < dst_even.len && 8 + q < dst_odd.len else { break; }
-        let s = src_ch[k..k + 17];
-        let o0 = (s[0] as i64) & 255;  let o1 = (s[1] as i64) & 255;  let o2 = (s[2] as i64) & 255;  let o3 = (s[3] as i64) & 255;
-        let o4 = (s[4] as i64) & 255;  let o5 = (s[5] as i64) & 255;  let o6 = (s[6] as i64) & 255;  let o7 = (s[7] as i64) & 255;
-        let o8 = (s[8] as i64) & 255;
-        let n0 = (s[15] as i64) & 255; let n1 = (s[14] as i64) & 255; let n2 = (s[13] as i64) & 255; let n3 = (s[12] as i64) & 255;
-        let n4 = (s[11] as i64) & 255; let n5 = (s[10] as i64) & 255; let n6 = (s[9] as i64) & 255;
-        let n8 = (s[16] as i64) & 255;
-        let pe = ((lut_o[o0] + lut_n[n0]) + (lut_o[256 + o1] + lut_n[256 + n1])) +
-                 ((lut_o[512 + o2] + lut_n[512 + n2]) + (lut_o[768 + o3] + lut_n[768 + n3])) +
-                 ((lut_o[1024 + o4] + lut_n[1024 + n4]) + (lut_o[1280 + o5] + lut_n[1280 + n5])) +
-                 ((lut_o[1536 + o6] + lut_n[1536 + n6]) + (lut_o[1792 + o7] + lut_n[1792 + o8]));
-        let po = ((lut_o[o1] + lut_n[n8]) + (lut_o[256 + o2] + lut_n[256 + n0])) +
-                 ((lut_o[512 + o3] + lut_n[512 + n1]) + (lut_o[768 + o4] + lut_n[768 + n2])) +
-                 ((lut_o[1024 + o5] + lut_n[1024 + n3]) + (lut_o[1280 + o6] + lut_n[1280 + n4])) +
-                 ((lut_o[1536 + o7] + lut_n[1536 + n5]) + (lut_o[1792 + o8] + lut_n[1792 + n6]));
-        dst_even[8 + q] = pe;
-        dst_odd[8 + q] = po;
+
+    if (n_bytes & 2) != 0 {
+        let k = n_quads * 4;
+        let ot = n_quads * 2;
+        if k >= 0 && k + 1 < src_ch.len && ot >= 0 && ot < dst_even.len && ot < dst_odd.len {
+            let b0 = if is_lsb {
+                (DSD_BIT_REV[(src_ch[k] as i64) & 255] as i64) & 255
+            } else {
+                (src_ch[k] as i64) & 255
+            };
+            let b1 = if is_lsb {
+                (DSD_BIT_REV[(src_ch[k + 1] as i64) & 255] as i64) & 255
+            } else {
+                (src_ch[k + 1] as i64) & 255
+            };
+            let p0 = b0 * 24;
+            let p1 = b1 * 24;
+            guard p0 >= 0 && p0 + 4 < DSD_STAGE0_T.len && p1 >= 0 && p1 + 3 < DSD_STAGE0_T.len else { return; }
+            dst_even[ot] = a0[0] + DSD_STAGE0_T[p0 + 3];
+            dst_odd[ot] = a0[1] + DSD_STAGE0_T[p0 + 4] + DSD_STAGE0_T[p1 + 3];
+        }
     }
 }
 
@@ -1574,18 +1646,10 @@ checkfree fn dsd_decode_dsf_batch_hb1(
 
     for c in ch {
         let s0_off = c * 16;
-        if is_lsb {
-            for j in 16 {
-                let ri = s0_off + ((s0_p + j) & 15);
-                guard ri >= 0 && ri < dec.s0_ring_rev.len else { return; }
-                sc.bridge32[j] = dec.s0_ring_rev[ri];
-            }
-        } else {
-            for j in 16 {
-                let ri = s0_off + ((s0_p + j) & 15);
-                guard ri >= 0 && ri < dec.s0_ring.len else { return; }
-                sc.bridge32[j] = dec.s0_ring[ri];
-            }
+        for j in 16 {
+            let ri = s0_off + ((s0_p + j) & 15);
+            guard ri >= 0 && ri < dec.s0_ring.len else { return; }
+            sc.bridge32[j] = dec.s0_ring[ri];
         }
         let ch_src = if is_dsf || ch == 1 {
             let off = if is_dsf { src_off + c * blk_sz + dec.byte_in_block } else { src_off };
