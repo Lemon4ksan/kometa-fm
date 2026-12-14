@@ -11,6 +11,7 @@ import .types;
 const DSD_MAX_CHANNELS:       i64 = 8;
 const DSD_MAX_HB_STAGES:      i64 = 4;
 const DSD_BATCH_BYTES:        i64 = 512;
+const DSD_HB1_BATCH_BYTES:    i64 = 1024;
 const DSD_SEEK_WARMUP_FRAMES: u64 = 64;
 const DSD_SILENCE_BYTE:       u8  = 0x69;
 const DSD_DSF_HEADER_SIZE:    i64 = 28;
@@ -586,6 +587,22 @@ const DSD_FINAL63_HALF: f32[32] = [
     -9.074972540e-03, 6.089367398e-03, 2.260953439e-02, 2.478742134e-02,
     3.393705679e-03, -3.263343553e-02, -5.590228442e-02, -3.556341762e-02,
     4.039887171e-02, 1.512965521e-01, 2.503414312e-01, 2.900007243e-01,
+];
+
+// Even-indexed symmetric taps of DSD_FINAL63_HALF (0, 2, ..., 30) for unit-stride split-phase FIR.
+const DSD_FINAL63_EVEN: f32[16] = [
+    1.839360635e-07, 3.934717608e-05, -6.937651034e-05, -2.437736503e-04,
+    6.405116147e-04, 4.021694806e-04, -2.576357325e-03, 9.452766346e-04,
+    6.185596701e-03, -7.090336886e-03, -9.074972540e-03, 2.260953439e-02,
+    3.393705679e-03, -5.590228442e-02, 4.039887171e-02, 2.503414312e-01,
+];
+
+// Odd-indexed symmetric taps of DSD_FINAL63_HALF (1, 3, ..., 29) for unit-stride split-phase FIR.
+const DSD_FINAL63_ODD: f32[15] = [
+    1.485395723e-05, 2.883317313e-05, -2.203979327e-04, 6.449918232e-05,
+    9.740603328e-04, -1.142930562e-03, -2.144852651e-03, 4.989030145e-03,
+    1.622919967e-03, -1.316239260e-02, 6.089367398e-03, 2.478742134e-02,
+    -3.263343553e-02, -3.556341762e-02, 1.512965521e-01,
 ];
 
 // 95-tap symmetric lowpass FIR half-table (88.2 kHz -> 44.1 kHz optional stage).
@@ -1452,6 +1469,200 @@ fn dsd_decode_dsf_batch(
     }
 }
 
+// Runs Stage-0 (/8 byte-LUT FIR) directly into split even/odd unit-stride buffers, halving source loads.
+checkfree fn dsd_stage0_batch_split(
+    src_ch:   const u8[:],
+    n_bytes:  i64,
+    is_lsb:   bool,
+    bridge32: u8[:],
+    dst_even: f32[:],
+    dst_odd:  f32[:],
+) {
+    guard n_bytes >= 16 && (n_bytes & 1) == 0 && n_bytes <= src_ch.len else { return; }
+    let n_pairs = n_bytes >> 1;
+    guard n_pairs <= dst_even.len && n_pairs <= dst_odd.len && bridge32.len >= 32 else { return; }
+    for i in 16 {
+        bridge32[16 + i] = src_ch[i];
+    }
+    let lut_o = if is_lsb { DSD_STAGE0_LUT_REV[..] } else { DSD_STAGE0_LUT[..] };
+    let lut_n = if is_lsb { DSD_STAGE0_LUT[..] } else { DSD_STAGE0_LUT_REV[..] };
+    guard lut_o.len >= 2048 && lut_n.len >= 2048 else { return; }
+    for q in 8 {
+        let i = q * 2;
+        guard i >= 0 && i <= 14 else { break; }
+        let br = bridge32[i + 1..i + 18];
+        let o0 = (br[0] as i64) & 255;  let o1 = (br[1] as i64) & 255;  let o2 = (br[2] as i64) & 255;  let o3 = (br[3] as i64) & 255;
+        let o4 = (br[4] as i64) & 255;  let o5 = (br[5] as i64) & 255;  let o6 = (br[6] as i64) & 255;  let o7 = (br[7] as i64) & 255;
+        let o8 = (br[8] as i64) & 255;
+        let n0 = (br[15] as i64) & 255; let n1 = (br[14] as i64) & 255; let n2 = (br[13] as i64) & 255; let n3 = (br[12] as i64) & 255;
+        let n4 = (br[11] as i64) & 255; let n5 = (br[10] as i64) & 255; let n6 = (br[9] as i64) & 255;
+        let n8 = (br[16] as i64) & 255;
+        let pe = ((lut_o[o0] + lut_n[n0]) + (lut_o[256 + o1] + lut_n[256 + n1])) +
+                 ((lut_o[512 + o2] + lut_n[512 + n2]) + (lut_o[768 + o3] + lut_n[768 + n3])) +
+                 ((lut_o[1024 + o4] + lut_n[1024 + n4]) + (lut_o[1280 + o5] + lut_n[1280 + n5])) +
+                 ((lut_o[1536 + o6] + lut_n[1536 + n6]) + (lut_o[1792 + o7] + lut_n[1792 + o8]));
+        let po = ((lut_o[o1] + lut_n[n8]) + (lut_o[256 + o2] + lut_n[256 + n0])) +
+                 ((lut_o[512 + o3] + lut_n[512 + n1]) + (lut_o[768 + o4] + lut_n[768 + n2])) +
+                 ((lut_o[1024 + o5] + lut_n[1024 + n3]) + (lut_o[1280 + o6] + lut_n[1280 + n4])) +
+                 ((lut_o[1536 + o7] + lut_n[1536 + n5]) + (lut_o[1792 + o8] + lut_n[1792 + n6]));
+        dst_even[q] = pe;
+        dst_odd[q] = po;
+    }
+    let body_pairs = n_pairs - 8;
+    for q in body_pairs {
+        let k = 1 + q * 2;
+        guard k >= 1 && k + 17 <= src_ch.len && 8 + q < dst_even.len && 8 + q < dst_odd.len else { break; }
+        let s = src_ch[k..k + 17];
+        let o0 = (s[0] as i64) & 255;  let o1 = (s[1] as i64) & 255;  let o2 = (s[2] as i64) & 255;  let o3 = (s[3] as i64) & 255;
+        let o4 = (s[4] as i64) & 255;  let o5 = (s[5] as i64) & 255;  let o6 = (s[6] as i64) & 255;  let o7 = (s[7] as i64) & 255;
+        let o8 = (s[8] as i64) & 255;
+        let n0 = (s[15] as i64) & 255; let n1 = (s[14] as i64) & 255; let n2 = (s[13] as i64) & 255; let n3 = (s[12] as i64) & 255;
+        let n4 = (s[11] as i64) & 255; let n5 = (s[10] as i64) & 255; let n6 = (s[9] as i64) & 255;
+        let n8 = (s[16] as i64) & 255;
+        let pe = ((lut_o[o0] + lut_n[n0]) + (lut_o[256 + o1] + lut_n[256 + n1])) +
+                 ((lut_o[512 + o2] + lut_n[512 + n2]) + (lut_o[768 + o3] + lut_n[768 + n3])) +
+                 ((lut_o[1024 + o4] + lut_n[1024 + n4]) + (lut_o[1280 + o5] + lut_n[1280 + n5])) +
+                 ((lut_o[1536 + o6] + lut_n[1536 + n6]) + (lut_o[1792 + o7] + lut_n[1792 + o8]));
+        let po = ((lut_o[o1] + lut_n[n8]) + (lut_o[256 + o2] + lut_n[256 + n0])) +
+                 ((lut_o[512 + o3] + lut_n[512 + n1]) + (lut_o[768 + o4] + lut_n[768 + n2])) +
+                 ((lut_o[1024 + o5] + lut_n[1024 + n3]) + (lut_o[1280 + o6] + lut_n[1280 + n4])) +
+                 ((lut_o[1536 + o7] + lut_n[1536 + n5]) + (lut_o[1792 + o8] + lut_n[1792 + n6]));
+        dst_even[8 + q] = pe;
+        dst_odd[8 + q] = po;
+    }
+}
+
+// Runs unit-stride +1 halfband-27 /2 decimation FIR over split even/odd phases.
+checkfree fn dsd_hb27_batch_split(
+    even:  const f32[:],
+    odd:   const f32[:],
+    n_out: i64,
+    dst:   f32[:],
+) {
+    guard n_out >= 0 && n_out <= dst.len && even.len >= 16 + n_out && odd.len >= 16 + n_out else { return; }
+    for o in n_out {
+        let t0 = DSD_HB27_WEIGHTS[0] * (odd[o + 3] + odd[o + 16]);
+        let t1 = DSD_HB27_WEIGHTS[1] * (odd[o + 4] + odd[o + 15]);
+        let t2 = DSD_HB27_WEIGHTS[2] * (odd[o + 5] + odd[o + 14]);
+        let t3 = DSD_HB27_WEIGHTS[3] * (odd[o + 6] + odd[o + 13]);
+        let t4 = DSD_HB27_WEIGHTS[4] * (odd[o + 7] + odd[o + 12]);
+        let t5 = DSD_HB27_WEIGHTS[5] * (odd[o + 8] + odd[o + 11]);
+        let t6 = DSD_HB27_WEIGHTS[6] * (odd[o + 9] + odd[o + 10]);
+        let t7 = 0.5 * even[o + 10];
+        dst[o] = ((t0 + t1) + (t2 + t3)) + ((t4 + t5) + (t6 + t7));
+    }
+}
+
+// Runs unit-stride +1 63-tap symmetric lowpass /2 decimation FIR over split even/odd phases.
+checkfree fn dsd_fin63_batch_split(
+    even:     const f32[:],
+    odd:      const f32[:],
+    n_frames: i64,
+    dst:      f32[:],
+) {
+    guard n_frames >= 0 && n_frames <= dst.len && even.len >= 32 + n_frames && odd.len >= 32 + n_frames else { return; }
+    let w_center = DSD_FINAL63_HALF[31];
+    for o in n_frames {
+        var acc: f32 = w_center * even[o + 17];
+        for m in 16 {
+            acc += DSD_FINAL63_EVEN[m] * (odd[o + 1 + m] + odd[o + 32 - m]);
+        }
+        for m in 15 {
+            acc += DSD_FINAL63_ODD[m] * (even[o + 2 + m] + even[o + 32 - m]);
+        }
+        dst[o] = acc;
+    }
+}
+
+// Dedicated 1024-byte split-phase unit-stride FIR batch path for DSD64 -> 88.2/96 kHz (`num_hb == 1 && !use_44k`).
+fn dsd_decode_dsf_batch_hb1(
+    dec:        DsdDecoder&,
+    dsd_bytes:  const u8[:],
+    src_off:    i64,
+    ch:         i64,
+    blk_sz:     i64,
+    n_bytes:    i64,
+    n_frames:   i64,
+    out_f32:    f32[:],
+    frames_off: i64,
+) {
+    let is_lsb = dec.header.bit_order == DsdBitOrder.LsbFirst;
+    let s0_p = dec.s0_pos;
+    let hb_p = dec.hb_pos[0];
+    let fin63_p = dec.fin63_pos;
+    let n_half = n_bytes >> 1;
+
+    var bridge32:   u8[32]        = [0; 32];
+    var hb_even:    f32[16 + 512] = [0.0; 16 + 512];
+    var hb_odd:     f32[16 + 512] = [0.0; 16 + 512];
+    var hb_out:     f32[512]      = [0.0; 512];
+    var fin63_even: f32[32 + 256] = [0.0; 32 + 256];
+    var fin63_odd:  f32[32 + 256] = [0.0; 32 + 256];
+    var ch_out:     f32[256]      = [0.0; 256];
+
+    for c in ch {
+        let ch_src_off = src_off + c * blk_sz + dec.byte_in_block;
+        let s0_off = c * 16;
+        if is_lsb {
+            for j in 16 {
+                bridge32[j] = dec.s0_ring_rev[s0_off + ((s0_p + j) & 15)];
+            }
+        } else {
+            for j in 16 {
+                bridge32[j] = dec.s0_ring[s0_off + ((s0_p + j) & 15)];
+            }
+        }
+        let ch_src = dsd_bytes[ch_src_off..ch_src_off + n_bytes];
+        dsd_stage0_batch_split(ch_src, n_bytes, is_lsb, bridge32[..], hb_even[16..], hb_odd[16..]);
+
+        let tail_off = n_bytes - 16;
+        for j in 16 {
+            let b = ch_src[tail_off + j];
+            let dst_idx = s0_off + ((s0_p + n_bytes + j) & 15);
+            dec.s0_ring[dst_idx] = if is_lsb { DSD_BIT_REV[b] } else { b };
+            dec.s0_ring_rev[dst_idx] = if is_lsb { b } else { DSD_BIT_REV[b] };
+        }
+
+        let ch_hb_off = c * 32;
+        for q in 16 {
+            hb_even[q] = dec.hb_ring[ch_hb_off + ((hb_p + q * 2) & 31)];
+            hb_odd[q] = dec.hb_ring[ch_hb_off + ((hb_p + q * 2 + 1) & 31)];
+        }
+        for q in 16 {
+            dec.hb_ring[ch_hb_off + ((hb_p + n_bytes + q * 2) & 31)] = hb_even[n_half + q];
+            dec.hb_ring[ch_hb_off + ((hb_p + n_bytes + q * 2 + 1) & 31)] = hb_odd[n_half + q];
+        }
+        dsd_hb27_batch_split(hb_even[..], hb_odd[..], n_half, hb_out[..]);
+
+        let c63_off = c * 64;
+        for q in 32 {
+            fin63_even[q] = dec.fin63_ring[c63_off + ((fin63_p + q * 2) & 63)];
+            fin63_odd[q] = dec.fin63_ring[c63_off + ((fin63_p + q * 2 + 1) & 63)];
+        }
+        for q in n_frames {
+            fin63_even[32 + q] = hb_out[q * 2];
+            fin63_odd[32 + q] = hb_out[q * 2 + 1];
+        }
+        for q in 32 {
+            dec.fin63_ring[c63_off + ((fin63_p + n_half + q * 2) & 63)] = fin63_even[n_frames + q];
+            dec.fin63_ring[c63_off + ((fin63_p + n_half + q * 2 + 1) & 63)] = fin63_odd[n_frames + q];
+        }
+
+        if ch == 1 {
+            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, out_f32[frames_off..frames_off + n_frames]);
+        } else {
+            dsd_fin63_batch_split(fin63_even[..], fin63_odd[..], n_frames, ch_out[..]);
+            for f in n_frames {
+                out_f32[(frames_off + f) * ch + c] = ch_out[f];
+            }
+        }
+    }
+
+    dec.s0_pos = (s0_p + n_bytes) & 15;
+    dec.hb_pos[0] = (hb_p + n_bytes) & 31;
+    dec.fin63_pos = (fin63_p + n_half) & 63;
+}
+
 fn dsd_decode_dsf_step(
     dec:             DsdDecoder&,
     dsd_bytes:       const u8[:],
@@ -1573,16 +1784,25 @@ fn decode_chunk(dec: DsdDecoder&, dsd_bytes: const u8[:], out_f32: f32[:]) -> De
             if is_dsf && phases_zero && dec.seek_skip_frames == 0 && src_off + blk_total <= dsd_bytes.len {
                 let rem_blk = blk_sz - dec.byte_in_block;
                 let rem_blk_frames = rem_blk / bytes_per_frame;
-                if rem_blk_frames >= 2 {
+                let hb1_fast = dec.header.num_hb_stages == 1 && !dec.header.use_44k_final;
+                let batch_limit = if hb1_fast { DSD_HB1_BATCH_BYTES } else { DSD_BATCH_BYTES };
+                let min_frames: i64 = if hb1_fast { 4 } else { 2 };
+                if rem_blk_frames >= min_frames {
                     let rem_valid_capped: i64 = if rem_valid > (rem_blk as u64) { rem_blk } else { rem_valid as! i64 };
                     var n_frames = min(out_cap_frames - frames_written, rem_blk_frames);
                     n_frames = min(n_frames, rem_valid_capped / bytes_per_frame);
-                    n_frames = min(n_frames, DSD_BATCH_BYTES / bytes_per_frame);
-                    if n_frames >= 2 {
+                    n_frames = min(n_frames, batch_limit / bytes_per_frame);
+                    if n_frames >= min_frames {
                         let n_bytes = n_frames * bytes_per_frame;
-                        dsd_decode_dsf_batch(
-                            dec, dsd_bytes, src_off, ch, blk_sz, n_bytes, n_frames, out_f32, frames_written,
-                        );
+                        if hb1_fast && n_bytes >= 16 && (n_bytes & 3) == 0 {
+                            dsd_decode_dsf_batch_hb1(
+                                dec, dsd_bytes, src_off, ch, blk_sz, n_bytes, n_frames, out_f32, frames_written,
+                            );
+                        } else {
+                            dsd_decode_dsf_batch(
+                                dec, dsd_bytes, src_off, ch, blk_sz, n_bytes, n_frames, out_f32, frames_written,
+                            );
+                        }
                         dec.bytes_per_ch_read += n_bytes as! u64;
                         dec.byte_in_block += n_bytes;
                         if dec.byte_in_block >= blk_sz || dec.bytes_per_ch_read >= dec.header.valid_bytes_per_ch {
