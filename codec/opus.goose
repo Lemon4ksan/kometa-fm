@@ -57,6 +57,7 @@ struct OggOpusDecoder {
     gain_linear:    f32              = 1.0,
     headers_parsed: bool             = false,
     frame_scratch:  f32[7536]        = [0.0; 7536], // silk(1920) + celt(1920) + red(480) + resamp(3216)
+    stream_pcm:     f32[11520]       = [0.0; 11520],
 }
 
 fn opus_reset_streams(dec: OggOpusDecoder&) {
@@ -716,6 +717,39 @@ fn opus_decode_single_multiframe(
     };
 }
 
+// Checkfree fast scatter of 1ch or 2ch Opus stream PCM into interleaved multi-channel output.
+checkfree fn opus_scatter_stream_pcm(
+    src:    const f32[:],
+    dst:    f32[:],
+    frames: i64,
+    s_ch:   i64,
+    out_ch: i64,
+    slot0:  i64,
+    slot1:  i64,
+) {
+    guard frames > 0 && out_ch >= 1 && (s_ch == 1 || s_ch == 2) else { return; }
+    guard src.len >= frames * s_ch && dst.len >= frames * out_ch else { return; }
+    if s_ch == 2 && slot0 >= 0 && slot0 < out_ch && slot1 >= 0 && slot1 < out_ch {
+        for f in frames {
+            let b = f * out_ch;
+            let s = f * 2;
+            let d0 = b + slot0;
+            let d1 = b + slot1;
+            guard d0 >= 0 && d0 < dst.len && d1 >= 0 && d1 < dst.len && s >= 0 && s + 1 < src.len else { break; }
+            dst[d0] = src[s];
+            dst[d1] = src[s + 1];
+        }
+        return;
+    }
+    if s_ch == 1 && slot0 >= 0 && slot0 < out_ch {
+        for f in frames {
+            let d0 = f * out_ch + slot0;
+            guard d0 >= 0 && d0 < dst.len else { break; }
+            dst[d0] = src[f];
+        }
+    }
+}
+
 // Decodes mapping-family-1 multistream Opus packets into SMPTE-ordered `out_pcm`.
 fn opus_decode_multistream_packet(
     dec:     OggOpusDecoder&,
@@ -729,11 +763,11 @@ fn opus_decode_multistream_packet(
         return DecodeResult { err: CodecError.UnsupportedChannelLayout };
     }
 
-    var frame_offs: i64[48]    = [0; 48];
-    var frame_lens: i64[48]    = [0; 48];
-    var stream_pcm: f32[11520] = [0.0; 11520];
-    var pkt_pos:    i64        = 0;
-    var expected_f: i64        = 0;
+    var frame_offs: i64[48] = [0; 48];
+    var frame_lens: i64[48] = [0; 48];
+    let stream_pcm = dec.stream_pcm[..];
+    var pkt_pos:    i64 = 0;
+    var expected_f: i64 = 0;
 
     for s in n_streams {
         let self_delim = (s + 1) < n_streams;
@@ -801,16 +835,40 @@ fn opus_decode_multistream_packet(
             }
         }
 
+        var slot0: i64 = -1;
+        var slot1: i64 = -1;
+        var cnt0:  i64 = 0;
+        var cnt1:  i64 = 0;
         for c in ch {
             let m = dec.head.channel_map[c];
             if m != 255 {
                 let m_i: i64 = m;
                 let in_s = m_i - s_base;
-                if in_s >= 0 && in_s < s_ch {
-                    let dst_slot = opus_smpte_slot(ch, c);
-                    guard dst_slot >= 0 && dst_slot < ch else { continue; }
-                    for f in expected_f {
-                        out_pcm[f * ch + dst_slot] = stream_pcm[f * s_ch + in_s];
+                if in_s == 0 {
+                    slot0 = opus_smpte_slot(ch, c);
+                    cnt0 += 1;
+                } else if in_s == 1 && s_ch == 2 {
+                    slot1 = opus_smpte_slot(ch, c);
+                    cnt1 += 1;
+                }
+            }
+        }
+        if s_ch == 2 && cnt0 == 1 && cnt1 == 1 && slot0 >= 0 && slot0 < ch && slot1 >= 0 && slot1 < ch {
+            opus_scatter_stream_pcm(stream_pcm, out_pcm, expected_f, 2, ch, slot0, slot1);
+        } else if s_ch == 1 && cnt0 == 1 && slot0 >= 0 && slot0 < ch {
+            opus_scatter_stream_pcm(stream_pcm, out_pcm, expected_f, 1, ch, slot0, -1);
+        } else {
+            for c in ch {
+                let m = dec.head.channel_map[c];
+                if m != 255 {
+                    let m_i: i64 = m;
+                    let in_s = m_i - s_base;
+                    if in_s >= 0 && in_s < s_ch {
+                        let dst_slot = opus_smpte_slot(ch, c);
+                        guard dst_slot >= 0 && dst_slot < ch else { continue; }
+                        for f in expected_f {
+                            out_pcm[f * ch + dst_slot] = stream_pcm[f * s_ch + in_s];
+                        }
                     }
                 }
             }
