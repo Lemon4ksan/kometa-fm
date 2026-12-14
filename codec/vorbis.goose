@@ -109,7 +109,9 @@ struct OggVorbisDecoder {
     mode_count:     i64               = 0,
     modes:          VorbisMode[64]    = [VorbisMode { .. }; 64],
     win0:           f32[4096]         = [0.0; 4096],
+    win0_rev:       f32[4096]         = [0.0; 4096],
     win1:           f32[4096]         = [0.0; 4096],
+    win1_rev:       f32[4096]         = [0.0; 4096],
     tw_re0:         f32[2048]         = [0.0; 2048],
     tw_im0:         f32[2048]         = [0.0; 2048],
     fft_re0:        f32[2048]         = [0.0; 2048],
@@ -577,9 +579,17 @@ fn vorbis_parse_setup_packets(
     let framing, ok_fr = r.read_bits(p2, 1);
     guard ok_fr && framing == 1 else { return CodecError.InvalidHeader; }
 
-    // Precompute windows and O(N log N) IMDCT twiddle + bit-reversal tables for both blocksizes.
-    vorbis_fill_window(dec.win0[..], dec.info.blocksize_0 >> 1);
-    vorbis_fill_window(dec.win1[..], dec.info.blocksize_1 >> 1);
+    // Precompute windows (forward + reversed for unit-stride SSE2 windowing) and O(N log N) IMDCT tables.
+    let h0_w = dec.info.blocksize_0 >> 1;
+    let h1_w = dec.info.blocksize_1 >> 1;
+    vorbis_fill_window(dec.win0[..], h0_w);
+    vorbis_fill_window(dec.win1[..], h1_w);
+    for i in h0_w {
+        dec.win0_rev[i] = dec.win0[h0_w - 1 - i];
+    }
+    for i in h1_w {
+        dec.win1_rev[i] = dec.win1[h1_w - 1 - i];
+    }
     vorbis_init_imdct_tables(dec.info.blocksize_0, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..]);
     vorbis_init_imdct_tables(dec.info.blocksize_1, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..]);
 
@@ -1218,11 +1228,10 @@ checkfree fn vorbis_apply_window(
         let pcm_r = pcm[h0..bs0];
         guard pcm_r.len >= h0 else { return; }
         for i in h0 {
-            let w = dec.win0[i];
-            let rev = h0 - 1 - i;
-            guard rev >= 0 && rev < h0 else { return; }
-            pcm[i] *= w;
-            pcm_r[rev] *= w;
+            pcm[i] *= dec.win0[i];
+        }
+        for i in h0 {
+            pcm_r[i] *= dec.win0_rev[i];
         }
         return;
     }
@@ -1252,9 +1261,7 @@ checkfree fn vorbis_apply_window(
         let pcm_r = pcm[h1..bs1];
         guard pcm_r.len >= h1 else { return; }
         for i in h1 {
-            let rev = h1 - 1 - i;
-            guard rev >= 0 && rev < h1 else { return; }
-            pcm_r[rev] *= dec.win1[i];
+            pcm_r[i] *= dec.win1_rev[i];
         }
     } else {
         let r_start = (3 * bs1 >> 2) - (bs0 >> 2);
@@ -1263,9 +1270,7 @@ checkfree fn vorbis_apply_window(
         let dst_r = pcm[r_start..r_end];
         guard dst_r.len >= h0 else { return; }
         for i in h0 {
-            let rev = h0 - 1 - i;
-            guard rev >= 0 && rev < h0 else { return; }
-            dst_r[i] *= dec.win0[rev];
+            dst_r[i] *= dec.win0_rev[i];
         }
         for i in r_end..bs1 {
             pcm[i] = 0.0;

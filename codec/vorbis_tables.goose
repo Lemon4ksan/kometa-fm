@@ -477,53 +477,130 @@ checkfree fn vorbis_imdct(
     guard tw_re.len >= m && tw_im.len >= m && fft_re.len >= m && fft_im.len >= m && bitrev.len >= m && r4_tw.len >= 2432 else { return; }
     guard work_re.len >= m && work_im.len >= m else { return; }
 
-    // Step 1 + 2 fused: Pack N/2 real spectral coefficients, apply pre-twiddle, and bit-reverse gather in one pass.
-    for j in m {
-        let r: i64 = bitrev[j];
-        guard r >= 0 && r < m else { return; }
-        let r2 = r * 2;
-        let ri = n2 - 1 - r2;
-        guard r2 >= 0 && r2 < n2 && ri >= 0 && ri < n2 else { return; }
-        let xr = spec[r2];
-        let xi = -spec[ri];
-        let tr = tw_re[r];
-        let ti = tw_im[r];
-        work_re[j] = xr * tr - xi * ti;
-        work_im[j] = xr * ti + xi * tr;
-    }
+    // Step 1 + 2 + 3a fused: Pre-twiddle, bit-reverse gather, and Radix-4 Stage 1+2 (`half = 1, 2`).
+    if m == 512 {
+        for grp in 128 {
+            let j = grp * 4;
+            let r0 = (bitrev[j] as i64) & 511;
+            let r0_2 = r0 << 1;
+            let x0r_in = spec[r0_2];
+            let x0i_in = -spec[(1023 - r0_2) & 1023];
+            let t0r = tw_re[r0]; let t0i = tw_im[r0];
+            let x0r = x0r_in * t0r - x0i_in * t0i;
+            let x0i = x0r_in * t0i + x0i_in * t0r;
 
-    // Step 3a: Fused Radix-4 pass for the first two IFFT stages (`half = 1, 2`, zero multiplies).
-    var base0: i64 = 0;
-    while base0 + 4 <= m {
-        let wr = work_re[base0..base0 + 4];
-        let wi = work_im[base0..base0 + 4];
-        let x0r = wr[0];
-        let x0i = wi[0];
-        let x1r = wr[1];
-        let x1i = wi[1];
-        let x2r = wr[2];
-        let x2i = wi[2];
-        let x3r = wr[3];
-        let x3i = wi[3];
+            let r1 = (bitrev[j + 1] as i64) & 511;
+            let r1_2 = r1 << 1;
+            let x1r_in = spec[r1_2];
+            let x1i_in = -spec[(1023 - r1_2) & 1023];
+            let t1r = tw_re[r1]; let t1i = tw_im[r1];
+            let x1r = x1r_in * t1r - x1i_in * t1i;
+            let x1i = x1r_in * t1i + x1i_in * t1r;
 
-        let a0r = x0r + x1r;
-        let a0i = x0i + x1i;
-        let a1r = x0r - x1r;
-        let a1i = x0i - x1i;
-        let a2r = x2r + x3r;
-        let a2i = x2i + x3i;
-        let a3r = x2r - x3r;
-        let a3i = x2i - x3i;
+            let r2 = (bitrev[j + 2] as i64) & 511;
+            let r2_2 = r2 << 1;
+            let x2r_in = spec[r2_2];
+            let x2i_in = -spec[(1023 - r2_2) & 1023];
+            let t2r = tw_re[r2]; let t2i = tw_im[r2];
+            let x2r = x2r_in * t2r - x2i_in * t2i;
+            let x2i = x2r_in * t2i + x2i_in * t2r;
 
-        wr[0] = a0r + a2r;
-        wi[0] = a0i + a2i;
-        wr[2] = a0r - a2r;
-        wi[2] = a0i - a2i;
-        wr[1] = a1r - a3i;
-        wi[1] = a1i + a3r;
-        wr[3] = a1r + a3i;
-        wi[3] = a1i - a3r;
-        base0 += 4;
+            let r3 = (bitrev[j + 3] as i64) & 511;
+            let r3_2 = r3 << 1;
+            let x3r_in = spec[r3_2];
+            let x3i_in = -spec[(1023 - r3_2) & 1023];
+            let t3r = tw_re[r3]; let t3i = tw_im[r3];
+            let x3r = x3r_in * t3r - x3i_in * t3i;
+            let x3i = x3r_in * t3i + x3i_in * t3r;
+
+            let a0r = x0r + x1r; let a0i = x0i + x1i;
+            let a1r = x0r - x1r; let a1i = x0i - x1i;
+            let a2r = x2r + x3r; let a2i = x2i + x3i;
+            let a3r = x2r - x3r; let a3i = x2i - x3i;
+            work_re[j] = a0r + a2r;     work_im[j] = a0i + a2i;
+            work_re[j + 2] = a0r - a2r; work_im[j + 2] = a0i - a2i;
+            work_re[j + 1] = a1r - a3i; work_im[j + 1] = a1i + a3r;
+            work_re[j + 3] = a1r + a3i; work_im[j + 3] = a1i - a3r;
+        }
+    } else if m == 64 {
+        for grp in 16 {
+            let j = grp * 4;
+            let r0 = (bitrev[j] as i64) & 63;
+            let r0_2 = r0 << 1;
+            let x0r_in = spec[r0_2];
+            let x0i_in = -spec[(127 - r0_2) & 127];
+            let t0r = tw_re[r0]; let t0i = tw_im[r0];
+            let x0r = x0r_in * t0r - x0i_in * t0i;
+            let x0i = x0r_in * t0i + x0i_in * t0r;
+
+            let r1 = (bitrev[j + 1] as i64) & 63;
+            let r1_2 = r1 << 1;
+            let x1r_in = spec[r1_2];
+            let x1i_in = -spec[(127 - r1_2) & 127];
+            let t1r = tw_re[r1]; let t1i = tw_im[r1];
+            let x1r = x1r_in * t1r - x1i_in * t1i;
+            let x1i = x1r_in * t1i + x1i_in * t1r;
+
+            let r2 = (bitrev[j + 2] as i64) & 63;
+            let r2_2 = r2 << 1;
+            let x2r_in = spec[r2_2];
+            let x2i_in = -spec[(127 - r2_2) & 127];
+            let t2r = tw_re[r2]; let t2i = tw_im[r2];
+            let x2r = x2r_in * t2r - x2i_in * t2i;
+            let x2i = x2r_in * t2i + x2i_in * t2r;
+
+            let r3 = (bitrev[j + 3] as i64) & 63;
+            let r3_2 = r3 << 1;
+            let x3r_in = spec[r3_2];
+            let x3i_in = -spec[(127 - r3_2) & 127];
+            let t3r = tw_re[r3]; let t3i = tw_im[r3];
+            let x3r = x3r_in * t3r - x3i_in * t3i;
+            let x3i = x3r_in * t3i + x3i_in * t3r;
+
+            let a0r = x0r + x1r; let a0i = x0i + x1i;
+            let a1r = x0r - x1r; let a1i = x0i - x1i;
+            let a2r = x2r + x3r; let a2i = x2i + x3i;
+            let a3r = x2r - x3r; let a3i = x2i - x3i;
+            work_re[j] = a0r + a2r;     work_im[j] = a0i + a2i;
+            work_re[j + 2] = a0r - a2r; work_im[j + 2] = a0i - a2i;
+            work_re[j + 1] = a1r - a3i; work_im[j + 1] = a1i + a3r;
+            work_re[j + 3] = a1r + a3i; work_im[j + 3] = a1i - a3r;
+        }
+    } else {
+        for j in m {
+            let r: i64 = bitrev[j];
+            guard r >= 0 && r < m else { return; }
+            let r2 = r * 2;
+            let ri = n2 - 1 - r2;
+            guard r2 >= 0 && r2 < n2 && ri >= 0 && ri < n2 else { return; }
+            let xr = spec[r2];
+            let xi = -spec[ri];
+            let tr = tw_re[r];
+            let ti = tw_im[r];
+            work_re[j] = xr * tr - xi * ti;
+            work_im[j] = xr * ti + xi * tr;
+        }
+
+        var base0: i64 = 0;
+        while base0 + 4 <= m {
+            let wr = work_re[base0..base0 + 4];
+            let wi = work_im[base0..base0 + 4];
+            let x0r = wr[0]; let x0i = wi[0];
+            let x1r = wr[1]; let x1i = wi[1];
+            let x2r = wr[2]; let x2i = wi[2];
+            let x3r = wr[3]; let x3i = wi[3];
+
+            let a0r = x0r + x1r; let a0i = x0i + x1i;
+            let a1r = x0r - x1r; let a1i = x0i - x1i;
+            let a2r = x2r + x3r; let a2i = x2i + x3i;
+            let a3r = x2r - x3r; let a3i = x2i - x3i;
+
+            wr[0] = a0r + a2r; wi[0] = a0i + a2i;
+            wr[2] = a0r - a2r; wi[2] = a0i - a2i;
+            wr[1] = a1r - a3i; wi[1] = a1i + a3r;
+            wr[3] = a1r + a3i; wi[3] = a1i - a3r;
+            base0 += 4;
+        }
     }
 
     // Step 3b: Unit-stride Radix-4 DIT IFFT stages (`half = 4, 16, 64, ...`), single twiddle pointer,
@@ -664,8 +741,16 @@ checkfree fn vorbis_imdct(
         }
     }
 
-    // Step 4: Post-twiddle and branchless unfold by IMDCT quarter-wave symmetry into `out[0..N]`.
-    // Specialize M=512 (blocksize 2048) and M=64 (blocksize 256) with bitwise-proven indices so zero inner guards remain.
+    // Step 4: Unit-stride SSE2 post-twiddle, then quarter-wave unfold into `out[0..N]`.
+    for r in m {
+        let tr = tw_re[r];
+        let ti = tw_im[r];
+        let wr = work_re[r];
+        let wi = work_im[r];
+        work_re[r] = wr * tr - wi * ti;
+        work_im[r] = wr * ti + wi * tr;
+    }
+
     let q2 = m * 2;
     let q3 = m * 3;
     guard q2 >= m && q3 >= q2 && q3 <= blocksize else { return; }
@@ -676,10 +761,8 @@ checkfree fn vorbis_imdct(
     guard out0.len >= m && out1.len >= m && out2.len >= m && out3.len >= m else { return; }
     if m == 512 {
         for r in 256 {
-            let tr = tw_re[r];
-            let ti = tw_im[r];
-            let cr = work_re[r] * tr - work_im[r] * ti;
-            let ci = work_re[r] * ti + work_im[r] * tr;
+            let cr = work_re[r];
+            let ci = work_im[r];
             let r2 = (r << 1) & 511;
             let rev = (511 - r2) & 511;
             out3[r2] = -cr;
@@ -689,10 +772,8 @@ checkfree fn vorbis_imdct(
         }
         for j in 256 {
             let r = 256 + j;
-            let tr = tw_re[r];
-            let ti = tw_im[r];
-            let cr = work_re[r] * tr - work_im[r] * ti;
-            let ci = work_re[r] * ti + work_im[r] * tr;
+            let cr = work_re[r];
+            let ci = work_im[r];
             let idx = (j << 1) & 511;
             let rev = (511 - idx) & 511;
             out0[idx] = cr;
@@ -704,10 +785,8 @@ checkfree fn vorbis_imdct(
     }
     if m == 64 {
         for r in 32 {
-            let tr = tw_re[r];
-            let ti = tw_im[r];
-            let cr = work_re[r] * tr - work_im[r] * ti;
-            let ci = work_re[r] * ti + work_im[r] * tr;
+            let cr = work_re[r];
+            let ci = work_im[r];
             let r2 = (r << 1) & 63;
             let rev = (63 - r2) & 63;
             out3[r2] = -cr;
@@ -717,10 +796,8 @@ checkfree fn vorbis_imdct(
         }
         for j in 32 {
             let r = 32 + j;
-            let tr = tw_re[r];
-            let ti = tw_im[r];
-            let cr = work_re[r] * tr - work_im[r] * ti;
-            let ci = work_re[r] * ti + work_im[r] * tr;
+            let cr = work_re[r];
+            let ci = work_im[r];
             let idx = (j << 1) & 63;
             let rev = (63 - idx) & 63;
             out0[idx] = cr;
@@ -731,10 +808,8 @@ checkfree fn vorbis_imdct(
         return;
     }
     for r in m2 {
-        let tr = tw_re[r];
-        let ti = tw_im[r];
-        let cr = work_re[r] * tr - work_im[r] * ti;
-        let ci = work_re[r] * ti + work_im[r] * tr;
+        let cr = work_re[r];
+        let ci = work_im[r];
         let r2 = r * 2;
         let rev = m - 1 - r2;
         guard r2 < m && rev >= 0 && rev < m else { return; }
@@ -743,21 +818,17 @@ checkfree fn vorbis_imdct(
         out0[rev] = ci;
         out1[r2] = -ci;
     }
-    guard m2 >= 0 && m == m2 * 2 && m <= tw_re.len && m <= tw_im.len && m <= work_re.len && m <= work_im.len else {
+    guard m2 >= 0 && m == m2 * 2 && m <= work_re.len && m <= work_im.len else {
         return;
     }
-    let tw_re_hi = tw_re[m2..m];
-    let tw_im_hi = tw_im[m2..m];
     let work_re_hi = work_re[m2..m];
     let work_im_hi = work_im[m2..m];
-    guard tw_re_hi.len >= m2 && tw_im_hi.len >= m2 && work_re_hi.len >= m2 && work_im_hi.len >= m2 else {
+    guard work_re_hi.len >= m2 && work_im_hi.len >= m2 else {
         return;
     }
     for j in m2 {
-        let tr = tw_re_hi[j];
-        let ti = tw_im_hi[j];
-        let cr = work_re_hi[j] * tr - work_im_hi[j] * ti;
-        let ci = work_re_hi[j] * ti + work_im_hi[j] * tr;
+        let cr = work_re_hi[j];
+        let ci = work_im_hi[j];
         let idx = j * 2;
         let rev = m - 1 - idx;
         guard idx < m && rev >= 0 && rev < m else { return; }

@@ -1047,6 +1047,141 @@ inline fn vorbis_decode_r2_stereo_part(
     return true;
 }
 
+// Compact `checkfree` register-cached Residue 1 / mono Residue 2 partition decoder.
+checkfree fn vorbis_decode_r1_fast(
+    r:     VorbisBitReader&,
+    src:   const u8[:],
+    pool:  const VorbisBookPool&,
+    cb:    const VorbisCodebook&,
+    off:   i64,
+    psize: i64,
+    n:     i64,
+    spec:  f32[:],
+) -> bool {
+    let lut_off = cb.lut_off;
+    let mult_off = cb.mult_off;
+    let dim = cb.dim;
+    let ltype = cb.lookup_type;
+    let lv = cb.lookup_vals;
+    let recip = cb.lv_recip;
+    let lut_end = lut_off + VORBIS_FAST_LUT_SIZE;
+    let mult_end = mult_off + lv;
+    guard lut_off >= 0 && lut_off <= lut_end && lut_end <= pool.fast_lut.len else { return false; }
+    guard mult_off >= 0 && lv >= 1 && mult_off <= mult_end && mult_end <= VORBIS_MAX_MULTS && mult_end <= pool.mults_f32.len else {
+        return false;
+    }
+    guard dim >= 1 && (ltype == 1 || ltype == 2) else { return false; }
+    let dst_end = off + psize;
+    guard off >= 0 && psize >= 0 && n >= 0 && dst_end >= off && dst_end <= n && dst_end <= spec.len else {
+        return false;
+    }
+
+    let lut = pool.fast_lut[lut_off..lut_end];
+    let mults = pool.mults_f32[mult_off..mult_end];
+    let dst = spec[off..dst_end];
+    guard lut.len >= VORBIS_FAST_LUT_SIZE && mults.len >= lv && dst.len >= psize else { return false; }
+
+    var buf = r.bit_buf;
+    var cnt = r.bit_count;
+    defer {
+        r.bit_buf = buf;
+        r.bit_count = cnt;
+    }
+
+    var v: i64 = 0;
+    while v < psize {
+        if cnt < VORBIS_FAST_LUT_BITS {
+            r.bit_buf = buf;
+            r.bit_count = cnt;
+            r.refill(src);
+            buf = r.bit_buf;
+            cnt = r.bit_count;
+        }
+        let peek: i64 = (buf & VORBIS_FAST_LUT_MASK) as! i64;
+        let entry = lut[peek];
+        var sym: i64 = 0;
+        if entry >= 0 {
+            let clen: i32 = entry >> 24;
+            if cnt < clen {
+                return false;
+            }
+            buf >>= (clen as! u64);
+            cnt -= clen;
+            sym = entry & 0x00FFFFFF;
+        } else {
+            if entry > -2 || cnt < VORBIS_FAST_LUT_BITS {
+                return false;
+            }
+            var node: i32 = -(entry + 2);
+            if node < 0 || node >= VORBIS_MAX_TREE_NODES {
+                return false;
+            }
+            buf >>= (VORBIS_FAST_LUT_BITS as! u64);
+            cnt -= VORBIS_FAST_LUT_BITS;
+            var found = false;
+            for _ in 23 {
+                if cnt == 0 {
+                    r.bit_buf = buf;
+                    r.bit_count = cnt;
+                    r.refill(src);
+                    buf = r.bit_buf;
+                    cnt = r.bit_count;
+                    if cnt == 0 {
+                        return false;
+                    }
+                }
+                let bit = buf & 1;
+                buf >>= 1;
+                cnt -= 1;
+                guard node >= 0 && node < VORBIS_MAX_TREE_NODES else { return false; }
+                let next = if bit == 0 { pool.child0[node] } else { pool.child1[node] };
+                if next <= -2 {
+                    sym = -(next + 2);
+                    found = true;
+                    break;
+                }
+                if next < 0 || next >= VORBIS_MAX_TREE_NODES {
+                    return false;
+                }
+                node = next;
+            }
+            if !found {
+                return false;
+            }
+        }
+
+        if ltype == 1 {
+            var rem: i64 = sym;
+            for _ in dim {
+                guard v >= 0 && v < psize else { break; }
+                var m_idx: i64 = 0;
+                if dim == 1 {
+                    m_idx = rem;
+                } else if lv >= 2 {
+                    let q = (((rem as! u64) * recip) >> 39) as! i64;
+                    m_idx = rem - q * lv;
+                    rem = q;
+                }
+                guard m_idx >= 0 && m_idx < lv else { return false; }
+                dst[v] += mults[m_idx];
+                v += 1;
+            }
+        } else {
+            let base = sym * dim;
+            let b_end = base + dim;
+            guard base >= 0 && b_end >= base && b_end <= mults.len else { return false; }
+            let mv = mults[base..b_end];
+            guard mv.len >= dim else { return false; }
+            for d in dim {
+                guard v >= 0 && v < psize else { break; }
+                dst[v] += mv[d];
+                v += 1;
+            }
+        }
+    }
+    return true;
+}
+
 // Fast fused Residue 1 / mono Residue 2 partition decoder: adds `psize` samples directly into `spec`.
 fn vorbis_decode_r1_part(
     r:     VorbisBitReader&,
@@ -1067,6 +1202,9 @@ fn vorbis_decode_r1_part(
     let lv = book.lookup_vals;
     let recip = book.lv_recip;
     guard dim >= 1 && ltype >= 1 else { return false; }
+    if !seq_p && book.used_count != 1 && (ltype == 1 || ltype == 2) && off >= 0 && psize >= 0 && off + psize <= n && spec.len >= n {
+        return vorbis_decode_r1_fast(r, src, pool, book, off, psize, n, spec);
+    }
 
     var v: i64 = 0;
     if ltype == 1 {
