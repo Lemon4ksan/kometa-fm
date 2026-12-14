@@ -1090,25 +1090,22 @@ checkfree fn vorbis_imdct_2048_ola_inplace(
         let r2 = (r << 1) & 510;
         let i = 512 + r2;
         let k = (255 - r) & 255;
-        buf[r2] = v_re[r];
-        buf[r2 + 1] = u_im[k];
-        buf[i] = -u_im[r];
-        buf[i + 1] = -v_re[k];
-    }
-    for i in 1024 {
-        buf[i] = prev_s[i] + buf[i] * win[i];
-    }
-    for r in 256 {
-        let r2 = (r << 1) & 510;
-        let i = 512 + r2;
-        let k = (255 - r) & 255;
-        prev_s[r2] = -v_im[r];
-        prev_s[r2 + 1] = -u_re[k];
-        prev_s[i] = -u_re[r];
-        prev_s[i + 1] = -v_im[k];
-    }
-    for i in 1024 {
-        prev_s[i] *= win_rev[i];
+        let vr = v_re[r];
+        let uik = u_im[k];
+        let uir = u_im[r];
+        let vrk = v_re[k];
+        let vir = v_im[r];
+        let urk = u_re[k];
+        let urr = u_re[r];
+        let vik = v_im[k];
+        buf[r2] = prev_s[r2] + vr * win[r2];
+        prev_s[r2] = -vir * win_rev[r2];
+        buf[r2 + 1] = prev_s[r2 + 1] + uik * win[r2 + 1];
+        prev_s[r2 + 1] = -urk * win_rev[r2 + 1];
+        buf[i] = prev_s[i] - uir * win[i];
+        prev_s[i] = -urr * win_rev[i];
+        buf[i + 1] = prev_s[i + 1] - vrk * win[i + 1];
+        prev_s[i + 1] = -vik * win_rev[i + 1];
     }
 }
 
@@ -1132,15 +1129,15 @@ checkfree fn vorbis_imdct_2048_ola_inplace_4ch(
     fft_im:   const f32[:],
     r4_tw:    const f32[:],
     bitrev:   const u16[:],
+    re:       f32[:],
+    im:       f32[:],
 ) {
     guard b0.len >= 1024 && b1.len >= 1024 && b2.len >= 1024 && b3.len >= 1024 else { return; }
     guard p0.len >= 1024 && p1.len >= 1024 && p2.len >= 1024 && p3.len >= 1024 else { return; }
     guard win.len >= 1024 && win_rev.len >= 1024 else { return; }
     guard tw_re.len >= 512 && tw_im.len >= 512 && tw_re_br.len >= 512 && tw_im_br.len >= 512 else { return; }
     guard fft_re.len >= 512 && fft_im.len >= 512 && r4_tw.len >= 2432 && bitrev.len >= 512 else { return; }
-
-    var re: f32[2048] = [0.0; 2048];
-    var im: f32[2048] = [0.0; 2048];
+    guard re.len >= 2048 && im.len >= 2048 else { return; }
 
     // Gather + bitrev + pre-twiddle across 4 channels simultaneously (`re[j*4 + c]`, `im[j*4 + c]`).
     for j in 512 {
@@ -1313,7 +1310,7 @@ checkfree fn vorbis_imdct_2048_ola_inplace_4ch(
         }
     }
 
-    // Scatter first half into `b0..b3` and second half into `p0..p3`, then vectorized window+OLA.
+    // Fused scatter + window + OLA across all 4 channels in one pass.
     for r in 256 {
         let r2 = (r << 1) & 510;
         let i = 512 + r2;
@@ -1324,38 +1321,27 @@ checkfree fn vorbis_imdct_2048_ola_inplace_4ch(
         let vk = (256 + k) * 4;
         guard ur + 4 <= 2048 && vr + 4 <= 2048 && uk + 4 <= 2048 && vk + 4 <= 2048 else { break; }
 
-        b0[r2] = re[vr];      b0[r2 + 1] = im[uk];      b0[i] = -im[ur];     b0[i + 1] = -re[vk];
-        b1[r2] = re[vr + 1];  b1[r2 + 1] = im[uk + 1];  b1[i] = -im[ur + 1]; b1[i + 1] = -re[vk + 1];
-        b2[r2] = re[vr + 2];  b2[r2 + 1] = im[uk + 2];  b2[i] = -im[ur + 2]; b2[i + 1] = -re[vk + 2];
-        b3[r2] = re[vr + 3];  b3[r2 + 1] = im[uk + 3];  b3[i] = -im[ur + 3]; b3[i + 1] = -re[vk + 3];
-    }
-    for i in 1024 {
-        let w = win[i];
-        b0[i] = p0[i] + b0[i] * w;
-        b1[i] = p1[i] + b1[i] * w;
-        b2[i] = p2[i] + b2[i] * w;
-        b3[i] = p3[i] + b3[i] * w;
-    }
-    for r in 256 {
-        let r2 = (r << 1) & 510;
-        let i = 512 + r2;
-        let k = (255 - r) & 255;
-        let ur = r * 4;
-        let vr = (256 + r) * 4;
-        let uk = k * 4;
-        let vk = (256 + k) * 4;
-        guard ur + 4 <= 2048 && vr + 4 <= 2048 && uk + 4 <= 2048 && vk + 4 <= 2048 else { break; }
+        let w0 = win[r2]; let w1 = win[r2 + 1]; let w2 = win[i]; let w3 = win[i + 1];
+        let wr0 = win_rev[r2]; let wr1 = win_rev[r2 + 1]; let wr2 = win_rev[i]; let wr3 = win_rev[i + 1];
 
-        p0[r2] = -im[vr];     p0[r2 + 1] = -re[uk];     p0[i] = -re[ur];     p0[i + 1] = -im[vk];
-        p1[r2] = -im[vr + 1]; p1[r2 + 1] = -re[uk + 1]; p1[i] = -re[ur + 1]; p1[i + 1] = -im[vk + 1];
-        p2[r2] = -im[vr + 2]; p2[r2 + 1] = -re[uk + 2]; p2[i] = -re[ur + 2]; p2[i + 1] = -im[vk + 2];
-        p3[r2] = -im[vr + 3]; p3[r2 + 1] = -re[uk + 3]; p3[i] = -re[ur + 3]; p3[i + 1] = -im[vk + 3];
-    }
-    for i in 1024 {
-        let wr = win_rev[i];
-        p0[i] *= wr;
-        p1[i] *= wr;
-        p2[i] *= wr;
-        p3[i] *= wr;
+        b0[r2] = p0[r2] + re[vr] * w0;         p0[r2] = -im[vr] * wr0;
+        b0[r2 + 1] = p0[r2 + 1] + im[uk] * w1; p0[r2 + 1] = -re[uk] * wr1;
+        b0[i] = p0[i] - im[ur] * w2;           p0[i] = -re[ur] * wr2;
+        b0[i + 1] = p0[i + 1] - re[vk] * w3;   p0[i + 1] = -im[vk] * wr3;
+
+        b1[r2] = p1[r2] + re[vr + 1] * w0;         p1[r2] = -im[vr + 1] * wr0;
+        b1[r2 + 1] = p1[r2 + 1] + im[uk + 1] * w1; p1[r2 + 1] = -re[uk + 1] * wr1;
+        b1[i] = p1[i] - im[ur + 1] * w2;           p1[i] = -re[ur + 1] * wr2;
+        b1[i + 1] = p1[i + 1] - re[vk + 1] * w3;   p1[i + 1] = -im[vk + 1] * wr3;
+
+        b2[r2] = p2[r2] + re[vr + 2] * w0;         p2[r2] = -im[vr + 2] * wr0;
+        b2[r2 + 1] = p2[r2 + 1] + im[uk + 2] * w1; p2[r2 + 1] = -re[uk + 2] * wr1;
+        b2[i] = p2[i] - im[ur + 2] * w2;           p2[i] = -re[ur + 2] * wr2;
+        b2[i + 1] = p2[i + 1] - re[vk + 2] * w3;   p2[i + 1] = -im[vk + 2] * wr3;
+
+        b3[r2] = p3[r2] + re[vr + 3] * w0;         p3[r2] = -im[vr + 3] * wr0;
+        b3[r2 + 1] = p3[r2 + 1] + im[uk + 3] * w1; p3[r2 + 1] = -re[uk + 3] * wr1;
+        b3[i] = p3[i] - im[ur + 3] * w2;           p3[i] = -re[ur + 3] * wr2;
+        b3[i + 1] = p3[i + 1] - re[vk + 3] * w3;   p3[i + 1] = -im[vk + 3] * wr3;
     }
 }

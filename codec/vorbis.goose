@@ -700,7 +700,7 @@ checkfree fn vorbis_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, out: f32
 
     // Fast path for flat horizontal segments (SIMD-vectorizable).
     if dy == 0 && x < x_lim {
-        let yi: i64 = clamp(y0, 0, 255);
+        let yi: i64 = if y0 < 0 { 0 } else if y0 > 255 { 255 } else { y0 };
         guard yi >= 0 && yi < 256 else { return; }
         let fill = VORBIS_FLOOR1_INVERSE_DB[yi];
         let seg = out[x..x_lim];
@@ -719,7 +719,7 @@ checkfree fn vorbis_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, out: f32
     var y:   i32 = y0;
 
     if x < n {
-        let yi: i64 = clamp(y, 0, 255);
+        let yi: i64 = if y < 0 { 0 } else if y > 255 { 255 } else { y };
         guard yi >= 0 && yi < 256 else { return; }
         out[x] *= VORBIS_FLOOR1_INVERSE_DB[yi];
     }
@@ -750,7 +750,7 @@ checkfree fn vorbis_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, out: f32
         } else {
             y += base;
         }
-        let yi: i64 = clamp(y, 0, 255);
+        let yi: i64 = if y < 0 { 0 } else if y > 255 { 255 } else { y };
         guard yi >= 0 && yi < 256 else { return; }
         out[x] *= VORBIS_FLOOR1_INVERSE_DB[yi];
         x += 1;
@@ -945,7 +945,8 @@ checkfree fn vorbis_zero_f32(dst: f32[:], n: i64) {
 checkfree fn vorbis_floor1_apply(f: const VorbisFloor1&, y_raw: const i32[:], out: f32[:], n: i64) {
     let nvals = f.values;
     guard nvals >= 2 && nvals <= 65 && y_raw.len >= nvals && n >= 0 && n <= out.len else { return; }
-    let mult_idx: i64 = clamp(f.multiplier - 1, 0, 3);
+    let m1 = f.multiplier - 1;
+    let mult_idx: i64 = if m1 < 0 { 0 } else if m1 > 3 { 3 } else { m1 };
     guard mult_idx >= 0 && mult_idx < 4 else { return; }
     let range = VORBIS_FLOOR1_RANGES[mult_idx];
     var final_y: i32[65]  = [0; 65];
@@ -1019,7 +1020,7 @@ checkfree fn vorbis_floor1_apply(f: const VorbisFloor1&, y_raw: const i32[:], ou
     }
     let hx_i: i64 = hx;
     if hx_i >= 0 && hx_i < n {
-        let yi: i64 = clamp(hy, 0, 255);
+        let yi: i64 = if hy < 0 { 0 } else if hy > 255 { 255 } else { hy };
         guard yi >= 0 && yi < 256 else { return; }
         let fill = VORBIS_FLOOR1_INVERSE_DB[yi];
         let tail = out[hx_i..n];
@@ -1174,11 +1175,11 @@ checkfree fn vorbis_deinterleave_r2(
         var base = start_i * 5;
         for i in start_i..end_i {
             guard base >= 0 && base < r2_buf.len - 4 else { break; }
-            s0[i] += r2_buf[base];
-            s1[i] += r2_buf[base + 1];
-            s2[i] += r2_buf[base + 2];
-            s3[i] += r2_buf[base + 3];
-            s4[i] += r2_buf[base + 4];
+            s0[i] = r2_buf[base];
+            s1[i] = r2_buf[base + 1];
+            s2[i] = r2_buf[base + 2];
+            s3[i] = r2_buf[base + 3];
+            s4[i] = r2_buf[base + 4];
             base += 5;
         }
         return;
@@ -1196,8 +1197,8 @@ checkfree fn vorbis_deinterleave_r2(
         var base = start_i * 2;
         for i in start_i..end_i {
             guard base >= 0 && base < r2_buf.len - 1 else { break; }
-            s0[i] += r2_buf[base];
-            s1[i] += r2_buf[base + 1];
+            s0[i] = r2_buf[base];
+            s1[i] = r2_buf[base + 1];
             base += 2;
         }
         return;
@@ -1227,12 +1228,12 @@ checkfree fn vorbis_deinterleave_r2(
         var base = start_i * 6;
         for i in start_i..end_i {
             guard base >= 0 && base < r2_buf.len - 5 else { break; }
-            s0[i] += r2_buf[base];
-            s1[i] += r2_buf[base + 1];
-            s2[i] += r2_buf[base + 2];
-            s3[i] += r2_buf[base + 3];
-            s4[i] += r2_buf[base + 4];
-            s5[i] += r2_buf[base + 5];
+            s0[i] = r2_buf[base];
+            s1[i] = r2_buf[base + 1];
+            s2[i] = r2_buf[base + 2];
+            s3[i] = r2_buf[base + 3];
+            s4[i] = r2_buf[base + 4];
+            s5[i] = r2_buf[base + 5];
             base += 6;
         }
         return;
@@ -1313,7 +1314,6 @@ fn vorbis_decode_residue(
         vorbis_zero_f32(r2_buf, r2_zero_len);
     }
 
-    var vq_tmp: f32[64] = [0.0; 64];
     let cls_cnt = res.classifications;
     let cls_recip = res.cls_recip;
     for pass in res.max_pass {
@@ -1362,6 +1362,7 @@ fn vorbis_decode_residue(
                     let off = r_begin + p_idx * psize;
 
                     if res.res_type == 0 {
+                        var vq_tmp: f32[64] = [0.0; 64];
                         let real_ch = sub_chs[ch];
                         let ch_base = real_ch * VORBIS_MAX_HALF_BLOCK;
                         let step = psize / dim;
@@ -1385,7 +1386,13 @@ fn vorbis_decode_residue(
                             return;
                         }
                     } else if use_r2_flat {
-                        if !vorbis_decode_r1_part(r, src, pool, bk, off, psize, r_end, r2_buf) {
+                        let book .= pool.books[bk];
+                        if !book.seq_p && book.used_count != 1 && (book.lookup_type == 1 || book.lookup_type == 2)
+                            && off >= 0 && psize >= 0 && off + psize <= r_end {
+                            if !vorbis_decode_r1_fast(r, src, pool, book, off, psize, r_end, r2_buf) {
+                                return;
+                            }
+                        } else if !vorbis_decode_r1_part(r, src, pool, bk, off, psize, r_end, r2_buf) {
                             return;
                         }
                     } else if sub_ch == 2 {
@@ -1957,6 +1964,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
                 dec.prev_right[2 * m_stride..3 * m_stride],
                 dec.prev_right[3 * m_stride..4 * m_stride],
                 win_s, win_rev_s, tw_re_s, tw_im_s, tw_re_br_s, tw_im_br_s, fft_re_s, fft_im_s, r4_tw_s, bitrev_s,
+                dec.cur_pcm[0..2048], dec.cur_pcm[2048..4096],
             );
             start_ch = 4;
         }
