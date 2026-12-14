@@ -10,6 +10,7 @@ import .types;
 
 const DSD_MAX_CHANNELS:       i64 = 8;
 const DSD_MAX_HB_STAGES:      i64 = 4;
+const DSD_BATCH_BYTES:        i64 = 512;
 const DSD_SEEK_WARMUP_FRAMES: u64 = 64;
 const DSD_SILENCE_BYTE:       u8  = 0x69;
 const DSD_DSF_HEADER_SIZE:    i64 = 28;
@@ -371,6 +372,7 @@ struct DsdDecoder {
     seek_skip_frames:      i64       = 0,
     tail_frames_remaining: i64       = 0,
     s0_ring:               u8[128]   = [DSD_SILENCE_BYTE; 128], // 8 ch x 16 bytes
+    s0_ring_rev:           u8[128]   = [0x96; 128],             // pre-reversed s0_ring (DSD_BIT_REV[0x69] = 0x96)
     s0_pos:                i64       = 0,
     hb_ring:               f32[1024] = [0.0; 1024],             // 4 stages x 8 ch x 32 floats
     hb_pos:                i64[4]    = [0; 4],
@@ -722,7 +724,11 @@ fn flush(dec: DsdDecoder&) {
     dec.seek_skip_frames = dec.header.delay_frames;
     dec.tail_frames_remaining = dec.header.delay_frames;
     dec.s0_pos = 0;
-    for i in 128 { dec.s0_ring[i] = DSD_SILENCE_BYTE; }
+    let sil_rev = DSD_BIT_REV[DSD_SILENCE_BYTE];
+    for i in 128 {
+        dec.s0_ring[i] = DSD_SILENCE_BYTE;
+        dec.s0_ring_rev[i] = sil_rev;
+    }
     for i in 1024 { dec.hb_ring[i] = 0.0; }
     for i in 4 { dec.hb_pos[i] = 0; dec.hb_phase[i] = 0; }
     for i in 512 { dec.fin63_ring[i] = 0.0; }
@@ -773,13 +779,14 @@ fn dsd_push_byte_step(dec: DsdDecoder&, bytes_in: const u8[:], out_frame: f32[:]
         let raw_b = bytes_in[c];
         let msb_b: u8 = if is_lsb { DSD_BIT_REV[raw_b] } else { raw_b };
         dec.s0_ring[c * 16 + s0_p] = msb_b;
+        dec.s0_ring_rev[c * 16 + s0_p] = DSD_BIT_REV[msb_b];
 
         var y0: f32 = 0.0;
         for g in 0..8 {
             let old_idx = (s0_p + 1 + g) & 15;
             let new_idx = (s0_p - g) & 15;
             let b_old: i64 = dec.s0_ring[c * 16 + old_idx];
-            let b_new: i64 = DSD_BIT_REV[dec.s0_ring[c * 16 + new_idx]];
+            let b_new: i64 = dec.s0_ring_rev[c * 16 + new_idx];
             y0 += DSD_STAGE0_LUT[g * 256 + b_old] + DSD_STAGE0_LUT[g * 256 + b_new];
         }
         stage_vals[c] = y0;
@@ -888,6 +895,218 @@ inline fn dsd_emit_or_skip(
     frames_written += 1;
 }
 
+// Runs Stage-0 (/8 byte-LUT FIR) over `n_bytes` contiguous bytes for one channel without ring wrap.
+checkfree fn dsd_stage0_batch_ch(
+    src_ch:  const u8[:],
+    n_bytes: i64,
+    is_lsb:  bool,
+    s0_buf:  u8[:],
+    s0_rev:  u8[:],
+    dst:     f32[:],
+) {
+    guard n_bytes >= 0 && n_bytes <= src_ch.len && n_bytes <= dst.len else { return; }
+    guard s0_buf.len >= 16 + n_bytes && s0_rev.len >= 16 + n_bytes else { return; }
+    if is_lsb {
+        for i in n_bytes {
+            let raw_b = src_ch[i];
+            s0_buf[16 + i] = DSD_BIT_REV[raw_b];
+            s0_rev[16 + i] = raw_b;
+        }
+    } else {
+        for i in n_bytes {
+            let raw_b = src_ch[i];
+            s0_buf[16 + i] = raw_b;
+            s0_rev[16 + i] = DSD_BIT_REV[raw_b];
+        }
+    }
+    for i in n_bytes {
+        let r0: i64 = s0_buf[i + 1];  let o0 = r0 & 255; let rn0: i64 = s0_rev[i + 16]; let n0 = rn0 & 255;
+        let r1: i64 = s0_buf[i + 2];  let o1 = r1 & 255; let rn1: i64 = s0_rev[i + 15]; let n1 = rn1 & 255;
+        let r2: i64 = s0_buf[i + 3];  let o2 = r2 & 255; let rn2: i64 = s0_rev[i + 14]; let n2 = rn2 & 255;
+        let r3: i64 = s0_buf[i + 4];  let o3 = r3 & 255; let rn3: i64 = s0_rev[i + 13]; let n3 = rn3 & 255;
+        let r4: i64 = s0_buf[i + 5];  let o4 = r4 & 255; let rn4: i64 = s0_rev[i + 12]; let n4 = rn4 & 255;
+        let r5: i64 = s0_buf[i + 6];  let o5 = r5 & 255; let rn5: i64 = s0_rev[i + 11]; let n5 = rn5 & 255;
+        let r6: i64 = s0_buf[i + 7];  let o6 = r6 & 255; let rn6: i64 = s0_rev[i + 10]; let n6 = rn6 & 255;
+        let r7: i64 = s0_buf[i + 8];  let o7 = r7 & 255; let rn7: i64 = s0_rev[i + 9];  let n7 = rn7 & 255;
+        var y0: f32 = DSD_STAGE0_LUT[o0] + DSD_STAGE0_LUT[n0];
+        y0 += DSD_STAGE0_LUT[256 + o1] + DSD_STAGE0_LUT[256 + n1];
+        y0 += DSD_STAGE0_LUT[512 + o2] + DSD_STAGE0_LUT[512 + n2];
+        y0 += DSD_STAGE0_LUT[768 + o3] + DSD_STAGE0_LUT[768 + n3];
+        y0 += DSD_STAGE0_LUT[1024 + o4] + DSD_STAGE0_LUT[1024 + n4];
+        y0 += DSD_STAGE0_LUT[1280 + o5] + DSD_STAGE0_LUT[1280 + n5];
+        y0 += DSD_STAGE0_LUT[1536 + o6] + DSD_STAGE0_LUT[1536 + n6];
+        y0 += DSD_STAGE0_LUT[1792 + o7] + DSD_STAGE0_LUT[1792 + n7];
+        dst[i] = y0;
+    }
+}
+
+// Runs 27-tap halfband /2 decimation FIR over `n_in` samples in linear `buf[32..32+n_in]`.
+checkfree fn dsd_hb27_batch_ch(
+    buf:  const f32[:],
+    n_in: i64,
+    dst:  f32[:],
+) {
+    let n_out = n_in >> 1;
+    guard n_out >= 0 && n_out <= dst.len && buf.len >= 32 + n_out * 2 else { return; }
+    for o in n_out {
+        let base = o * 2 + 7;
+        guard base >= 0 && base + 26 < buf.len else { break; }
+        var acc: f32 = 0.5 * buf[base + 13];
+        acc += DSD_HB27_WEIGHTS[0] * (buf[base] + buf[base + 26]);
+        acc += DSD_HB27_WEIGHTS[1] * (buf[base + 2] + buf[base + 24]);
+        acc += DSD_HB27_WEIGHTS[2] * (buf[base + 4] + buf[base + 22]);
+        acc += DSD_HB27_WEIGHTS[3] * (buf[base + 6] + buf[base + 20]);
+        acc += DSD_HB27_WEIGHTS[4] * (buf[base + 8] + buf[base + 18]);
+        acc += DSD_HB27_WEIGHTS[5] * (buf[base + 10] + buf[base + 16]);
+        acc += DSD_HB27_WEIGHTS[6] * (buf[base + 12] + buf[base + 14]);
+        dst[o] = acc;
+    }
+}
+
+// Runs 63-tap symmetric lowpass /2 decimation FIR over `n_in` samples in linear `buf[64..64+n_in]`.
+checkfree fn dsd_fin63_batch_ch(
+    buf:  const f32[:],
+    n_in: i64,
+    dst:  f32[:],
+) {
+    let n_out = n_in >> 1;
+    guard n_out >= 0 && n_out <= dst.len && buf.len >= 64 + n_out * 2 else { return; }
+    let w_center = DSD_FINAL63_HALF[31];
+    for o in n_out {
+        let base = o * 2 + 3;
+        guard base >= 0 && base + 62 < buf.len else { break; }
+        var acc: f32 = w_center * buf[base + 31];
+        for k in 31 {
+            acc += DSD_FINAL63_HALF[k] * (buf[base + k] + buf[base + 62 - k]);
+        }
+        dst[o] = acc;
+    }
+}
+
+// Runs 95-tap symmetric lowpass /2 decimation FIR over `n_in` samples in linear `buf[128..128+n_in]`.
+checkfree fn dsd_fin95_batch_ch(
+    buf:  const f32[:],
+    n_in: i64,
+    dst:  f32[:],
+) {
+    let n_out = n_in >> 1;
+    guard n_out >= 0 && n_out <= dst.len && buf.len >= 128 + n_out * 2 else { return; }
+    let w_center = DSD_FINAL95_HALF[47];
+    for o in n_out {
+        let base = o * 2 + 35;
+        guard base >= 0 && base + 94 < buf.len else { break; }
+        var acc: f32 = w_center * buf[base + 47];
+        for k in 47 {
+            acc += DSD_FINAL95_HALF[k] * (buf[base + k] + buf[base + 94 - k]);
+        }
+        dst[o] = acc;
+    }
+}
+
+// Planar batch decoder for `.dsf` blocks (`seek_skip_frames == 0` and zero-aligned stage phases).
+fn dsd_decode_dsf_batch(
+    dec:        DsdDecoder&,
+    dsd_bytes:  const u8[:],
+    src_off:    i64,
+    ch:         i64,
+    blk_sz:     i64,
+    n_bytes:    i64,
+    n_frames:   i64,
+    out_f32:    f32[:],
+    frames_off: i64,
+) {
+    let num_hb = dec.header.num_hb_stages;
+    let use_44k = dec.header.use_44k_final;
+    let is_lsb = dec.header.bit_order == DsdBitOrder.LsbFirst;
+    let s0_p = dec.s0_pos;
+    let fin63_p = dec.fin63_pos;
+    let fin95_p = dec.fin95_pos;
+    var hb_p: i64[DSD_MAX_HB_STAGES] = [0; DSD_MAX_HB_STAGES];
+    for s in num_hb { hb_p[s] = dec.hb_pos[s]; }
+
+    var s0_buf:    u8[16 + DSD_BATCH_BYTES]  = [0; 16 + DSD_BATCH_BYTES];
+    var s0_rev:    u8[16 + DSD_BATCH_BYTES]  = [0; 16 + DSD_BATCH_BYTES];
+    var hb_buf:    f32[32 + DSD_BATCH_BYTES] = [0.0; 32 + DSD_BATCH_BYTES];
+    var hb_next:   f32[32 + (DSD_BATCH_BYTES >> 1)] = [0.0; 32 + (DSD_BATCH_BYTES >> 1)];
+    var fin63_buf: f32[64 + DSD_BATCH_BYTES] = [0.0; 64 + DSD_BATCH_BYTES];
+    var fin95_buf: f32[128 + (DSD_BATCH_BYTES >> 1)] = [0.0; 128 + (DSD_BATCH_BYTES >> 1)];
+    var ch_out:    f32[DSD_BATCH_BYTES >> 1] = [0.0; DSD_BATCH_BYTES >> 1];
+
+    for c in ch {
+        let ch_src_off = src_off + c * blk_sz + dec.byte_in_block;
+        let s0_off = c * 16;
+        for j in 16 {
+            let idx = s0_off + ((s0_p + j) & 15);
+            s0_buf[j] = dec.s0_ring[idx];
+            s0_rev[j] = dec.s0_ring_rev[idx];
+        }
+
+        let ch_src = dsd_bytes[ch_src_off..ch_src_off + n_bytes];
+        if num_hb == 0 {
+            let c63_off = c * 64;
+            for j in 64 { fin63_buf[j] = dec.fin63_ring[c63_off + ((fin63_p + j) & 63)]; }
+            dsd_stage0_batch_ch(ch_src, n_bytes, is_lsb, s0_buf[..], s0_rev[..], fin63_buf[64..]);
+            for j in 64 { dec.fin63_ring[c63_off + ((fin63_p + n_bytes + j) & 63)] = fin63_buf[n_bytes + j]; }
+        } else {
+            dsd_stage0_batch_ch(ch_src, n_bytes, is_lsb, s0_buf[..], s0_rev[..], hb_buf[32..]);
+        }
+
+        for j in 16 {
+            let dst_idx = s0_off + ((s0_p + n_bytes + j) & 15);
+            dec.s0_ring[dst_idx] = s0_buf[n_bytes + j];
+            dec.s0_ring_rev[dst_idx] = s0_rev[n_bytes + j];
+        }
+
+        var n_cur = n_bytes;
+        if num_hb > 0 {
+            for s in num_hb {
+                let p_s = hb_p[s];
+                let ch_hb_off = s * 256 + c * 32;
+                for j in 32 { hb_buf[j] = dec.hb_ring[ch_hb_off + ((p_s + j) & 31)]; }
+                let n_next = n_cur >> 1;
+                if s + 1 < num_hb {
+                    dsd_hb27_batch_ch(hb_buf[..], n_cur, hb_next[32..]);
+                    for j in 32 { dec.hb_ring[ch_hb_off + ((p_s + n_cur + j) & 31)] = hb_buf[n_cur + j]; }
+                    for i in n_next { hb_buf[32 + i] = hb_next[32 + i]; }
+                } else {
+                    dsd_hb27_batch_ch(hb_buf[..], n_cur, fin63_buf[64..]);
+                    for j in 32 { dec.hb_ring[ch_hb_off + ((p_s + n_cur + j) & 31)] = hb_buf[n_cur + j]; }
+                }
+                n_cur = n_next;
+            }
+            let c63_off = c * 64;
+            for j in 64 { fin63_buf[j] = dec.fin63_ring[c63_off + ((fin63_p + j) & 63)]; }
+            for j in 64 { dec.fin63_ring[c63_off + ((fin63_p + n_cur + j) & 63)] = fin63_buf[n_cur + j]; }
+        }
+
+        if !use_44k {
+            dsd_fin63_batch_ch(fin63_buf[..], n_cur, ch_out[..]);
+        } else {
+            let c95_off = c * 128;
+            for j in 128 { fin95_buf[j] = dec.fin95_ring[c95_off + ((fin95_p + j) & 127)]; }
+            dsd_fin63_batch_ch(fin63_buf[..], n_cur, fin95_buf[128..]);
+            let n63 = n_cur >> 1;
+            for j in 128 { dec.fin95_ring[c95_off + ((fin95_p + n63 + j) & 127)] = fin95_buf[n63 + j]; }
+            dsd_fin95_batch_ch(fin95_buf[..], n63, ch_out[..]);
+        }
+
+        for f in n_frames {
+            out_f32[(frames_off + f) * ch + c] = ch_out[f];
+        }
+    }
+
+    dec.s0_pos = (s0_p + n_bytes) & 15;
+    var n_adv = n_bytes;
+    for s in num_hb {
+        dec.hb_pos[s] = (hb_p[s] + n_adv) & 31;
+        n_adv >>= 1;
+    }
+    dec.fin63_pos = (fin63_p + n_adv) & 63;
+    if use_44k {
+        dec.fin95_pos = (fin95_p + (n_adv >> 1)) & 127;
+    }
+}
+
 fn dsd_decode_dsf_step(
     dec:             DsdDecoder&,
     dsd_bytes:       const u8[:],
@@ -976,7 +1195,17 @@ fn decode_chunk(dec: DsdDecoder&, dsd_bytes: const u8[:], out_f32: f32[:]) -> De
 
     let bytes_per_frame: i64 = (dec.header.decimation as i64) >> 3;
     let is_dsf = dec.header.container == DsdContainerKind.Dsf;
-    let blk_total: i64 = dec.header.block_size * ch;
+    let blk_sz:    i64 = dec.header.block_size;
+    let blk_total: i64 = blk_sz * ch;
+    var phases_zero = dec.fin63_phase == 0 && (!dec.header.use_44k_final || dec.fin95_phase == 0);
+    if phases_zero {
+        for s in dec.header.num_hb_stages {
+            if dec.hb_phase[s] != 0 {
+                phases_zero = false;
+                break;
+            }
+        }
+    }
 
     var frames_written: i64                   = 0;
     var bytes_consumed: i64                   = 0;
@@ -995,6 +1224,31 @@ fn decode_chunk(dec: DsdDecoder&, dsd_bytes: const u8[:], out_f32: f32[:]) -> De
                     dec.byte_in_block = 0;
                 }
                 continue;
+            }
+            if is_dsf && phases_zero && dec.seek_skip_frames == 0 && src_off + blk_total <= dsd_bytes.len {
+                let rem_blk = blk_sz - dec.byte_in_block;
+                let rem_blk_frames = rem_blk / bytes_per_frame;
+                if rem_blk_frames >= 2 {
+                    let rem_valid_capped: i64 = if rem_valid > (rem_blk as u64) { rem_blk } else { rem_valid as! i64 };
+                    var n_frames = min(out_cap_frames - frames_written, rem_blk_frames);
+                    n_frames = min(n_frames, rem_valid_capped / bytes_per_frame);
+                    n_frames = min(n_frames, DSD_BATCH_BYTES / bytes_per_frame);
+                    if n_frames >= 2 {
+                        let n_bytes = n_frames * bytes_per_frame;
+                        dsd_decode_dsf_batch(
+                            dec, dsd_bytes, src_off, ch, blk_sz, n_bytes, n_frames, out_f32, frames_written,
+                        );
+                        dec.bytes_per_ch_read += n_bytes as! u64;
+                        dec.byte_in_block += n_bytes;
+                        if dec.byte_in_block >= blk_sz || dec.bytes_per_ch_read >= dec.header.valid_bytes_per_ch {
+                            bytes_consumed += blk_total;
+                            src_off += blk_total;
+                            dec.byte_in_block = 0;
+                        }
+                        frames_written += n_frames;
+                        continue;
+                    }
+                }
             }
             var produced = false;
             var have_input = false;
