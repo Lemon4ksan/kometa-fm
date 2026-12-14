@@ -123,6 +123,15 @@ inline fn celt_lcg_rand(seed: u32) -> u32 {
 
 inline fn celt_sudiv(n: i32, d: i32) -> i32 {
     guard d > 0 else { return 0; }
+    if d == 1 {
+        return n;
+    }
+    if d < 352 && n >= -200000 && n <= 200000 {
+        let neg = n < 0;
+        let an: u64 = (if neg { -n } else { n }) as! u64;
+        let q:  i32 = ((an * CELT_SUDIV_MUL[d]) >> 32) as! i32;
+        return if neg { -q } else { q };
+    }
     if n < 0 {
         return -((-n) / d);
     }
@@ -1041,22 +1050,18 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: i32[:]
             yy_i += mag * mag;
             n -= 1;
         } else {
-            // Exact binary search on `H(d, k) = (U(d, k) + U(d, k+1)) >> 1` for `3 <= k < n`.
+            // Exact branchless binary search on precomputed `H(d, k) = (U(d, k) + U(d, k+1)) >> 1` for `3 <= k < n`.
             guard k >= 3 && k < 14 && n >= 0 && n <= n_in else { return cnt, yy_i; }
-            let row_k:  i64 = CELT_PVQ_U_ROW_OFF[k];
-            let row_k1: i64 = CELT_PVQ_U_ROW_OFF[k + 1];
+            let row_k: i64 = CELT_PVQ_U_ROW_OFF[k];
             let rk_end = row_k + n + 1;
-            let rk1_end = row_k1 + n + 1;
             guard row_k >= 0 && rk_end >= row_k && rk_end <= 1272 else { return cnt, yy_i; }
-            guard row_k1 >= 0 && rk1_end >= row_k1 && rk1_end <= 1272 else { return cnt, yy_i; }
-            let u_k = CELT_PVQ_U_DATA[row_k..rk_end];
-            let u_k1 = CELT_PVQ_U_DATA[row_k1..rk1_end];
-            guard u_k.len >= n + 1 && u_k1.len >= n + 1 && k + 1 < u_k.len && n < u_k.len && n < u_k1.len else {
+            let h_row = CELT_PVQ_H_DATA[row_k..rk_end];
+            guard h_row.len >= n + 1 && k < h_row.len && n < h_row.len else {
                 return cnt, yy_i;
             }
-            let h_n: u32 = (u_k[n] + u_k1[n]) >> 1;
+            let h_n: u32 = h_row[n];
             guard h_n > 0 else { return cnt, yy_i; }
-            let h_k: u32 = (u_k[k] + u_k[k + 1]) >> 1;
+            let h_k: u32 = h_row[k];
             let neg = idx >= h_n;
             let target: u32 = if neg { idx - h_n } else { h_n - 1 - idx };
             if target < h_k {
@@ -1067,33 +1072,37 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: i32[:]
             }
             var lo = k;
             var hi = n;
-            var h_lo = h_k;
-            var h_hi = h_n;
             while hi - lo > 1 {
                 let mid = (lo + hi) >> 1;
-                guard mid >= 0 && mid < u_k.len && mid < u_k1.len else { return cnt, yy_i; }
-                let h_mid: u32 = (u_k[mid] + u_k1[mid]) >> 1;
-                if target < h_mid {
-                    hi = mid;
-                    h_hi = h_mid;
-                } else {
-                    lo = mid;
-                    h_lo = h_mid;
-                }
+                guard mid >= 0 && mid < h_row.len else { return cnt, yy_i; }
+                let lt = target < h_row[mid];
+                hi = if lt { mid } else { hi };
+                lo = if lt { lo } else { mid };
             }
+            guard lo >= 0 && lo < h_row.len && hi >= 0 && hi < h_row.len else { return cnt, yy_i; }
             let d = hi;
+            let h_lo = h_row[lo];
+            let h_hi = h_row[hi];
             pos += n - d;
             idx = if neg { target - h_lo } else { h_hi - 1 - target };
             let k0 = k;
             var p: u32 = 0;
-            loop {
-                k -= 1;
-                guard k >= 0 && k < 15 else { return cnt, yy_i; }
-                let ui = CELT_PVQ_U_ROW_OFF[k] + d;
-                guard ui >= 0 && ui < 1272 else { return cnt, yy_i; }
-                p = CELT_PVQ_U_DATA[ui];
-                if p <= idx {
-                    break;
+            let k1 = k - 1;
+            guard k1 >= 0 && k1 < 15 else { return cnt, yy_i; }
+            let ui1 = CELT_PVQ_U_ROW_OFF[k1] + d;
+            guard ui1 >= 0 && ui1 < 1272 else { return cnt, yy_i; }
+            p = CELT_PVQ_U_DATA[ui1];
+            k = k1;
+            if p > idx {
+                loop {
+                    k -= 1;
+                    guard k >= 0 && k < 15 else { return cnt, yy_i; }
+                    let ui = CELT_PVQ_U_ROW_OFF[k] + d;
+                    guard ui >= 0 && ui < 1272 else { return cnt, yy_i; }
+                    p = CELT_PVQ_U_DATA[ui];
+                    if p <= idx {
+                        break;
+                    }
                 }
             }
             idx -= p;
@@ -1287,7 +1296,8 @@ checkfree fn celt_exp_rotation1_s1(x: f32[:], len: i64, c: f32, s: f32) {
     }
 }
 
-fn celt_exp_rotation(x: f32[:], len_in: i64, dir: i32, stride: i64, k: i64, spread: i32) {
+checkfree fn celt_exp_rotation(x: f32[:], len_in: i64, dir: i32, stride: i64, k: i64, spread: i32) {
+    guard len_in >= 0 && len_in <= x.len && stride > 0 && k >= 0 else { return; }
     if 2 * k >= len_in || spread == CELT_SPREAD_NONE {
         return;
     }
@@ -1327,28 +1337,34 @@ fn celt_exp_rotation(x: f32[:], len_in: i64, dir: i32, stride: i64, k: i64, spre
         }
         return;
     }
-    let sub_len = if stride == 2 {
+    let sub_len: i64 = if stride == 2 {
         len_in >> 1
     } else if stride == 4 {
         len_in >> 2
     } else if stride == 8 {
         len_in >> 3
+    } else if stride == 16 {
+        len_in >> 4
     } else if stride > 0 {
-        len_in / stride
+        celt_sudiv(len_in as! i32, stride as! i32)
     } else {
         0
     };
+    guard sub_len > 0 else { return; }
     for i in stride {
         let off = i * sub_len;
+        let off_e = off + sub_len;
+        guard off >= 0 && off <= off_e && off_e <= x.len else { break; }
+        let x_sub = x[off..off_e];
         if dir < 0 {
             if stride2 != 0 {
-                celt_exp_rotation1(x[off..off + sub_len], sub_len, stride2, s, c);
+                celt_exp_rotation1(x_sub, sub_len, stride2, s, c);
             }
-            celt_exp_rotation1_s1(x[off..off + sub_len], sub_len, c, s);
+            celt_exp_rotation1_s1(x_sub, sub_len, c, s);
         } else {
-            celt_exp_rotation1_s1(x[off..off + sub_len], sub_len, c, -s);
+            celt_exp_rotation1_s1(x_sub, sub_len, c, -s);
             if stride2 != 0 {
-                celt_exp_rotation1(x[off..off + sub_len], sub_len, stride2, s, -c);
+                celt_exp_rotation1(x_sub, sub_len, stride2, s, -c);
             }
         }
     }
@@ -1441,10 +1457,10 @@ inline fn celt_block_idx(p: i64, n0: i64, b_blocks: i64) -> i64 {
             return 4 + off;
         }
     }
-    return if n0 > 0 { p / n0 } else { 0 };
+    return if n0 > 0 { celt_sudiv(p as! i32, n0 as! i32) } else { 0 };
 }
 
-fn celt_alg_unquant(
+checkfree fn celt_alg_unquant(
     x:        f32[:],
     n:        i64,
     k:        i64,
@@ -1465,18 +1481,22 @@ fn celt_alg_unquant(
         if dst >= 0 && dst < n {
             x[dst] = val;
         }
-        celt_exp_rotation(x[..n], n, -1, b_blocks, 1, spread);
+        if spread != CELT_SPREAD_NONE && 2 < n {
+            celt_exp_rotation(x[..n], n, -1, b_blocks, 1, spread);
+        }
         if b_blocks <= 1 {
             return 1;
         }
-        let n0 = if b_blocks == 2 {
+        let n0: i64 = if b_blocks == 2 {
             n >> 1
         } else if b_blocks == 4 {
             n >> 2
         } else if b_blocks == 8 {
             n >> 3
+        } else if b_blocks == 16 {
+            n >> 4
         } else {
-            n / b_blocks
+            celt_sudiv(n as! i32, b_blocks as! i32)
         };
         if n0 <= 0 {
             return 1;
@@ -1513,18 +1533,22 @@ fn celt_alg_unquant(
                 x[pos2] = if idx2 < rem_d { g2 } else { -g2 };
             }
         }
-        celt_exp_rotation(x[..n], n, -1, b_blocks, 2, spread);
+        if spread != CELT_SPREAD_NONE && 4 < n {
+            celt_exp_rotation(x[..n], n, -1, b_blocks, 2, spread);
+        }
         if b_blocks <= 1 {
             return 1;
         }
-        let n0 = if b_blocks == 2 {
+        let n0: i64 = if b_blocks == 2 {
             n >> 1
         } else if b_blocks == 4 {
             n >> 2
         } else if b_blocks == 8 {
             n >> 3
+        } else if b_blocks == 16 {
+            n >> 4
         } else {
-            n / b_blocks
+            celt_sudiv(n as! i32, b_blocks as! i32)
         };
         if n0 <= 0 {
             return 1;
@@ -1549,8 +1573,8 @@ fn celt_alg_unquant(
         celt_zero_f32(x, n);
         var cm: u32 = 0;
         if yy_i > 0 {
-            let yy_f: f32 = yy_i;
-            let g:    f32 = gain * celt_rsqrt_pos_f32(yy_f);
+            let inv_r: f32 = if yy_i <= 256 { CELT_INV_SQRT_INT[yy_i] } else { celt_rsqrt_pos_f32(yy_i) };
+            let g:     f32 = gain * inv_r;
             guard cnt >= 0 && cnt <= 32 else { return 1; }
             if b_blocks <= 1 {
                 for i in cnt {
@@ -1560,14 +1584,16 @@ fn celt_alg_unquant(
                     }
                 }
             } else {
-                let n0 = if b_blocks == 2 {
+                let n0: i64 = if b_blocks == 2 {
                     n >> 1
                 } else if b_blocks == 4 {
                     n >> 2
                 } else if b_blocks == 8 {
                     n >> 3
+                } else if b_blocks == 16 {
+                    n >> 4
                 } else {
-                    n / b_blocks
+                    celt_sudiv(n as! i32, b_blocks as! i32)
                 };
                 let one: u32 = 1;
                 for i in cnt {
@@ -1584,13 +1610,17 @@ fn celt_alg_unquant(
                 }
             }
         }
-        celt_exp_rotation(x[..n], n, -1, b_blocks, k, spread);
+        if spread != CELT_SPREAD_NONE && 2 * k < n {
+            celt_exp_rotation(x[..n], n, -1, b_blocks, k, spread);
+        }
         return if b_blocks <= 1 { 1 } else { cm };
     }
     let ryy = celt_decode_pulses(iy[..n], n, k, ec, pkt);
     let g: f32 = gain * celt_rsqrt_pos_f32(ryy);
     celt_scale_i32_to_f32(x, iy, n, g);
-    celt_exp_rotation(x[..n], n, -1, b_blocks, k, spread);
+    if spread != CELT_SPREAD_NONE && 2 * k < n {
+        celt_exp_rotation(x[..n], n, -1, b_blocks, k, spread);
+    }
     if b_blocks <= 1 {
         return 1;
     }
@@ -1780,7 +1810,7 @@ fn celt_compute_theta(
             let ft: i32 = p0 * (x0 + 1) + x0;
             let fs: i32 = ec.ec_decode(ft as! u32) as! i32;
             let x: i32 = if fs < (x0 + 1) * p0 {
-                fs / p0
+                celt_sudiv(fs, p0)
             } else {
                 x0 + 1 + (fs - (x0 + 1) * p0)
             };
@@ -1810,8 +1840,9 @@ fn celt_compute_theta(
             ec.ec_update(pkt, fl as! u32, (fl + fs) as! u32, ft as! u32);
         }
         if qn >= 2 {
-            if (qn & (qn - 1)) == 0 {
-                itheta = (itheta * 16384) >> (ctz(qn as! u64) as! i32);
+            let qh: i64 = qn >> 1;
+            if (qn & 1) == 0 && qh >= 1 && qh <= 128 && itheta >= 0 && itheta <= qn {
+                itheta = (((itheta as! u64) * CELT_THETA_DIV_MUL[qh]) >> 16) as! i32;
             } else {
                 itheta = (itheta * 16384) / qn;
             }
@@ -1918,15 +1949,18 @@ recursive fn celt_quant_partition(
     let row_idx: i64 = ((lm + 1)) * CELT_NB_EBANDS + ctx.band;
     guard row_idx >= 0 && row_idx < CELT_CACHE_INDEX50.len else { return 0; }
     let cache_base: i64 = CELT_CACHE_INDEX50[row_idx];
-    guard cache_base >= 0 && cache_base < CELT_CACHE_BITS50.len else { return 0; }
-    let max_idx: i64 = CELT_CACHE_BITS50[cache_base];
-    guard cache_base + max_idx >= 0 && cache_base + max_idx < CELT_CACHE_BITS50.len else { return 0; }
-    let max_cache_bits: i32 = CELT_CACHE_BITS50[cache_base + max_idx];
+    guard cache_base >= 0 && cache_base + 64 <= CELT_CACHE_BITS50.len else { return 0; }
+    let row = CELT_CACHE_BITS50[cache_base..cache_base + 64];
+    guard row.len >= 64 else { return 0; }
+    let max_idx: i64 = row[0];
+    guard max_idx >= 0 && max_idx < 64 else { return 0; }
+    let max_cache_bits: i32 = row[max_idx];
 
     if lm != -1 && b > max_cache_bits + 12 && n > 2 {
         n >>= 1;
         lm -= 1;
-        guard lm >= -1 && n > 0 && n * 2 <= x.len && (!has_lowband || n * 2 <= lowband.len) else {
+        let n2 = n * 2;
+        guard lm >= -1 && n > 0 && n <= n2 && n2 <= x.len && (!has_lowband || n2 <= lowband.len) else {
             return 0;
         }
         if b_blk == 1 {
@@ -1955,9 +1989,9 @@ recursive fn celt_quant_partition(
         ctx.remaining_bits -= sctx.qalloc;
 
         let x_lo = x[0..n];
-        let x_hi = x[n..2 * n];
+        let x_hi = x[n..n2];
         let lb_lo = if has_lowband { lowband[0..n] } else { lowband };
-        let lb_hi = if has_lowband { lowband[n..2 * n] } else { lowband };
+        let lb_hi = if has_lowband { lowband[n..n2] } else { lowband };
         let b_u32 = b_blk as! u32;
         let b0_half_u32 = (b0 >> 1) as! u32;
 
@@ -1982,14 +2016,26 @@ recursive fn celt_quant_partition(
             cm |= celt_quant_partition(ctx, x_lo, n, mbits, b_blk, lb_lo, has_lowband, lm, gain * mid, fill, pvq_iy, ec, pkt);
         }
     } else {
-        var q = celt_bits2pulses_cached(cache_base, b);
-        var curr_bits = celt_pulses2bits_cached(cache_base, q);
+        // Inline unrolled 6-step branchless `bits2pulses` lookup over `row[0..64]`.
+        var lo: i32 = 0;
+        var hi: i32 = row[0];
+        let bits = b - 1;
+        let m0 = (lo + hi + 1) >> 1; let g0 = row[m0 & 63] >= bits; hi = if g0 { m0 } else { hi }; lo = if g0 { lo } else { m0 };
+        let m1 = (lo + hi + 1) >> 1; let g1 = row[m1 & 63] >= bits; hi = if g1 { m1 } else { hi }; lo = if g1 { lo } else { m1 };
+        let m2 = (lo + hi + 1) >> 1; let g2 = row[m2 & 63] >= bits; hi = if g2 { m2 } else { hi }; lo = if g2 { lo } else { m2 };
+        let m3 = (lo + hi + 1) >> 1; let g3 = row[m3 & 63] >= bits; hi = if g3 { m3 } else { hi }; lo = if g3 { lo } else { m3 };
+        let m4 = (lo + hi + 1) >> 1; let g4 = row[m4 & 63] >= bits; hi = if g4 { m4 } else { hi }; lo = if g4 { lo } else { m4 };
+        let m5 = (lo + hi + 1) >> 1; let g5 = row[m5 & 63] >= bits; hi = if g5 { m5 } else { hi }; lo = if g5 { lo } else { m5 };
+        let lo_val: i32 = if lo == 0 { -1 } else { row[lo & 63] };
+        let hi_val: i32 = row[hi & 63];
+        var q:         i32 = if bits - lo_val <= hi_val - bits { lo } else { hi };
+        var curr_bits: i32 = if q == 0 { 0 } else { (row[q & 63] as i32) + 1 };
         ctx.remaining_bits -= curr_bits;
 
         while ctx.remaining_bits < 0 && q > 0 {
             ctx.remaining_bits += curr_bits;
             q -= 1;
-            curr_bits = celt_pulses2bits_cached(cache_base, q);
+            curr_bits = if q == 0 { 0 } else { (row[q & 63] as i32) + 1 };
             ctx.remaining_bits -= curr_bits;
         }
 
@@ -2051,12 +2097,19 @@ fn celt_quant_band(
     if n == 1 {
         return celt_quant_band_n1(ctx, x, x, false, lowband_out, has_lowband_out, ec, pkt);
     }
+    if b_blk_in == 1 && ctx.tf_change == 0 {
+        let cm = celt_quant_partition(ctx, x, n, b, 1, lowband_in, has_lowband, lm, gain, fill_in, pvq_iy, ec, pkt);
+        if has_lowband_out && n >= 0 && n <= 176 {
+            celt_scale_copy_f32(lowband_out, x, n, CELT_SQRT_N[n]);
+        }
+        return cm & 1;
+    }
 
     let n0 = n;
     var b_blk = b_blk_in;
     var b0 = b_blk_in;
     let long_blocks = b0 == 1;
-    var n_b = if b_blk == 1 {
+    var n_b: i64 = if b_blk == 1 {
         n
     } else if b_blk == 2 {
         n >> 1
@@ -2064,8 +2117,10 @@ fn celt_quant_band(
         n >> 2
     } else if b_blk == 8 {
         n >> 3
+    } else if b_blk == 16 {
+        n >> 4
     } else {
-        n / b_blk
+        celt_sudiv(n as! i32, b_blk as! i32)
     };
     var tf_change = ctx.tf_change;
     var recombine:   i64 = if tf_change > 0 { tf_change } else { 0 };
@@ -2074,7 +2129,7 @@ fn celt_quant_band(
 
     var use_scratch = false;
     if has_lowband_scratch && has_lowband && (recombine != 0 || ((n_b & 1) == 0 && tf_change < 0) || b0 > 1) {
-        if n <= lowband_scratch.len && n <= lowband_in.len {
+        if n >= 0 && n <= lowband_scratch.len && n <= lowband_in.len {
             lowband_scratch[..n].copy_from(lowband_in[..n]);
         }
         use_scratch = true;
@@ -2133,8 +2188,7 @@ fn celt_quant_band(
     b_blk <<= recombine;
 
     if has_lowband_out {
-        let n0_f: f32 = n0;
-        let scale = n0_f * celt_rsqrt_pos_f32(n0_f);
+        let scale: f32 = if n0 >= 0 && n0 <= 176 { CELT_SQRT_N[n0] } else { n0 * celt_rsqrt_pos_f32(n0) };
         celt_scale_copy_f32(lowband_out, x, n0, scale);
     }
     let one: u32 = 1;
