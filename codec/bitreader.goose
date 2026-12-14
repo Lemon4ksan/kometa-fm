@@ -18,26 +18,32 @@ struct BitReader {
 }
 
 // Refills `r.bit_buf` from `src` until `r.bit_count > 56` or `src` is exhausted.
-// Uses a fast 8-byte unrolled load when at least 8 bytes remain and `bit_count == 0`.
+// Uses up to two fast 4-byte BE loads across non-empty reservoir states, plus byte tail.
 checkfree fn refill(r: BitReader&, src: const u8[:]) {
     var pos = r.byte_pos;
-    guard pos >= 0 && pos < src.len else { return; }
-    if r.bit_count == 0 && pos + 7 < src.len {
-        let b0: u64 = src[pos];
-        let b1: u64 = src[pos + 1];
-        let b2: u64 = src[pos + 2];
-        let b3: u64 = src[pos + 3];
-        let b4: u64 = src[pos + 4];
-        let b5: u64 = src[pos + 5];
-        let b6: u64 = src[pos + 6];
-        let b7: u64 = src[pos + 7];
-        r.bit_buf = (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) |
-            (b4 << 24) | (b5 << 16) | (b6 << 8) | b7;
-        r.bit_count = 64;
-        r.byte_pos = pos + 8;
-        return;
-    }
     let slen = src.len;
+    guard pos >= 0 && pos < slen else { return; }
+    guard r.bit_count >= 0 && r.bit_count <= 64 else { return; }
+    if r.bit_count <= 32 && pos + 3 < slen {
+        let w: u64 = ((src[pos] as u64) << 24) |
+            ((src[pos + 1] as u64) << 16) |
+            ((src[pos + 2] as u64) << 8) |
+            src[pos + 3];
+        let shift: u64 = (32 - r.bit_count) as! u64;
+        r.bit_buf |= w << shift;
+        r.bit_count += 32;
+        pos += 4;
+    }
+    if r.bit_count <= 32 && pos + 3 < slen {
+        let w: u64 = ((src[pos] as u64) << 24) |
+            ((src[pos + 1] as u64) << 16) |
+            ((src[pos + 2] as u64) << 8) |
+            src[pos + 3];
+        let shift: u64 = (32 - r.bit_count) as! u64;
+        r.bit_buf |= w << shift;
+        r.bit_count += 32;
+        pos += 4;
+    }
     while r.bit_count <= 56 && pos < slen {
         let b:     u64 = src[pos];
         let shift: u64 = (56 - r.bit_count) as! u64;
