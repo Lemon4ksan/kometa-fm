@@ -15,6 +15,9 @@ const VORBIS_FAST_LUT_BITS:   i32 = 10;
 const VORBIS_FAST_LUT_SIZE:   i64 = 1024;
 const VORBIS_FAST_LUT_MASK:   u64 = 0x3FF;
 const VORBIS_FAST_LUT_POOL:   i64 = 65536; // 64 * 1024
+const VORBIS_MAX_VQ_FLAT:     i64 = 65536;
+const VORBIS_ZERO_VEC_BIT:    i32 = 0x00800000;
+const VORBIS_SYM_MASK:        i32 = 0x007FFFFF;
 const VORBIS_HUFF_NODE_EMPTY: i32 = -1;
 
 // LSB-first 64-bit bitstream reader for Xiph Vorbis I packets.
@@ -163,6 +166,7 @@ struct VorbisCodebook {
     lookup_vals: i64  = 0,
     lv_recip:    u64  = 0, // ceil(2^39 / lookup_vals) for division-free lookup_type == 1
     mult_off:    i64  = 0,
+    vq_off:      i64  = -1,
 }
 
 // Fixed-capacity inline codebook storage pool (zero heap allocations).
@@ -175,17 +179,20 @@ struct VorbisBookPool {
     child0: i32[20480] = [-1; 20480],
     child1: i32[20480] = [-1; 20480],
     // 10-bit fast LUT per codebook (`cb * 1024 + peek10`):
-    // `>= 0`: `(bit_len << 24) | sym`; `<= -2`: `-(next_node + 2)` after consuming 10 bits; `-1`: invalid.
+    // `>= 0`: `(bit_len << 24) | [zero_bit << 23] | sym`; `<= -2`: `-(next_node + 2)` after consuming 10 bits; `-1`: invalid.
     fast_lut:   i32[65536] = [-1; 65536],
     mult_count: i64        = 0,
     // Pre-scaled VQ values: `mv * delta_val + min_val` computed once at header-parse time.
-    mults_f32: f32[8192] = [0.0; 8192],
+    mults_f32: f32[8192]               = [0.0; 8192],
+    vq_count:  i64                     = 0,
+    vq_flat:   f32[VORBIS_MAX_VQ_FLAT] = [0.0; VORBIS_MAX_VQ_FLAT],
 }
 
 fn reset(pool: VorbisBookPool&) {
     pool.count = 0;
     pool.node_count = 0;
     pool.mult_count = 0;
+    pool.vq_count = 0;
 }
 
 inline fn vorbis_pool_alloc_node(pool: VorbisBookPool&) -> i32 {
@@ -442,6 +449,74 @@ fn vorbis_parse_codebook(
             pool.mults_f32[pool.mult_count + i] = mv * cb.delta_val + cb.min_val;
         }
         pool.mult_count += nvals;
+
+        // Pre-expand non-sequential `lookup_type == 1` vectors into flat cache and flag all-zero LUT slots.
+        if cb.lookup_type == 1 && !cb.seq_p && cb.entries > 0 && cb.dim >= 1 && cb.lookup_vals >= 1 {
+            let flat_need = cb.entries * cb.dim;
+            if flat_need <= VORBIS_MAX_VQ_FLAT - pool.vq_count {
+                let vq_base = pool.vq_count;
+                let m_base = cb.mult_off;
+                let recip = cb.lv_recip;
+                let lv = cb.lookup_vals;
+                for sym in cb.entries {
+                    var rem: i64 = sym;
+                    let dst_base = vq_base + sym * cb.dim;
+                    for d in cb.dim {
+                        var m_idx: i64 = 0;
+                        if cb.dim == 1 {
+                            m_idx = rem;
+                        } else if lv >= 2 {
+                            let q = (((rem as! u64) * recip) >> 39) as! i64;
+                            m_idx = rem - q * lv;
+                            rem = q;
+                        }
+                        if m_idx >= 0 && m_idx < lv && m_base + m_idx < pool.mults_f32.len && dst_base + d < pool.vq_flat.len {
+                            pool.vq_flat[dst_base + d] = pool.mults_f32[m_base + m_idx];
+                        }
+                    }
+                }
+                cb.vq_off = vq_base;
+                pool.vq_count = vq_base + flat_need;
+            }
+        }
+        if (cb.vq_off >= 0 || (cb.lookup_type == 2 && !cb.seq_p)) && cb.dim >= 1 {
+            let dim = cb.dim;
+            for p in VORBIS_FAST_LUT_SIZE {
+                let entry = pool.fast_lut[lut_base + p];
+                if entry >= 0 {
+                    let sym: i64 = entry & VORBIS_SYM_MASK;
+                    var all_zero = true;
+                    if cb.vq_off >= 0 {
+                        let base = cb.vq_off + sym * dim;
+                        if base >= 0 && base + dim <= pool.vq_count {
+                            for d in dim {
+                                if pool.vq_flat[base + d] != 0.0 {
+                                    all_zero = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            all_zero = false;
+                        }
+                    } else {
+                        let base = cb.mult_off + sym * dim;
+                        if base >= 0 && base + dim <= pool.mult_count {
+                            for d in dim {
+                                if pool.mults_f32[base + d] != 0.0 {
+                                    all_zero = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            all_zero = false;
+                        }
+                    }
+                    if all_zero {
+                        pool.fast_lut[lut_base + p] = entry | VORBIS_ZERO_VEC_BIT;
+                    }
+                }
+            }
+        }
     }
 
     pool.books[cb_idx] = cb;
@@ -475,7 +550,7 @@ inline fn vorbis_decode_scalar_cb(
         guard r.bit_count >= clen else { return -1; }
         r.bit_buf >>= (clen as! u64);
         r.bit_count -= clen;
-        return entry & 0x00FFFFFF;
+        return entry & VORBIS_SYM_MASK;
     }
 
     let c0 = pool.child0[..];
@@ -721,7 +796,7 @@ checkfree fn vorbis_decode_r2_stereo_fast(
             }
             buf >>= (clen as! u64);
             cnt -= clen;
-            sym = entry & 0x00FFFFFF;
+            sym = entry & VORBIS_SYM_MASK;
         } else {
             if entry > -2 || cnt < VORBIS_FAST_LUT_BITS {
                 return false;
@@ -872,7 +947,7 @@ fn vorbis_decode_r2_multi_fast(
             }
             buf >>= (clen as! u64);
             cnt -= clen;
-            sym = entry & 0x00FFFFFF;
+            sym = entry & VORBIS_SYM_MASK;
         } else {
             if entry > -2 || cnt < VORBIS_FAST_LUT_BITS {
                 return false;
@@ -1041,7 +1116,7 @@ checkfree fn vorbis_decode_r2_5ch_fast(
             }
             buf >>= (clen as! u64);
             cnt -= clen;
-            sym = entry & 0x00FFFFFF;
+            sym = entry & VORBIS_SYM_MASK;
         } else {
             if entry > -2 || cnt < VORBIS_FAST_LUT_BITS {
                 return false;
@@ -1221,7 +1296,7 @@ checkfree fn vorbis_decode_r2_6ch_fast(
             }
             buf >>= (clen as! u64);
             cnt -= clen;
-            sym = entry & 0x00FFFFFF;
+            sym = entry & VORBIS_SYM_MASK;
         } else {
             if entry > -2 || cnt < VORBIS_FAST_LUT_BITS {
                 return false;
@@ -1426,6 +1501,7 @@ inline fn vorbis_decode_r2_stereo_part(
 }
 
 // Compact `checkfree` register-cached Residue 1 / mono Residue 2 partition decoder.
+// Fast leaf `checkfree` Residue 1 / flat Residue 2 partition decoder with pre-expanded VQ and all-zero skip.
 checkfree fn vorbis_decode_r1_fast(
     r:     VorbisBitReader&,
     src:   const u8[:],
@@ -1438,6 +1514,7 @@ checkfree fn vorbis_decode_r1_fast(
 ) -> bool {
     let lut_off = cb.lut_off;
     let mult_off = cb.mult_off;
+    let vq_off = cb.vq_off;
     let dim = cb.dim;
     let ltype = cb.lookup_type;
     let lv = cb.lookup_vals;
@@ -1454,10 +1531,18 @@ checkfree fn vorbis_decode_r1_fast(
         return false;
     }
 
+    let use_vq = vq_off >= 0;
+    let vq_len = cb.entries * dim;
+    let vq_lo = if use_vq { vq_off } else { 0 };
+    let vq_hi = if use_vq { vq_off + vq_len } else { 0 };
+    guard vq_lo >= 0 && vq_lo <= vq_hi && vq_hi <= pool.vq_flat.len else { return false; }
     let lut = pool.fast_lut[lut_off..lut_end];
     let mults = pool.mults_f32[mult_off..mult_end];
+    let vq_tab = if use_vq { pool.vq_flat[vq_lo..vq_hi] } else { mults };
     let dst = spec[off..dst_end];
     guard lut.len >= VORBIS_FAST_LUT_SIZE && mults.len >= lv && dst.len >= psize else { return false; }
+    let has_flat = use_vq || ltype == 2;
+    let tab_cap = vq_tab.len;
 
     var bpos = r.byte_pos;
     var buf = r.bit_buf;
@@ -1479,13 +1564,17 @@ checkfree fn vorbis_decode_r1_fast(
                 cnt += 32;
                 bpos = bp + 4;
             } else {
-                r.byte_pos = bpos;
-                r.bit_buf = buf;
-                r.bit_count = cnt;
-                r.refill(src);
-                bpos = r.byte_pos;
-                buf = r.bit_buf;
-                cnt = r.bit_count;
+                var bp2 = bp;
+                while cnt <= 56 {
+                    if bp2 < 0 || bp2 >= src.len {
+                        break;
+                    }
+                    let b: u64 = src[bp2];
+                    buf |= b << (cnt as! u64);
+                    cnt += 8;
+                    bp2 += 1;
+                }
+                bpos = bp2;
             }
         }
         let peek: i64 = (buf & VORBIS_FAST_LUT_MASK) as! i64;
@@ -1498,7 +1587,11 @@ checkfree fn vorbis_decode_r1_fast(
             }
             buf >>= (clen as! u64);
             cnt -= clen;
-            sym = entry & 0x00FFFFFF;
+            if (entry & VORBIS_ZERO_VEC_BIT) != 0 {
+                v += dim;
+                continue;
+            }
+            sym = entry & VORBIS_SYM_MASK;
         } else {
             if entry > -2 || cnt < VORBIS_FAST_LUT_BITS {
                 return false;
@@ -1512,13 +1605,17 @@ checkfree fn vorbis_decode_r1_fast(
             var found = false;
             for _ in 23 {
                 if cnt == 0 {
-                    r.byte_pos = bpos;
-                    r.bit_buf = buf;
-                    r.bit_count = cnt;
-                    r.refill(src);
-                    bpos = r.byte_pos;
-                    buf = r.bit_buf;
-                    cnt = r.bit_count;
+                    var bp2 = bpos;
+                    while cnt <= 56 {
+                        if bp2 < 0 || bp2 >= src.len {
+                            break;
+                        }
+                        let b: u64 = src[bp2];
+                        buf |= b << (cnt as! u64);
+                        cnt += 8;
+                        bp2 += 1;
+                    }
+                    bpos = bp2;
                     if cnt == 0 {
                         return false;
                     }
@@ -1543,7 +1640,41 @@ checkfree fn vorbis_decode_r1_fast(
             }
         }
 
-        if ltype == 1 {
+        if has_flat {
+            let base = sym * dim;
+            let b_end = base + dim;
+            let vi = v;
+            guard base >= 0 && b_end >= base && b_end <= tab_cap else { return false; }
+            if dim == 2 && vi >= 0 && vi < psize - 1 && vi < dst.len - 1 && base < tab_cap - 1 {
+                dst[vi] += vq_tab[base];
+                dst[vi + 1] += vq_tab[base + 1];
+                v = vi + 2;
+            } else if dim == 4 && vi >= 0 && vi < psize - 3 && vi < dst.len - 3 && base < tab_cap - 3 {
+                dst[vi] += vq_tab[base];
+                dst[vi + 1] += vq_tab[base + 1];
+                dst[vi + 2] += vq_tab[base + 2];
+                dst[vi + 3] += vq_tab[base + 3];
+                v = vi + 4;
+            } else if dim == 8 && vi >= 0 && vi < psize - 7 && vi < dst.len - 7 && base < tab_cap - 7 {
+                dst[vi] += vq_tab[base];
+                dst[vi + 1] += vq_tab[base + 1];
+                dst[vi + 2] += vq_tab[base + 2];
+                dst[vi + 3] += vq_tab[base + 3];
+                dst[vi + 4] += vq_tab[base + 4];
+                dst[vi + 5] += vq_tab[base + 5];
+                dst[vi + 6] += vq_tab[base + 6];
+                dst[vi + 7] += vq_tab[base + 7];
+                v = vi + 8;
+            } else {
+                let mv = vq_tab[base..b_end];
+                guard mv.len >= dim else { return false; }
+                for d in dim {
+                    guard v >= 0 && v < psize else { break; }
+                    dst[v] += mv[d];
+                    v += 1;
+                }
+            }
+        } else {
             var rem: i64 = sym;
             for _ in dim {
                 guard v >= 0 && v < psize else { break; }
@@ -1557,17 +1688,6 @@ checkfree fn vorbis_decode_r1_fast(
                 }
                 guard m_idx >= 0 && m_idx < lv else { return false; }
                 dst[v] += mults[m_idx];
-                v += 1;
-            }
-        } else {
-            let base = sym * dim;
-            let b_end = base + dim;
-            guard base >= 0 && b_end >= base && b_end <= mults.len else { return false; }
-            let mv = mults[base..b_end];
-            guard mv.len >= dim else { return false; }
-            for d in dim {
-                guard v >= 0 && v < psize else { break; }
-                dst[v] += mv[d];
                 v += 1;
             }
         }

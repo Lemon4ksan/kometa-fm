@@ -60,6 +60,7 @@ struct VorbisFloor1 {
     sort_order:     u8[65]   = [0; 65],
     low_nb:         u8[65]   = [0; 65],
     high_nb:        u8[65]   = [0; 65],
+    pred_adx_recip: u64[65]  = [0; 65],
 }
 
 // Residue 0/1/2 configuration (Xiph Vorbis I Section 8.6).
@@ -134,6 +135,7 @@ struct OggVorbisDecoder {
     work_im:        f32[2048]         = [0.0; 2048],
     cur_pcm:        f32[8192]         = [0.0; 8192],
     res_classes:    u8[24576]         = [0; 24576],
+    r2_buf:         f32[6160]         = [0.0; 6160],
     f0_lsp:         f32[1536]         = [0.0; 1536], // 6 ch x 256
     f0_map0:        u16[4096]         = [0; 4096],
     f0_map1:        u16[4096]         = [0; 4096],
@@ -311,6 +313,12 @@ fn vorbis_parse_floor1(
         }
         f.low_nb[i] = lo_idx as! u8;
         f.high_nb[i] = hi_idx as! u8;
+        let adx: i64 = f.x_list[hi_idx] - f.x_list[lo_idx];
+        f.pred_adx_recip[i] = if adx > 0 {
+            (((1 as u64) << 40) + (adx as! u64) - 1) / (adx as! u64)
+        } else {
+            0
+        };
     }
 
     // Insertion-sort point indices by `x_list` ascending for `render_line`.
@@ -716,20 +724,21 @@ checkfree fn vorbis_render_line_mul(x0: i32, y0: i32, x1: i32, y1: i32, out: f32
         out[x] *= VORBIS_FLOOR1_INVERSE_DB[yi];
     }
     x += 1;
-    // Fast path for valid Vorbis Y range `[0, 255]`: monotonic Bresenham stays in `0..255` (`y & 255 == y`),
-    // eliminating per-pixel `clamp` branches and `guard` checks.
+    if x >= x_lim {
+        return;
+    }
+    // Fast path for valid Vorbis Y range `[0, 255]`: branchless cmov Bresenham stays in `0..255`.
     if y0 >= 0 && y0 <= 255 && y1 >= 0 && y1 <= 255 {
-        while x < x_lim {
+        let seg = out[x..x_lim];
+        let slen = x_lim - x;
+        guard slen >= 1 && seg.len >= slen else { return; }
+        for i in slen {
             err += ady2;
-            if err >= adx {
-                err -= adx;
-                y += sy;
-            } else {
-                y += base;
-            }
-            let yi: i64 = y & 255;
-            out[x] *= VORBIS_FLOOR1_INVERSE_DB[yi];
-            x += 1;
+            let e_sub = err - adx;
+            let wrap = e_sub >= 0;
+            err = if wrap { e_sub } else { err };
+            y += if wrap { sy } else { base };
+            seg[i] *= VORBIS_FLOOR1_INVERSE_DB[y & 255];
         }
         return;
     }
@@ -950,7 +959,20 @@ checkfree fn vorbis_floor1_apply(f: const VorbisFloor1&, y_raw: const i32[:], ou
         let lo: i64 = f.low_nb[i];
         let hi: i64 = f.high_nb[i];
         guard lo >= 0 && lo < 65 && hi >= 0 && hi < 65 else { return; }
-        let pred = vorbis_render_point(f.x_list[lo], final_y[lo], f.x_list[hi], final_y[hi], f.x_list[i]);
+        let recip = f.pred_adx_recip[i];
+        let x0 = f.x_list[lo];
+        let x1 = f.x_list[hi];
+        let y0 = final_y[lo];
+        let y1 = final_y[hi];
+        let dx: i64 = f.x_list[i] - x0;
+        let dy = y1 - y0;
+        let ady: i64 = if dy < 0 { -dy } else { dy };
+        let pred = if recip != 0 && ady < 512 && dx >= 0 && dx < 32768 {
+            let off: i32 = ((((ady * dx) as! u64) * recip) >> 40) as! i32;
+            if dy < 0 { y0 - off } else { y0 + off }
+        } else {
+            vorbis_render_point(x0, y0, x1, y1, f.x_list[i])
+        };
         let val = y_raw[i];
         let highroom = range - pred;
         let lowroom = pred;
@@ -1115,6 +1137,132 @@ fn vorbis_decode_r2_multi_part(
     return true;
 }
 
+// Scatters flat interleaved Residue 2 `r2_buf[r_begin..r_end]` into planar `spec` channels.
+checkfree fn vorbis_deinterleave_r2(
+    r2_buf:  const f32[:],
+    r_begin: i64,
+    r_end:   i64,
+    n:       i64,
+    sub_ch:  i64,
+    sub_chs: const i64[:],
+    spec:    f32[:],
+) {
+    guard sub_ch >= 2 && sub_ch <= 6 && sub_ch <= sub_chs.len else { return; }
+    guard n >= 0 && n <= VORBIS_MAX_HALF_BLOCK && r_begin >= 0 && r_end >= r_begin && r_end <= n * sub_ch else { return; }
+    let start_i = r_begin / sub_ch;
+    let end_i = min((r_end + sub_ch - 1) / sub_ch, n);
+    guard start_i >= 0 && start_i <= end_i && end_i <= n && end_i * sub_ch <= r2_buf.len else { return; }
+
+    if sub_ch == 5 {
+        let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
+        let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
+        let b2 = sub_chs[2] * VORBIS_MAX_HALF_BLOCK;
+        let b3 = sub_chs[3] * VORBIS_MAX_HALF_BLOCK;
+        let b4 = sub_chs[4] * VORBIS_MAX_HALF_BLOCK;
+        let e0 = b0 + n; let e1 = b1 + n; let e2 = b2 + n; let e3 = b3 + n; let e4 = b4 + n;
+        guard b0 >= 0 && e0 >= b0 && e0 <= spec.len
+            && b1 >= 0 && e1 >= b1 && e1 <= spec.len
+            && b2 >= 0 && e2 >= b2 && e2 <= spec.len
+            && b3 >= 0 && e3 >= b3 && e3 <= spec.len
+            && b4 >= 0 && e4 >= b4 && e4 <= spec.len else { return; }
+        let s0 = spec[b0..e0];
+        let s1 = spec[b1..e1];
+        let s2 = spec[b2..e2];
+        let s3 = spec[b3..e3];
+        let s4 = spec[b4..e4];
+        guard s0.len >= n && s1.len >= n && s2.len >= n && s3.len >= n && s4.len >= n else { return; }
+        var base = start_i * 5;
+        for i in start_i..end_i {
+            guard base >= 0 && base < r2_buf.len - 4 else { break; }
+            s0[i] += r2_buf[base];
+            s1[i] += r2_buf[base + 1];
+            s2[i] += r2_buf[base + 2];
+            s3[i] += r2_buf[base + 3];
+            s4[i] += r2_buf[base + 4];
+            base += 5;
+        }
+        return;
+    }
+
+    if sub_ch == 2 {
+        let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
+        let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
+        let e0 = b0 + n; let e1 = b1 + n;
+        guard b0 >= 0 && e0 >= b0 && e0 <= spec.len
+            && b1 >= 0 && e1 >= b1 && e1 <= spec.len else { return; }
+        let s0 = spec[b0..e0];
+        let s1 = spec[b1..e1];
+        guard s0.len >= n && s1.len >= n else { return; }
+        var base = start_i * 2;
+        for i in start_i..end_i {
+            guard base >= 0 && base < r2_buf.len - 1 else { break; }
+            s0[i] += r2_buf[base];
+            s1[i] += r2_buf[base + 1];
+            base += 2;
+        }
+        return;
+    }
+
+    if sub_ch == 6 {
+        let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
+        let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
+        let b2 = sub_chs[2] * VORBIS_MAX_HALF_BLOCK;
+        let b3 = sub_chs[3] * VORBIS_MAX_HALF_BLOCK;
+        let b4 = sub_chs[4] * VORBIS_MAX_HALF_BLOCK;
+        let b5 = sub_chs[5] * VORBIS_MAX_HALF_BLOCK;
+        let e0 = b0 + n; let e1 = b1 + n; let e2 = b2 + n; let e3 = b3 + n; let e4 = b4 + n; let e5 = b5 + n;
+        guard b0 >= 0 && e0 >= b0 && e0 <= spec.len
+            && b1 >= 0 && e1 >= b1 && e1 <= spec.len
+            && b2 >= 0 && e2 >= b2 && e2 <= spec.len
+            && b3 >= 0 && e3 >= b3 && e3 <= spec.len
+            && b4 >= 0 && e4 >= b4 && e4 <= spec.len
+            && b5 >= 0 && e5 >= b5 && e5 <= spec.len else { return; }
+        let s0 = spec[b0..e0];
+        let s1 = spec[b1..e1];
+        let s2 = spec[b2..e2];
+        let s3 = spec[b3..e3];
+        let s4 = spec[b4..e4];
+        let s5 = spec[b5..e5];
+        guard s0.len >= n && s1.len >= n && s2.len >= n && s3.len >= n && s4.len >= n && s5.len >= n else { return; }
+        var base = start_i * 6;
+        for i in start_i..end_i {
+            guard base >= 0 && base < r2_buf.len - 5 else { break; }
+            s0[i] += r2_buf[base];
+            s1[i] += r2_buf[base + 1];
+            s2[i] += r2_buf[base + 2];
+            s3[i] += r2_buf[base + 3];
+            s4[i] += r2_buf[base + 4];
+            s5[i] += r2_buf[base + 5];
+            base += 6;
+        }
+        return;
+    }
+
+    var ch_bases: i64[6] = [0; 6];
+    for c in sub_ch {
+        let b = sub_chs[c] * VORBIS_MAX_HALF_BLOCK;
+        guard b >= 0 && b + n <= spec.len else { return; }
+        ch_bases[c] = b;
+    }
+    var s_idx = start_i;
+    var ch_loc: i64 = 0;
+    let total_start = start_i * sub_ch;
+    let total_end = end_i * sub_ch;
+    for v in total_start..total_end {
+        if v >= r_begin && v < r_end && v < r2_buf.len && s_idx < n && ch_loc >= 0 && ch_loc < 6 {
+            let dst_idx = ch_bases[ch_loc] + s_idx;
+            if dst_idx >= 0 && dst_idx < spec.len {
+                spec[dst_idx] += r2_buf[v];
+            }
+        }
+        ch_loc += 1;
+        if ch_loc == sub_ch {
+            ch_loc = 0;
+            s_idx += 1;
+        }
+    }
+}
+
 // Decodes Vorbis Residue 0, 1, or 2 into channel spectral buffers inside `spec` (`ch * 4096`).
 fn vorbis_decode_residue(
     r:         VorbisBitReader&,
@@ -1126,6 +1274,7 @@ fn vorbis_decode_residue(
     sub_chs:   const i64[:],
     no_decode: const bool[:],
     classes:   u8[:],
+    r2_buf:    f32[:],
     spec:      f32[:],
 ) {
     var all_skip = true;
@@ -1154,6 +1303,16 @@ fn vorbis_decode_residue(
     let c_per_cw = pool.books[classbook].dim;
     guard c_per_cw >= 1 else { return; }
 
+    let use_r2_flat = res.res_type == 2 && sub_ch >= 2 && sub_ch <= 6 && r_end <= r2_buf.len;
+    let r2_zero_len = if use_r2_flat {
+        min(((r_end + sub_ch - 1) / sub_ch) * sub_ch, r2_buf.len)
+    } else {
+        0
+    };
+    if use_r2_flat {
+        vorbis_zero_f32(r2_buf, r2_zero_len);
+    }
+
     var vq_tmp: f32[64] = [0.0; 64];
     let cls_cnt = res.classifications;
     let cls_recip = res.cls_recip;
@@ -1165,8 +1324,8 @@ fn vorbis_decode_residue(
                     if res.res_type != 2 && no_decode[ch] {
                         continue;
                     }
-                    let cw, ok_cw = vorbis_decode_scalar(r, src, pool, classbook);
-                    if !ok_cw {
+                    let cw = vorbis_decode_scalar_cb(r, src, pool, pool.books[classbook]);
+                    if cw < 0 {
                         return;
                     }
                     var temp: i64 = cw;
@@ -1225,6 +1384,10 @@ fn vorbis_decode_residue(
                         ) {
                             return;
                         }
+                    } else if use_r2_flat {
+                        if !vorbis_decode_r1_part(r, src, pool, bk, off, psize, r_end, r2_buf) {
+                            return;
+                        }
                     } else if sub_ch == 2 {
                         let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
                         let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
@@ -1260,6 +1423,9 @@ fn vorbis_decode_residue(
                 j += 1;
             }
         }
+    }
+    if use_r2_flat {
+        vorbis_deinterleave_r2(r2_buf, r_begin, r_end, n, sub_ch, sub_chs, spec);
     }
 }
 
@@ -1700,7 +1866,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
             }
             vorbis_decode_residue(
                 r, p, dec.books, res, n2,
-                sub_ch, sub_chs[..], sub_skip[..], dec.res_classes[..], dec.spec[..],
+                sub_ch, sub_chs[..], sub_skip[..], dec.res_classes[..], dec.r2_buf[..], dec.spec[..],
             );
         }
     }
@@ -1728,6 +1894,102 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     // Phase 4: Multiply floor curve, execute O(N log N) IMDCT, apply window, and overlap-add.
     let use_planar_6ch = nch == 6 && dec.has_prev && out_frames > 0 && out_frames <= VORBIS_MAX_HALF_BLOCK;
     let fast_fused_6ch = use_planar_6ch && dec.prev_n == cur_n && (mode.blockflag == 0 || (prev_win != 0 && next_win != 0));
+    if fast_fused_6ch && cur_n == 2048 {
+        for ch in 6 {
+            let sp_off = ch * VORBIS_MAX_HALF_BLOCK;
+            let prev_off = ch * VORBIS_MAX_HALF_BLOCK;
+            let ch_spec = dec.spec[sp_off..sp_off + VORBIS_MAX_HALF_BLOCK];
+            let prev_s = dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK];
+            if !floor_nz[ch] {
+                for i in n2 {
+                    ch_spec[i] = prev_s[i];
+                    prev_s[i] = 0.0;
+                }
+                continue;
+            }
+            let sm: i64 = mp.mux[ch];
+            guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+            let fl_idx: i64 = mp.submap_floor[sm];
+            guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+            if dec.floor_types[fl_idx] == 0 {
+                let lsp_off = ch * 256;
+                if mode.blockflag == 0 {
+                    if dec.f0_map0_fl != fl_idx {
+                        vorbis_floor0_build_map(dec.floors0[fl_idx], n2, dec.f0_map0[..]);
+                        dec.f0_map0_fl = fl_idx;
+                    }
+                    vorbis_floor0_apply(dec.floors0[fl_idx], dec.f0_map0[..], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256], ch_spec, n2);
+                } else {
+                    if dec.f0_map1_fl != fl_idx {
+                        vorbis_floor0_build_map(dec.floors0[fl_idx], n2, dec.f0_map1[..]);
+                        dec.f0_map1_fl = fl_idx;
+                    }
+                    vorbis_floor0_apply(dec.floors0[fl_idx], dec.f0_map1[..], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256], ch_spec, n2);
+                }
+            } else {
+                let fl_n = ch_max_bin[ch];
+                if fl_n > 0 {
+                    let fy_off = ch * 65;
+                    vorbis_floor1_apply(dec.floors[fl_idx], floor_y[fy_off..fy_off + 65], ch_spec, fl_n);
+                }
+            }
+        }
+        let m_stride = VORBIS_MAX_HALF_BLOCK;
+        let win_s = if mode.blockflag == 0 { dec.win0[..] } else { dec.win1[..] };
+        let win_rev_s = if mode.blockflag == 0 { dec.win0_rev[..] } else { dec.win1_rev[..] };
+        let tw_re_s = if mode.blockflag == 0 { dec.tw_re0[..] } else { dec.tw_re1[..] };
+        let tw_im_s = if mode.blockflag == 0 { dec.tw_im0[..] } else { dec.tw_im1[..] };
+        let tw_re_br_s = if mode.blockflag == 0 { dec.tw_re_br0[..] } else { dec.tw_re_br1[..] };
+        let tw_im_br_s = if mode.blockflag == 0 { dec.tw_im_br0[..] } else { dec.tw_im_br1[..] };
+        let fft_re_s = if mode.blockflag == 0 { dec.fft_re0[..] } else { dec.fft_re1[..] };
+        let fft_im_s = if mode.blockflag == 0 { dec.fft_im0[..] } else { dec.fft_im1[..] };
+        let r4_tw_s = if mode.blockflag == 0 { dec.r4_tw0[..] } else { dec.r4_tw1[..] };
+        let bitrev_s = if mode.blockflag == 0 { dec.bitrev0[..] } else { dec.bitrev1[..] };
+        var start_ch: i64 = 0;
+        if floor_nz[0] && floor_nz[1] && floor_nz[2] && floor_nz[3] {
+            vorbis_imdct_2048_ola_inplace_4ch(
+                dec.spec[0..m_stride],
+                dec.spec[m_stride..2 * m_stride],
+                dec.spec[2 * m_stride..3 * m_stride],
+                dec.spec[3 * m_stride..4 * m_stride],
+                dec.prev_right[0..m_stride],
+                dec.prev_right[m_stride..2 * m_stride],
+                dec.prev_right[2 * m_stride..3 * m_stride],
+                dec.prev_right[3 * m_stride..4 * m_stride],
+                win_s, win_rev_s, tw_re_s, tw_im_s, tw_re_br_s, tw_im_br_s, fft_re_s, fft_im_s, r4_tw_s, bitrev_s,
+            );
+            start_ch = 4;
+        }
+        for ch in start_ch..6 {
+            if floor_nz[ch] {
+                let off = ch * m_stride;
+                vorbis_imdct_2048_ola_inplace(
+                    dec.spec[off..off + m_stride],
+                    dec.prev_right[off..off + m_stride],
+                    win_s, win_rev_s, tw_re_s, tw_im_s, tw_re_br_s, tw_im_br_s,
+                    fft_re_s, fft_im_s, r4_tw_s, bitrev_s, dec.work_re[..], dec.work_im[..], ch_max_bin[ch],
+                );
+            }
+        }
+        let m = VORBIS_MAX_HALF_BLOCK;
+        vorbis_interleave_6ch(
+            dec.spec[0..m],
+            dec.spec[2 * m..3 * m],
+            dec.spec[m..2 * m],
+            dec.spec[5 * m..6 * m],
+            dec.spec[3 * m..4 * m],
+            dec.spec[4 * m..5 * m],
+            out_pcm,
+            out_frames,
+        );
+        dec.prev_n = cur_n;
+        dec.has_prev = true;
+        return DecodeResult {
+            bytes_consumed: p.len,
+            frames_written: out_frames,
+            err:            CodecError.None,
+        };
+    }
     for ch in nch {
         let sm: i64 = mp.mux[ch];
         guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }

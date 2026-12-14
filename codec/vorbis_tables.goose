@@ -7,13 +7,34 @@ namespace kometa_codec;
 
 import std;
 
-const VORBIS_PI:        f64 = 3.14159265358979323846;
-const VORBIS_TAU:       f64 = 6.28318530717958647692;
-const VORBIS_HALF_PI:   f64 = 1.57079632679489661923;
-const VORBIS_LN2:       f64 = 0.69314718055994530942;
-const VORBIS_PI_6:      f64 = 0.52359877559829887308;
-const VORBIS_TAN_PI_12: f64 = 0.26794919243112270647;
-const VORBIS_SQRT3:     f64 = 1.73205080756887729353;
+const VORBIS_PI:        f64   = 3.14159265358979323846;
+const VORBIS_TAU:       f64   = 6.28318530717958647692;
+const VORBIS_HALF_PI:   f64   = 1.57079632679489661923;
+const VORBIS_LN2:       f64   = 0.69314718055994530942;
+const VORBIS_PI_6:      f64   = 0.52359877559829887308;
+const VORBIS_TAN_PI_12: f64   = 0.26794919243112270647;
+const VORBIS_SQRT3:     f64   = 1.73205080756887729353;
+const VORBIS_BITREV3:   u8[8] = [0, 4, 2, 6, 1, 5, 3, 7];
+const VORBIS_W64_CONJ_RE: f32[64] = [
+    1.0, 0.995184727, 0.98078528, 0.956940336, 0.923879533, 0.881921264, 0.831469612, 0.773010453,
+    0.707106781, 0.634393284, 0.555570233, 0.471396737, 0.382683432, 0.290284677, 0.195090322, 0.0980171403,
+    6.123234e-17, -0.0980171403, -0.195090322, -0.290284677, -0.382683432, -0.471396737, -0.555570233, -0.634393284,
+    -0.707106781, -0.773010453, -0.831469612, -0.881921264, -0.923879533, -0.956940336, -0.98078528, -0.995184727,
+    -1.0, -0.995184727, -0.98078528, -0.956940336, -0.923879533, -0.881921264, -0.831469612, -0.773010453,
+    -0.707106781, -0.634393284, -0.555570233, -0.471396737, -0.382683432, -0.290284677, -0.195090322, -0.0980171403,
+    -1.8369702e-16, 0.0980171403, 0.195090322, 0.290284677, 0.382683432, 0.471396737, 0.555570233, 0.634393284,
+    0.707106781, 0.773010453, 0.831469612, 0.881921264, 0.923879533, 0.956940336, 0.98078528, 0.995184727,
+];
+const VORBIS_W64_CONJ_IM: f32[64] = [
+    0.0, -0.0980171403, -0.195090322, -0.290284677, -0.382683432, -0.471396737, -0.555570233, -0.634393284,
+    -0.707106781, -0.773010453, -0.831469612, -0.881921264, -0.923879533, -0.956940336, -0.98078528, -0.995184727,
+    -1.0, -0.995184727, -0.98078528, -0.956940336, -0.923879533, -0.881921264, -0.831469612, -0.773010453,
+    -0.707106781, -0.634393284, -0.555570233, -0.471396737, -0.382683432, -0.290284677, -0.195090322, -0.0980171403,
+    -1.2246468e-16, 0.0980171403, 0.195090322, 0.290284677, 0.382683432, 0.471396737, 0.555570233, 0.634393284,
+    0.707106781, 0.773010453, 0.831469612, 0.881921264, 0.923879533, 0.956940336, 0.98078528, 0.995184727,
+    1.0, 0.995184727, 0.98078528, 0.956940336, 0.923879533, 0.881921264, 0.831469612, 0.773010453,
+    0.707106781, 0.634393284, 0.555570233, 0.471396737, 0.382683432, 0.290284677, 0.195090322, 0.0980171403,
+];
 
 // Exact Xiph Vorbis I Floor 1 inverse dB lookup table (Section 7.2.4, 256 entries).
 const VORBIS_FLOOR1_INVERSE_DB: f32[256] = [
@@ -856,5 +877,485 @@ checkfree fn vorbis_imdct(
         out1[rev] = -cr;
         out3[rev] = -ci;
         out2[idx] = -ci;
+    }
+}
+
+// Planar in-place 2048-point Vorbis IMDCT + window + OLA with 16-bin LFE shortcut (`checkfree`).
+checkfree fn vorbis_imdct_2048_ola_inplace(
+    buf:      f32[:],
+    prev_s:   f32[:],
+    win:      const f32[:],
+    win_rev:  const f32[:],
+    tw_re:    const f32[:],
+    tw_im:    const f32[:],
+    tw_re_br: const f32[:],
+    tw_im_br: const f32[:],
+    fft_re:   const f32[:],
+    fft_im:   const f32[:],
+    r4_tw:    const f32[:],
+    bitrev:   const u16[:],
+    work_re:  f32[:],
+    work_im:  f32[:],
+    max_nz:   i64,
+) {
+    guard buf.len >= 1024 && prev_s.len >= 1024 && win.len >= 1024 && win_rev.len >= 1024 else { return; }
+    guard tw_re.len >= 512 && tw_im.len >= 512 && tw_re_br.len >= 512 && tw_im_br.len >= 512 else { return; }
+    guard fft_re.len >= 512 && fft_im.len >= 512 && r4_tw.len >= 2432 && bitrev.len >= 512 else { return; }
+    guard work_re.len >= 512 && work_im.len >= 512 else { return; }
+
+    if max_nz <= 16 {
+        for p in 8 {
+            let blk: i64 = VORBIS_BITREV3[p];
+            guard blk >= 0 && blk < 8 else { break; }
+            let base = blk * 64;
+            let be = base + 64;
+            guard base >= 0 && be >= base && be <= 512 else { break; }
+            let wre_b = work_re[base..be];
+            let wim_b = work_im[base..be];
+            let xr = buf[(p << 1) & 14];
+            let ar = xr * tw_re[p];
+            let ai = xr * tw_im[p];
+            let r_hi = 504 + p;
+            let xi = -buf[(1023 - (r_hi << 1)) & 1023];
+            let br = -xi * tw_im[r_hi];
+            let bi = xi * tw_re[r_hi];
+            for k in 64 {
+                let cr = VORBIS_W64_CONJ_RE[k];
+                let ci = VORBIS_W64_CONJ_IM[k];
+                wre_b[k] = ar + br * cr - bi * ci;
+                wim_b[k] = ai + br * ci + bi * cr;
+            }
+        }
+    } else {
+        for j in 512 {
+            let r = (bitrev[j] as i64) & 511;
+            let r2 = r << 1;
+            work_re[j] = buf[r2];
+            work_im[j] = -buf[(1023 - r2) & 1023];
+        }
+        for j in 512 {
+            let xr = work_re[j];
+            let xi = work_im[j];
+            let tr = tw_re_br[j];
+            let ti = tw_im_br[j];
+            work_re[j] = xr * tr - xi * ti;
+            work_im[j] = xr * ti + xi * tr;
+        }
+        for grp in 128 {
+            let j = grp * 4;
+            let x0r = work_re[j];     let x0i = work_im[j];
+            let x1r = work_re[j + 1]; let x1i = work_im[j + 1];
+            let x2r = work_re[j + 2]; let x2i = work_im[j + 2];
+            let x3r = work_re[j + 3]; let x3i = work_im[j + 3];
+            let a0r = x0r + x1r; let a0i = x0i + x1i;
+            let a1r = x0r - x1r; let a1i = x0i - x1i;
+            let a2r = x2r + x3r; let a2i = x2i + x3i;
+            let a3r = x2r - x3r; let a3i = x2i - x3i;
+            work_re[j] = a0r + a2r;     work_im[j] = a0i + a2i;
+            work_re[j + 2] = a0r - a2r; work_im[j + 2] = a0i - a2i;
+            work_re[j + 1] = a1r - a3i; work_im[j + 1] = a1i + a3r;
+            work_re[j + 3] = a1r + a3i; work_im[j + 3] = a1i - a3r;
+        }
+        // Stage 3+4 (`half = 4, grp = 16`): 32 blocks x 4 contiguous lanes.
+        for blk in 32 {
+            let b16 = blk * 16;
+            guard b16 >= 0 && b16 <= 496 else { break; }
+            let r0 = work_re[b16..b16 + 4];
+            let r1 = work_re[b16 + 4..b16 + 8];
+            let r2 = work_re[b16 + 8..b16 + 12];
+            let r3 = work_re[b16 + 12..b16 + 16];
+            let m0 = work_im[b16..b16 + 4];
+            let m1 = work_im[b16 + 4..b16 + 8];
+            let m2 = work_im[b16 + 8..b16 + 12];
+            let m3 = work_im[b16 + 12..b16 + 16];
+            for k in 4 {
+                let w1r = r4_tw[k];        let w1i = r4_tw[384 + k];
+                let w2r = r4_tw[768 + k];  let w2i = r4_tw[1152 + k];
+                let w3r = r4_tw[1536 + k]; let w3i = r4_tw[1920 + k];
+                let u0r = r0[k]; let u0i = m0[k];
+                let v1r = r1[k]; let v1i = m1[k];
+                let v2r = r2[k]; let v2i = m2[k];
+                let v3r = r3[k]; let v3i = m3[k];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                r0[k] = c0r + c2r; m0[k] = c0i + c2i;
+                r2[k] = c0r - c2r; m2[k] = c0i - c2i;
+                r1[k] = c1r - c3i; m1[k] = c1i + c3r;
+                r3[k] = c1r + c3i; m3[k] = c1i - c3r;
+            }
+        }
+        // Stage 5+6 (`half = 16, grp = 64`): 8 blocks x 16 contiguous lanes.
+        for blk in 8 {
+            let base = blk * 64;
+            guard base >= 0 && base <= 448 else { break; }
+            let r0 = work_re[base..base + 16];
+            let r1 = work_re[base + 16..base + 32];
+            let r2 = work_re[base + 32..base + 48];
+            let r3 = work_re[base + 48..base + 64];
+            let m0 = work_im[base..base + 16];
+            let m1 = work_im[base + 16..base + 32];
+            let m2 = work_im[base + 32..base + 48];
+            let m3 = work_im[base + 48..base + 64];
+            for k in 16 {
+                let w1r = r4_tw[4 + k];    let w1i = r4_tw[388 + k];
+                let w2r = r4_tw[772 + k];  let w2i = r4_tw[1156 + k];
+                let w3r = r4_tw[1540 + k]; let w3i = r4_tw[1924 + k];
+                let u0r = r0[k]; let u0i = m0[k];
+                let v1r = r1[k]; let v1i = m1[k];
+                let v2r = r2[k]; let v2i = m2[k];
+                let v3r = r3[k]; let v3i = m3[k];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                r0[k] = c0r + c2r; m0[k] = c0i + c2i;
+                r2[k] = c0r - c2r; m2[k] = c0i - c2i;
+                r1[k] = c1r - c3i; m1[k] = c1i + c3r;
+                r3[k] = c1r + c3i; m3[k] = c1i - c3r;
+            }
+        }
+    }
+
+    // Stage 7+8 (`half = 64, grp = 256`): 2 blocks x 64 contiguous lanes.
+    for blk in 2 {
+        let base = blk * 256;
+        guard base >= 0 && base <= 256 else { break; }
+        let r0 = work_re[base..base + 64];
+        let r1 = work_re[base + 64..base + 128];
+        let r2 = work_re[base + 128..base + 192];
+        let r3 = work_re[base + 192..base + 256];
+        let m0 = work_im[base..base + 64];
+        let m1 = work_im[base + 64..base + 128];
+        let m2 = work_im[base + 128..base + 192];
+        let m3 = work_im[base + 192..base + 256];
+        for k in 64 {
+            let w1r = r4_tw[20 + k];   let w1i = r4_tw[404 + k];
+            let w2r = r4_tw[788 + k];  let w2i = r4_tw[1172 + k];
+            let w3r = r4_tw[1556 + k]; let w3i = r4_tw[1940 + k];
+            let u0r = r0[k]; let u0i = m0[k];
+            let v1r = r1[k]; let v1i = m1[k];
+            let v2r = r2[k]; let v2i = m2[k];
+            let v3r = r3[k]; let v3i = m3[k];
+            let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+            let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+            let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+            let c0r = u0r + t2r; let c0i = u0i + t2i;
+            let c1r = u0r - t2r; let c1i = u0i - t2i;
+            let c2r = t1r + t3r; let c2i = t1i + t3i;
+            let c3r = t1r - t3r; let c3i = t1i - t3i;
+            r0[k] = c0r + c2r; m0[k] = c0i + c2i;
+            r2[k] = c0r - c2r; m2[k] = c0i - c2i;
+            r1[k] = c1r - c3i; m1[k] = c1i + c3r;
+            r3[k] = c1r + c3i; m3[k] = c1i - c3r;
+        }
+    }
+
+    // Fused Stage 9 + post-twiddle (`for r in 256` -> 64x 4-wide SSE2 vectors).
+    let u_re = work_re[0..256];
+    let u_im = work_im[0..256];
+    let v_re = work_re[256..512];
+    let v_im = work_im[256..512];
+    for r in 256 {
+        let wr = fft_re[r];
+        let wi = fft_im[r];
+        let ur = u_re[r];
+        let ui = u_im[r];
+        let vr = v_re[r];
+        let vi = v_im[r];
+        let sr = wr * vr - wi * vi;
+        let si = wr * vi + wi * vr;
+        let a0r = ur + sr;
+        let a0i = ui + si;
+        let a1r = ur - sr;
+        let a1i = ui - si;
+        let tr0 = tw_re[r];
+        let ti0 = tw_im[r];
+        let tr1 = tw_re[r + 256];
+        let ti1 = tw_im[r + 256];
+        u_re[r] = a0r * tr0 - a0i * ti0;
+        u_im[r] = a0r * ti0 + a0i * tr0;
+        v_re[r] = a1r * tr1 - a1i * ti1;
+        v_im[r] = a1r * ti1 + a1i * tr1;
+    }
+
+    for r in 256 {
+        let r2 = (r << 1) & 510;
+        let i = 512 + r2;
+        let k = (255 - r) & 255;
+        buf[r2] = v_re[r];
+        buf[r2 + 1] = u_im[k];
+        buf[i] = -u_im[r];
+        buf[i + 1] = -v_re[k];
+    }
+    for i in 1024 {
+        buf[i] = prev_s[i] + buf[i] * win[i];
+    }
+    for r in 256 {
+        let r2 = (r << 1) & 510;
+        let i = 512 + r2;
+        let k = (255 - r) & 255;
+        prev_s[r2] = -v_im[r];
+        prev_s[r2 + 1] = -u_re[k];
+        prev_s[i] = -u_re[r];
+        prev_s[i + 1] = -v_im[k];
+    }
+    for i in 1024 {
+        prev_s[i] *= win_rev[i];
+    }
+}
+
+// 4-channel SIMD AoSoA (`[512][4]`) batched 2048-point Vorbis IMDCT + window + OLA (`checkfree`).
+checkfree fn vorbis_imdct_2048_ola_inplace_4ch(
+    b0:       f32[:],
+    b1:       f32[:],
+    b2:       f32[:],
+    b3:       f32[:],
+    p0:       f32[:],
+    p1:       f32[:],
+    p2:       f32[:],
+    p3:       f32[:],
+    win:      const f32[:],
+    win_rev:  const f32[:],
+    tw_re:    const f32[:],
+    tw_im:    const f32[:],
+    tw_re_br: const f32[:],
+    tw_im_br: const f32[:],
+    fft_re:   const f32[:],
+    fft_im:   const f32[:],
+    r4_tw:    const f32[:],
+    bitrev:   const u16[:],
+) {
+    guard b0.len >= 1024 && b1.len >= 1024 && b2.len >= 1024 && b3.len >= 1024 else { return; }
+    guard p0.len >= 1024 && p1.len >= 1024 && p2.len >= 1024 && p3.len >= 1024 else { return; }
+    guard win.len >= 1024 && win_rev.len >= 1024 else { return; }
+    guard tw_re.len >= 512 && tw_im.len >= 512 && tw_re_br.len >= 512 && tw_im_br.len >= 512 else { return; }
+    guard fft_re.len >= 512 && fft_im.len >= 512 && r4_tw.len >= 2432 && bitrev.len >= 512 else { return; }
+
+    var re: f32[2048] = [0.0; 2048];
+    var im: f32[2048] = [0.0; 2048];
+
+    // Gather + bitrev + pre-twiddle across 4 channels simultaneously (`re[j*4 + c]`, `im[j*4 + c]`).
+    for j in 512 {
+        let r = (bitrev[j] as i64) & 511;
+        let r2 = r << 1;
+        let ri = (1023 - r2) & 1023;
+        let tr = tw_re_br[j];
+        let ti = tw_im_br[j];
+        let x0r = b0[r2]; let x0i = -b0[ri];
+        let x1r = b1[r2]; let x1i = -b1[ri];
+        let x2r = b2[r2]; let x2i = -b2[ri];
+        let x3r = b3[r2]; let x3i = -b3[ri];
+        let j4 = j * 4;
+        guard j4 >= 0 && j4 + 4 <= 2048 else { break; }
+        let re_j = re[j4..j4 + 4];
+        let im_j = im[j4..j4 + 4];
+        re_j[0] = x0r * tr - x0i * ti; im_j[0] = x0r * ti + x0i * tr;
+        re_j[1] = x1r * tr - x1i * ti; im_j[1] = x1r * ti + x1i * tr;
+        re_j[2] = x2r * tr - x2i * ti; im_j[2] = x2r * ti + x2i * tr;
+        re_j[3] = x3r * tr - x3i * ti; im_j[3] = x3r * ti + x3i * tr;
+    }
+
+    // Stage 1+2 (`half = 1, grp = 4`): 128 groups x 4 channels in SSE2 (`for c in 4`).
+    for grp in 128 {
+        let j0 = grp * 16;
+        guard j0 >= 0 && j0 + 16 <= 2048 else { break; }
+        let r0 = re[j0..j0 + 4];      let m0 = im[j0..j0 + 4];
+        let r1 = re[j0 + 4..j0 + 8];  let m1 = im[j0 + 4..j0 + 8];
+        let r2 = re[j0 + 8..j0 + 12]; let m2 = im[j0 + 8..j0 + 12];
+        let r3 = re[j0 + 12..j0 + 16]; let m3 = im[j0 + 12..j0 + 16];
+        for c in 4 {
+            let x0r = r0[c]; let x0i = m0[c];
+            let x1r = r1[c]; let x1i = m1[c];
+            let x2r = r2[c]; let x2i = m2[c];
+            let x3r = r3[c]; let x3i = m3[c];
+            let a0r = x0r + x1r; let a0i = x0i + x1i;
+            let a1r = x0r - x1r; let a1i = x0i - x1i;
+            let a2r = x2r + x3r; let a2i = x2i + x3i;
+            let a3r = x2r - x3r; let a3i = x2i - x3i;
+            r0[c] = a0r + a2r; m0[c] = a0i + a2i;
+            r2[c] = a0r - a2r; m2[c] = a0i - a2i;
+            r1[c] = a1r - a3i; m1[c] = a1i + a3r;
+            r3[c] = a1r + a3i; m3[c] = a1i - a3r;
+        }
+    }
+
+    // Stage 3+4 (`half = 4, grp = 16`): 32 blocks x 4 twiddles x 4 SSE2 channels.
+    for blk in 32 {
+        let b16 = blk * 64;
+        for k in 4 {
+            let w1r = r4_tw[k];        let w1i = r4_tw[384 + k];
+            let w2r = r4_tw[768 + k];  let w2i = r4_tw[1152 + k];
+            let w3r = r4_tw[1536 + k]; let w3i = r4_tw[1920 + k];
+            let off = b16 + k * 4;
+            guard off >= 0 && off + 52 <= 2048 else { break; }
+            let r0 = re[off..off + 4];      let m0 = im[off..off + 4];
+            let r1 = re[off + 16..off + 20]; let m1 = im[off + 16..off + 20];
+            let r2 = re[off + 32..off + 36]; let m2 = im[off + 32..off + 36];
+            let r3 = re[off + 48..off + 52]; let m3 = im[off + 48..off + 52];
+            for c in 4 {
+                let u0r = r0[c]; let u0i = m0[c];
+                let v1r = r1[c]; let v1i = m1[c];
+                let v2r = r2[c]; let v2i = m2[c];
+                let v3r = r3[c]; let v3i = m3[c];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
+                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
+                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
+                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
+            }
+        }
+    }
+
+    // Stage 5+6 (`half = 16, grp = 64`): 8 blocks x 16 twiddles x 4 SSE2 channels.
+    for blk in 8 {
+        let base = blk * 256;
+        for k in 16 {
+            let w1r = r4_tw[4 + k];    let w1i = r4_tw[388 + k];
+            let w2r = r4_tw[772 + k];  let w2i = r4_tw[1156 + k];
+            let w3r = r4_tw[1540 + k]; let w3i = r4_tw[1924 + k];
+            let off = base + k * 4;
+            guard off >= 0 && off + 196 <= 2048 else { break; }
+            let r0 = re[off..off + 4];       let m0 = im[off..off + 4];
+            let r1 = re[off + 64..off + 68]; let m1 = im[off + 64..off + 68];
+            let r2 = re[off + 128..off + 132]; let m2 = im[off + 128..off + 132];
+            let r3 = re[off + 192..off + 196]; let m3 = im[off + 192..off + 196];
+            for c in 4 {
+                let u0r = r0[c]; let u0i = m0[c];
+                let v1r = r1[c]; let v1i = m1[c];
+                let v2r = r2[c]; let v2i = m2[c];
+                let v3r = r3[c]; let v3i = m3[c];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
+                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
+                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
+                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
+            }
+        }
+    }
+
+    // Stage 7+8 (`half = 64, grp = 256`): 2 blocks x 64 twiddles x 4 SSE2 channels.
+    for blk in 2 {
+        let base = blk * 1024;
+        for k in 64 {
+            let w1r = r4_tw[20 + k];   let w1i = r4_tw[404 + k];
+            let w2r = r4_tw[788 + k];  let w2i = r4_tw[1172 + k];
+            let w3r = r4_tw[1556 + k]; let w3i = r4_tw[1940 + k];
+            let off = base + k * 4;
+            guard off >= 0 && off + 772 <= 2048 else { break; }
+            let r0 = re[off..off + 4];        let m0 = im[off..off + 4];
+            let r1 = re[off + 256..off + 260]; let m1 = im[off + 256..off + 260];
+            let r2 = re[off + 512..off + 516]; let m2 = im[off + 512..off + 516];
+            let r3 = re[off + 768..off + 772]; let m3 = im[off + 768..off + 772];
+            for c in 4 {
+                let u0r = r0[c]; let u0i = m0[c];
+                let v1r = r1[c]; let v1i = m1[c];
+                let v2r = r2[c]; let v2i = m2[c];
+                let v3r = r3[c]; let v3i = m3[c];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                r0[c] = c0r + c2r; m0[c] = c0i + c2i;
+                r2[c] = c0r - c2r; m2[c] = c0i - c2i;
+                r1[c] = c1r - c3i; m1[c] = c1i + c3r;
+                r3[c] = c1r + c3i; m3[c] = c1i - c3r;
+            }
+        }
+    }
+
+    // Fused Stage 9 + post-twiddle (`for r in 256`, `for c in 4` -> SSE2).
+    for r in 256 {
+        let wr = fft_re[r];
+        let wi = fft_im[r];
+        let tr0 = tw_re[r];
+        let ti0 = tw_im[r];
+        let tr1 = tw_re[r + 256];
+        let ti1 = tw_im[r + 256];
+        let u4 = r * 4;
+        let v4 = (256 + r) * 4;
+        guard u4 >= 0 && u4 + 4 <= 2048 && v4 >= 0 && v4 + 4 <= 2048 else { break; }
+        let ur_s = re[u4..u4 + 4]; let ui_s = im[u4..u4 + 4];
+        let vr_s = re[v4..v4 + 4]; let vi_s = im[v4..v4 + 4];
+        for c in 4 {
+            let ur = ur_s[c]; let ui = ui_s[c];
+            let vr = vr_s[c]; let vi = vi_s[c];
+            let sr = wr * vr - wi * vi;
+            let si = wr * vi + wi * vr;
+            let a0r = ur + sr; let a0i = ui + si;
+            let a1r = ur - sr; let a1i = ui - si;
+            ur_s[c] = a0r * tr0 - a0i * ti0;
+            ui_s[c] = a0r * ti0 + a0i * tr0;
+            vr_s[c] = a1r * tr1 - a1i * ti1;
+            vi_s[c] = a1r * ti1 + a1i * tr1;
+        }
+    }
+
+    // Scatter first half into `b0..b3` and second half into `p0..p3`, then vectorized window+OLA.
+    for r in 256 {
+        let r2 = (r << 1) & 510;
+        let i = 512 + r2;
+        let k = (255 - r) & 255;
+        let ur = r * 4;
+        let vr = (256 + r) * 4;
+        let uk = k * 4;
+        let vk = (256 + k) * 4;
+        guard ur + 4 <= 2048 && vr + 4 <= 2048 && uk + 4 <= 2048 && vk + 4 <= 2048 else { break; }
+
+        b0[r2] = re[vr];      b0[r2 + 1] = im[uk];      b0[i] = -im[ur];     b0[i + 1] = -re[vk];
+        b1[r2] = re[vr + 1];  b1[r2 + 1] = im[uk + 1];  b1[i] = -im[ur + 1]; b1[i + 1] = -re[vk + 1];
+        b2[r2] = re[vr + 2];  b2[r2 + 1] = im[uk + 2];  b2[i] = -im[ur + 2]; b2[i + 1] = -re[vk + 2];
+        b3[r2] = re[vr + 3];  b3[r2 + 1] = im[uk + 3];  b3[i] = -im[ur + 3]; b3[i + 1] = -re[vk + 3];
+    }
+    for i in 1024 {
+        let w = win[i];
+        b0[i] = p0[i] + b0[i] * w;
+        b1[i] = p1[i] + b1[i] * w;
+        b2[i] = p2[i] + b2[i] * w;
+        b3[i] = p3[i] + b3[i] * w;
+    }
+    for r in 256 {
+        let r2 = (r << 1) & 510;
+        let i = 512 + r2;
+        let k = (255 - r) & 255;
+        let ur = r * 4;
+        let vr = (256 + r) * 4;
+        let uk = k * 4;
+        let vk = (256 + k) * 4;
+        guard ur + 4 <= 2048 && vr + 4 <= 2048 && uk + 4 <= 2048 && vk + 4 <= 2048 else { break; }
+
+        p0[r2] = -im[vr];     p0[r2 + 1] = -re[uk];     p0[i] = -re[ur];     p0[i + 1] = -im[vk];
+        p1[r2] = -im[vr + 1]; p1[r2 + 1] = -re[uk + 1]; p1[i] = -re[ur + 1]; p1[i + 1] = -im[vk + 1];
+        p2[r2] = -im[vr + 2]; p2[r2 + 1] = -re[uk + 2]; p2[i] = -re[ur + 2]; p2[i + 1] = -im[vk + 2];
+        p3[r2] = -im[vr + 3]; p3[r2 + 1] = -re[uk + 3]; p3[i] = -re[ur + 3]; p3[i + 1] = -im[vk + 3];
+    }
+    for i in 1024 {
+        let wr = win_rev[i];
+        p0[i] *= wr;
+        p1[i] *= wr;
+        p2[i] *= wr;
+        p3[i] *= wr;
     }
 }
