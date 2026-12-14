@@ -22,6 +22,7 @@ const WV_VERSION_MAX:       u16 = 0x0410;
 const WV_MAX_CHANNELS:      i64 = 8;
 const WV_MAX_BLOCKS_PER_FR: i64 = 4;
 const WV_MAX_DECORR_PASSES: i64 = 16;
+const WV_BATCH_FRAMES:      i64 = 256;
 
 // WavPack block header flags (32-bit bitmask).
 const WV_FLAG_BYTES_MASK:     u32 = 0x00000003;
@@ -128,18 +129,33 @@ struct WvLeBitReader {
 // Refills `r.bit_buf` LSB-first up to 64 bits within `[byte_pos, end_pos)`.
 checkfree fn refill(r: WvLeBitReader&, src: const u8[:]) {
     let lim = min(r.end_pos, src.len);
-    let pos = r.byte_pos;
+    var pos = r.byte_pos;
     guard pos >= 0 && pos < lim && lim <= src.len else { return; }
-    guard r.bit_count >= 0 && r.bit_count <= 56 else { return; }
-    let cap_bytes = (64 - r.bit_count) >> 3;
-    let take = min(lim - pos, cap_bytes);
-    let end = pos + take;
-    guard end > pos && end <= src.len else { return; }
-    for i in pos..end {
-        r.bit_buf |= (src[i] as u64) << (r.bit_count as! u32);
-        r.bit_count += 8;
+    guard r.bit_count >= 0 && r.bit_count <= 64 else { return; }
+    if r.bit_count <= 32 && pos + 3 < lim {
+        let w: u64 = ((src[pos + 3] as u64) << 24) |
+            ((src[pos + 2] as u64) << 16) |
+            ((src[pos + 1] as u64) << 8) |
+            src[pos];
+        r.bit_buf |= w << (r.bit_count as! u64);
+        r.bit_count += 32;
+        pos += 4;
     }
-    r.byte_pos = end;
+    if r.bit_count <= 32 && pos + 3 < lim {
+        let w: u64 = ((src[pos + 3] as u64) << 24) |
+            ((src[pos + 2] as u64) << 16) |
+            ((src[pos + 1] as u64) << 8) |
+            src[pos];
+        r.bit_buf |= w << (r.bit_count as! u64);
+        r.bit_count += 32;
+        pos += 4;
+    }
+    while r.bit_count <= 56 && pos < lim {
+        r.bit_buf |= (src[pos] as u64) << (r.bit_count as! u64);
+        r.bit_count += 8;
+        pos += 1;
+    }
+    r.byte_pos = pos;
 }
 
 // Reads `n` bits (`0 <= n <= 32`) LSB-first, returning `(val, ok)`. Zero-pads beyond `end_pos` only when `pad_eof` is false? No: fails closed on underflow when `strict` or zero-pads cleanly.
@@ -1113,29 +1129,26 @@ fn wv_reconstruct_float(blk: WvBlockState&, src: const u8[:], raw_val: i32) -> f
         return 0.0, true;
     }
 
-    var exp:  u32 = blk.flt_max_exp;
-    var scnt: i32 = 0;
-    if exp > 0 {
-        while (mag & 0x0080_0000) == 0 && exp > 0 {
-            mag <<= 1;
-            exp -= 1;
-            scnt += 1;
+    var exp: u32 = blk.flt_max_exp;
+    if exp > 0 && mag > 0 && (mag & 0x0080_0000) == 0 {
+        let lz:   i32 = (clz(mag) as! i32) - 40;
+        let scnt: i32 = if lz > (exp as! i32) { exp as! i32 } else { lz };
+        if scnt > 0 {
+            exp -= scnt as! u32;
+            let sh:        u32 = scnt as! u32;
+            let fill_mask: u32 = ((1 as u32) << sh) - 1;
             if (ff & WV_FLT_SHIFT_ONES) != 0 {
-                mag |= 1;
+                mag = (mag << sh) | fill_mask;
             } else if (ff & WV_FLT_SHIFT_SAME) != 0 {
-                if (mag & 2) != 0 {
-                    mag |= 1;
-                }
+                let fill: u32 = if (mag & 1) != 0 { fill_mask } else { 0 };
+                mag = (mag << sh) | fill;
+            } else {
+                mag <<= sh;
             }
-        }
-        if scnt > 0 && (ff & WV_FLT_SHIFT_SENT) != 0 && blk.has_wvx_bs {
-            var rem_bits = scnt;
-            while rem_bits > 0 {
-                let chunk = if rem_bits > 24 { 24 } else { rem_bits };
-                let extra, ok = blk.brx.read_u32(src, chunk);
+            if (ff & WV_FLT_SHIFT_SENT) != 0 && blk.has_wvx_bs {
+                let extra, ok = blk.brx.read_u32(src, scnt);
                 guard ok else { return 0.0, false; }
                 mag |= extra;
-                rem_bits -= chunk;
             }
         }
     }
@@ -1264,10 +1277,636 @@ fn wv_step_block_raw(blk: WvBlockState&, src: const u8[:], s_idx: i64) -> i32, i
     return s0, s1, CodecError.None;
 }
 
+// Fast register-cached refill up to 64 bits within `[bpos, lim)`.
+inline fn wv_refill_local(src: const u8[:], lim: i64, bpos: i64&, bbuf: u64&, bcnt: i32&) {
+    if bcnt <= 32 && bpos >= 0 && bpos + 3 < lim && lim <= src.len {
+        let w: u64 = ((src[bpos + 3] as u64) << 24) |
+            ((src[bpos + 2] as u64) << 16) |
+            ((src[bpos + 1] as u64) << 8) |
+            src[bpos];
+        bbuf |= w << (bcnt as! u64);
+        bcnt += 32;
+        bpos += 4;
+    }
+    while bcnt <= 56 && bpos >= 0 && bpos < lim && lim <= src.len {
+        bbuf |= (src[bpos] as u64) << (bcnt as! u64);
+        bcnt += 8;
+        bpos += 1;
+    }
+}
+
+// Decodes one lossless WavPack entropy word using register-cached bitstream, flags, and median state.
+inline fn wv_decode_word_lossless_local(
+    blk:     WvBlockState&,
+    src:     const u8[:],
+    lim:     i64,
+    bpos:    i64&,
+    bbuf:    u64&,
+    bcnt:    i32&,
+    zrun:    u32&,
+    skip_zr: bool&,
+    hzero:   bool&,
+    hone:    bool&,
+    m0:      u32&,
+    m1:      u32&,
+    m2:      u32&,
+    m_other: u32,
+    nch:     i64,
+    out_val: i32&,
+) -> bool {
+    if zrun > 0 {
+        zrun -= 1;
+        if zrun == 0 {
+            skip_zr = true;
+        }
+        out_val = 0;
+        return true;
+    }
+
+    let m1_zero = if nch == 1 { true } else { (m_other & ~1) == 0 };
+    if !skip_zr && (m0 & ~1) == 0 && m1_zero && !hzero && !hone {
+        blk.br.byte_pos = bpos;
+        blk.br.bit_buf = bbuf;
+        blk.br.bit_count = bcnt;
+        var t, ok = blk.br.read_unary_ones(src);
+        guard ok else { return false; }
+        if t == 16 {
+            let t_ext, ok2 = wv_read_egc_suffix(blk.br, src);
+            guard ok2 else { return false; }
+            t = t_ext;
+        }
+        if t < 2 {
+            zrun = t;
+        } else {
+            guard t <= 25 else { return false; }
+            let extra, ok3 = blk.br.read_u32(src, (t - 1) as! i32);
+            guard ok3 else { return false; }
+            zrun = ((1 as u32) << (t - 1)) | extra;
+        }
+        bpos = blk.br.byte_pos;
+        bbuf = blk.br.bit_buf;
+        bcnt = blk.br.bit_count;
+        if zrun > 0 {
+            m0 = 0;
+            m1 = 0;
+            m2 = 0;
+            blk.med0[0] = 0; blk.med0[1] = 0; blk.med0[2] = 0;
+            blk.med1[0] = 0; blk.med1[1] = 0; blk.med1[2] = 0;
+            zrun -= 1;
+            if zrun == 0 {
+                skip_zr = true;
+            }
+            out_val = 0;
+            return true;
+        }
+    }
+    skip_zr = false;
+
+    var ones_count: u32 = 0;
+    if hzero {
+        ones_count = 0;
+        hzero = false;
+    } else {
+        var raw_oc: u32 = 0;
+        if bcnt == 0 {
+            wv_refill_local(src, lim, bpos, bbuf, bcnt);
+        }
+        let inv = ~bbuf;
+        let tz = if inv != 0 { ctz(inv) as! i32 } else { 64 };
+        if tz < bcnt && tz < 16 {
+            raw_oc = tz as! u32;
+            let drop = tz + 1;
+            bbuf >>= (drop as! u64);
+            bcnt -= drop;
+        } else {
+            blk.br.byte_pos = bpos;
+            blk.br.bit_buf = bbuf;
+            blk.br.bit_count = bcnt;
+            let rc, ok = blk.br.read_unary_ones(src);
+            guard ok else { return false; }
+            raw_oc = rc;
+            if raw_oc >= 16 {
+                let t_ext, ok2 = wv_read_egc_suffix(blk.br, src);
+                guard ok2 else { return false; }
+                raw_oc = t_ext;
+            }
+            bpos = blk.br.byte_pos;
+            bbuf = blk.br.bit_buf;
+            bcnt = blk.br.bit_count;
+        }
+        if hone {
+            hone = (raw_oc & 1) != 0;
+            hzero = !hone;
+            ones_count = (raw_oc >> 1) + 1;
+        } else {
+            hzero = (raw_oc & 1) == 0;
+            hone = (raw_oc & 1) != 0;
+            ones_count = raw_oc >> 1;
+        }
+    }
+
+    var low:  u32 = 0;
+    var high: u32 = 0;
+    let m0_s = m0 >> 4;
+    let m1_s = m1 >> 4;
+    let m2_s = m2 >> 4;
+    if ones_count == 0 {
+        high = m0_s;
+        m0 -= ((m0 + 126) >> 7) * 2;
+    } else if ones_count == 1 {
+        low = m0_s + 1;
+        high = low + m1_s;
+        m0 += ((m0 + 128) >> 7) * 5;
+        m1 -= ((m1 + 62) >> 6) * 2;
+    } else if ones_count == 2 {
+        low = m0_s + m1_s + 2;
+        high = low + m2_s;
+        m0 += ((m0 + 128) >> 7) * 5;
+        m1 += ((m1 + 64) >> 6) * 5;
+        m2 -= ((m2 + 30) >> 5) * 2;
+    } else {
+        low = m0_s + m1_s + m2_s + 3 + (ones_count - 3) * (m2_s + 1);
+        high = low + m2_s;
+        m0 += ((m0 + 128) >> 7) * 5;
+        m1 += ((m1 + 64) >> 6) * 5;
+        m2 += ((m2 + 32) >> 5) * 5;
+    }
+
+    var mag: u32 = low;
+    if high > low {
+        let max_code = high - low;
+        let bc = wv_bit_length_u32(max_code);
+        let extra: u32 = ((1 as u32) << (bc as! u32)) - max_code - 1;
+        var code: u32 = 0;
+        if bc > 1 {
+            let nbits = bc - 1;
+            if bcnt < nbits {
+                wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                guard bcnt >= nbits else { return false; }
+            }
+            let mask: u64 = ((1 as u64) << (nbits as! u64)) - 1;
+            code = (bbuf & mask) as! u32;
+            bbuf >>= (nbits as! u64);
+            bcnt -= nbits;
+        }
+        if code >= extra {
+            if bcnt == 0 {
+                wv_refill_local(src, lim, bpos, bbuf, bcnt);
+                guard bcnt > 0 else { return false; }
+            }
+            let b = (bbuf & 1) as! u32;
+            bbuf >>= 1;
+            bcnt -= 1;
+            code = (code << 1) + b - extra;
+        }
+        mag = low + code;
+    }
+
+    if bcnt == 0 {
+        wv_refill_local(src, lim, bpos, bbuf, bcnt);
+        guard bcnt > 0 else { return false; }
+    }
+    let sgn = bbuf & 1;
+    bbuf >>= 1;
+    bcnt -= 1;
+    let res_u: u32 = if sgn != 0 { (0 - mag) - 1 } else { mag };
+    out_val = res_u as! i32;
+    return true;
+}
+
+// Batch-decodes `n` lossless residual frames into `s0`/`s1`.
+fn wv_decode_words_batch_lossless(
+    blk: WvBlockState&,
+    src: const u8[:],
+    n:   i64,
+    s0:  i32[:],
+    s1:  i32[:],
+) -> bool {
+    guard n >= 0 && n <= s0.len && n <= s1.len else { return false; }
+    let nch: i64 = blk.hdr.coded_channels;
+    let lim = min(blk.br.end_pos, src.len);
+    var bpos = blk.br.byte_pos;
+    var bbuf = blk.br.bit_buf;
+    var bcnt = blk.br.bit_count;
+    var zrun = blk.zeros_run;
+    var skip_zr = blk.skip_zero_run;
+    var hzero = blk.holding_zero;
+    var hone = blk.holding_one;
+    var m00 = blk.med0[0]; var m01 = blk.med0[1]; var m02 = blk.med0[2];
+    var m10 = blk.med1[0]; var m11 = blk.med1[1]; var m12 = blk.med1[2];
+
+    defer {
+        blk.br.byte_pos = bpos;
+        blk.br.bit_buf = bbuf;
+        blk.br.bit_count = bcnt;
+        blk.zeros_run = zrun;
+        blk.skip_zero_run = skip_zr;
+        blk.holding_zero = hzero;
+        blk.holding_one = hone;
+        blk.med0[0] = m00; blk.med0[1] = m01; blk.med0[2] = m02;
+        blk.med1[0] = m10; blk.med1[1] = m11; blk.med1[2] = m12;
+    }
+
+    if nch == 1 {
+        for f in n {
+            var v0: i32 = 0;
+            guard wv_decode_word_lossless_local(blk, src, lim, bpos, bbuf, bcnt, zrun, skip_zr, hzero, hone, m00, m01, m02, 0, 1, v0) else {
+                return false;
+            }
+            s0[f] = v0;
+        }
+        return true;
+    }
+
+    for f in n {
+        if zrun >= 2 {
+            s0[f] = 0;
+            s1[f] = 0;
+            zrun -= 2;
+            if zrun == 0 {
+                skip_zr = true;
+            }
+            continue;
+        }
+        var v0: i32 = 0;
+        var v1: i32 = 0;
+        guard wv_decode_word_lossless_local(blk, src, lim, bpos, bbuf, bcnt, zrun, skip_zr, hzero, hone, m00, m01, m02, m10, 2, v0) else {
+            return false;
+        }
+        guard wv_decode_word_lossless_local(blk, src, lim, bpos, bbuf, bcnt, zrun, skip_zr, hzero, hone, m10, m11, m12, m00, 2, v1) else {
+            return false;
+        }
+        if zrun > 0 {
+            m00 = 0; m01 = 0; m02 = 0;
+            m10 = 0; m11 = 0; m12 = 0;
+        }
+        s0[f] = v0;
+        s1[f] = v1;
+    }
+    return true;
+}
+
+// Pass-outer batch decorrelation for mono frames (`n <= 256`).
+checkfree fn wv_decorr_batch_mono(blk: WvBlockState&, s0: i32[:], n: i64, start_s_idx: i64) {
+    guard n >= 0 && n <= s0.len && blk.num_passes >= 0 && blk.num_passes <= WV_MAX_DECORR_PASSES else { return; }
+    var p_idx = blk.num_passes - 1;
+    while p_idx >= 0 {
+        guard p_idx < blk.passes.len else { break; }
+        let p .= blk.passes[p_idx];
+        let t:  i64 = p.term;
+        let dl: i32 = p.delta;
+        var w0 = p.weight[0];
+        if t == 18 {
+            var h0a = p.hist0[0];
+            var h0b = p.hist0[1];
+            for i in n {
+                let v0 = s0[i];
+                let pred = ((3 * (h0a as i64) - h0b) >> 1) as! i32;
+                let sam = ((v0 as i64) + wv_apply_weight(w0, pred)) as! i32;
+                w0 = wv_update_weight(w0, dl, pred, v0, false);
+                h0b = h0a;
+                h0a = sam;
+                s0[i] = sam;
+            }
+            p.hist0[0] = h0a;
+            p.hist0[1] = h0b;
+        } else if t == 17 {
+            var h0a = p.hist0[0];
+            var h0b = p.hist0[1];
+            for i in n {
+                let v0 = s0[i];
+                let pred = (2 * (h0a as i64) - h0b) as! i32;
+                let sam = ((v0 as i64) + wv_apply_weight(w0, pred)) as! i32;
+                w0 = wv_update_weight(w0, dl, pred, v0, false);
+                h0b = h0a;
+                h0a = sam;
+                s0[i] = sam;
+            }
+            p.hist0[0] = h0a;
+            p.hist0[1] = h0b;
+        } else if t >= 1 && t <= 8 {
+            var h0: i32[8] = [0; 8];
+            for k in 8 { h0[k] = p.hist0[k]; }
+            for i in n {
+                let cur = start_s_idx + i;
+                let prev_idx = (cur - t) & 7;
+                let m_idx = cur & 7;
+                let v0 = s0[i];
+                let pred = h0[prev_idx];
+                let sam = ((v0 as i64) + wv_apply_weight(w0, pred)) as! i32;
+                w0 = wv_update_weight(w0, dl, pred, v0, false);
+                h0[m_idx] = sam;
+                s0[i] = sam;
+            }
+            for k in 8 { p.hist0[k] = h0[k]; }
+        }
+        p.weight[0] = w0;
+        p_idx -= 1;
+    }
+}
+
+// Pass-outer batch decorrelation for stereo frames (`n <= 256`).
+checkfree fn wv_decorr_batch_stereo(blk: WvBlockState&, s0: i32[:], s1: i32[:], n: i64, start_s_idx: i64) {
+    guard n >= 0 && n <= s0.len && n <= s1.len && blk.num_passes >= 0 && blk.num_passes <= WV_MAX_DECORR_PASSES else {
+        return;
+    }
+    var p_idx = blk.num_passes - 1;
+    while p_idx >= 0 {
+        guard p_idx < blk.passes.len else { break; }
+        let p .= blk.passes[p_idx];
+        let t:  i64 = p.term;
+        let dl: i32 = p.delta;
+        var w0 = p.weight[0];
+        var w1 = p.weight[1];
+        if t == 18 {
+            var h0a = p.hist0[0]; var h0b = p.hist0[1];
+            var h1a = p.hist1[0]; var h1b = p.hist1[1];
+            for i in n {
+                let v0 = s0[i];
+                let pr0 = ((3 * (h0a as i64) - h0b) >> 1) as! i32;
+                let o0 = ((v0 as i64) + wv_apply_weight(w0, pr0)) as! i32;
+                w0 = wv_update_weight(w0, dl, pr0, v0, false);
+                h0b = h0a; h0a = o0; s0[i] = o0;
+
+                let v1 = s1[i];
+                let pr1 = ((3 * (h1a as i64) - h1b) >> 1) as! i32;
+                let o1 = ((v1 as i64) + wv_apply_weight(w1, pr1)) as! i32;
+                w1 = wv_update_weight(w1, dl, pr1, v1, false);
+                h1b = h1a; h1a = o1; s1[i] = o1;
+            }
+            p.hist0[0] = h0a; p.hist0[1] = h0b;
+            p.hist1[0] = h1a; p.hist1[1] = h1b;
+        } else if t == 17 {
+            var h0a = p.hist0[0]; var h0b = p.hist0[1];
+            var h1a = p.hist1[0]; var h1b = p.hist1[1];
+            for i in n {
+                let v0 = s0[i];
+                let pr0 = (2 * (h0a as i64) - h0b) as! i32;
+                let o0 = ((v0 as i64) + wv_apply_weight(w0, pr0)) as! i32;
+                w0 = wv_update_weight(w0, dl, pr0, v0, false);
+                h0b = h0a; h0a = o0; s0[i] = o0;
+
+                let v1 = s1[i];
+                let pr1 = (2 * (h1a as i64) - h1b) as! i32;
+                let o1 = ((v1 as i64) + wv_apply_weight(w1, pr1)) as! i32;
+                w1 = wv_update_weight(w1, dl, pr1, v1, false);
+                h1b = h1a; h1a = o1; s1[i] = o1;
+            }
+            p.hist0[0] = h0a; p.hist0[1] = h0b;
+            p.hist1[0] = h1a; p.hist1[1] = h1b;
+        } else if t >= 1 && t <= 8 {
+            var h0: i32[8] = [0; 8];
+            var h1: i32[8] = [0; 8];
+            for k in 8 { h0[k] = p.hist0[k]; h1[k] = p.hist1[k]; }
+            for i in n {
+                let cur = start_s_idx + i;
+                let prev_idx = (cur - t) & 7;
+                let m_idx = cur & 7;
+
+                let v0 = s0[i];
+                let pr0 = h0[prev_idx];
+                let o0 = ((v0 as i64) + wv_apply_weight(w0, pr0)) as! i32;
+                w0 = wv_update_weight(w0, dl, pr0, v0, false);
+                h0[m_idx] = o0; s0[i] = o0;
+
+                let v1 = s1[i];
+                let pr1 = h1[prev_idx];
+                let o1 = ((v1 as i64) + wv_apply_weight(w1, pr1)) as! i32;
+                w1 = wv_update_weight(w1, dl, pr1, v1, false);
+                h1[m_idx] = o1; s1[i] = o1;
+            }
+            for k in 8 { p.hist0[k] = h0[k]; p.hist1[k] = h1[k]; }
+        } else if t == -1 {
+            var h00 = p.hist0[0];
+            for i in n {
+                let v0 = s0[i];
+                let v1 = s1[i];
+                let o0 = ((v0 as i64) + wv_apply_weight(w0, h00)) as! i32;
+                w0 = wv_update_weight(w0, dl, h00, v0, true);
+                let o1 = ((v1 as i64) + wv_apply_weight(w1, o0)) as! i32;
+                w1 = wv_update_weight(w1, dl, o0, v1, true);
+                h00 = o1;
+                s0[i] = o0;
+                s1[i] = o1;
+            }
+            p.hist0[0] = h00;
+        } else if t == -2 {
+            var h10 = p.hist1[0];
+            for i in n {
+                let v0 = s0[i];
+                let v1 = s1[i];
+                let o1 = ((v1 as i64) + wv_apply_weight(w1, h10)) as! i32;
+                w1 = wv_update_weight(w1, dl, h10, v1, true);
+                let o0 = ((v0 as i64) + wv_apply_weight(w0, o1)) as! i32;
+                w0 = wv_update_weight(w0, dl, o1, v0, true);
+                h10 = o0;
+                s0[i] = o0;
+                s1[i] = o1;
+            }
+            p.hist1[0] = h10;
+        } else if t == -3 {
+            var h00 = p.hist0[0];
+            var h10 = p.hist1[0];
+            for i in n {
+                let v0 = s0[i];
+                let v1 = s1[i];
+                let o0 = ((v0 as i64) + wv_apply_weight(w0, h00)) as! i32;
+                w0 = wv_update_weight(w0, dl, h00, v0, true);
+                let o1 = ((v1 as i64) + wv_apply_weight(w1, h10)) as! i32;
+                w1 = wv_update_weight(w1, dl, h10, v1, true);
+                h00 = o1;
+                h10 = o0;
+                s0[i] = o0;
+                s1[i] = o1;
+            }
+            p.hist0[0] = h00;
+            p.hist1[0] = h10;
+        }
+        p.weight[0] = w0;
+        p.weight[1] = w1;
+        p_idx -= 1;
+    }
+}
+
+// Finalizes joint-stereo unmix, CRC32, shift, and `f32` conversion for a lossless batch (`n <= 256`).
+checkfree fn wv_finalize_batch_f32(
+    blk:     WvBlockState&,
+    s0:      const i32[:],
+    s1:      const i32[:],
+    n:       i64,
+    out_f32: f32[:],
+) {
+    let blk_ch: i64 = blk.hdr.block_channels;
+    guard n >= 0 && n <= s0.len && n <= s1.len && blk_ch > 0 && n * blk_ch <= out_f32.len else { return; }
+    let bps = blk.hdr.bytes_per_samp;
+    let shift = blk.hdr.shift;
+    let scale: f32 = if bps == 1 {
+        1.0 / 128.0
+    } else if bps == 2 {
+        1.0 / 32768.0
+    } else if bps == 3 {
+        1.0 / 8388608.0
+    } else {
+        1.0 / 2147483648.0
+    };
+    var crc = blk.crc_acc;
+
+    if blk.hdr.coded_channels == 1 {
+        if blk_ch == 1 {
+            guard n <= out_f32.len else { return; }
+            for i in n {
+                var v0 = s0[i];
+                crc = crc * 3 + (v0 as! u32);
+                if shift > 0 { v0 = ((v0 as! u32) << shift) as! i32; }
+                out_f32[i] = if bps <= 3 { v0 * scale } else { (v0 * (1.0 / 2147483648.0)) as f32 };
+            }
+        } else if blk_ch == 2 {
+            guard n * 2 <= out_f32.len else { return; }
+            for i in n {
+                var v0 = s0[i];
+                crc = crc * 3 + (v0 as! u32);
+                if shift > 0 { v0 = ((v0 as! u32) << shift) as! i32; }
+                let fv: f32 = if bps <= 3 { v0 * scale } else { (v0 * (1.0 / 2147483648.0)) as f32 };
+                out_f32[i * 2] = fv;
+                out_f32[i * 2 + 1] = fv;
+            }
+        }
+        blk.crc_acc = crc;
+        return;
+    }
+
+    guard blk_ch == 2 && n * 2 <= out_f32.len else { return; }
+    let is_js = blk.hdr.is_joint_stereo;
+    for i in n {
+        var v0 = s0[i];
+        var v1 = s1[i];
+        if is_js {
+            v1 = ((v1 as i64) - (v0 >> 1)) as! i32;
+            v0 = ((v0 as i64) + v1) as! i32;
+        }
+        crc = crc * 3 + (v0 as! u32);
+        crc = crc * 3 + (v1 as! u32);
+        if shift > 0 {
+            v0 = ((v0 as! u32) << shift) as! i32;
+            v1 = ((v1 as! u32) << shift) as! i32;
+        }
+        if bps <= 3 {
+            out_f32[i * 2] = v0 * scale;
+            out_f32[i * 2 + 1] = v1 * scale;
+        } else {
+            out_f32[i * 2] = (v0 * (1.0 / 2147483648.0)) as f32;
+            out_f32[i * 2 + 1] = (v1 * (1.0 / 2147483648.0)) as f32;
+        }
+    }
+    blk.crc_acc = crc;
+}
+
+// Finalizes joint-stereo unmix, CRC32, and float32 reconstruction for a batch (`n <= 256`).
+fn wv_finalize_batch_float(
+    blk:     WvBlockState&,
+    src:     const u8[:],
+    s0:      const i32[:],
+    s1:      const i32[:],
+    n:       i64,
+    out_f32: f32[:],
+) -> bool {
+    let blk_ch: i64 = blk.hdr.block_channels;
+    guard n >= 0 && n <= s0.len && n <= s1.len && blk_ch > 0 && n * blk_ch <= out_f32.len else { return false; }
+    var crc = blk.crc_acc;
+
+    if blk.hdr.coded_channels == 1 {
+        if blk_ch == 1 {
+            guard n <= out_f32.len else { return false; }
+            for i in n {
+                let v0 = s0[i];
+                crc = crc * 3 + (v0 as! u32);
+                let f0, ok0 = wv_reconstruct_float(blk, src, v0);
+                guard ok0 else { return false; }
+                out_f32[i] = f0;
+            }
+        } else if blk_ch == 2 {
+            guard n * 2 <= out_f32.len else { return false; }
+            for i in n {
+                let v0 = s0[i];
+                crc = crc * 3 + (v0 as! u32);
+                let f0, ok0 = wv_reconstruct_float(blk, src, v0);
+                guard ok0 else { return false; }
+                out_f32[i * 2] = f0;
+                out_f32[i * 2 + 1] = f0;
+            }
+        }
+        blk.crc_acc = crc;
+        return true;
+    }
+
+    guard blk_ch == 2 && n * 2 <= out_f32.len else { return false; }
+    let is_js = blk.hdr.is_joint_stereo;
+    for i in n {
+        var v0 = s0[i];
+        var v1 = s1[i];
+        if is_js {
+            v1 = ((v1 as i64) - (v0 >> 1)) as! i32;
+            v0 = ((v0 as i64) + v1) as! i32;
+        }
+        crc = crc * 3 + (v0 as! u32);
+        crc = crc * 3 + (v1 as! u32);
+        let f0, ok0 = wv_reconstruct_float(blk, src, v0);
+        guard ok0 else { return false; }
+        let f1, ok1 = wv_reconstruct_float(blk, src, v1);
+        guard ok1 else { return false; }
+        out_f32[i * 2] = f0;
+        out_f32[i * 2 + 1] = f1;
+    }
+    blk.crc_acc = crc;
+    return true;
+}
+
 fn wv_emit_samples_f32(dec: WavPackDecoder&, src: const u8[:], frames_to_do: i64, out_f32: f32[:]) -> CodecError {
     let total_ch: i64 = dec.channels;
     guard out_f32.len >= frames_to_do * total_ch else {
         return CodecError.OutputBufferTooSmall;
+    }
+
+    if dec.num_blocks == 1 {
+        let blk .= dec.blocks[0];
+        if !blk.hdr.is_hybrid && !blk.hdr.is_int32 && blk.has_wv_bs {
+            let blk_ch: i64 = blk.hdr.block_channels;
+            if blk_ch == total_ch && (blk_ch == 1 || blk_ch == 2) {
+                var s0: i32[WV_BATCH_FRAMES] = [0; WV_BATCH_FRAMES];
+                var s1: i32[WV_BATCH_FRAMES] = [0; WV_BATCH_FRAMES];
+                var done:  i64 = 0;
+                var s_idx: i64 = dec.frame_sample_pos;
+                while done < frames_to_do {
+                    let chunk = min(WV_BATCH_FRAMES, frames_to_do - done);
+                    guard wv_decode_words_batch_lossless(blk, src, chunk, s0[..], s1[..]) else {
+                        return CodecError.CorruptedBitstream;
+                    }
+                    if blk.hdr.coded_channels == 1 {
+                        wv_decorr_batch_mono(blk, s0[..], chunk, s_idx);
+                    } else {
+                        wv_decorr_batch_stereo(blk, s0[..], s1[..], chunk, s_idx);
+                    }
+                    let out_off = done * total_ch;
+                    if blk.hdr.is_float {
+                        guard wv_finalize_batch_float(blk, src, s0[..], s1[..], chunk, out_f32[out_off..out_off + chunk * total_ch]) else {
+                            return CodecError.CorruptedBitstream;
+                        }
+                    } else {
+                        wv_finalize_batch_f32(blk, s0[..], s1[..], chunk, out_f32[out_off..out_off + chunk * total_ch]);
+                    }
+                    s_idx += chunk;
+                    done += chunk;
+                }
+                blk.sample_idx = s_idx;
+                if s_idx == dec.frame_samples {
+                    guard blk.crc_acc == blk.hdr.crc else {
+                        return CodecError.ChecksumMismatch;
+                    }
+                }
+                dec.frame_sample_pos += frames_to_do;
+                return CodecError.None;
+            }
+        }
     }
 
     var ch_off: i64 = 0;
