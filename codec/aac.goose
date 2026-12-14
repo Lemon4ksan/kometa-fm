@@ -1528,7 +1528,7 @@ inline fn aac_huff_decode_regs(
             bcnt = br.bit_count;
         }
     }
-    if bcnt >= 9 && root_lut.len >= 512 {
+    if bcnt >= 9 {
         let idx = ((bbuf >> 55) as! i64) & 511;
         let entry = root_lut[idx];
         if (entry & 0x80000000) == 0 {
@@ -1621,19 +1621,56 @@ fn aac_parse_ics_info(
     return CodecError.None;
 }
 
-// Parses `section_data()` (ISO 14496-3 Table 4.46) into `ics.sfb_cb`.
-fn aac_parse_section_data(br: BitReader&, src: const u8[:], ics: AacIcsState&) -> CodecError {
+// Parses `section_data()` (ISO 14496-3 Table 4.46) into `ics.sfb_cb` (`checkfree`).
+checkfree fn aac_parse_section_data(br: BitReader&, src: const u8[:], ics: AacIcsState&) -> CodecError {
+    let ng = ics.num_window_groups;
+    let msfb = ics.max_sfb;
+    guard ng >= 0 && ng <= 8 && msfb >= 0 && msfb <= 51 else { return CodecError.CorruptedBitstream; }
+    let sfb_cb = ics.sfb_cb[..];
+    guard sfb_cb.len >= 416 else { return CodecError.CorruptedBitstream; }
+
     let is_short = ics.window_seq == AAC_WIN_EIGHT_SHORT;
     let sect_bits: i32 = if is_short { 3 } else { 5 };
-    let esc_val:   u32 = ((1 as u32) << (sect_bits as! u32)) - 1;
+    let sb_u64 = sect_bits as! u64;
+    let sb_shift = (64 - sect_bits) as! u64;
+    let esc_val: u32 = ((1 as u32) << (sect_bits as! u32)) - 1;
     ics.has_is = false;
 
-    for g in ics.num_window_groups {
+    var bpos = br.byte_pos;
+    var bbuf = br.bit_buf;
+    var bcnt = br.bit_count;
+    defer {
+        br.byte_pos = bpos;
+        br.bit_buf = bbuf;
+        br.bit_count = bcnt;
+    }
+
+    for g in ng {
         let g_off = g * 52;
         var k: i64 = 0;
-        while k < ics.max_sfb {
-            let cb, ok_cb = br.read_u32(src, 4);
-            guard ok_cb else { return CodecError.CorruptedBitstream; }
+        while k < msfb {
+            if bcnt < 20 {
+                let bp = bpos;
+                if bp >= 0 && bp < src.len - 3 {
+                    let word: u64 = ((src[bp] as u64) << 24) | ((src[bp + 1] as u64) << 16) |
+                        ((src[bp + 2] as u64) << 8) | src[bp + 3];
+                    bbuf |= word << ((32 - bcnt) as! u64);
+                    bcnt += 32;
+                    bpos = bp + 4;
+                } else {
+                    br.byte_pos = bpos;
+                    br.bit_buf = bbuf;
+                    br.bit_count = bcnt;
+                    br.refill(src);
+                    bpos = br.byte_pos;
+                    bbuf = br.bit_buf;
+                    bcnt = br.bit_count;
+                }
+            }
+            guard bcnt >= 4 else { return CodecError.CorruptedBitstream; }
+            let cb = (bbuf >> 60) as! u32;
+            bbuf <<= 4;
+            bcnt -= 4;
             guard cb != AAC_HCB_RESERVED else { return CodecError.InvalidHuffmanCode; }
             if cb == AAC_HCB_INTENSITY || cb == AAC_HCB_INTENSITY2 {
                 ics.has_is = true;
@@ -1641,18 +1678,35 @@ fn aac_parse_section_data(br: BitReader&, src: const u8[:], ics: AacIcsState&) -
 
             var sect_len: i64 = 0;
             loop {
-                let incr, ok_i = br.read_u32(src, sect_bits);
-                guard ok_i else { return CodecError.CorruptedBitstream; }
+                if bcnt < sect_bits {
+                    br.byte_pos = bpos;
+                    br.bit_buf = bbuf;
+                    br.bit_count = bcnt;
+                    br.refill(src);
+                    bpos = br.byte_pos;
+                    bbuf = br.bit_buf;
+                    bcnt = br.bit_count;
+                    guard bcnt >= sect_bits else { return CodecError.CorruptedBitstream; }
+                }
+                let incr = (bbuf >> sb_shift) as! u32;
+                bbuf <<= sb_u64;
+                bcnt -= sect_bits;
                 sect_len += incr;
-                guard k + sect_len <= ics.max_sfb else { return CodecError.CorruptedBitstream; }
+                guard k + sect_len <= msfb else { return CodecError.CorruptedBitstream; }
                 if incr < esc_val {
                     break;
                 }
             }
             let sect_end = k + sect_len;
+            let sfb_lo = g_off + k;
+            let sfb_hi = g_off + sect_end;
+            guard sfb_lo >= 0 && sfb_hi >= sfb_lo && sfb_hi <= sfb_cb.len else {
+                return CodecError.CorruptedBitstream;
+            }
             let cb_u8 = cb as! u8;
-            for sfb in k..sect_end {
-                ics.sfb_cb[g_off + sfb] = cb_u8;
+            let cb_s = sfb_cb[sfb_lo..sfb_hi];
+            for si in cb_s.len {
+                cb_s[si] = cb_u8;
             }
             k = sect_end;
         }
@@ -1667,8 +1721,8 @@ checkfree fn aac_parse_scalefactors(br: BitReader&, src: const u8[:], ics: AacIc
     guard ng >= 0 && ng <= 8 && msfb >= 0 && msfb <= 51 else { return CodecError.CorruptedBitstream; }
     let sfb_cb = ics.sfb_cb[..];
     let sfs = ics.sf[..];
-    guard sfb_cb.len >= 416 && sfs.len >= 416 else { return CodecError.CorruptedBitstream; }
     let sf_lut = AAC_HUFF_LUT[0..512];
+    guard sfb_cb.len >= 416 && sfs.len >= 416 && sf_lut.len >= 512 else { return CodecError.CorruptedBitstream; }
 
     var bpos = br.byte_pos;
     var bbuf = br.bit_buf;
@@ -2022,6 +2076,7 @@ fn aac_decode_spectral_data(
 }
 
 // Fused `spectral_data()` + inverse quantizer + PNS synthesizer for `!ics.pulse.present` frames.
+// Returns `max_nz` (`0` if all zero, `s1` upper bound on long frames, or `1024` on short/error paths).
 checkfree fn aac_decode_spectrum_and_dequant(
     br:      BitReader&,
     src:     const u8[:],
@@ -2030,11 +2085,11 @@ checkfree fn aac_decode_spectrum_and_dequant(
     ics:     const AacIcsState&,
     spec:    f32[:],
     pns_rng: u32&,
-) -> bool, CodecError {
+) -> i64, CodecError {
     let frame_len: i64 = if is_960 { AAC_960_SAMPLES } else { AAC_FRAME_SAMPLES };
     let short_len: i64 = if is_960 { AAC_SHORT_960_SAMPLES } else { AAC_SHORT_SAMPLES };
     guard sr_idx >= 0 && sr_idx < 13 && spec.len >= frame_len else {
-        return true, CodecError.CorruptedBitstream;
+        return 1024, CodecError.CorruptedBitstream;
     }
     let ng = ics.num_window_groups;
     let msfb = ics.max_sfb;
@@ -2042,16 +2097,16 @@ checkfree fn aac_decode_spectrum_and_dequant(
     let sfb_cb = ics.sfb_cb[..];
     let sfs = ics.sf[..];
     guard ng >= 0 && ng <= 8 && ng <= grp_len.len && msfb >= 0 && msfb <= 51 else {
-        return true, CodecError.CorruptedBitstream;
+        return 1024, CodecError.CorruptedBitstream;
     }
     guard sfb_cb.len >= 416 && sfs.len >= 416 else {
-        return true, CodecError.CorruptedBitstream;
+        return 1024, CodecError.CorruptedBitstream;
     }
     aac_zero_f32(spec, frame_len);
     let is_short = ics.window_seq == AAC_WIN_EIGHT_SHORT;
     let win_samples: i64 = if is_short { short_len } else { frame_len };
     guard win_samples >= 0 && win_samples <= frame_len else {
-        return true, CodecError.CorruptedBitstream;
+        return 1024, CodecError.CorruptedBitstream;
     }
     let swb_base: i64 = if is_short { sr_idx * 16 } else { sr_idx * 52 };
     let swb_tab = if is_short {
@@ -2071,13 +2126,13 @@ checkfree fn aac_decode_spectrum_and_dequant(
         br.bit_count = bcnt;
     }
 
-    var any_nz = false;
+    var max_nz: i64 = 0;
     var rng = pns_rng;
     var win_base: i64 = 0;
     for g in ng {
         let g_off = g * 52;
         let glen: i64 = grp_len[g];
-        guard glen >= 1 && win_base + glen <= 8 else { return true, CodecError.CorruptedBitstream; }
+        guard glen >= 1 && win_base + glen <= 8 else { return 1024, CodecError.CorruptedBitstream; }
 
         for sfb in msfb {
             let g_sfb = g_off + sfb;
@@ -2086,7 +2141,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
             guard g_sfb >= 0 && g_sfb < 416 &&
                   swb_i0 >= 0 && swb_i0 < swb_tab.len &&
                   swb_i1 >= 0 && swb_i1 < swb_tab.len else {
-                return true, CodecError.CorruptedBitstream;
+                return 1024, CodecError.CorruptedBitstream;
             }
             let cb = sfb_cb[g_sfb];
             if cb == AAC_HCB_ZERO || cb == AAC_HCB_INTENSITY || cb == AAC_HCB_INTENSITY2 {
@@ -2095,16 +2150,17 @@ checkfree fn aac_decode_spectrum_and_dequant(
             let s0: i64 = swb_tab[swb_i0];
             let s1: i64 = swb_tab[swb_i1];
             guard s0 >= 0 && s0 <= s1 && s1 <= win_samples else {
-                return true, CodecError.CorruptedBitstream;
+                return 1024, CodecError.CorruptedBitstream;
             }
-            let sf_val: i32 = sfs[g_sfb];
+            let band_hi: i64 = if is_short { 1024 } else { s1 };
+            let sf_val:  i32 = sfs[g_sfb];
             if cb == AAC_HCB_NOISE {
-                any_nz = true;
+                if band_hi > max_nz { max_nz = band_hi; }
                 let gain = aac_gain_pow2(sf_val - 60);
                 for w in glen {
                     let lo = (win_base + w) * short_len + s0;
                     let hi = lo + (s1 - s0);
-                    guard lo >= 0 && hi >= lo && hi <= spec.len else { return true, CodecError.CorruptedBitstream; }
+                    guard lo >= 0 && hi >= lo && hi <= spec.len else { return 1024, CodecError.CorruptedBitstream; }
                     let sp_band = spec[lo..hi];
                     var energy: f32 = 0.0;
                     for k in sp_band.len {
@@ -2120,13 +2176,14 @@ checkfree fn aac_decode_spectrum_and_dequant(
                 }
                 continue;
             }
-            guard cb >= 1 && cb <= 11 else { return true, CodecError.InvalidHuffmanCode; }
+            guard cb >= 1 && cb <= 11 else { return 1024, CodecError.InvalidHuffmanCode; }
             let root_off: i64 = AAC_HUFF_ROOT_OFF[cb];
             let root_end = root_off + 512;
             guard root_off >= 0 && root_end >= root_off && root_end <= AAC_HUFF_LUT.len else {
-                return true, CodecError.InvalidHuffmanCode;
+                return 1024, CodecError.InvalidHuffmanCode;
             }
             let root_lut = AAC_HUFF_LUT[root_off..root_end];
+            guard root_lut.len >= 512 else { return 1024, CodecError.InvalidHuffmanCode; }
             let gain = aac_gain_pow2(sf_val - 160);
             let ngain = -gain;
 
@@ -2134,10 +2191,10 @@ checkfree fn aac_decode_spectrum_and_dequant(
                 let win_off = (win_base + w) * short_len;
                 let win_end = win_off + win_samples;
                 guard win_off >= 0 && win_end >= win_off && win_end <= spec.len else {
-                    return true, CodecError.CorruptedBitstream;
+                    return 1024, CodecError.CorruptedBitstream;
                 }
                 let sp_win = spec[win_off..win_end];
-                guard s1 <= sp_win.len else { return true, CodecError.CorruptedBitstream; }
+                guard s1 <= sp_win.len else { return 1024, CodecError.CorruptedBitstream; }
                 let sp_band = sp_win[s0..s1];
                 if cb <= 2 {
                     let lut3: f32[4] = [ngain, 0.0, gain, 0.0];
@@ -2145,11 +2202,11 @@ checkfree fn aac_decode_spectrum_and_dequant(
                     for ki in k_cnt {
                         let k = ki * 4;
                         let ke = k + 4;
-                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return true, CodecError.CorruptedBitstream; }
+                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return 1024, CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode_regs(br, src, bpos, bbuf, bcnt, root_lut, root_off);
-                        guard p != AAC_HUFF_INVALID else { return true, CodecError.InvalidHuffmanCode; }
+                        guard p != AAC_HUFF_INVALID else { return 1024, CodecError.InvalidHuffmanCode; }
                         if p != 0x55 {
-                            any_nz = true;
+                            if band_hi > max_nz { max_nz = band_hi; }
                             let sw = sp_band[k..ke];
                             sw[0] = lut3[(p & 3) as! i64];
                             sw[1] = lut3[((p >> 2) & 3) as! i64];
@@ -2163,13 +2220,13 @@ checkfree fn aac_decode_spectrum_and_dequant(
                     for ki in k_cnt {
                         let k = ki * 4;
                         let ke = k + 4;
-                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return true, CodecError.CorruptedBitstream; }
+                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return 1024, CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode_regs(br, src, bpos, bbuf, bcnt, root_lut, root_off);
-                        guard p != AAC_HUFF_INVALID else { return true, CodecError.InvalidHuffmanCode; }
+                        guard p != AAC_HUFF_INVALID else { return 1024, CodecError.InvalidHuffmanCode; }
                         if p == 0 {
                             continue;
                         }
-                        any_nz = true;
+                        if band_hi > max_nz { max_nz = band_hi; }
                         let v0 = (p & 3) as! i64;
                         let v1 = ((p >> 2) & 3) as! i64;
                         let v2 = ((p >> 4) & 3) as! i64;
@@ -2215,7 +2272,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                             }
                         } else {
                             if v0 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 let neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
@@ -2223,7 +2280,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                                 sw[0] = if neg { -mv } else { mv };
                             }
                             if v1 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 let neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
@@ -2231,7 +2288,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                                 sw[1] = if neg { -mv } else { mv };
                             }
                             if v2 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 let neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
@@ -2239,7 +2296,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                                 sw[2] = if neg { -mv } else { mv };
                             }
                             if v3 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 let neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
@@ -2253,11 +2310,11 @@ checkfree fn aac_decode_spectrum_and_dequant(
                     for ki in k_cnt {
                         let k = ki * 2;
                         let ke = k + 2;
-                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return true, CodecError.CorruptedBitstream; }
+                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return 1024, CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode_regs(br, src, bpos, bbuf, bcnt, root_lut, root_off);
-                        guard p != AAC_HUFF_INVALID else { return true, CodecError.InvalidHuffmanCode; }
+                        guard p != AAC_HUFF_INVALID else { return 1024, CodecError.InvalidHuffmanCode; }
                         if p != 0x44 {
-                            any_nz = true;
+                            if band_hi > max_nz { max_nz = band_hi; }
                             let sw = sp_band[k..ke];
                             sw[0] = AAC_CB56_VAL[(p & 15) as! i64] * gain;
                             sw[1] = AAC_CB56_VAL[((p >> 4) & 15) as! i64] * gain;
@@ -2268,13 +2325,13 @@ checkfree fn aac_decode_spectrum_and_dequant(
                     for ki in k_cnt {
                         let k = ki * 2;
                         let ke = k + 2;
-                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return true, CodecError.CorruptedBitstream; }
+                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return 1024, CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode_regs(br, src, bpos, bbuf, bcnt, root_lut, root_off);
-                        guard p != AAC_HUFF_INVALID else { return true, CodecError.InvalidHuffmanCode; }
+                        guard p != AAC_HUFF_INVALID else { return 1024, CodecError.InvalidHuffmanCode; }
                         if p == 0 {
                             continue;
                         }
-                        any_nz = true;
+                        if band_hi > max_nz { max_nz = band_hi; }
                         let v0 = (p & 31) as! i32;
                         let v1 = ((p >> 5) & 31) as! i32;
                         if bcnt < 2 {
@@ -2302,14 +2359,14 @@ checkfree fn aac_decode_spectrum_and_dequant(
                             }
                         } else {
                             if v0 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 let neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
                                 sw[0] = AAC_POW43[v0 & 31] * (if neg { ngain } else { gain });
                             }
                             if v1 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 let neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
@@ -2322,13 +2379,13 @@ checkfree fn aac_decode_spectrum_and_dequant(
                     for ki in k_cnt {
                         let k = ki * 2;
                         let ke = k + 2;
-                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return true, CodecError.CorruptedBitstream; }
+                        guard k >= 0 && ke >= k && ke <= sp_band.len else { return 1024, CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode_regs(br, src, bpos, bbuf, bcnt, root_lut, root_off);
-                        guard p != AAC_HUFF_INVALID else { return true, CodecError.InvalidHuffmanCode; }
+                        guard p != AAC_HUFF_INVALID else { return 1024, CodecError.InvalidHuffmanCode; }
                         if p == 0 {
                             continue;
                         }
-                        any_nz = true;
+                        if band_hi > max_nz { max_nz = band_hi; }
                         var v0 = (p & 31) as! i32;
                         var v1 = ((p >> 5) & 31) as! i32;
                         var s0_neg = false;
@@ -2355,13 +2412,13 @@ checkfree fn aac_decode_spectrum_and_dequant(
                             }
                         } else {
                             if v0 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 s0_neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
                             }
                             if v1 != 0 {
-                                guard bcnt >= 1 else { return true, CodecError.CorruptedBitstream; }
+                                guard bcnt >= 1 else { return 1024, CodecError.CorruptedBitstream; }
                                 s1_neg = (bbuf as! i64) < 0;
                                 bbuf <<= 1;
                                 bcnt -= 1;
@@ -2373,12 +2430,12 @@ checkfree fn aac_decode_spectrum_and_dequant(
                             br.bit_count = bcnt;
                             if v0 == 16 {
                                 let esc = aac_read_escape(br, src);
-                                guard esc >= 0 else { return true, CodecError.InvalidHuffmanCode; }
+                                guard esc >= 0 else { return 1024, CodecError.InvalidHuffmanCode; }
                                 v0 = esc;
                             }
                             if v1 == 16 {
                                 let esc = aac_read_escape(br, src);
-                                guard esc >= 0 else { return true, CodecError.InvalidHuffmanCode; }
+                                guard esc >= 0 else { return 1024, CodecError.InvalidHuffmanCode; }
                                 v1 = esc;
                             }
                             bpos = br.byte_pos;
@@ -2401,7 +2458,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
         win_base += glen;
     }
     pns_rng = rng;
-    return any_nz, CodecError.None;
+    return max_nz, CodecError.None;
 }
 
 // Parses `individual_channel_stream()` headers and decodes + dequantizes into `spec` (using `quant` only if pulse data is present).
@@ -2415,51 +2472,51 @@ fn aac_decode_ics_spec(
     quant:         i32[:],
     spec:          f32[:],
     pns_rng:       u32&,
-) -> bool, CodecError {
+) -> i64, CodecError {
     let gg, ok0 = br.read_u32(src, 8);
-    guard ok0 else { return true, CodecError.CorruptedBitstream; }
+    guard ok0 else { return 1024, CodecError.CorruptedBitstream; }
     ics.global_gain = gg as! i32;
 
     if !common_window {
         let info_err = aac_parse_ics_info(br, src, sr_idx, is_960, ics);
         if !info_err.ok() {
-            return true, info_err;
+            return 1024, info_err;
         }
     }
 
     let sec_err = aac_parse_section_data(br, src, ics);
     if !sec_err.ok() {
-        return true, sec_err;
+        return 1024, sec_err;
     }
 
     let sf_err = aac_parse_scalefactors(br, src, ics);
     if !sf_err.ok() {
-        return true, sf_err;
+        return 1024, sf_err;
     }
 
     let pls_err = aac_parse_pulse_data(br, src, ics);
     if !pls_err.ok() {
-        return true, pls_err;
+        return 1024, pls_err;
     }
 
     let tns_err = aac_parse_tns_data(br, src, ics);
     if !tns_err.ok() {
-        return true, tns_err;
+        return 1024, tns_err;
     }
 
     let gain_ctrl, ok_gc = br.read_u32(src, 1);
-    guard ok_gc else { return true, CodecError.CorruptedBitstream; }
-    guard gain_ctrl == 0 else { return true, CodecError.UnsupportedFormat; }
+    guard ok_gc else { return 1024, CodecError.CorruptedBitstream; }
+    guard gain_ctrl == 0 else { return 1024, CodecError.UnsupportedFormat; }
 
     if !ics.pulse.present {
         return aac_decode_spectrum_and_dequant(br, src, sr_idx, is_960, ics, spec, pns_rng);
     }
     let serr = aac_decode_spectral_data(br, src, sr_idx, is_960, ics, quant);
-    if !serr.ok() { return true, serr; }
+    if !serr.ok() { return 1024, serr; }
     let perr = aac_apply_pulse(sr_idx, is_960, ics, quant);
-    if !perr.ok() { return true, perr; }
+    if !perr.ok() { return 1024, perr; }
     aac_requantize_channel(sr_idx, is_960, ics, quant, spec, pns_rng);
-    return true, CodecError.None;
+    return 1024, CodecError.None;
 }
 
 // Applies pulse offsets to quantized integer spectral bins (long blocks only).
@@ -3159,7 +3216,7 @@ checkfree fn aac_window_overlap_channel(
     out_pcm:        f32[:],
     ch:             i64,
     nch:            i64,
-    is_zero:        bool = false,
+    max_nz:         i64 = 1024,
 ) {
     let half_len:  i64 = if is_960 { AAC_960_SAMPLES } else { AAC_FRAME_SAMPLES };
     let full_len:  i64 = half_len * 2;
@@ -3174,7 +3231,7 @@ checkfree fn aac_window_overlap_channel(
     guard out_pcm.len >= req_out && out_pcm.len >= half_len else { return; }
 
     if !is_960 && window_seq == AAC_WIN_ONLY_LONG {
-        if is_zero {
+        if max_nz == 0 {
             if nch == 1 {
                 guard out_pcm.len >= 1024 else { return; }
                 for i in 1024 {
@@ -3197,7 +3254,7 @@ checkfree fn aac_window_overlap_channel(
         aac_imdct_2048_ola(
             spec,
             work_re, work_im,
-            lwin_prev, lwin_cur, overlap, out_pcm, ch, nch, prev_win_shape == cur_win_shape,
+            lwin_prev, lwin_cur, overlap, out_pcm, ch, nch, max_nz,
         );
         return;
     }
@@ -5990,24 +6047,24 @@ fn aac_decode_rdb(
     let sbr_samples:  i64  = core_samples * 2;
     let num_slots:    i64  = if is_960 { 30 } else { 32 };
 
-    var cur_sr_idx:        i64     = sr_idx_cfg;
-    var cur_channels:      u8      = channels_cfg;
-    var cur_ch_cfg:        u8      = ch_cfg_hint;
-    var ch_decoded:        i64     = 0;
-    var rng:               u32     = dec.pns_rng;
-    var has_pce_map:       bool    = false;
-    var pce_map:           u8[8]   = [0, 1, 2, 3, 4, 5, 6, 7];
-    var last_elem_valid:   bool    = false;
-    var last_elem_claimed: bool    = false;
-    var last_is_cpe:       bool    = false;
-    var last_ch_base:      i64     = 0;
-    var last_elem_idx:     i64     = 0;
-    var next_elem_idx:     i64     = 0;
-    var n_staged:          i64     = 0;
-    var stage_off:         i64     = 0;
-    var ch_work_local:     i8[8]   = [-1; 8];
-    var ch_sub_local:      u8[8]   = [0; 8];
-    var chan_nonzero:      bool[8] = [true; 8];
+    var cur_sr_idx:        i64    = sr_idx_cfg;
+    var cur_channels:      u8     = channels_cfg;
+    var cur_ch_cfg:        u8     = ch_cfg_hint;
+    var ch_decoded:        i64    = 0;
+    var rng:               u32    = dec.pns_rng;
+    var has_pce_map:       bool   = false;
+    var pce_map:           u8[8]  = [0, 1, 2, 3, 4, 5, 6, 7];
+    var last_elem_valid:   bool   = false;
+    var last_elem_claimed: bool   = false;
+    var last_is_cpe:       bool   = false;
+    var last_ch_base:      i64    = 0;
+    var last_elem_idx:     i64    = 0;
+    var next_elem_idx:     i64    = 0;
+    var n_staged:          i64    = 0;
+    var stage_off:         i64    = 0;
+    var ch_work_local:     i8[8]  = [-1; 8];
+    var ch_sub_local:      u8[8]  = [0; 8];
+    var chan_max_nz:       i64[8] = [1024; 8];
 
     loop {
         let id, ok_id = br.read_u32(src, 3);
@@ -6026,7 +6083,7 @@ fn aac_decode_rdb(
             let nz, err = aac_decode_ics_spec(br, src, cur_sr_idx, is_960, false, dec.ics0, dec.quant0[..], sp, rng);
             if !err.ok() { return err; }
             aac_apply_tns(cur_sr_idx, is_960, dec.ics0, sp);
-            chan_nonzero[ch_decoded] = nz || dec.ics0.tns.present;
+            chan_max_nz[ch_decoded] = if dec.ics0.tns.present { 1024 } else { nz };
             dec.chan_wseq[ch_decoded] = dec.ics0.window_seq;
             dec.chan_wshp[ch_decoded] = dec.ics0.window_shape;
             dec.chan_is_lfe[ch_decoded] = id == AAC_ID_LFE;
@@ -6093,8 +6150,8 @@ fn aac_decode_rdb(
             if !e0.ok() { return e0; }
             let nz1, e1 = aac_decode_ics_spec(br, src, cur_sr_idx, is_960, common_win, dec.ics1, dec.quant1[..], sp1, rng);
             if !e1.ok() { return e1; }
-            var c0_nz = nz0 || dec.ics0.tns.present;
-            var c1_nz = nz1 || dec.ics1.tns.present;
+            var c0_nz: i64 = if dec.ics0.tns.present { 1024 } else { nz0 };
+            var c1_nz: i64 = if dec.ics1.tns.present { 1024 } else { nz1 };
             if common_win {
                 aac_apply_ms_and_pns_corr(
                     cur_sr_idx, is_960, dec.ics0, dec.ics1, ms_mask_present, dec.ms_used[..], sp0, sp1,
@@ -6105,14 +6162,14 @@ fn aac_decode_rdb(
                     );
                 }
                 if ms_mask_present != 0 || dec.ics1.has_is {
-                    c0_nz = true;
-                    c1_nz = true;
+                    c0_nz = 1024;
+                    c1_nz = 1024;
                 }
             }
             aac_apply_tns(cur_sr_idx, is_960, dec.ics0, sp0);
             aac_apply_tns(cur_sr_idx, is_960, dec.ics1, sp1);
-            chan_nonzero[ch_decoded] = c0_nz;
-            chan_nonzero[ch_decoded + 1] = c1_nz;
+            chan_max_nz[ch_decoded] = c0_nz;
+            chan_max_nz[ch_decoded + 1] = c1_nz;
 
             dec.chan_wseq[ch_decoded] = dec.ics0.window_seq;
             dec.chan_wshp[ch_decoded] = dec.ics0.window_shape;
@@ -6367,7 +6424,7 @@ fn aac_decode_rdb(
                 let buf = dec.chan_spec[s_off..s_off + AAC_FRAME_SAMPLES];
                 let ovl = dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES];
                 if dec.chan_wseq[c] == AAC_WIN_ONLY_LONG {
-                    if !chan_nonzero[c] {
+                    if chan_max_nz[c] == 0 {
                         buf.copy_from(ovl);
                         for i in 1024 {
                             ovl[i] = 0.0;
@@ -6378,14 +6435,14 @@ fn aac_decode_rdb(
                         aac_imdct_2048_ola_inplace(
                             buf,
                             dec.work_re[..], dec.work_im[..],
-                            lwin_prev, lwin_cur, ovl, dec.prev_win_shape[c] == dec.chan_wshp[c],
+                            lwin_prev, lwin_cur, ovl, chan_max_nz[c],
                         );
                     }
                 } else {
                     aac_window_overlap_channel(
                         buf, false, dec.chan_wseq[c], dec.chan_wshp[c], dec.prev_win_shape[c],
                         dec.work_re[..], dec.work_im[..], dec.time_buf[..],
-                        ovl, dec.core_pcm[..], 0, 1, false,
+                        ovl, dec.core_pcm[..], 0, 1, chan_max_nz[c],
                     );
                     buf.copy_from(dec.core_pcm[0..AAC_FRAME_SAMPLES]);
                 }
@@ -6415,7 +6472,7 @@ fn aac_decode_rdb(
                     is_960, dec.chan_wseq[c], dec.chan_wshp[c], dec.prev_win_shape[c],
                     dec.work_re[..], dec.work_im[..], dec.time_buf[..],
                     dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES],
-                    out_pcm, pcm_ch, out_ch, !chan_nonzero[c],
+                    out_pcm, pcm_ch, out_ch, chan_max_nz[c],
                 );
                 dec.prev_win_shape[c] = dec.chan_wshp[c];
             }
@@ -6429,7 +6486,7 @@ fn aac_decode_rdb(
                 is_960, dec.chan_wseq[c], dec.chan_wshp[c], dec.prev_win_shape[c],
                 dec.work_re[..], dec.work_im[..], dec.time_buf[..],
                 dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES],
-                out_pcm, pcm_ch, out_ch, !chan_nonzero[c],
+                out_pcm, pcm_ch, out_ch, chan_max_nz[c],
             );
             dec.prev_win_shape[c] = dec.chan_wshp[c];
         }
