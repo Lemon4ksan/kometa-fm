@@ -675,68 +675,54 @@ fn opus_finalize_pcm(dec: OggOpusDecoder&, out_pcm: f32[:], total_frames: i64, o
     return total_frames;
 }
 
-// Decodes one raw RFC 6716 Opus packet (single-stream or mapping-family-1 multistream)
-// into interleaved 48 kHz SMPTE-ordered `out_pcm`, applying `output_gain` and `pre_skip`.
-fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) -> DecodeResult {
-    guard pkt.len >= 1 else {
-        return DecodeResult { err: CodecError.CorruptedBitstream };
+// Decodes multi-frame (`toc.count_code != 0`) single-stream Opus packets.
+fn opus_decode_single_multiframe(
+    dec:     OggOpusDecoder&,
+    ch:      i64,
+    pkt:     const u8[:],
+    out_pcm: f32[:],
+) -> DecodeResult {
+    var frame_offs: i64[48] = [0; 48];
+    var frame_lens: i64[48] = [0; 48];
+    let ptoc, n_frames, _, perr = opus_parse_packet_frames(pkt, false, frame_offs[..], frame_lens[..]);
+    if !perr.ok() {
+        return DecodeResult { err: perr };
     }
-    let ch: i64 = if dec.head.channels > 0 { dec.head.channels } else { 2 };
-
-    // Fast path for single-stream mapping-family-0 code-0 packets (>99% of streams):
-    // avoids zero-initializing 768 bytes of `frame_offs`/`frame_lens` arrays on stack.
-    if dec.head.mapping_family == 0 {
-        let toc = opus_parse_toc(pkt[0]);
-        if toc.count_code == 0 {
-            let ferr = opus_decode_single_frame(
-                dec.celt, dec.silk, ch, toc, pkt[1..pkt.len], out_pcm, dec.frame_scratch[..],
-            );
-            if !ferr.ok() {
-                return DecodeResult { err: ferr };
-            }
-            let kept = opus_finalize_pcm(dec, out_pcm, toc.frame_size, ch);
-            return DecodeResult {
-                bytes_consumed: pkt.len,
-                frames_written: kept,
-                err:            CodecError.None,
-            };
-        }
-
-        var frame_offs: i64[48] = [0; 48];
-        var frame_lens: i64[48] = [0; 48];
-        let ptoc, n_frames, _, perr = opus_parse_packet_frames(pkt, false, frame_offs[..], frame_lens[..]);
-        if !perr.ok() {
-            return DecodeResult { err: perr };
-        }
-        let total_frames = n_frames * ptoc.frame_size;
-        guard n_frames >= 0 && n_frames <= 48 && ptoc.frame_size >= 0 && total_frames >= 0 && out_pcm.len >= total_frames * ch else {
-            return DecodeResult { err: CodecError.OutputBufferTooSmall };
-        }
-        let step_s = ptoc.frame_size * ch;
-        for i in n_frames {
-            let f_off = frame_offs[i];
-            let f_len = frame_lens[i];
-            let dst_off = i * step_s;
-            guard f_off >= 0 && f_len >= 0 && f_off + f_len <= pkt.len && dst_off >= 0 && dst_off + step_s <= out_pcm.len else {
-                return DecodeResult { err: CodecError.CorruptedBitstream };
-            }
-            let ferr = opus_decode_single_frame(
-                dec.celt, dec.silk, ch, ptoc, pkt[f_off..f_off + f_len],
-                out_pcm[dst_off..dst_off + step_s], dec.frame_scratch[..],
-            );
-            if !ferr.ok() {
-                return DecodeResult { err: ferr };
-            }
-        }
-        let kept = opus_finalize_pcm(dec, out_pcm, total_frames, ch);
-        return DecodeResult {
-            bytes_consumed: pkt.len,
-            frames_written: kept,
-            err:            CodecError.None,
-        };
+    let total_frames = n_frames * ptoc.frame_size;
+    guard n_frames >= 0 && n_frames <= 48 && ptoc.frame_size >= 0 && total_frames >= 0 && out_pcm.len >= total_frames * ch else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
+    let step_s = ptoc.frame_size * ch;
+    for i in n_frames {
+        let f_off = frame_offs[i];
+        let f_len = frame_lens[i];
+        let dst_off = i * step_s;
+        guard f_off >= 0 && f_len >= 0 && f_off + f_len <= pkt.len && dst_off >= 0 && dst_off + step_s <= out_pcm.len else {
+            return DecodeResult { err: CodecError.CorruptedBitstream };
+        }
+        let ferr = opus_decode_single_frame(
+            dec.celt, dec.silk, ch, ptoc, pkt[f_off..f_off + f_len],
+            out_pcm[dst_off..dst_off + step_s], dec.frame_scratch[..],
+        );
+        if !ferr.ok() {
+            return DecodeResult { err: ferr };
+        }
+    }
+    let kept = opus_finalize_pcm(dec, out_pcm, total_frames, ch);
+    return DecodeResult {
+        bytes_consumed: pkt.len,
+        frames_written: kept,
+        err:            CodecError.None,
+    };
+}
 
-    // Mapping family 1: RFC 7845 multistream (up to 6 channels / streams) remapped to SMPTE order.
+// Decodes mapping-family-1 multistream Opus packets into SMPTE-ordered `out_pcm`.
+fn opus_decode_multistream_packet(
+    dec:     OggOpusDecoder&,
+    ch:      i64,
+    pkt:     const u8[:],
+    out_pcm: f32[:],
+) -> DecodeResult {
     let n_streams: i64 = dec.head.stream_count;
     let n_coupled: i64 = dec.head.coupled_count;
     guard n_streams >= 1 && n_streams <= OPUS_MAX_STREAMS && n_coupled <= n_streams && ch >= 1 && ch <= OPUS_MAX_CHANNELS else {
@@ -842,6 +828,36 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
         frames_written: kept,
         err:            CodecError.None,
     };
+}
+
+// Decodes one raw RFC 6716 Opus packet (single-stream or mapping-family-1 multistream)
+// into interleaved 48 kHz SMPTE-ordered `out_pcm`, applying `output_gain` and `pre_skip`.
+fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+    guard pkt.len >= 1 else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
+    let ch: i64 = if dec.head.channels > 0 { dec.head.channels } else { 2 };
+
+    if dec.head.mapping_family == 0 {
+        let toc = opus_parse_toc(pkt[0]);
+        if toc.count_code == 0 {
+            let ferr = opus_decode_single_frame(
+                dec.celt, dec.silk, ch, toc, pkt[1..pkt.len], out_pcm, dec.frame_scratch[..],
+            );
+            if !ferr.ok() {
+                return DecodeResult { err: ferr };
+            }
+            let kept = opus_finalize_pcm(dec, out_pcm, toc.frame_size, ch);
+            return DecodeResult {
+                bytes_consumed: pkt.len,
+                frames_written: kept,
+                err:            CodecError.None,
+            };
+        }
+        return opus_decode_single_multiframe(dec, ch, pkt, out_pcm);
+    }
+
+    return opus_decode_multistream_packet(dec, ch, pkt, out_pcm);
 }
 
 // Reads and decodes the next Ogg Opus audio packet, automatically trimming `pre_skip` samples.

@@ -2072,13 +2072,12 @@ checkfree fn celt_fft_radix3(re: f32[:], im: f32[:], n: i64) {
         re2[0] = z0r + c3 * t0r + s3 * d0i;
         im2[0] = z0i + c3 * t0i - s3 * d0r;
 
-        for k in 1..5 {
-            let t1 = k * 32;
-            let t2 = k * 64;
-            let w1r = CELT_FFT_TWIDDLES_RE[t1];
-            let w1i = CELT_FFT_TWIDDLES_IM[t1];
-            let w2r = CELT_FFT_TWIDDLES_RE[t2];
-            let w2i = CELT_FFT_TWIDDLES_IM[t2];
+        for j in 4 {
+            let k = j + 1;
+            let w1r = CELT_TW_R3_W1R[j];
+            let w1i = CELT_TW_R3_W1I[j];
+            let w2r = CELT_TW_R3_W2R[j];
+            let w2i = CELT_TW_R3_W2I[j];
             let r0 = re0[k];
             let m0 = im0[k];
             let r1 = re1[k] * w1r - im1[k] * w1i;
@@ -2282,16 +2281,14 @@ checkfree fn celt_fft_radix4_m15_s8(re: f32[:], im: f32[:], n: i64) {
         re3[0] = p1r - p3i;
         im3[0] = p1i + p3r;
 
-        for k in 1..15 {
-            let tw1 = k * 8;
-            let tw2 = k * 16;
-            let tw3 = k * 24;
-            let w1r = CELT_FFT_TWIDDLES_RE[tw1];
-            let w1i = CELT_FFT_TWIDDLES_IM[tw1];
-            let w2r = CELT_FFT_TWIDDLES_RE[tw2];
-            let w2i = CELT_FFT_TWIDDLES_IM[tw2];
-            let w3r = CELT_FFT_TWIDDLES_RE[tw3];
-            let w3i = CELT_FFT_TWIDDLES_IM[tw3];
+        for j in 14 {
+            let k = j + 1;
+            let w1r = CELT_TW_R4_M15_W1R[j];
+            let w1i = CELT_TW_R4_M15_W1I[j];
+            let w2r = CELT_TW_R4_M15_W2R[j];
+            let w2i = CELT_TW_R4_M15_W2I[j];
+            let w3r = CELT_TW_R4_M15_W3R[j];
+            let w3i = CELT_TW_R4_M15_W3I[j];
 
             let r0 = re0[k];
             let m0 = im0[k];
@@ -2324,7 +2321,7 @@ checkfree fn celt_fft_radix4_m15_s8(re: f32[:], im: f32[:], n: i64) {
     }
 }
 
-// Specialized `checkfree` radix-2 stage (`m == 60`, `step == 4`, zero inner-loop guards).
+// Specialized `checkfree` radix-2 stage (`m == 60`, `step == 4`, exact 15x4 SSE2 loop).
 checkfree fn celt_fft_radix2_m60_s4(re: f32[:], im: f32[:], n: i64) {
     guard n >= 0 && n <= re.len && n <= im.len else { return; }
     var base: i64 = 0;
@@ -2335,19 +2332,9 @@ checkfree fn celt_fft_radix2_m60_s4(re: f32[:], im: f32[:], n: i64) {
         let im1 = im[base + 60..base + 120];
         guard re0.len >= 60 && im0.len >= 60 && re1.len >= 60 && im1.len >= 60 else { break; }
 
-        let u0r = re0[0];
-        let u0i = im0[0];
-        let v0r = re1[0];
-        let v0i = im1[0];
-        re0[0] = u0r + v0r;
-        im0[0] = u0i + v0i;
-        re1[0] = u0r - v0r;
-        im1[0] = u0i - v0i;
-
-        for k in 1..60 {
-            let tw = k * 4;
-            let wr = CELT_FFT_TWIDDLES_RE[tw];
-            let wi = CELT_FFT_TWIDDLES_IM[tw];
+        for k in 60 {
+            let wr = CELT_TW_R2_M60_RE[k];
+            let wi = CELT_TW_R2_M60_IM[k];
             let ur = re0[k];
             let ui = im0[k];
             let vr = re1[k];
@@ -2363,7 +2350,7 @@ checkfree fn celt_fft_radix2_m60_s4(re: f32[:], im: f32[:], n: i64) {
     }
 }
 
-// Specialized `checkfree` final radix-4 stage for `n == 480` (`m == 120`, `step == 1`, SIMD-friendly).
+// Specialized `checkfree` final radix-4 stage for `n == 480` (`m == 120`, `step == 1`, exact 30x4 SSE2 loop).
 checkfree fn celt_fft_radix4_m120_s1(re: f32[:], im: f32[:]) {
     guard re.len >= 480 && im.len >= 480 else { return; }
     let re0 = re[0..120];
@@ -2377,30 +2364,13 @@ checkfree fn celt_fft_radix4_m120_s1(re: f32[:], im: f32[:]) {
     guard re0.len >= 120 && im0.len >= 120 && re1.len >= 120 && im1.len >= 120 else { return; }
     guard re2.len >= 120 && im2.len >= 120 && re3.len >= 120 && im3.len >= 120 else { return; }
 
-    let p0r = re0[0] + re2[0];
-    let p0i = im0[0] + im2[0];
-    let p1r = re0[0] - re2[0];
-    let p1i = im0[0] - im2[0];
-    let p2r = re1[0] + re3[0];
-    let p2i = im1[0] + im3[0];
-    let p3r = re1[0] - re3[0];
-    let p3i = im1[0] - im3[0];
-    re0[0] = p0r + p2r;
-    im0[0] = p0i + p2i;
-    re2[0] = p0r - p2r;
-    im2[0] = p0i - p2i;
-    re1[0] = p1r + p3i;
-    im1[0] = p1i - p3r;
-    re3[0] = p1r - p3i;
-    im3[0] = p1i + p3r;
-
-    for k in 1..120 {
+    for k in 120 {
         let w1r = CELT_FFT_TWIDDLES_RE[k];
         let w1i = CELT_FFT_TWIDDLES_IM[k];
-        let w2r = CELT_FFT_TWIDDLES_RE[k * 2];
-        let w2i = CELT_FFT_TWIDDLES_IM[k * 2];
-        let w3r = CELT_FFT_TWIDDLES_RE[k * 3];
-        let w3i = CELT_FFT_TWIDDLES_IM[k * 3];
+        let w2r = CELT_TW_R4_M120_W2R[k];
+        let w2i = CELT_TW_R4_M120_W2I[k];
+        let w3r = CELT_TW_R4_M120_W3R[k];
+        let w3i = CELT_TW_R4_M120_W3I[k];
 
         let r0 = re0[k];
         let m0 = im0[k];
@@ -2537,8 +2507,16 @@ checkfree fn celt_mdct_backward(
 
     celt_fft_forward(re[..], im[..], n4);
 
-    // Fused post-rotate + unfold + 120-sample TDAC windowing directly into `dst_w[0..w_len]`.
-    // Eliminates the 1920-float intermediate buffer, 840 dead tail stores per channel, and the second window pass.
+    // Decoupled unit-stride post-rotate (`for r in n4` -> SSE2) followed by TDAC windowing into `dst_w[0..w_len]`.
+    for r in n4 {
+        let t0 = tw0[r];
+        let t1 = tw1[r];
+        let rr = re[r];
+        let ii = im[r];
+        re[r] = rr * t0 - ii * t1;
+        im[r] = rr * t1 + ii * t0;
+    }
+
     let out_end = out_off + w_len;
     guard out_off <= out_end && out_end <= out.len else { return; }
     let dst_w = out[out_off..out_end];
@@ -2547,10 +2525,8 @@ checkfree fn celt_mdct_backward(
     // Half 1a (`r in 0..30`): both ends fall inside the 120-sample TDAC windows (4 windowed writes).
     for r in 30 {
         guard r < n4 else { return; }
-        let t0 = tw0[r];
-        let t1 = tw1[r];
-        let cr = re[r] * t0 - im[r] * t1;
-        let ci = re[r] * t1 + im[r] * t0;
+        let cr = re[r];
+        let ci = im[r];
         let r2 = r * 2;
         let k0 = 59 - r2;
         let k1 = 60 + r2;
@@ -2568,10 +2544,8 @@ checkfree fn celt_mdct_backward(
     // Half 1b (`r in 30..m2`): interior flat-window region (2 direct writes, 2 dead stores skipped).
     for r in 30..m2 {
         guard r < n4 else { return; }
-        let t0 = tw0[r];
-        let t1 = tw1[r];
-        let cr = re[r] * t0 - im[r] * t1;
-        let ci = re[r] * t1 + im[r] * t0;
+        let cr = re[r];
+        let ci = im[r];
         let r2 = r * 2;
         let k1 = 60 + r2;
         let k2 = n2 + 59 - r2;
@@ -2586,10 +2560,8 @@ checkfree fn celt_mdct_backward(
     for j in split {
         let r = m2 + j;
         guard r >= 0 && r < n4 else { return; }
-        let t0 = tw0[r];
-        let t1 = tw1[r];
-        let cr = re[r] * t0 - im[r] * t1;
-        let ci = re[r] * t1 + im[r] * t0;
+        let cr = re[r];
+        let ci = im[r];
         let rev = n4 - 1 - j * 2;
         let k1 = 60 + rev;
         let k2 = n2 + 59 - rev;
@@ -2601,10 +2573,8 @@ checkfree fn celt_mdct_backward(
     for j in split..m2 {
         let r = m2 + j;
         guard r >= 0 && r < n4 else { return; }
-        let t0 = tw0[r];
-        let t1 = tw1[r];
-        let cr = re[r] * t0 - im[r] * t1;
-        let ci = re[r] * t1 + im[r] * t0;
+        let cr = re[r];
+        let ci = im[r];
         let rev = n4 - 1 - j * 2;
         let k0 = 59 - rev;
         let k1 = 60 + rev;
