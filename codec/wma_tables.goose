@@ -156,15 +156,18 @@ fn wma_init_imdct_tables(t: WmaImdctTables&, n: i64) {
     }
 }
 
-// Computes full N-sample unnormalized IMDCT via N/4 complex radix-4/2 IFFT matching FFmpeg AV_TX_FULL_IMDCT(scale):
-//   out[i] = scale * sum_{k=0}^{N/2 - 1} coeffs[k] * cos((2*pi / N) * (i + 0.5 + N/4) * (k + 0.5))
-checkfree fn wma_imdct_full(t: const WmaImdctTables&, coeffs: f32[:], out: f32[:], work_re: f32[:], work_im: f32[:], scale: f32) {
+// Runs pre-twiddle, bit-reversal gather, and complex radix-4/2 IFFT core into `work_re[0..m]` / `work_im[0..m]`.
+checkfree fn wma_imdct_fft_core(
+    t:       const WmaImdctTables&,
+    coeffs:  const f32[:],
+    work_re: f32[:],
+    work_im: f32[:],
+) {
     let n:  i64 = t.n;
     let n2: i64 = n >> 1;
     let m:  i64 = n >> 2;
-    let m2: i64 = m >> 1;
     guard n >= 16 && (n & 7) == 0 && n <= WMA_IMDCT_MAX_N && m <= WMA_IMDCT_MAX_N4 && (m & 3) == 0 else { return; }
-    guard coeffs.len >= n2 && out.len >= n && work_re.len >= m && work_im.len >= m else { return; }
+    guard coeffs.len >= n2 && work_re.len >= m && work_im.len >= m else { return; }
     for j in m {
         let r:  i64 = t.bitrev[j];
         let r2: i64 = r * 2;
@@ -189,7 +192,7 @@ checkfree fn wma_imdct_full(t: const WmaImdctTables&, coeffs: f32[:], out: f32[:
         let a1r = x0r - x1r; let a1i = x0i - x1i;
         let a2r = x2r + x3r; let a2i = x2i + x3i;
         let a3r = x2r - x3r; let a3i = x2i - x3i;
-        work_re[r4]     = a0r + a2r; work_im[r4]     = a0i + a2i;
+        work_re[r4] = a0r + a2r; work_im[r4] = a0i + a2i;
         work_re[r4 + 1] = a1r - a3i; work_im[r4 + 1] = a1i + a3r;
         work_re[r4 + 2] = a0r - a2r; work_im[r4 + 2] = a0i - a2i;
         work_re[r4 + 3] = a1r + a3i; work_im[r4 + 3] = a1i - a3r;
@@ -197,38 +200,98 @@ checkfree fn wma_imdct_full(t: const WmaImdctTables&, coeffs: f32[:], out: f32[:
     }
 
     var half:   i64 = 4;
-    var stride: i64 = m >> 3;
-    while half < m {
-        let step: i64 = half << 1;
+    var stride: i64 = m >> 4;
+    while (half << 2) <= m && stride >= 1 {
+        let grp: i64 = half << 2;
+        let h2:  i64 = half << 1;
+        let h3:  i64 = h2 + half;
         var k: i64 = 0;
-        while k + step <= m {
+        while k >= 0 && k + grp <= m {
+            let b1 = k + half;
+            let b2 = k + h2;
+            let b3 = k + h3;
+            let b4 = k + grp;
+            guard b1 >= k && b2 >= b1 && b3 >= b2 && b4 >= b3 && b4 <= m else { break; }
+            let re0 = work_re[k..b1];
+            let im0 = work_im[k..b1];
+            let re1 = work_re[b1..b2];
+            let im1 = work_im[b1..b2];
+            let re2 = work_re[b2..b3];
+            let im2 = work_im[b2..b3];
+            let re3 = work_re[b3..b4];
+            let im3 = work_im[b3..b4];
+            guard re0.len >= half && im0.len >= half && re1.len >= half && im1.len >= half else { break; }
+            guard re2.len >= half && im2.len >= half && re3.len >= half && im3.len >= half else { break; }
+
             for j in half {
-                let tw_idx: i64 = j * stride;
-                let a:      i64 = k + j;
-                let b:      i64 = a + half;
-                guard tw_idx >= 0 && tw_idx < m && a >= 0 && a < m && b >= 0 && b < m else { break; }
-                let wr: f32 = t.fft_cos[tw_idx];
-                let wi: f32 = t.fft_sin[tw_idx];
-                let br: f32 = work_re[b];
-                let bi: f32 = work_im[b];
-                let tr: f32 = br * wr - bi * wi;
-                let ti: f32 = br * wi + bi * wr;
-                let ar: f32 = work_re[a];
-                let ai: f32 = work_im[a];
-                work_re[a] = ar + tr;
-                work_im[a] = ai + ti;
-                work_re[b] = ar - tr;
-                work_im[b] = ai - ti;
+                let tw1 = j * stride;
+                let tw2 = tw1 * 2;
+                let tw3 = tw1 * 3;
+                guard tw1 >= 0 && tw2 >= 0 && tw3 >= 0 && tw1 < m && tw2 < m && tw3 < m &&
+                      tw3 < t.fft_cos.len && tw3 < t.fft_sin.len &&
+                      tw1 < t.fft_cos.len && tw2 < t.fft_cos.len &&
+                      tw1 < t.fft_sin.len && tw2 < t.fft_sin.len else {
+                    break;
+                }
+                let w1r = t.fft_cos[tw1]; let w1i = t.fft_sin[tw1];
+                let w2r = t.fft_cos[tw2]; let w2i = t.fft_sin[tw2];
+                let w3r = t.fft_cos[tw3]; let w3i = t.fft_sin[tw3];
+                let u0r = re0[j]; let u0i = im0[j];
+                let v1r = re1[j]; let v1i = im1[j];
+                let v2r = re2[j]; let v2i = im2[j];
+                let v3r = re3[j]; let v3i = im3[j];
+                let t2r = w2r * v1r - w2i * v1i; let t2i = w2r * v1i + w2i * v1r;
+                let t1r = w1r * v2r - w1i * v2i; let t1i = w1r * v2i + w1i * v2r;
+                let t3r = w3r * v3r - w3i * v3i; let t3i = w3r * v3i + w3i * v3r;
+                let c0r = u0r + t2r; let c0i = u0i + t2i;
+                let c1r = u0r - t2r; let c1i = u0i - t2i;
+                let c2r = t1r + t3r; let c2i = t1i + t3i;
+                let c3r = t1r - t3r; let c3i = t1i - t3i;
+                re0[j] = c0r + c2r; im0[j] = c0i + c2i;
+                re2[j] = c0r - c2r; im2[j] = c0i - c2i;
+                re1[j] = c1r - c3i; im1[j] = c1i + c3r;
+                re3[j] = c1r + c3i; im3[j] = c1i - c3r;
             }
-            k += step;
+            k += grp;
         }
-        half = step;
-        stride = stride >> 1;
+        half <<= 2;
+        stride >>= 2;
     }
 
+    let m2: i64 = m >> 1;
+    if half == m2 && m2 >= 0 && m2 <= m && m2 + m2 == m && m <= t.fft_cos.len && m <= t.fft_sin.len {
+        let re0 = work_re[0..m2];
+        let im0 = work_im[0..m2];
+        let re1 = work_re[m2..m];
+        let im1 = work_im[m2..m];
+        guard re0.len >= m2 && im0.len >= m2 && re1.len >= m2 && im1.len >= m2 else { return; }
+        for j in m2 {
+            let wr = t.fft_cos[j];
+            let wi = t.fft_sin[j];
+            let ar = re0[j]; let ai = im0[j];
+            let br = re1[j]; let bi = im1[j];
+            let tr = br * wr - bi * wi;
+            let ti = br * wi + bi * wr;
+            re0[j] = ar + tr; im0[j] = ai + ti;
+            re1[j] = ar - tr; im1[j] = ai - ti;
+        }
+    }
+}
+
+// Computes full N-sample unnormalized IMDCT via N/4 complex radix-4/2 IFFT matching FFmpeg AV_TX_FULL_IMDCT(scale):
+//   out[i] = scale * sum_{k=0}^{N/2 - 1} coeffs[k] * cos((2*pi / N) * (i + 0.5 + N/4) * (k + 0.5))
+checkfree fn wma_imdct_full(t: const WmaImdctTables&, coeffs: f32[:], out: f32[:], work_re: f32[:], work_im: f32[:], scale: f32) {
+    let n:  i64 = t.n;
+    let m:  i64 = n >> 2;
+    let m2: i64 = m >> 1;
     let q2: i64 = m * 2;
     let q3: i64 = m * 3;
+    guard n >= 16 && (n & 7) == 0 && n <= WMA_IMDCT_MAX_N && m <= WMA_IMDCT_MAX_N4 && (m & 3) == 0 else { return; }
+    guard coeffs.len >= q2 && out.len >= n && work_re.len >= m && work_im.len >= m else { return; }
     guard m > 0 && m <= q2 && q2 <= q3 && q3 <= n && n <= out.len && m2 * 2 == m else { return; }
+
+    wma_imdct_fft_core(t, coeffs, work_re, work_im);
+
     let o0 = out[0..m];
     let o1 = out[m..q2];
     let o2 = out[q2..q3];
@@ -260,6 +323,63 @@ checkfree fn wma_imdct_full(t: const WmaImdctTables&, coeffs: f32[:], out: f32[:
         o1[rev] = -cr;
         o3[rev] = -ci;
         o2[idx] = -ci;
+    }
+}
+
+// Fuses WMA IMDCT + sine windowing + overlap-add straight into `fo[0..t.n]` (`checkfree`, skips `imdct_out`).
+checkfree fn wma_imdct_window_v1(
+    t:       const WmaImdctTables&,
+    coeffs:  const f32[:],
+    work_re: f32[:],
+    work_im: f32[:],
+    sw:      const f32[:],
+    fo:      f32[:],
+    scale:   f32,
+) {
+    let n:    i64 = t.n;
+    let blen: i64 = n >> 1;
+    let m:    i64 = n >> 2;
+    let m2:   i64 = m >> 1;
+    guard n >= 16 && (n & 7) == 0 && n <= WMA_IMDCT_MAX_N && m <= WMA_IMDCT_MAX_N4 && (m & 3) == 0 else { return; }
+    guard coeffs.len >= blen && work_re.len >= m && work_im.len >= m && sw.len >= blen && fo.len >= n else { return; }
+    guard m > 0 && blen > 0 && blen <= n && n <= fo.len && m2 * 2 == m && blen == m * 2 else { return; }
+
+    wma_imdct_fft_core(t, coeffs, work_re, work_im);
+
+    let f_l = fo[0..blen];
+    let f_r = fo[blen..n];
+    guard f_l.len >= blen && f_r.len >= blen else { return; }
+    for r in m2 {
+        let r2:  i64 = r * 2;
+        let i_a: i64 = m - 1 - r2;
+        let i_b: i64 = m + r2;
+        guard r >= 0 && r < m && i_a >= 0 && i_a < blen && i_b >= 0 && i_b < blen else { break; }
+        let tr: f32 = t.tw_cos[r];
+        let ti: f32 = t.tw_sin[r];
+        let cr: f32 = (work_re[r] * tr - work_im[r] * ti) * scale;
+        let ci: f32 = (work_re[r] * ti + work_im[r] * tr) * scale;
+        let wa = sw[i_a];
+        let wb = sw[i_b];
+        f_l[i_a] += ci * wa;
+        f_l[i_b] -= ci * wb;
+        f_r[i_a] = -cr * wb;
+        f_r[i_b] = -cr * wa;
+    }
+    for j in m2 {
+        let r:   i64 = m2 + j;
+        let i_a: i64 = j * 2;
+        let i_b: i64 = blen - 1 - i_a;
+        guard r >= 0 && r < m && i_a >= 0 && i_a < blen && i_b >= 0 && i_b < blen else { break; }
+        let tr: f32 = t.tw_cos[r];
+        let ti: f32 = t.tw_sin[r];
+        let cr: f32 = (work_re[r] * tr - work_im[r] * ti) * scale;
+        let ci: f32 = (work_re[r] * ti + work_im[r] * tr) * scale;
+        let wa = sw[i_a];
+        let wb = sw[i_b];
+        f_l[i_a] += cr * wa;
+        f_l[i_b] -= cr * wb;
+        f_r[i_a] = -ci * wb;
+        f_r[i_b] = -ci * wa;
     }
 }
 
