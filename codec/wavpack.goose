@@ -1872,10 +1872,10 @@ fn wv_emit_samples_f32(dec: WavPackDecoder&, src: const u8[:], frames_to_do: i64
         if !blk.hdr.is_hybrid && !blk.hdr.is_int32 && blk.has_wv_bs {
             let blk_ch: i64 = blk.hdr.block_channels;
             if blk_ch == total_ch && (blk_ch == 1 || blk_ch == 2) {
-                var s0: i32[WV_BATCH_FRAMES] = [0; WV_BATCH_FRAMES];
-                var s1: i32[WV_BATCH_FRAMES] = [0; WV_BATCH_FRAMES];
-                var done:  i64 = 0;
-                var s_idx: i64 = dec.frame_sample_pos;
+                var s0:    i32[WV_BATCH_FRAMES] = [0; WV_BATCH_FRAMES];
+                var s1:    i32[WV_BATCH_FRAMES] = [0; WV_BATCH_FRAMES];
+                var done:  i64                  = 0;
+                var s_idx: i64                  = dec.frame_sample_pos;
                 while done < frames_to_do {
                     let chunk = min(WV_BATCH_FRAMES, frames_to_do - done);
                     guard wv_decode_words_batch_lossless(blk, src, chunk, s0[..], s1[..]) else {
