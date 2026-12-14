@@ -1892,8 +1892,7 @@ checkfree fn aac_imdct_2048_ola(
     guard r4_tw.len >= 768 && nch >= 1 && nch <= 8 && ch >= 0 && ch < nch && out_pcm.len >= 1024 * nch else { return; }
 
     for j in 512 {
-        let r: i64 = bitrev[j];
-        guard r >= 0 && r < 512 else { return; }
+        let r: i64 = (bitrev[j] as i64) & 511;
         let r2 = r * 2;
         let ri = 1023 - r2;
         let xr = spec[r2];
