@@ -759,9 +759,10 @@ inline fn ac3_dither_next(lfsr: u32&) -> f32 {
 inline fn ac3_logadd(a: i16, b: i16) -> i16 {
     let diff = if a >= b { a - b } else { b - a };
     let idx: i64 = (diff as i64) >> 1;
-    let clamped = if idx > 259 { 259 } else { idx };
     let mx = if a >= b { a } else { b };
-    return mx + AC3_LATAB[clamped];
+    guard idx >= 0 else { return mx + AC3_LATAB[0]; }
+    if idx > 259 { return mx + AC3_LATAB[259]; }
+    return mx + AC3_LATAB[idx];
 }
 
 // ATSC A/52A Section 7.2.2.2 low-frequency compensation helper.
@@ -1446,7 +1447,7 @@ fn ac3_decode_band_structure(
 }
 
 // Runs ATSC A/52A/B Section 7.2 bit allocation (PSD, masking curve, DBA, BAP/HEBAP lookup).
-fn ac3_bit_alloc(
+checkfree fn ac3_bit_alloc(
     dec:      Ac3Decoder&,
     fscod:    i64,
     sr_shift: u8,
@@ -1471,14 +1472,17 @@ fn ac3_bit_alloc(
     cplsleak: i32,
     is_aht:   bool,
 ) {
-    guard fscod >= 0 && fscod < 4 else { return; }
+    guard fscod >= 0 && fscod < 3 else { return; }
     guard start >= 0 && end_bin > start && end_bin <= 253 else { return; }
-    guard ch_off >= 0 && ch_off + 256 <= dec.ch_exps.len && ch_off + 256 <= dec.ch_bap.len else { return; }
+    let end_off = ch_off + 256;
+    guard ch_off >= 0 && end_off >= ch_off && end_off <= dec.ch_exps.len && end_off <= dec.ch_bap.len else { return; }
+    guard dec.psd_tmp.len >= 256 && dec.bndpsd_tmp.len >= 50 && dec.excite_tmp.len >= 50 && dec.mask_tmp.len >= 50 else { return; }
 
-    let exps = dec.ch_exps[ch_off..ch_off + 256];
-    let bap = dec.ch_bap[ch_off..ch_off + 256];
+    let exps = dec.ch_exps[ch_off..end_off];
+    let bap = dec.ch_bap[ch_off..end_off];
 
     if snroffst == -960 && dba_mode != 1 {
+        guard exps.len >= 256 && bap.len >= 256 else { return; }
         for k in start..end_bin {
             bap[k] = 0;
         }
@@ -1486,6 +1490,12 @@ fn ac3_bit_alloc(
     }
 
     let psd = dec.psd_tmp[..];
+    let bndpsd = dec.bndpsd_tmp[..];
+    let excite = dec.excite_tmp[..];
+    let mask = dec.mask_tmp[..];
+    guard exps.len >= 256 && bap.len >= 256 && psd.len >= 256 && bndpsd.len >= 50 && excite.len >= 50 && mask.len >= 50 else {
+        return;
+    }
     for k in start..end_bin {
         psd[k] = 3072 - ((exps[k] as i16) << 7);
     }
@@ -1493,7 +1503,6 @@ fn ac3_bit_alloc(
     let bnd_start: i64 = AC3_BIN_TO_BAND[start];
     let bnd_end:   i64 = (AC3_BIN_TO_BAND[end_bin - 1] as i64) + 1;
     guard bnd_start >= 0 && bnd_start <= bnd_end && bnd_end <= 50 else { return; }
-    let bndpsd = dec.bndpsd_tmp[..];
     for bnd in bnd_start..bnd_end {
         let b_s: i64 = AC3_BAND_START[bnd];
         let b_e: i64 = AC3_BAND_START[bnd + 1];
@@ -1509,13 +1518,13 @@ fn ac3_bit_alloc(
 
     let eff_fdecay: i16 = fdecay >> sr_shift;
     let eff_sdecay: i16 = sdecay >> sr_shift;
-    let excite = dec.excite_tmp[..];
     var fastleak: i16 = 0;
     var slowleak: i16 = 0;
     var lc:       i16 = 0;
     var bnd_i:    i64 = bnd_start;
 
     if start == 0 {
+        guard bnd_end >= 1 else { return; }
         let next0 = if bnd_end > 1 { bndpsd[1] } else { 0 };
         lc = ac3_calc_lowcomp1(0, bndpsd[0], next0, 0);
         excite[0] = bndpsd[0] - fgain - lc;
@@ -1524,7 +1533,9 @@ fn ac3_bit_alloc(
             lc = ac3_calc_lowcomp1(lc, bndpsd[1], next1, 1);
             excite[1] = bndpsd[1] - fgain - lc;
         }
-        var begin: i64 = if bnd_end < 7 { bnd_end } else { 7 };
+        let begin: i64 = if bnd_end < 7 { bnd_end } else { 7 };
+        guard begin >= 0 && begin <= bndpsd.len && bnd_end <= bndpsd.len else { return; }
+        var stop_bnd: i64 = begin;
         for bnd in 2..begin {
             if !(is_lfe && bnd == 6) {
                 let nb = if bnd + 1 < bnd_end { bndpsd[bnd + 1] } else { 0 };
@@ -1534,12 +1545,13 @@ fn ac3_bit_alloc(
             slowleak = bndpsd[bnd] - sgain;
             excite[bnd] = fastleak - lc;
             if !(is_lfe && bnd == 6) && bnd + 1 < bnd_end && bndpsd[bnd] <= bndpsd[bnd + 1] {
-                begin = bnd + 1;
+                stop_bnd = bnd + 1;
                 break;
             }
         }
-        bnd_i = begin;
+        bnd_i = stop_bnd;
     } else {
+        guard bnd_i >= 0 && bnd_i < bndpsd.len else { return; }
         if is_cpl {
             fastleak = ((cplfleak << 8) + 768) as! i16;
             slowleak = ((cplsleak << 8) + 768) as! i16;
@@ -1549,7 +1561,9 @@ fn ac3_bit_alloc(
         }
     }
 
+    guard bnd_i >= 0 && bnd_i <= bnd_end && bnd_end <= 50 && bnd_end <= bndpsd.len else { return; }
     let end1 = if bnd_end < 22 { bnd_end } else { 22 };
+    guard end1 <= bndpsd.len else { return; }
     for bnd in bnd_i..end1 {
         if is_lfe && bnd == 7 {
             excite[bnd] = bndpsd[bnd] - fgain;
@@ -1570,6 +1584,7 @@ fn ac3_bit_alloc(
     }
 
     let start22 = if bnd_start > 22 { bnd_start } else { 22 };
+    guard start22 >= 0 else { return; }
     for bnd in start22..bnd_end {
         let d_fast = fastleak - eff_fdecay;
         let p_fast = bndpsd[bnd] - fgain;
@@ -1580,8 +1595,8 @@ fn ac3_bit_alloc(
         excite[bnd] = if fastleak > slowleak { fastleak } else { slowleak };
     }
 
-    let mask = dec.mask_tmp[..];
     let hth_base = fscod * 50;
+    guard hth_base >= 0 && hth_base + bnd_end <= AC3_HTH_TAB.len else { return; }
     for bnd in bnd_start..bnd_end {
         var ex = excite[bnd];
         if bndpsd[bnd] < dbknee {
@@ -1593,7 +1608,9 @@ fn ac3_bit_alloc(
 
     if dba_mode == 0 || dba_mode == 1 {
         var bnd = bnd_start;
-        let nseg: i64 = if (dba_nseg as i64) < 8 { dba_nseg } else { 8 };
+        let nseg_raw: i64 = dba_nseg;
+        let nseg:     i64 = if nseg_raw < 8 { nseg_raw } else { 8 };
+        guard nseg >= 0 && nseg <= dba_off.len && nseg <= dba_val.len && nseg <= dba_len.len else { return; }
         for s in nseg {
             bnd += dba_off[s];
             if bnd >= 50 { break; }
@@ -1601,7 +1618,7 @@ fn ac3_bit_alloc(
             let delta: i16 = if dv < 4 { (dv - 4) * 128 } else { (dv - 3) * 128 };
             let slen:  i64 = dba_len[s];
             for _ in slen {
-                if bnd < 50 {
+                if bnd >= 0 && bnd < 50 {
                     mask[bnd] += delta;
                 }
                 bnd += 1;
@@ -1609,20 +1626,39 @@ fn ac3_bit_alloc(
         }
     }
 
-    for bnd in bnd_start..bnd_end {
-        let b_s: i64 = AC3_BAND_START[bnd];
-        let b_e: i64 = AC3_BAND_START[bnd + 1];
-        let k0 = if start > b_s { start } else { b_s };
-        let k1 = if end_bin < b_e { end_bin } else { b_e };
-        guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
-        var mv: i32 = mask[bnd] - snroffst - floor;
-        if mv < 0 { mv = 0; }
-        let qm: i32 = (mv & 0x1FE0) + floor;
-        for k in k0..k1 {
-            var addr: i64 = (psd[k] - qm) >> 5;
-            if addr < 0 { addr = 0; }
-            if addr > 63 { addr = 63; }
-            bap[k] = if is_aht { EAC3_HEBAP_TAB[addr] } else { AC3_BAP_TAB[addr] };
+    if !is_aht {
+        for bnd in bnd_start..bnd_end {
+            let b_s: i64 = AC3_BAND_START[bnd];
+            let b_e: i64 = AC3_BAND_START[bnd + 1];
+            let k0 = if start > b_s { start } else { b_s };
+            let k1 = if end_bin < b_e { end_bin } else { b_e };
+            guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
+            var mv: i32 = mask[bnd] - snroffst - floor;
+            if mv < 0 { mv = 0; }
+            let qm: i32 = (mv & 0x1FE0) + floor;
+            for k in k0..k1 {
+                var addr: i64 = (psd[k] - qm) >> 5;
+                if addr < 0 { addr = 0; }
+                if addr > 63 { addr = 63; }
+                bap[k] = AC3_BAP_TAB[addr & 63];
+            }
+        }
+    } else {
+        for bnd in bnd_start..bnd_end {
+            let b_s: i64 = AC3_BAND_START[bnd];
+            let b_e: i64 = AC3_BAND_START[bnd + 1];
+            let k0 = if start > b_s { start } else { b_s };
+            let k1 = if end_bin < b_e { end_bin } else { b_e };
+            guard k0 >= 0 && k0 <= k1 && k1 <= 256 else { continue; }
+            var mv: i32 = mask[bnd] - snroffst - floor;
+            if mv < 0 { mv = 0; }
+            let qm: i32 = (mv & 0x1FE0) + floor;
+            for k in k0..k1 {
+                var addr: i64 = (psd[k] - qm) >> 5;
+                if addr < 0 { addr = 0; }
+                if addr > 63 { addr = 63; }
+                bap[k] = EAC3_HEBAP_TAB[addr & 63];
+            }
         }
     }
 }
