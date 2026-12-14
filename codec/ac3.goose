@@ -1194,7 +1194,7 @@ checkfree fn ac3_imdct_256(
     }
 }
 
-// Fuses 512-point AC-3 IMDCT + KBD window + OLA directly into `ola_256` and interleaved `out_pcm` (`checkfree`).
+// Fuses 512-point AC-3 IMDCT + KBD window + OLA directly into `ola_256` and `out_pcm` (`checkfree`).
 checkfree fn ac3_imdct_512_ola(
     spec:       const f32[:],
     fft_re:     f32[:],
@@ -1207,6 +1207,10 @@ checkfree fn ac3_imdct_512_ola(
 ) {
     guard spec.len >= 256 && fft_re.len >= 128 && fft_im.len >= 128 && ola_256.len >= 256 else { return; }
     guard out_ch > 0 && ch_slot >= 0 && ch_slot < out_ch && out_pcm.len >= 256 * out_ch else { return; }
+
+    var w_re: f32[128] = [0.0; 128];
+    var w_im: f32[128] = [0.0; 128];
+    var tmp:  f32[256] = [0.0; 256];
 
     for grp in 32 {
         let j = grp * 4;
@@ -1250,21 +1254,22 @@ checkfree fn ac3_imdct_512_ola(
         let a1r = x0r - x1r; let a1i = x0i - x1i;
         let a2r = x2r + x3r; let a2i = x2i + x3i;
         let a3r = x2r - x3r; let a3i = x2i - x3i;
-        fft_re[j] = a0r + a2r;     fft_im[j] = a0i + a2i;
-        fft_re[j + 1] = a1r - a3i; fft_im[j + 1] = a1i + a3r;
-        fft_re[j + 2] = a0r - a2r; fft_im[j + 2] = a0i - a2i;
-        fft_re[j + 3] = a1r + a3i; fft_im[j + 3] = a1i - a3r;
+        w_re[j] = a0r + a2r;     w_im[j] = a0i + a2i;
+        w_re[j + 1] = a1r - a3i; w_im[j + 1] = a1i + a3r;
+        w_re[j + 2] = a0r - a2r; w_im[j + 2] = a0i - a2i;
+        w_re[j + 3] = a1r + a3i; w_im[j + 3] = a1i - a3r;
     }
-    ac3_dit_ifft_128_s3_6(fft_re, fft_im);
+    ac3_dit_ifft_128_s3_6(w_re[..], w_im[..]);
 
     // Decoupled unit-stride Stage 7 + Post-Twiddle (`for r in 64` -> 16x 4-wide SSE2 vectors).
-    let u_re = fft_re[0..64];
-    let u_im = fft_im[0..64];
-    let v_re = fft_re[64..128];
-    let v_im = fft_im[64..128];
+    let u_re = w_re[0..64];
+    let u_im = w_im[0..64];
+    let v_re = w_re[64..128];
+    let v_im = w_im[64..128];
     let scale = if post_scale == -2.0 { 1.0 } else { post_scale };
     let w_tab = if post_scale == -2.0 { AC3_WIN_256_NEG2[..] } else { AC3_WIN_256[..] };
-    guard w_tab.len >= 256 else { return; }
+    let w_rev = if post_scale == -2.0 { AC3_WIN_256_NEG2_REV[..] } else { AC3_WIN_256_REV[..] };
+    guard w_tab.len >= 256 && w_rev.len >= 256 else { return; }
 
     for r in 64 {
         let wr = AC3_IFFT_COS_128[r];
@@ -1289,101 +1294,72 @@ checkfree fn ac3_imdct_512_ola(
         v_im[r] = (a1r * ti1 + a1i * tr1) * scale;
     }
 
-    if out_ch == 2 {
+    for r in 64 {
+        let r2 = (r << 1) & 126;
+        let k = (63 - r) & 63;
+        tmp[r2] = v_re[r];
+        tmp[r2 + 1] = u_im[k];
+        tmp[128 + r2] = -u_im[r];
+        tmp[128 + r2 + 1] = -v_re[k];
+    }
+    for i in 256 {
+        tmp[i] = ola_256[i] + tmp[i] * w_tab[i];
+    }
+
+    if out_ch == 1 {
+        guard out_pcm.len >= 256 else { return; }
+        for i in 256 {
+            out_pcm[i] = tmp[i];
+        }
+    } else if out_ch == 2 {
         guard (ch_slot == 0 || ch_slot == 1) && out_pcm.len >= 512 else { return; }
         let dst = out_pcm[ch_slot..];
         guard dst.len >= 511 else { return; }
-        for r in 64 {
-            let r2 = (r << 1) & 126;
-            let d2 = (r2 << 1) & 252;
-            let k = (63 - r) & 63;
-            dst[d2] = v_re[r] * w_tab[r2] + ola_256[r2];
-            dst[d2 + 2] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
-            ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
-            ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
+        for i in 256 {
+            dst[(i << 1) & 510] = tmp[i];
         }
-        for r in 64 {
-            let r2 = (r << 1) & 126;
-            let i = 128 + r2;
-            let d2 = (i << 1) & 508;
-            let k = (63 - r) & 63;
-            dst[d2] = -u_im[r] * w_tab[i] + ola_256[i];
-            dst[d2 + 2] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
-            ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
-            ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
+    } else {
+        for i in 256 {
+            let d = i * out_ch + ch_slot;
+            guard d >= 0 && d < out_pcm.len else { break; }
+            out_pcm[d] = tmp[i];
         }
-        return;
     }
-    if out_ch == 1 {
-        guard out_pcm.len >= 256 else { return; }
-        for r in 64 {
-            let r2 = (r << 1) & 126;
-            let k = (63 - r) & 63;
-            out_pcm[r2] = v_re[r] * w_tab[r2] + ola_256[r2];
-            out_pcm[r2 + 1] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
-            ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
-            ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
-        }
-        for r in 64 {
-            let r2 = (r << 1) & 126;
-            let i = 128 + r2;
-            let k = (63 - r) & 63;
-            out_pcm[i] = -u_im[r] * w_tab[i] + ola_256[i];
-            out_pcm[i + 1] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
-            ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
-            ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
-        }
-        return;
-    }
-    if out_ch == 6 {
-        guard ch_slot >= 0 && ch_slot < 6 && out_pcm.len >= 1536 else { return; }
-        let dst = out_pcm[ch_slot..];
-        guard dst.len >= 1531 else { return; }
-        for r in 64 {
-            let r2 = (r << 1) & 126;
-            let d2 = r2 * 6;
-            let k = (63 - r) & 63;
-            guard d2 >= 0 && d2 + 6 < dst.len else { break; }
-            dst[d2] = v_re[r] * w_tab[r2] + ola_256[r2];
-            dst[d2 + 6] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
-            ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
-            ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
-        }
-        for r in 64 {
-            let r2 = (r << 1) & 126;
-            let i = 128 + r2;
-            let d2 = i * 6;
-            let k = (63 - r) & 63;
-            guard d2 >= 0 && d2 + 6 < dst.len else { break; }
-            dst[d2] = -u_im[r] * w_tab[i] + ola_256[i];
-            dst[d2 + 6] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
-            ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
-            ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
-        }
-        return;
-    }
+
     for r in 64 {
         let r2 = (r << 1) & 126;
         let k = (63 - r) & 63;
-        let d0 = r2 * out_ch + ch_slot;
-        let d1 = d0 + out_ch;
-        guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
-        out_pcm[d0] = v_re[r] * w_tab[r2] + ola_256[r2];
-        out_pcm[d1] = u_im[k] * w_tab[r2 + 1] + ola_256[r2 + 1];
-        ola_256[r2] = -v_im[r] * w_tab[(255 - r2) & 255];
-        ola_256[r2 + 1] = -u_re[k] * w_tab[(254 - r2) & 255];
+        ola_256[r2] = -v_im[r];
+        ola_256[r2 + 1] = -u_re[k];
+        ola_256[128 + r2] = -u_re[r];
+        ola_256[128 + r2 + 1] = -v_im[k];
     }
-    for r in 64 {
-        let r2 = (r << 1) & 126;
-        let i = 128 + r2;
-        let k = (63 - r) & 63;
-        let d0 = i * out_ch + ch_slot;
-        let d1 = d0 + out_ch;
-        guard d0 >= 0 && d0 < out_pcm.len && d1 >= 0 && d1 < out_pcm.len else { break; }
-        out_pcm[d0] = -u_im[r] * w_tab[i] + ola_256[i];
-        out_pcm[d1] = -v_re[k] * w_tab[i + 1] + ola_256[i + 1];
-        ola_256[i] = -u_re[r] * w_tab[(127 - r2) & 127];
-        ola_256[i + 1] = -v_im[k] * w_tab[(126 - r2) & 127];
+    for i in 256 {
+        ola_256[i] *= w_rev[i];
+    }
+}
+
+// 4x-unrolled checkfree planar-to-interleaved 6-channel PCM gather for AC-3/E-AC-3 5.1 (`256` frames).
+checkfree fn ac3_interleave_6ch(planar: const f32[:], out_pcm: f32[:]) {
+    guard planar.len >= 1536 && out_pcm.len >= 1536 else { return; }
+    let c0 = planar[0..256];
+    let c1 = planar[256..512];
+    let c2 = planar[512..768];
+    let c3 = planar[768..1024];
+    let c4 = planar[1024..1280];
+    let c5 = planar[1280..1536];
+    for g in 64 {
+        let i = g * 4;
+        let d = g * 24;
+        guard i >= 0 && i + 3 < 256 && d >= 0 && d + 23 < 1536 else { break; }
+        out_pcm[d] = c0[i];      out_pcm[d + 1] = c1[i];      out_pcm[d + 2] = c2[i];
+        out_pcm[d + 3] = c3[i];  out_pcm[d + 4] = c4[i];      out_pcm[d + 5] = c5[i];
+        out_pcm[d + 6] = c0[i + 1];  out_pcm[d + 7] = c1[i + 1];  out_pcm[d + 8] = c2[i + 1];
+        out_pcm[d + 9] = c3[i + 1];  out_pcm[d + 10] = c4[i + 1]; out_pcm[d + 11] = c5[i + 1];
+        out_pcm[d + 12] = c0[i + 2]; out_pcm[d + 13] = c1[i + 2]; out_pcm[d + 14] = c2[i + 2];
+        out_pcm[d + 15] = c3[i + 2]; out_pcm[d + 16] = c4[i + 2]; out_pcm[d + 17] = c5[i + 2];
+        out_pcm[d + 18] = c0[i + 3]; out_pcm[d + 19] = c1[i + 3]; out_pcm[d + 20] = c2[i + 3];
+        out_pcm[d + 21] = c3[i + 3]; out_pcm[d + 22] = c4[i + 3]; out_pcm[d + 23] = c5[i + 3];
     }
 }
 
@@ -1398,12 +1374,13 @@ checkfree fn ac3_window_ola_channel(
     guard time_512.len >= 512 && ola_256.len >= 256 else { return; }
     guard out_ch > 0 && ch_slot >= 0 && ch_slot < out_ch && out_pcm.len >= 256 * out_ch else { return; }
     if out_ch == 2 {
-        guard ch_slot == 0 || ch_slot == 1 else { return; }
-        guard out_pcm.len >= 512 else { return; }
+        guard (ch_slot == 0 || ch_slot == 1) && out_pcm.len >= 512 else { return; }
+        let dst = out_pcm[ch_slot..];
+        guard dst.len >= 511 else { return; }
         for i in 256 {
             let pcm = time_512[i] * AC3_WIN_256[i] + ola_256[i];
             ola_256[i] = time_512[256 + i] * AC3_WIN_256[255 - i];
-            out_pcm[i * 2 + ch_slot] = pcm;
+            dst[(i << 1) & 510] = pcm;
         }
         return;
     }
@@ -2494,6 +2471,84 @@ checkfree fn ac3_render_block_to_pcm(
     guard dyn_gain.len >= 2 && ch_slots.len >= nch && out_pcm.len >= 256 * out_ch else { return; }
     guard dec.specs.len >= 2048 && dec.ola.len >= 2048 else { return; }
     let apply_d = dec.apply_drc;
+    var use_planar_6ch = out_ch == 6 && nch == 6;
+    if use_planar_6ch {
+        var mask: u32 = 0;
+        for c_idx in 6 {
+            let s = ch_slots[c_idx];
+            if s < 0 || s >= 6 {
+                use_planar_6ch = false;
+                break;
+            }
+            let bit: u32 = (1 as u32) << (s as! u64);
+            if (mask & bit) != 0 {
+                use_planar_6ch = false;
+                break;
+            }
+            mask |= bit;
+        }
+    }
+
+    if use_planar_6ch {
+        var blk_planar: f32[1536] = [0.0; 1536];
+        for c_idx in 6 {
+            let ch = c_idx + 1;
+            let sp_off = ch * 256;
+            let sp = dec.specs[sp_off..sp_off + 256];
+            let is_lfe = hdr.lfe_on && c_idx == nfchans;
+            var end_k: i64 = if is_lfe { 7 } else if cplinu && ch_in_cpl[ch] != 0 { cpl_end } else { endmant[ch] };
+            if end_k < 0 { end_k = 0; }
+            if end_k > 256 { end_k = 256; }
+            for k in end_k..256 {
+                sp[k] = 0.0;
+            }
+            var post_scale: f32 = -2.0;
+            if apply_d {
+                let g_idx: i64 = if hdr.acmod == 0 && ch == 2 { 1 } else { 0 };
+                let g = dyn_gain[g_idx];
+                if g != 1.0 {
+                    post_scale = -2.0 * g;
+                }
+            }
+            let is_short = (!is_lfe) && blksw[ch] != 0;
+            let ola_off = (ola_base + c_idx) * 256;
+            let ola_end = ola_off + 256;
+            let slot = ch_slots[c_idx];
+            let dst_off = slot * 256;
+            let dst_end = dst_off + 256;
+            guard ola_off >= 0 && ola_end >= ola_off && ola_end <= dec.ola.len else { break; }
+            guard dst_off >= 0 && dst_end >= dst_off && dst_end <= 1536 else { break; }
+            if is_short {
+                if post_scale != -2.0 {
+                    let g = dyn_gain[if hdr.acmod == 0 && ch == 2 { 1 } else { 0 }];
+                    for k in end_k {
+                        sp[k] *= g;
+                    }
+                }
+                ac3_imdct_256(sp, dec.fft_re[..], dec.fft_im[..], dec.time_tmp[..]);
+                ac3_window_ola_channel(
+                    dec.time_tmp[..],
+                    dec.ola[ola_off..ola_end],
+                    blk_planar[dst_off..dst_end],
+                    0,
+                    1,
+                );
+            } else {
+                ac3_imdct_512_ola(
+                    sp,
+                    dec.fft_re[..], dec.fft_im[..],
+                    dec.ola[ola_off..ola_end],
+                    blk_planar[dst_off..dst_end],
+                    0,
+                    1,
+                    post_scale,
+                );
+            }
+        }
+        ac3_interleave_6ch(blk_planar[..], out_pcm);
+        return;
+    }
+
     for c_idx in nch {
         let ch = c_idx + 1;
         let sp_off = ch * 256;
