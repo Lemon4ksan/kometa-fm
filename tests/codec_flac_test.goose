@@ -744,6 +744,13 @@ fn test_high_rate_8192_block_size() {
     assert(err_big == kometa_codec::CodecError.UnsupportedBlockSize);
 }
 
+fn test_fixed_order2_extreme_wrap() {
+    var buf: i32[4] = [0, -1097351993, 0, 0];
+    kometa_codec::flac_restore_fixed(buf[..], 4, 2);
+    let v: i64 = -1097351993;
+    assert(buf[2] == ((2 * v) as! i32));
+}
+
 fn main() {
     test_crc_vectors();
     test_stream_header_metadata();
@@ -754,5 +761,6 @@ fn main() {
     test_stereo_decorrelation_modes();
     test_fail_closed_errors();
     test_high_rate_8192_block_size();
+    test_fixed_order2_extreme_wrap();
     print("codec flac tests ok\n");
 }

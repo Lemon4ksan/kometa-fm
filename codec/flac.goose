@@ -667,7 +667,7 @@ checkfree fn flac_restore_fixed(out: i32[:], block_size: i64, order: i64) {
         }
     } else if order == 2 {
         for i in 2..block_size {
-            let s = (out[i] as i64) + 2 * out[i - 1] - out[i - 2];
+            let s = out[i] + 2 * (out[i - 1] as i64) - out[i - 2];
             out[i] = s as! i32;
         }
     } else if order == 3 {
