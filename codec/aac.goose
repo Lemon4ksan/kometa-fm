@@ -1514,6 +1514,30 @@ inline fn aac_read_escape(br: BitReader&, src: const u8[:]) -> i32 {
     }
 }
 
+// Inline zero-call MSB-first refill helper for leaf AAC Huffman/spectral loops.
+checkfree inline fn aac_leaf_refill(bpos: i64&, bbuf: u64&, bcnt: i32&, src: const u8[:]) {
+    let bp = bpos;
+    if bp >= 0 && bp < src.len - 3 {
+        let word: u64 = ((src[bp] as u64) << 24) | ((src[bp + 1] as u64) << 16) |
+            ((src[bp + 2] as u64) << 8) | src[bp + 3];
+        bbuf |= word << ((32 - bcnt) as! u64);
+        bcnt += 32;
+        bpos = bp + 4;
+    } else {
+        var bp2 = bp;
+        while bcnt <= 56 {
+            if bp2 < 0 || bp2 >= src.len {
+                break;
+            }
+            let b: u64 = src[bp2];
+            bbuf |= b << ((56 - bcnt) as! u64);
+            bcnt += 8;
+            bp2 += 1;
+        }
+        bpos = bp2;
+    }
+}
+
 inline fn aac_huff_decode_regs(
     br:       BitReader&,
     src:      const u8[:],
@@ -1524,22 +1548,7 @@ inline fn aac_huff_decode_regs(
     root_off: i64,
 ) -> u32 {
     if bcnt < 28 {
-        let bp = bpos;
-        if bp >= 0 && bp < src.len - 3 {
-            let word: u64 = ((src[bp] as u64) << 24) | ((src[bp + 1] as u64) << 16) |
-                ((src[bp + 2] as u64) << 8) | src[bp + 3];
-            bbuf |= word << ((32 - bcnt) as! u64);
-            bcnt += 32;
-            bpos = bp + 4;
-        } else {
-            br.byte_pos = bpos;
-            br.bit_buf = bbuf;
-            br.bit_count = bcnt;
-            br.refill(src);
-            bpos = br.byte_pos;
-            bbuf = br.bit_buf;
-            bcnt = br.bit_count;
-        }
+        aac_leaf_refill(bpos, bbuf, bcnt, src);
     }
     if bcnt >= 9 {
         let idx = ((bbuf >> 55) as! i64) & 511;
@@ -1768,13 +1777,7 @@ checkfree fn aac_parse_scalefactors(br: BitReader&, src: const u8[:], ics: AacIc
                 if noise_first {
                     noise_first = false;
                     if bcnt < 9 {
-                        br.byte_pos = bpos;
-                        br.bit_buf = bbuf;
-                        br.bit_count = bcnt;
-                        br.refill(src);
-                        bpos = br.byte_pos;
-                        bbuf = br.bit_buf;
-                        bcnt = br.bit_count;
+                        aac_leaf_refill(bpos, bbuf, bcnt, src);
                     }
                     guard bcnt >= 9 else { return CodecError.CorruptedBitstream; }
                     let raw = (bbuf >> 55) as! i32;
@@ -2199,8 +2202,6 @@ checkfree fn aac_decode_spectrum_and_dequant(
             guard root_lut.len >= 512 else { return 1024, CodecError.InvalidHuffmanCode; }
             let gain = aac_gain_pow2(sf_val - 160);
             let ngain = -gain;
-            let lut3: f32[4] = [ngain, 0.0, gain, 0.0];
-            let mag4: f32[4] = [0.0, gain, gain * 2.5198421, 0.0];
 
             for w in glen {
                 let win_off = (win_base + w) * short_len;
@@ -2212,6 +2213,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                 guard s1 <= sp_win.len else { return 1024, CodecError.CorruptedBitstream; }
                 let sp_band = sp_win[s0..s1];
                 if cb <= 2 {
+                    let lut3: f32[4] = [ngain, 0.0, gain, 0.0];
                     let k_cnt = (s1 - s0) >> 2;
                     for ki in k_cnt {
                         let k = ki * 4;
@@ -2229,6 +2231,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                         }
                     }
                 } else if cb <= 4 {
+                    let mag4: f32[4] = [0.0, gain, gain * 2.5198421, 0.0];
                     let k_cnt = (s1 - s0) >> 2;
                     for ki in k_cnt {
                         let k = ki * 4;
@@ -2245,13 +2248,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                         let v2 = ((p >> 4) & 3) as! i64;
                         let v3 = ((p >> 6) & 3) as! i64;
                         if bcnt < 4 {
-                            br.byte_pos = bpos;
-                            br.bit_buf = bbuf;
-                            br.bit_count = bcnt;
-                            br.refill(src);
-                            bpos = br.byte_pos;
-                            bbuf = br.bit_buf;
-                            bcnt = br.bit_count;
+                            aac_leaf_refill(bpos, bbuf, bcnt, src);
                         }
                         let sw = sp_band[k..ke];
                         if bcnt >= 4 {
@@ -2348,13 +2345,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                         let v0 = (p & 31) as! i32;
                         let v1 = ((p >> 5) & 31) as! i32;
                         if bcnt < 2 {
-                            br.byte_pos = bpos;
-                            br.bit_buf = bbuf;
-                            br.bit_count = bcnt;
-                            br.refill(src);
-                            bpos = br.byte_pos;
-                            bbuf = br.bit_buf;
-                            bcnt = br.bit_count;
+                            aac_leaf_refill(bpos, bbuf, bcnt, src);
                         }
                         let sw = sp_band[k..ke];
                         if bcnt >= 2 {
@@ -2404,13 +2395,7 @@ checkfree fn aac_decode_spectrum_and_dequant(
                         var s0_neg = false;
                         var s1_neg = false;
                         if bcnt < 2 {
-                            br.byte_pos = bpos;
-                            br.bit_buf = bbuf;
-                            br.bit_count = bcnt;
-                            br.refill(src);
-                            bpos = br.byte_pos;
-                            bbuf = br.bit_buf;
-                            bcnt = br.bit_count;
+                            aac_leaf_refill(bpos, bbuf, bcnt, src);
                         }
                         if bcnt >= 2 {
                             if v0 != 0 {
@@ -6446,7 +6431,39 @@ fn aac_decode_rdb(
             slot_src[dst_ch] = c;
         }
         if map_ok {
+            let can_batch4 = dec.chan_wseq[1] == AAC_WIN_ONLY_LONG && dec.chan_wseq[2] == AAC_WIN_ONLY_LONG &&
+                dec.chan_wseq[3] == AAC_WIN_ONLY_LONG && dec.chan_wseq[4] == AAC_WIN_ONLY_LONG &&
+                chan_max_nz[1] > 16 && chan_max_nz[2] > 16 && chan_max_nz[3] > 16 && chan_max_nz[4] > 16 &&
+                dec.prev_win_shape[1] == dec.prev_win_shape[2] &&
+                dec.prev_win_shape[1] == dec.prev_win_shape[3] &&
+                dec.prev_win_shape[1] == dec.prev_win_shape[4] &&
+                dec.chan_wshp[1] == dec.chan_wshp[2] &&
+                dec.chan_wshp[1] == dec.chan_wshp[3] &&
+                dec.chan_wshp[1] == dec.chan_wshp[4];
+            if can_batch4 {
+                let lwin_prev4 = if dec.prev_win_shape[1] != 0 { AAC_KBD_1024_SC[..] } else { AAC_SINE_1024_SC[..] };
+                let lwin_cur4 = if dec.chan_wshp[1] != 0 { AAC_KBD_1024_SC_REV[..] } else { AAC_SINE_1024_SC_REV[..] };
+                aac_imdct_2048_ola_inplace_4ch(
+                    dec.chan_spec[1024..2048],
+                    dec.chan_spec[2048..3072],
+                    dec.chan_spec[3072..4096],
+                    dec.chan_spec[4096..5120],
+                    dec.overlap[1024..2048],
+                    dec.overlap[2048..3072],
+                    dec.overlap[3072..4096],
+                    dec.overlap[4096..5120],
+                    lwin_prev4,
+                    lwin_cur4,
+                );
+                dec.prev_win_shape[1] = dec.chan_wshp[1];
+                dec.prev_win_shape[2] = dec.chan_wshp[2];
+                dec.prev_win_shape[3] = dec.chan_wshp[3];
+                dec.prev_win_shape[4] = dec.chan_wshp[4];
+            }
             for c in 6 {
+                if can_batch4 && c >= 1 && c <= 4 {
+                    continue;
+                }
                 let s_off = c * AAC_FRAME_SAMPLES;
                 let buf = dec.chan_spec[s_off..s_off + AAC_FRAME_SAMPLES];
                 let ovl = dec.overlap[s_off..s_off + AAC_FRAME_SAMPLES];
