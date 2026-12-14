@@ -2205,31 +2205,29 @@ fn audio_decode_dsd_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32
     };
 }
 
-// Dedicated AC-3 / E-AC-3 chunk helper keeping OLA snapshot stack frames isolated from sibling codecs.
-fn audio_decode_ac3_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+// Slow-path AC-3 / E-AC-3 chunk helper when discarding seek-skip frames (uses compact ~8.2 KiB persistent snapshot).
+fn audio_decode_ac3_chunk_skip<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
     let entry_src_pos = dec.src_pos;
     let entry_seek_skip = dec.seek_skip_frames;
     let entry_cur_frame = dec.current_frame;
-    var saved_ac3 = dec.ac3_ref();
+    let saved_snap = ac3_save_persistent(dec.ac3_ref());
     var total_consumed: i64 = 0;
     loop {
         if dec.src_pos >= src.len {
             return DecodeResult { bytes_consumed: total_consumed, err: CodecError.NeedMoreInput };
         }
         let iter_src_pos = dec.src_pos;
-        let iter_ac3 = dec.ac3_ref();
+        let iter_snap = ac3_save_persistent(dec.ac3_ref());
         let res = dec.ac3_ref().decode_frame_f32(src[dec.src_pos..], out_interleaved_f32);
         if !res.err.ok() {
             if res.err == CodecError.OutputBufferTooSmall {
-                var ac3_r .= dec.ac3_ref();
-                ac3_r = saved_ac3;
+                ac3_restore_persistent(dec.ac3_ref(), saved_snap);
                 dec.src_pos = entry_src_pos;
                 dec.seek_skip_frames = entry_seek_skip;
                 dec.current_frame = entry_cur_frame;
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
-            var ac3_r .= dec.ac3_ref();
-            ac3_r = iter_ac3;
+            ac3_restore_persistent(dec.ac3_ref(), iter_snap);
             dec.src_pos = iter_src_pos;
             return DecodeResult { bytes_consumed: total_consumed, err: res.err };
         }
@@ -2246,6 +2244,34 @@ fn audio_decode_ac3_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32
             }
         }
     }
+}
+
+// Dedicated AC-3 / E-AC-3 chunk helper keeping persistent snapshot stack frames off the hot path.
+fn audio_decode_ac3_chunk<D>(dec: D&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    if dec.seek_skip_frames > 0 {
+        return audio_decode_ac3_chunk_skip(dec, src, out_interleaved_f32);
+    }
+    if dec.src_pos >= src.len {
+        return DecodeResult { err: CodecError.NeedMoreInput };
+    }
+    let res = dec.ac3_ref().decode_frame_f32(src[dec.src_pos..], out_interleaved_f32);
+    if !res.err.ok() {
+        return DecodeResult { err: res.err };
+    }
+    dec.src_pos += res.bytes_consumed;
+    audio_sync_ac3_info(dec);
+    if res.frames_written == 0 && res.bytes_consumed == 0 {
+        return DecodeResult { bytes_consumed: 0, frames_written: 0, err: CodecError.None };
+    }
+    if res.frames_written > 0 {
+        let _, final_res = audio_finish_decoded_frames(dec, out_interleaved_f32, res.bytes_consumed, res.frames_written);
+        return final_res;
+    }
+    return DecodeResult {
+        bytes_consumed: res.bytes_consumed,
+        frames_written: 0,
+        err:            CodecError.None,
+    };
 }
 
 // Dedicated WavPack chunk helper keeping `WavPackDecoder` snapshot stack frames off sibling codecs.

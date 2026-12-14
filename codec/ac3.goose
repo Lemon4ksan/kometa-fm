@@ -635,6 +635,69 @@ fn flush(dec: Ac3Decoder&) {
     dec.dith_lfsr = AC3_DITH_LFSR_INIT;
 }
 
+// Compact persistent-state snapshot of `Ac3Decoder` (excludes ~120 KiB per-frame scratch arrays).
+struct Ac3PersistentSnapshot {
+    sample_rate:     u32       = 0,
+    channels:        u8        = 0,
+    output_channels: u8        = 0,
+    acmod:           u8        = 0,
+    lfe_on:          bool      = false,
+    is_eac3:         bool      = false,
+    cmixlev:         u8        = 0,
+    surmixlev:       u8        = 0,
+    dsurmod:         u8        = 0,
+    dialnorm:        i8        = -31,
+    channel_mask:    u32       = 0,
+    initialized:     bool      = false,
+    frames_seen:     u64       = 0,
+    total_frames:    u64       = 0,
+    dith_lfsr:       u32       = AC3_DITH_LFSR_INIT,
+    ola:             f32[2048] = [0.0; 2048],
+}
+
+// Saves persistent stream metadata, LFSR state, and 2048-sample OLA tail from `dec`.
+fn ac3_save_persistent(dec: const Ac3Decoder&) -> Ac3PersistentSnapshot {
+    var snap = Ac3PersistentSnapshot {
+        sample_rate:     dec.sample_rate,
+        channels:        dec.channels,
+        output_channels: dec.output_channels,
+        acmod:           dec.acmod,
+        lfe_on:          dec.lfe_on,
+        is_eac3:         dec.is_eac3,
+        cmixlev:         dec.cmixlev,
+        surmixlev:       dec.surmixlev,
+        dsurmod:         dec.dsurmod,
+        dialnorm:        dec.dialnorm,
+        channel_mask:    dec.channel_mask,
+        initialized:     dec.initialized,
+        frames_seen:     dec.frames_seen,
+        total_frames:    dec.total_frames,
+        dith_lfsr:       dec.dith_lfsr,
+    };
+    snap.ola.copy_from(dec.ola);
+    return snap;
+}
+
+// Restores persistent stream metadata, LFSR state, and 2048-sample OLA tail into `dec`.
+fn ac3_restore_persistent(dec: Ac3Decoder&, snap: const Ac3PersistentSnapshot&) {
+    dec.sample_rate = snap.sample_rate;
+    dec.channels = snap.channels;
+    dec.output_channels = snap.output_channels;
+    dec.acmod = snap.acmod;
+    dec.lfe_on = snap.lfe_on;
+    dec.is_eac3 = snap.is_eac3;
+    dec.cmixlev = snap.cmixlev;
+    dec.surmixlev = snap.surmixlev;
+    dec.dsurmod = snap.dsurmod;
+    dec.dialnorm = snap.dialnorm;
+    dec.channel_mask = snap.channel_mask;
+    dec.initialized = snap.initialized;
+    dec.frames_seen = snap.frames_seen;
+    dec.total_frames = snap.total_frames;
+    dec.dith_lfsr = snap.dith_lfsr;
+    dec.ola.copy_from(snap.ola);
+}
+
 // Resets all AC-3 / E-AC-3 decoder state to uninitialized defaults.
 fn reset(dec: Ac3Decoder&) {
     dec.flush();
