@@ -1006,8 +1006,21 @@ fn vorbis_decode_r2_multi_part(
     spec:    f32[:],
 ) -> bool {
     guard bk >= 0 && bk < pool.count && sub_ch >= 1 && sub_ch <= sub_chs.len else { return false; }
-    let dim = pool.books[bk].dim;
+    let book .= pool.books[bk];
+    let dim = book.dim;
     guard dim >= 1 && dim <= 64 else { return false; }
+    if !book.seq_p && book.used_count != 1 && (book.lookup_type == 1 || book.lookup_type == 2)
+        && off >= 0 && psize >= 0 && n >= 0 && off + psize <= n * sub_ch {
+        return vorbis_decode_r2_multi_fast(r, src, pool, book, off, psize, n, sub_ch, sub_chs, spec);
+    }
+    var ch_bases: i64[8] = [0; 8];
+    if sub_ch <= 8 {
+        for c in sub_ch {
+            ch_bases[c] = sub_chs[c] * VORBIS_MAX_HALF_BLOCK;
+        }
+    }
+    var s_idx:  i64     = off / sub_ch;
+    var ch_loc: i64     = off - s_idx * sub_ch;
     var vq_tmp: f32[64] = [0.0; 64];
     var v:      i64     = 0;
     while v < psize {
@@ -1018,17 +1031,19 @@ fn vorbis_decode_r2_multi_part(
             if v >= psize {
                 break;
             }
-            let flat = off + v;
-            let ch_loc = flat % sub_ch;
-            let s_idx = flat / sub_ch;
-            if s_idx < n {
-                let real_ch = sub_chs[ch_loc];
-                let dst_idx = real_ch * VORBIS_MAX_HALF_BLOCK + s_idx;
+            if s_idx >= 0 && s_idx < n && ch_loc >= 0 && ch_loc < sub_ch {
+                let real_base = if sub_ch <= 8 { ch_bases[ch_loc] } else { sub_chs[ch_loc] * VORBIS_MAX_HALF_BLOCK };
+                let dst_idx = real_base + s_idx;
                 if dst_idx >= 0 && dst_idx < spec.len {
                     spec[dst_idx] += vq_tmp[d];
                 }
             }
             v += 1;
+            ch_loc += 1;
+            if ch_loc == sub_ch {
+                ch_loc = 0;
+                s_idx += 1;
+            }
         }
     }
     return true;
@@ -1439,6 +1454,45 @@ checkfree fn vorbis_overlap_add_ch(
     }
 }
 
+// 4x-unrolled checkfree planar-to-interleaved 6-channel PCM gather for Vorbis 5.1 (`frames` frames).
+checkfree fn vorbis_interleave_6ch(
+    c0:      const f32[:],
+    c1:      const f32[:],
+    c2:      const f32[:],
+    c3:      const f32[:],
+    c4:      const f32[:],
+    c5:      const f32[:],
+    out_pcm: f32[:],
+    frames:  i64,
+) {
+    guard frames > 0 && frames <= VORBIS_MAX_HALF_BLOCK else { return; }
+    guard c0.len >= frames && c1.len >= frames && c2.len >= frames &&
+          c3.len >= frames && c4.len >= frames && c5.len >= frames && out_pcm.len >= frames * 6 else {
+        return;
+    }
+    let groups = frames >> 2;
+    for g in groups {
+        let i = g * 4;
+        let d = g * 24;
+        guard i >= 0 && i + 3 < frames && d >= 0 && d + 23 < out_pcm.len else { break; }
+        out_pcm[d] = c0[i];      out_pcm[d + 1] = c1[i];      out_pcm[d + 2] = c2[i];
+        out_pcm[d + 3] = c3[i];  out_pcm[d + 4] = c4[i];      out_pcm[d + 5] = c5[i];
+        out_pcm[d + 6] = c0[i + 1];  out_pcm[d + 7] = c1[i + 1];  out_pcm[d + 8] = c2[i + 1];
+        out_pcm[d + 9] = c3[i + 1];  out_pcm[d + 10] = c4[i + 1]; out_pcm[d + 11] = c5[i + 1];
+        out_pcm[d + 12] = c0[i + 2]; out_pcm[d + 13] = c1[i + 2]; out_pcm[d + 14] = c2[i + 2];
+        out_pcm[d + 15] = c3[i + 2]; out_pcm[d + 16] = c4[i + 2]; out_pcm[d + 17] = c5[i + 2];
+        out_pcm[d + 18] = c0[i + 3]; out_pcm[d + 19] = c1[i + 3]; out_pcm[d + 20] = c2[i + 3];
+        out_pcm[d + 21] = c3[i + 3]; out_pcm[d + 22] = c4[i + 3]; out_pcm[d + 23] = c5[i + 3];
+    }
+    let tail_start = groups * 4;
+    for i in tail_start..frames {
+        let d = i * 6;
+        guard d >= 0 && d + 5 < out_pcm.len else { break; }
+        out_pcm[d] = c0[i];     out_pcm[d + 1] = c1[i]; out_pcm[d + 2] = c2[i];
+        out_pcm[d + 3] = c3[i]; out_pcm[d + 4] = c4[i]; out_pcm[d + 5] = c5[i];
+    }
+}
+
 // Decodes one raw Vorbis I audio packet `p` (from Ogg, WebM, or MP4) into interleaved `f32` samples.
 // The very first audio packet primes the overlap-add buffer and returns `frames_written: 0, err: None`.
 fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) -> DecodeResult {
@@ -1571,6 +1625,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     }
 
     // Phase 4: Multiply floor curve, execute O(N log N) IMDCT, apply window, and overlap-add.
+    let use_planar_6ch = nch == 6 && dec.has_prev && out_frames > 0 && out_frames <= VORBIS_MAX_HALF_BLOCK;
     for ch in nch {
         let sm: i64 = mp.mux[ch];
         guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
@@ -1609,17 +1664,45 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
         }
 
         let prev_off = ch * VORBIS_MAX_HALF_BLOCK;
-        let out_slot = vorbis_smpte_slot(ch, nch);
-        vorbis_overlap_add_ch(
-            dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK],
-            dec.cur_pcm[..],
+        if use_planar_6ch {
+            let lin_off = ch * VORBIS_MAX_HALF_BLOCK;
+            vorbis_overlap_add_ch(
+                dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK],
+                dec.cur_pcm[..],
+                dec.spec[lin_off..lin_off + VORBIS_MAX_HALF_BLOCK],
+                dec.has_prev,
+                dec.prev_n,
+                cur_n,
+                out_frames,
+                0,
+                1,
+            );
+        } else {
+            let out_slot = vorbis_smpte_slot(ch, nch);
+            vorbis_overlap_add_ch(
+                dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK],
+                dec.cur_pcm[..],
+                out_pcm,
+                dec.has_prev,
+                dec.prev_n,
+                cur_n,
+                out_frames,
+                out_slot,
+                nch,
+            );
+        }
+    }
+    if use_planar_6ch {
+        let m = VORBIS_MAX_HALF_BLOCK;
+        vorbis_interleave_6ch(
+            dec.spec[0..m],
+            dec.spec[2 * m..3 * m],
+            dec.spec[m..2 * m],
+            dec.spec[5 * m..6 * m],
+            dec.spec[3 * m..4 * m],
+            dec.spec[4 * m..5 * m],
             out_pcm,
-            dec.has_prev,
-            dec.prev_n,
-            cur_n,
             out_frames,
-            out_slot,
-            nch,
         );
     }
 
