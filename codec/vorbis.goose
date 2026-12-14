@@ -1021,6 +1021,32 @@ fn vorbis_decode_r2_multi_part(
     guard dim >= 1 && dim <= 64 else { return false; }
     if !book.seq_p && book.used_count != 1 && (book.lookup_type == 1 || book.lookup_type == 2)
         && off >= 0 && psize >= 0 && n >= 0 && off + psize <= n * sub_ch {
+        if sub_ch == 6
+            && sub_chs[0] < sub_chs[1] && sub_chs[1] < sub_chs[2]
+            && sub_chs[2] < sub_chs[3] && sub_chs[3] < sub_chs[4] && sub_chs[4] < sub_chs[5] {
+            let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
+            let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
+            let b2 = sub_chs[2] * VORBIS_MAX_HALF_BLOCK;
+            let b3 = sub_chs[3] * VORBIS_MAX_HALF_BLOCK;
+            let b4 = sub_chs[4] * VORBIS_MAX_HALF_BLOCK;
+            let b5 = sub_chs[5] * VORBIS_MAX_HALF_BLOCK;
+            if b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len
+                && b1 >= 0 && b1 + VORBIS_MAX_HALF_BLOCK <= spec.len
+                && b2 >= 0 && b2 + VORBIS_MAX_HALF_BLOCK <= spec.len
+                && b3 >= 0 && b3 + VORBIS_MAX_HALF_BLOCK <= spec.len
+                && b4 >= 0 && b4 + VORBIS_MAX_HALF_BLOCK <= spec.len
+                && b5 >= 0 && b5 + VORBIS_MAX_HALF_BLOCK <= spec.len {
+                return vorbis_decode_r2_6ch_fast(
+                    r, src, pool, book, off, psize, n,
+                    spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b1..b1 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b2..b2 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b3..b3 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b4..b4 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b5..b5 + VORBIS_MAX_HALF_BLOCK],
+                );
+            }
+        }
         return vorbis_decode_r2_multi_fast(r, src, pool, book, off, psize, n, sub_ch, sub_chs, spec);
     }
     var ch_bases: i64[8] = [0; 8];
@@ -1631,11 +1657,59 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
 
     // Phase 4: Multiply floor curve, execute O(N log N) IMDCT, apply window, and overlap-add.
     let use_planar_6ch = nch == 6 && dec.has_prev && out_frames > 0 && out_frames <= VORBIS_MAX_HALF_BLOCK;
+    let fast_fused_6ch = use_planar_6ch && dec.prev_n == cur_n && (mode.blockflag == 0 || (prev_win != 0 && next_win != 0));
     for ch in nch {
         let sm: i64 = mp.mux[ch];
         guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
         guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+        let prev_off = ch * VORBIS_MAX_HALF_BLOCK;
+        if fast_fused_6ch {
+            let sp_off = ch * VORBIS_MAX_HALF_BLOCK;
+            let ch_spec = dec.spec[sp_off..sp_off + VORBIS_MAX_HALF_BLOCK];
+            let prev_s = dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK];
+            if !floor_nz[ch] {
+                for i in n2 {
+                    ch_spec[i] = prev_s[i];
+                    prev_s[i] = 0.0;
+                }
+                continue;
+            }
+            if dec.floor_types[fl_idx] == 0 {
+                let lsp_off = ch * 256;
+                if mode.blockflag == 0 {
+                    if dec.f0_map0_fl != fl_idx {
+                        vorbis_floor0_build_map(dec.floors0[fl_idx], n2, dec.f0_map0[..]);
+                        dec.f0_map0_fl = fl_idx;
+                    }
+                    vorbis_floor0_apply(dec.floors0[fl_idx], dec.f0_map0[..], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256], ch_spec, n2);
+                } else {
+                    if dec.f0_map1_fl != fl_idx {
+                        vorbis_floor0_build_map(dec.floors0[fl_idx], n2, dec.f0_map1[..]);
+                        dec.f0_map1_fl = fl_idx;
+                    }
+                    vorbis_floor0_apply(dec.floors0[fl_idx], dec.f0_map1[..], f0_amp[ch], dec.f0_lsp[lsp_off..lsp_off + 256], ch_spec, n2);
+                }
+            } else {
+                let fy_off = ch * 65;
+                vorbis_floor1_apply(dec.floors[fl_idx], floor_y[fy_off..fy_off + 65], ch_spec, n2);
+            }
+            if mode.blockflag == 0 {
+                vorbis_imdct_window_ola_planar(
+                    ch_spec, cur_n, dec.tw_re0[..], dec.tw_im0[..], dec.fft_re0[..], dec.fft_im0[..],
+                    dec.r4_tw0[..], dec.bitrev0[..], dec.work_re[..], dec.work_im[..],
+                    dec.win0[..], dec.win0_rev[..], prev_s, ch_spec,
+                );
+            } else {
+                vorbis_imdct_window_ola_planar(
+                    ch_spec, cur_n, dec.tw_re1[..], dec.tw_im1[..], dec.fft_re1[..], dec.fft_im1[..],
+                    dec.r4_tw1[..], dec.bitrev1[..], dec.work_re[..], dec.work_im[..],
+                    dec.win1[..], dec.win1_rev[..], prev_s, ch_spec,
+                );
+            }
+            continue;
+        }
+
         if !floor_nz[ch] {
             vorbis_zero_f32(dec.cur_pcm[..], cur_n);
         } else {
@@ -1668,7 +1742,6 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
             vorbis_apply_window(dec, dec.cur_pcm[..], mode.blockflag, prev_win, next_win);
         }
 
-        let prev_off = ch * VORBIS_MAX_HALF_BLOCK;
         if use_planar_6ch {
             let lin_off = ch * VORBIS_MAX_HALF_BLOCK;
             vorbis_overlap_add_ch(
