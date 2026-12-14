@@ -152,8 +152,8 @@ inline fn celt_bitexact_log2tan(isin_in: i32, icos_in: i32) -> i32 {
     return ((ls - lc) << 11) + t_sin - t_cos;
 }
 
-// Exact integer floor(sqrt(val)) for `val > 0` (used by triangular theta PDF).
-fn celt_isqrt32(val_in: u32) -> u32 {
+// Exact integer floor(sqrt(val)) for `val > 0` (used by triangular theta PDF and PVQ n==3).
+checkfree inline fn celt_isqrt32(val_in: u32) -> u32 {
     guard val_in > 0 else { return 0; }
     var val = val_in;
     var g:      u32 = 0;
@@ -201,11 +201,9 @@ inline fn celt_bits2pulses_cached(base: i64, bits_in: i32) -> i32 {
     for _ in CELT_LOG_MAX_PSEUDO {
         let mid = (lo + hi + 1) >> 1;
         let cval: i32 = CELT_CACHE_BITS50[base + (mid & 63)];
-        if cval >= bits {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
+        let ge = cval >= bits;
+        hi = if ge { mid } else { hi };
+        lo = if ge { lo } else { mid };
     }
     let lo_val: i32 = if lo == 0 { -1 } else { CELT_CACHE_BITS50[base + (lo & 63)] };
     let hi_val: i32 = CELT_CACHE_BITS50[base + (hi & 63)];
@@ -699,7 +697,7 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
     var pos:  i64 = 0;
     var yy_i: i64 = 0;
 
-    while n > 2 {
+    while n > 3 || (n == 3 && k > 400) {
         if k == 0 {
             while pos >= 0 && pos < n_in {
                 y[pos] = 0;
@@ -724,6 +722,52 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
             return yy_i + 1;
         }
         guard pos >= 0 && pos < n_in else { return yy_i; }
+        if k == 2 {
+            while n > 2 {
+                guard pos >= 0 && pos < n_in else { return yy_i; }
+                let p: u32 = (2 * n - 1) as! u32;
+                let q: u32 = (2 * n * (n - 1) + 1) as! u32;
+                if p <= idx && idx < q {
+                    idx -= p;
+                    y[pos] = 0;
+                    pos += 1;
+                    n -= 1;
+                    continue;
+                }
+                var neg = false;
+                if idx >= q {
+                    neg = true;
+                    idx -= q;
+                }
+                if idx >= 1 {
+                    idx -= 1;
+                    y[pos] = if neg { -1 } else { 1 };
+                    yy_i += 1;
+                    pos += 1;
+                    n -= 1;
+                    let base = pos;
+                    while pos >= 0 && pos < n_in {
+                        y[pos] = 0;
+                        pos += 1;
+                    }
+                    let idx_i: i64 = idx;
+                    let dst = if idx_i < n { base + idx_i } else { base + (2 * n - 1 - idx_i) };
+                    let val: i32 = if idx_i < n { 1 } else { -1 };
+                    if dst >= 0 && dst < n_in {
+                        y[dst] = val;
+                    }
+                    return yy_i + 1;
+                }
+                y[pos] = if neg { -2 } else { 2 };
+                pos += 1;
+                while pos >= 0 && pos < n_in {
+                    y[pos] = 0;
+                    pos += 1;
+                }
+                return yy_i + 4;
+            }
+            break;
+        }
         if k >= n {
             guard n >= 0 && n < 15 else { return yy_i; }
             let row_off: i64 = CELT_PVQ_U_ROW_OFF[n];
@@ -772,20 +816,27 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
             guard k >= 0 && k < CELT_PVQ_U_ROW_OFF.len && k1 >= 0 && k1 < CELT_PVQ_U_ROW_OFF.len else { return yy_i; }
             let row_k:  i64 = CELT_PVQ_U_ROW_OFF[k];
             let row_k1: i64 = CELT_PVQ_U_ROW_OFF[k1];
-            let run_max = min(n - 2, n - k);
-            guard run_max >= 1 && pos >= 0 && pos + run_max <= n_in && n_in <= y.len else { return yy_i; }
+            let n0 = n;
+            let run_max = min(n0 - 3, n0 - k);
+            let rk_end = row_k + n0 + 1;
+            let rk1_end = row_k1 + n0 + 1;
+            let y_end = pos + run_max;
+            guard run_max >= 1 && row_k >= 0 && rk_end >= row_k && rk_end <= 1272 else { return yy_i; }
+            guard row_k1 >= 0 && rk1_end >= row_k1 && rk1_end <= 1272 else { return yy_i; }
+            guard pos >= 0 && y_end >= pos && y_end <= n_in && n_in <= y.len else { return yy_i; }
+            let u_k = CELT_PVQ_U_DATA[row_k..rk_end];
+            let u_k1 = CELT_PVQ_U_DATA[row_k1..rk1_end];
+            let y_run = y[pos..y_end];
+            guard u_k.len >= n0 + 1 && u_k1.len >= n0 + 1 && y_run.len >= run_max else { return yy_i; }
             var hit_pulse = false;
             for step in run_max {
-                let n_cur = n - step;
-                let p_cur = pos + step;
-                let pi = row_k + n_cur;
-                let qi = row_k1 + n_cur;
-                guard pi >= 0 && pi < 1272 && qi >= 0 && qi < 1272 && p_cur >= 0 && p_cur < y.len else { return yy_i; }
-                var p: u32 = CELT_PVQ_U_DATA[pi];
-                let q: u32 = CELT_PVQ_U_DATA[qi];
+                let n_cur = n0 - step;
+                guard n_cur >= 0 && n_cur < u_k.len && n_cur < u_k1.len else { return yy_i; }
+                var p: u32 = u_k[n_cur];
+                let q: u32 = u_k1[n_cur];
                 if p <= idx && idx < q {
                     idx -= p;
-                    y[p_cur] = 0;
+                    y_run[step] = 0;
                 } else {
                     var neg = false;
                     if idx >= q {
@@ -806,9 +857,9 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
                     idx -= p;
                     let mag: i64 = k0 - k;
                     let val: i32 = if neg { -(mag as! i32) } else { mag as! i32 };
-                    y[p_cur] = val;
+                    y_run[step] = val;
                     yy_i += mag * mag;
-                    pos = p_cur + 1;
+                    pos += step + 1;
                     n = n_cur - 1;
                     hit_pulse = true;
                     break;
@@ -821,6 +872,33 @@ checkfree fn celt_cwrsi(n_in: i64, k_in: i64, idx_in: u32, y: i32[:]) -> f32 {
             continue;
         }
         n -= 1;
+    }
+
+    if n == 3 {
+        if k == 0 {
+            while pos >= 0 && pos < n_in {
+                y[pos] = 0;
+                pos += 1;
+            }
+            return yy_i;
+        }
+        guard pos >= 0 && pos < y.len else { return yy_i; }
+        let q3: u32 = ((2 * k * k + 2 * k + 1) as! u32);
+        var neg3 = false;
+        if idx >= q3 {
+            neg3 = true;
+            idx -= q3;
+        }
+        let k0_3 = k;
+        let kp: i64 = if idx == 0 { 0 } else { (celt_isqrt32(2 * idx - 1) + 1) >> 1 };
+        let p3: u32 = if kp == 0 { 0 } else { ((2 * kp * kp - 2 * kp + 1) as! u32) };
+        idx -= p3;
+        k = kp;
+        let mag3: i64 = k0_3 - kp;
+        let val3: i32 = if neg3 { -(mag3 as! i32) } else { mag3 as! i32 };
+        y[pos] = val3;
+        pos += 1;
+        yy_i += mag3 * mag3;
     }
 
     let p2_idx = pos + 1;
@@ -873,13 +951,63 @@ checkfree fn celt_exp_rotation1(x: f32[:], len: i64, stride: i64, c: f32, s: f32
     let lim = len - stride;
     let x_hi = x[stride..len];
     guard x_hi.len >= lim else { return; }
+    let b_lim = len - 2 * stride;
+    if stride >= 4 {
+        let fg = lim >> 2;
+        for g in fg {
+            let base = g * 4;
+            let be = base + 4;
+            guard base >= 0 && be >= base && be <= lim else { break; }
+            let x0 = x[base..be];
+            let x1 = x_hi[base..be];
+            for ch in 4 {
+                let v1 = x0[ch];
+                let v2 = x1[ch];
+                x1[ch] = c * v2 + s * v1;
+                x0[ch] = c * v1 + ms * v2;
+            }
+        }
+        let f_tail = fg * 4;
+        guard f_tail >= 0 && f_tail <= lim else { return; }
+        for i in f_tail..lim {
+            let v1 = x[i];
+            let v2 = x_hi[i];
+            x_hi[i] = c * v2 + s * v1;
+            x[i] = c * v1 + ms * v2;
+        }
+        if b_lim > 0 {
+            let bg = b_lim >> 2;
+            let b_tail = b_lim - bg * 4;
+            var k: i64 = b_lim - 4;
+            for _ in bg {
+                guard k >= 0 && k < lim - 3 else { break; }
+                let x0 = x[k..k + 4];
+                let x1 = x_hi[k..k + 4];
+                for ch in 4 {
+                    let v1 = x0[ch];
+                    let v2 = x1[ch];
+                    x1[ch] = c * v2 + s * v1;
+                    x0[ch] = c * v1 + ms * v2;
+                }
+                k -= 4;
+            }
+            for t in b_tail {
+                let i = b_tail - 1 - t;
+                guard i >= 0 && i < lim else { break; }
+                let v1 = x[i];
+                let v2 = x_hi[i];
+                x_hi[i] = c * v2 + s * v1;
+                x[i] = c * v1 + ms * v2;
+            }
+        }
+        return;
+    }
     for i in lim {
         let x1 = x[i];
         let x2 = x_hi[i];
         x_hi[i] = c * x2 + s * x1;
         x[i] = c * x1 + ms * x2;
     }
-    let b_lim = len - 2 * stride;
     if b_lim > 0 {
         for k in b_lim {
             let i = b_lim - 1 - k;
@@ -1086,6 +1214,24 @@ fn celt_alg_unquant(
 checkfree fn celt_haar1(x: f32[:], n0_in: i64, stride: i64) {
     let n0 = n0_in >> 1;
     guard stride >= 1 && n0 >= 0 && stride * 2 * n0 <= x.len else { return; }
+    if stride >= 4 {
+        for j in n0 {
+            let base = j * stride * 2;
+            let b1 = base + stride;
+            let b2 = b1 + stride;
+            guard base >= 0 && b1 >= base && b2 >= b1 && b2 <= x.len else { return; }
+            let s0 = x[base..b1];
+            let s1 = x[b1..b2];
+            guard s0.len >= stride && s1.len >= stride else { return; }
+            for i in stride {
+                let t1 = CELT_INV_SQRT2 * s0[i];
+                let t2 = CELT_INV_SQRT2 * s1[i];
+                s0[i] = t1 + t2;
+                s1[i] = t1 - t2;
+            }
+        }
+        return;
+    }
     for i in stride {
         for j in n0 {
             let idx0 = stride * 2 * j + i;
@@ -2476,16 +2622,38 @@ checkfree fn celt_mdct_backward(
     if stride == 1 && in_off == 0 {
         guard in_spec.len >= n2 else { return; }
         let s_in = in_spec[0..n2];
-        guard s_in.len >= n2 else { return; }
+        let tw0_br = if n2 == 960 {
+            CELT_MDCT_TWIDDLES_BR[0..480]
+        } else if n2 == 480 {
+            CELT_MDCT_TWIDDLES_BR[960..1200]
+        } else if n2 == 240 {
+            CELT_MDCT_TWIDDLES_BR[1440..1560]
+        } else {
+            CELT_MDCT_TWIDDLES_BR[1680..1740]
+        };
+        let tw1_br = if n2 == 960 {
+            CELT_MDCT_TWIDDLES_BR[480..960]
+        } else if n2 == 480 {
+            CELT_MDCT_TWIDDLES_BR[1200..1440]
+        } else if n2 == 240 {
+            CELT_MDCT_TWIDDLES_BR[1560..1680]
+        } else {
+            CELT_MDCT_TWIDDLES_BR[1740..1800]
+        };
+        guard s_in.len >= n2 && tw0_br.len >= n4 && tw1_br.len >= n4 else { return; }
         for i in n4 {
             let j: i64 = bitrev[i];
             let j2 = j * 2;
             let ji = n2 - 1 - j2;
-            guard j >= 0 && j < n4 && j2 >= 0 && j2 < n2 && ji >= 0 && ji < n2 else { return; }
-            let xr = s_in[j2];
-            let xi = s_in[ji];
-            let t0 = tw0[j];
-            let t1 = tw1[j];
+            guard j2 >= 0 && j2 < n2 && ji >= 0 && ji < n2 else { return; }
+            re[i] = s_in[j2];
+            im[i] = s_in[ji];
+        }
+        for i in n4 {
+            let xr = re[i];
+            let xi = im[i];
+            let t0 = tw0_br[i];
+            let t1 = tw1_br[i];
             re[i] = xr * t0 - xi * t1;
             im[i] = xr * t1 + xi * t0;
         }
