@@ -88,13 +88,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Run full goose-lit test suite (cold, no cache)
+      - name: Run full goose-lit test suite
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             export GOOSE_CC="$(pwd)/tools/gcc_noavx.cmd"
           fi
-          goose-lit --no-cache tests
+          goose-lit tests
       - name: Run plugin tests
         shell: bash
         run: |
