@@ -262,7 +262,7 @@ fn ape_rc_init(rc: ApeRangeState&, src: const u8[:], start_ptr: i64) {
     rc.low = rc.buf >> 1;
 }
 
-fn ape_rc_norm(rc: ApeRangeState&, src: const u8[:]) {
+inline fn ape_rc_norm(rc: ApeRangeState&, src: const u8[:]) {
     if rc.range == 0 {
         rc.range = 1;
     }
@@ -274,7 +274,7 @@ fn ape_rc_norm(rc: ApeRangeState&, src: const u8[:]) {
     }
 }
 
-fn ape_rc_get_freq(rc: ApeRangeState&, src: const u8[:], tot_f: u32) -> u32 {
+inline fn ape_rc_get_freq(rc: ApeRangeState&, src: const u8[:], tot_f: u32) -> u32 {
     ape_rc_norm(rc, src);
     if tot_f == 0 {
         return 0;
@@ -294,7 +294,7 @@ inline fn ape_rc_update(rc: ApeRangeState&, sy_f: u32, lt_f: u32) {
     }
 }
 
-fn ape_rc_decode_bits(rc: ApeRangeState&, src: const u8[:], n: i64) -> u32 {
+inline fn ape_rc_decode_bits(rc: ApeRangeState&, src: const u8[:], n: i64) -> u32 {
     ape_rc_norm(rc, src);
     rc.range = rc.range >> (n as! u32);
     if rc.range == 0 {
@@ -305,35 +305,23 @@ fn ape_rc_decode_bits(rc: ApeRangeState&, src: const u8[:], n: i64) -> u32 {
     return r;
 }
 
-fn ape_rc_decode_sym_3970(rc: ApeRangeState&, src: const u8[:]) -> u32 {
+inline fn ape_rc_decode_sym(rc: ApeRangeState&, src: const u8[:], counts: const u32[:]) -> u32 {
+    guard counts.len >= 65 else { return 0; }
     let cf = ape_rc_get_freq(rc, src, 65536);
-    var lo: i64 = 0;
-    var hi: i64 = 63;
-    while lo < hi {
-        let mid: i64 = (lo + hi + 1) >> 1;
-        if APE_COUNTS_3970[mid] <= cf {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    ape_rc_update(rc, APE_COUNTS_3970[lo + 1] - APE_COUNTS_3970[lo], APE_COUNTS_3970[lo]);
-    return lo as! u32;
-}
-
-fn ape_rc_decode_sym_3990(rc: ApeRangeState&, src: const u8[:]) -> u32 {
-    let cf = ape_rc_get_freq(rc, src, 65536);
-    var lo: i64 = 0;
-    var hi: i64 = 63;
-    while lo < hi {
-        let mid: i64 = (lo + hi + 1) >> 1;
-        if APE_COUNTS_3990[mid] <= cf {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    ape_rc_update(rc, APE_COUNTS_3990[lo + 1] - APE_COUNTS_3990[lo], APE_COUNTS_3990[lo]);
+    var lo: i64 = if counts[32] <= cf { 32 } else { 0 };
+    if counts[lo + 16] <= cf { lo += 16; }
+    guard lo >= 0 && lo <= 48 else { return 0; }
+    if counts[lo + 8] <= cf { lo += 8; }
+    guard lo >= 0 && lo <= 56 else { return 0; }
+    if counts[lo + 4] <= cf { lo += 4; }
+    guard lo >= 0 && lo <= 60 else { return 0; }
+    if counts[lo + 2] <= cf { lo += 2; }
+    guard lo >= 0 && lo <= 62 else { return 0; }
+    if counts[lo + 1] <= cf { lo += 1; }
+    guard lo >= 0 && lo < 64 else { return 0; }
+    let lt = counts[lo];
+    let sy = counts[lo + 1] - lt;
+    ape_rc_update(rc, sy, lt);
     return lo as! u32;
 }
 
@@ -342,7 +330,7 @@ fn ape_rc_decode_value(rc: ApeRangeState&, rice: ApeRiceState&, src: const u8[:]
     if ver >= APE_NEW_RANGE_VERSION {
         let piv_raw: u32 = rice.ksum >> 5;
         let pivot:   u32 = if piv_raw > 1 { piv_raw } else { 1 };
-        var ov: u32 = ape_rc_decode_sym_3990(rc, src);
+        var ov: u32 = ape_rc_decode_sym(rc, src, APE_COUNTS_3990[..]);
         if ov == 63 {
             let hi = ape_rc_decode_bits(rc, src, 16);
             let lo = ape_rc_decode_bits(rc, src, 16);
@@ -367,7 +355,7 @@ fn ape_rc_decode_value(rc: ApeRangeState&, rice: ApeRiceState&, src: const u8[:]
         rice.ksum = rice.ksum + ((res >> 1) + (res & 1)) - ((rice.ksum + 16) >> 5);
     } else {
         let k: i32 = rice.k;
-        var ov: u32 = ape_rc_decode_sym_3970(rc, src);
+        var ov: u32 = ape_rc_decode_sym(rc, src, APE_COUNTS_3970[..]);
         if ov == 63 {
             let hi = ape_rc_decode_bits(rc, src, 16);
             let lo = ape_rc_decode_bits(rc, src, 16);
@@ -412,27 +400,42 @@ fn ape_nn_apply(
     guard order >= 16 && w.len >= order && delay.len >= order * 2 && delta.len >= order * 2 else {
         return x;
     }
-    if pos == order {
+    var p: i64 = pos;
+    guard p >= 0 && p <= order else { return x; }
+    if p == order {
+        let d_dst = delay[0..order];
+        let d_src = delay[order..order * 2];
+        let dl_dst = delta[0..order];
+        let dl_src = delta[order..order * 2];
         for i in order {
-            delay[i] = delay[order + i];
-            delta[i] = delta[order + i];
+            d_dst[i] = d_src[i];
+            dl_dst[i] = dl_src[i];
         }
-        pos = 0;
+        p = 0;
     }
-    let p: i64 = pos;
+    let tail: i64 = p + order;
+    guard p >= 0 && p < order && tail >= 8 && tail < delay.len && tail < delta.len else {
+        return x;
+    }
+    let w_win = w[0..order];
+    let d_win = delay[p..tail];
+    let dl_win = delta[p..tail];
     var dot: i64 = 0;
-    for i in order {
-        dot += (delay[p + i] as i64) * w[i];
-    }
     if x != 0 {
-        let s: i32 = if x > 0 { 1 } else { -1 };
+        let s: i64 = if x > 0 { 1 } else { -1 };
         for i in order {
-            w[i] = ape_wrap_i32(w[i] + (s as i64) * delta[p + i]);
+            let wi = w_win[i];
+            dot += (d_win[i] as i64) * wi;
+            w_win[i] = ape_wrap_i32(wi + s * dl_win[i]);
+        }
+    } else {
+        for i in order {
+            dot += (d_win[i] as i64) * w_win[i];
         }
     }
     let half: i64 = (1 as i64) << (fracbits - 1);
     let res:  i32 = ape_wrap_i32((x as i64) + (ape_wrap_i32(dot + half) >> fracbits));
-    delay[p + order] = ape_sclip16(res);
+    delay[tail] = ape_sclip16(res);
     if ver >= APE_NEW_FMT_VERSION {
         let res64: i64 = res;
         let ab:    i64 = if res64 < 0 { -res64 } else { res64 };
@@ -449,14 +452,14 @@ fn ape_nn_apply(
             d = ape_sgn(res) * mag;
         }
         avg = ape_wrap_i32(avg64 + ape_cdiv(ab - avg64, 16));
-        delta[p + order] = d;
-        delta[p + order - 1] = delta[p + order - 1] >> 1;
-        delta[p + order - 2] = delta[p + order - 2] >> 1;
-        delta[p + order - 8] = delta[p + order - 8] >> 1;
+        delta[tail] = d;
+        delta[tail - 1] = delta[tail - 1] >> 1;
+        delta[tail - 2] = delta[tail - 2] >> 1;
+        delta[tail - 8] = delta[tail - 8] >> 1;
     } else {
-        delta[p + order] = ape_sgn(res) * 4;
-        delta[p + order - 4] = delta[p + order - 4] >> 1;
-        delta[p + order - 8] = delta[p + order - 8] >> 1;
+        delta[tail] = ape_sgn(res) * 4;
+        delta[tail - 4] = delta[tail - 4] >> 1;
+        delta[tail - 8] = delta[tail - 8] >> 1;
     }
     pos = p + 1;
     return res;
@@ -466,7 +469,7 @@ fn ape_pred_reset(p: ApePredState&) {
     p = ApePredState { .. };
 }
 
-fn ape_pred_step_mono(p: ApePredState&, v0: i32) -> i32 {
+inline fn ape_pred_step_mono(p: ApePredState&, v0: i32) -> i32 {
     let pred_a: i64 = (p.o_a[0] as i64) * p.c_aa[0]
                     + (p.o_a[1] as i64) * p.c_aa[1]
                     + (p.o_a[2] as i64) * p.c_aa[2]
@@ -486,7 +489,7 @@ fn ape_pred_step_mono(p: ApePredState&, v0: i32) -> i32 {
     return p.f_a;
 }
 
-fn ape_pred_step_stereo(p: ApePredState&, v0: i32, v1: i32) -> i32, i32 {
+inline fn ape_pred_step_stereo(p: ApePredState&, v0: i32, v1: i32, out_left: i32&, out_right: i32&) {
     let pa_o: i64 = (p.o_a[0] as i64) * p.c_aa[0]
                   + (p.o_a[1] as i64) * p.c_aa[1]
                   + (p.o_a[2] as i64) * p.c_aa[2]
@@ -555,16 +558,19 @@ fn ape_pred_step_stereo(p: ApePredState&, v0: i32, v1: i32) -> i32, i32 {
 
     let left:  i32 = ape_wrap_i32(p.f_b - ape_cdiv(p.f_a, 2));
     let right: i32 = ape_wrap_i32((left as i64) + p.f_a);
-    return left, right;
+    out_left = left;
+    out_right = right;
 }
 
 fn ape_nn_channel(dec: ApeDecoder&, ch_idx: i64, x_in: i32) -> i32 {
+    guard ch_idx == 0 || ch_idx == 1 else { return x_in; }
     let comp_idx = ape_comp_index(dec.header.compression_level);
-    guard comp_idx >= 0 else { return x_in; }
+    guard comp_idx >= 0 && comp_idx < 5 else { return x_in; }
     let stages: i64 = APE_NN_STAGES[comp_idx];
     if stages == 0 {
         return x_in;
     }
+    guard stages >= 1 && stages <= 3 else { return x_in; }
     let ch_w_base:   i64    = ch_idx * 1600;
     let ch_h_base:   i64    = ch_idx * 3200;
     let stage_w_off: i64[3] = [0, 64, 320];
@@ -575,6 +581,7 @@ fn ape_nn_channel(dec: ApeDecoder&, ch_idx: i64, x_in: i32) -> i32 {
         let fb:  i64 = APE_NN_FRACBITS[comp_idx * 3 + st];
         let w_s: i64 = ch_w_base + stage_w_off[st];
         let h_s: i64 = ch_h_base + stage_h_off[st];
+        guard w_s + ord <= 3200 && h_s + ord * 2 <= 6400 else { break; }
         if ch_idx == 0 {
             v = ape_nn_apply(
                 dec.nn_w[w_s..w_s + ord],
@@ -615,7 +622,7 @@ fn ape_clear_frame_dsp(dec: ApeDecoder&) {
         dec.nn_avg1[i] = 0;
     }
     let comp_idx = ape_comp_index(dec.header.compression_level);
-    let stages:      i64 = if comp_idx >= 0 { APE_NN_STAGES[comp_idx] } else { 3 };
+    let stages:      i64 = if comp_idx >= 0 && comp_idx < 5 { APE_NN_STAGES[comp_idx] } else { 3 };
     let clear_w_len: i64 = if stages == 0 { 0 } else if stages == 1 { 64 } else if stages == 2 { 320 } else { 1600 };
     let clear_h_len: i64 = clear_w_len * 2;
     for i in clear_w_len {
@@ -832,6 +839,10 @@ fn init(dec: ApeDecoder&, src: const u8[:]) -> CodecError {
     } else {
         APE_MAX_SEEK_CACHE
     };
+    guard hdr.seektable_off >= 0 && n_cache >= 0 && n_cache <= APE_MAX_SEEK_CACHE &&
+        hdr.seektable_off + n_cache * 4 <= src.len else {
+        return CodecError.InvalidHeader;
+    }
     for i in n_cache {
         dec.seektable[i] = codec_read_le_u32(src, hdr.seektable_off + i * 4);
     }
@@ -855,18 +866,18 @@ fn ape_init(src: const u8[:]) -> ApeDecoder, CodecError {
 
 fn ape_frame_file_off(dec: const ApeDecoder&, src: const u8[:], frame_idx: u32) -> i64 {
     let idx: i64 = frame_idx;
-    guard idx >= 0 && idx < dec.header.total_ape_frames else {
-        return -1;
+    guard idx >= 0 && idx < dec.header.total_ape_frames && idx < dec.seektable_cached else {
+        if idx < 0 || idx >= dec.header.total_ape_frames {
+            return -1;
+        }
+        let off_in_file: i64 = dec.header.seektable_off + idx * 4;
+        let off_in_src:  i64 = off_in_file - dec.stream_pos;
+        guard off_in_src >= 0 && off_in_src + 4 <= src.len else {
+            return -1;
+        }
+        return codec_read_le_u32(src, off_in_src);
     }
-    if idx < dec.seektable_cached {
-        return dec.seektable[idx];
-    }
-    let off_in_file: i64 = dec.header.seektable_off + idx * 4;
-    let off_in_src:  i64 = off_in_file - dec.stream_pos;
-    guard off_in_src >= 0 && off_in_src + 4 <= src.len else {
-        return -1;
-    }
-    return codec_read_le_u32(src, off_in_src);
+    return dec.seektable[idx];
 }
 
 fn ape_rc_read_be32(rc: ApeRangeState&, src: const u8[:]) -> u32, bool {
@@ -1086,47 +1097,128 @@ fn decode_chunk(dec: ApeDecoder&, src: const u8[:], out_pcm: f32[:]) -> DecodeRe
     let max_out_blocks: i64 = cap_limit / ch;
     let rem_blocks:     i64 = dec.frame_blocks_total - dec.frame_blocks_done;
     let n_blocks:       i64 = if rem_blocks < max_out_blocks { rem_blocks } else { max_out_blocks };
+    guard n_blocks >= 0 && n_blocks * ch <= out_pcm.len else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
+    }
 
     let silent = ape_frame_is_silent(dec.header.channels, dec.frame_flags);
     let pseudo = ape_frame_is_pseudo(dec.header.channels, dec.frame_flags);
     let bps = dec.header.bits_per_sample;
     let ver = dec.header.version;
+    let comp_idx = ape_comp_index(dec.header.compression_level);
+    guard comp_idx >= 0 && comp_idx < 5 else {
+        return DecodeResult { err: CodecError.UnsupportedFormat };
+    }
+    let stages: i64 = APE_NN_STAGES[comp_idx];
 
-    var out_idx: i64 = 0;
-    for _ in n_blocks {
-        if silent {
-            for _ in ch {
-                out_pcm[out_idx] = ape_emit_sample(bps, 0, dec.frame_crc_state);
-                out_idx += 1;
+    if silent {
+        if ch == 1 {
+            let z = ape_emit_sample(bps, 0, dec.frame_crc_state);
+            // Must feed CRC per block for checksum verification.
+            if n_blocks > 0 {
+                out_pcm[0] = z;
+                for b in 1..n_blocks {
+                    out_pcm[b] = ape_emit_sample(bps, 0, dec.frame_crc_state);
+                }
             }
-        } else if ch == 1 {
-            let v0 = ape_nn_channel(dec, 0, ape_rc_decode_value(dec.rc, dec.rice0, frame_src, ver));
-            let s0 = ape_pred_step_mono(dec.pred, v0);
-            out_pcm[out_idx] = ape_emit_sample(bps, s0, dec.frame_crc_state);
-            out_idx += 1;
-        } else if pseudo {
-            let v0 = ape_nn_channel(dec, 0, ape_rc_decode_value(dec.rc, dec.rice0, frame_src, ver));
-            let s0 = ape_pred_step_mono(dec.pred, v0);
-            let f0 = ape_emit_sample(bps, s0, dec.frame_crc_state);
-            let f1 = ape_emit_sample(bps, s0, dec.frame_crc_state);
-            out_pcm[out_idx] = f0;
-            out_pcm[out_idx + 1] = f1;
-            out_idx += 2;
         } else {
+            for b in n_blocks {
+                out_pcm[b * 2] = ape_emit_sample(bps, 0, dec.frame_crc_state);
+                out_pcm[b * 2 + 1] = ape_emit_sample(bps, 0, dec.frame_crc_state);
+            }
+        }
+    } else if ch == 1 {
+        let ord0: i64 = if stages == 1 { APE_NN_ORDERS[comp_idx * 3] } else { 0 };
+        let fb0:  i64 = if stages == 1 { APE_NN_FRACBITS[comp_idx * 3] } else { 0 };
+        for b in n_blocks {
+            let r0 = ape_rc_decode_value(dec.rc, dec.rice0, frame_src, ver);
+            let v0: i32 = if stages == 0 {
+                r0
+            } else if stages == 1 {
+                ape_nn_apply(
+                    dec.nn_w[0..ord0], dec.nn_delay[0..ord0 * 2], dec.nn_delta[0..ord0 * 2],
+                    dec.nn_pos0[0], dec.nn_avg0[0], ord0, fb0, ver, r0,
+                )
+            } else {
+                ape_nn_channel(dec, 0, r0)
+            };
+            let s0 = ape_pred_step_mono(dec.pred, v0);
+            out_pcm[b] = ape_emit_sample(bps, s0, dec.frame_crc_state);
+            if dec.rc.overrun > 8 {
+                if dec.frame_end_rel >= 0 && frame_src.len >= dec.frame_end_rel {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
+                return DecodeResult { err: CodecError.NeedMoreInput };
+            }
+        }
+    } else if pseudo {
+        let ord0: i64 = if stages == 1 { APE_NN_ORDERS[comp_idx * 3] } else { 0 };
+        let fb0:  i64 = if stages == 1 { APE_NN_FRACBITS[comp_idx * 3] } else { 0 };
+        for b in n_blocks {
+            let r0 = ape_rc_decode_value(dec.rc, dec.rice0, frame_src, ver);
+            let v0: i32 = if stages == 0 {
+                r0
+            } else if stages == 1 {
+                ape_nn_apply(
+                    dec.nn_w[0..ord0], dec.nn_delay[0..ord0 * 2], dec.nn_delta[0..ord0 * 2],
+                    dec.nn_pos0[0], dec.nn_avg0[0], ord0, fb0, ver, r0,
+                )
+            } else {
+                ape_nn_channel(dec, 0, r0)
+            };
+            let s0 = ape_pred_step_mono(dec.pred, v0);
+            out_pcm[b * 2] = ape_emit_sample(bps, s0, dec.frame_crc_state);
+            out_pcm[b * 2 + 1] = ape_emit_sample(bps, s0, dec.frame_crc_state);
+            if dec.rc.overrun > 8 {
+                if dec.frame_end_rel >= 0 && frame_src.len >= dec.frame_end_rel {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
+                return DecodeResult { err: CodecError.NeedMoreInput };
+            }
+        }
+    } else if stages == 1 {
+        let ord0: i64 = APE_NN_ORDERS[comp_idx * 3];
+        let fb0:  i64 = APE_NN_FRACBITS[comp_idx * 3];
+        let w0 = dec.nn_w[0..ord0];
+        let d0 = dec.nn_delay[0..ord0 * 2];
+        let dl0 = dec.nn_delta[0..ord0 * 2];
+        let w1 = dec.nn_w[1600..1600 + ord0];
+        let d1 = dec.nn_delay[3200..3200 + ord0 * 2];
+        let dl1 = dec.nn_delta[3200..3200 + ord0 * 2];
+        for b in n_blocks {
             let r0 = ape_rc_decode_value(dec.rc, dec.rice0, frame_src, ver);
             let r1 = ape_rc_decode_value(dec.rc, dec.rice1, frame_src, ver);
-            let v0 = ape_nn_channel(dec, 0, r0);
-            let v1 = ape_nn_channel(dec, 1, r1);
-            let left, right = ape_pred_step_stereo(dec.pred, v0, v1);
-            out_pcm[out_idx] = ape_emit_sample(bps, left, dec.frame_crc_state);
-            out_pcm[out_idx + 1] = ape_emit_sample(bps, right, dec.frame_crc_state);
-            out_idx += 2;
-        }
-        if !silent && dec.rc.overrun > 8 {
-            if dec.frame_end_rel >= 0 && frame_src.len >= dec.frame_end_rel {
-                return DecodeResult { err: CodecError.CorruptedBitstream };
+            let v0 = ape_nn_apply(w0, d0, dl0, dec.nn_pos0[0], dec.nn_avg0[0], ord0, fb0, ver, r0);
+            let v1 = ape_nn_apply(w1, d1, dl1, dec.nn_pos1[0], dec.nn_avg1[0], ord0, fb0, ver, r1);
+            var left:  i32 = 0;
+            var right: i32 = 0;
+            ape_pred_step_stereo(dec.pred, v0, v1, left, right);
+            out_pcm[b * 2] = ape_emit_sample(bps, left, dec.frame_crc_state);
+            out_pcm[b * 2 + 1] = ape_emit_sample(bps, right, dec.frame_crc_state);
+            if dec.rc.overrun > 8 {
+                if dec.frame_end_rel >= 0 && frame_src.len >= dec.frame_end_rel {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
+                return DecodeResult { err: CodecError.NeedMoreInput };
             }
-            return DecodeResult { err: CodecError.NeedMoreInput };
+        }
+    } else {
+        for b in n_blocks {
+            let r0 = ape_rc_decode_value(dec.rc, dec.rice0, frame_src, ver);
+            let r1 = ape_rc_decode_value(dec.rc, dec.rice1, frame_src, ver);
+            let v0: i32 = if stages == 0 { r0 } else { ape_nn_channel(dec, 0, r0) };
+            let v1: i32 = if stages == 0 { r1 } else { ape_nn_channel(dec, 1, r1) };
+            var left:  i32 = 0;
+            var right: i32 = 0;
+            ape_pred_step_stereo(dec.pred, v0, v1, left, right);
+            out_pcm[b * 2] = ape_emit_sample(bps, left, dec.frame_crc_state);
+            out_pcm[b * 2 + 1] = ape_emit_sample(bps, right, dec.frame_crc_state);
+            if dec.rc.overrun > 8 {
+                if dec.frame_end_rel >= 0 && frame_src.len >= dec.frame_end_rel {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
+                return DecodeResult { err: CodecError.NeedMoreInput };
+            }
         }
     }
 
