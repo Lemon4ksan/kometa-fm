@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -663,6 +664,23 @@ def generate_fixtures() -> dict[str, Path]:
     files["dsd_dff"] = dff_path
 
     files["pipeline_mp4_aac"] = files["mp4_aac_lc"]
+
+    short_specs = [
+        ("ape", DATA_DIR / "bench_ape.ape", "tests/codec_ape_test.goose", "VEC_LARGE_BYTES"),
+        ("mpc_sv8", DATA_DIR / "bench_mpc_sv8.mpc", "tests/codec_mpc_test.goose", "MPC_SV8_MONO"),
+        ("he_aac_sbr", DATA_DIR / "bench_he_aac_sbr.aac", "tests/codec_aac_test.goose", "SBR_ST_CRC_ADTS"),
+        ("wma_pro", DATA_DIR / "bench_wma_pro.asf", "tests/codec_asf_wma_test.goose", "WMA_PRO_ASF"),
+        ("wma_lossless", DATA_DIR / "bench_wma_lossless.asf", "tests/codec_asf_wma_test.goose", "WMA_LL_2F_ASF"),
+    ]
+    for key, out_p, test_rel, const_name in short_specs:
+        if not out_p.exists():
+            t = (ROOT / test_rel).read_text(encoding="utf-8")
+            m = re.search(rf"const\s+{re.escape(const_name)}\s*:[^=]+=\s*\[(.*?)\];", t, re.S)
+            if m:
+                out_p.write_bytes(bytes(int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+", m.group(1))))
+        if out_p.exists():
+            files[key] = out_p
+
     return files
 
 
@@ -820,15 +838,18 @@ def main() -> int:
     print("\n### Decode & Container Throughput\n")
     print("| Format | kometa (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg |")
     print("| :--- | ---: | ---: | ---: | ---: |")
-    ff_cache: dict[Path, float] = {}
+    ff_cache: dict[tuple[Path, int], float] = {}
+    short_keys = {"ape", "mpc_sv8", "he_aac_sbr", "wma_pro", "wma_lossless"}
     for key, path in files.items():
         if key not in goose_res:
             continue
         audio_sec, elapsed_ms, msamp_s = goose_res[key]
         goose_xrt = audio_sec / max(elapsed_ms / 1000.0, 1e-9)
-        if path not in ff_cache:
-            ff_cache[path] = bench_ffmpeg_single_thread(path, args.loops)
-        ff_sec = ff_cache[path]
+        key_loops = args.loops * 200 if key in short_keys else args.loops
+        ck = (path, key_loops)
+        if ck not in ff_cache:
+            ff_cache[ck] = bench_ffmpeg_single_thread(path, key_loops)
+        ff_sec = ff_cache[ck]
         ff_xrt = audio_sec / max(ff_sec, 1e-9)
         ratio = (goose_xrt / ff_xrt) * 100.0 if ff_xrt > 0 else 0.0
         print(

@@ -454,6 +454,21 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         cases.append(CaseSpec("pipeline_ape_large", ape_p, "pipeline", "lossless"))
         cases.append(CaseSpec("seek_ape_large", ape_p, "decoder", "seek", seek_ms=150))
 
+    wma_test_path = ROOT / "tests" / "codec_asf_wma_test.goose"
+    if wma_test_path.exists():
+        wma_pro_p = ORACLE_DIR / "wma_pro.asf"
+        wma_ll16_p = ORACLE_DIR / "wma_lossless_16.asf"
+        wma_ll24_p = ORACLE_DIR / "wma_lossless_24.asf"
+        wma_ll2f_p = ORACLE_DIR / "wma_lossless_2f.asf"
+        wma_pro_p.write_bytes(parse_goose_byte_const(wma_test_path, "WMA_PRO_ASF"))
+        wma_ll16_p.write_bytes(parse_goose_byte_const(wma_test_path, "WMA_LL_ASF"))
+        wma_ll24_p.write_bytes(parse_goose_byte_const(wma_test_path, "WMA_LL_24_ASF"))
+        wma_ll2f_p.write_bytes(parse_goose_byte_const(wma_test_path, "WMA_LL_2F_ASF"))
+        cases.append(CaseSpec("asf_wma_pro", wma_pro_p, "pipeline", "wma"))
+        cases.append(CaseSpec("asf_wma_lossless_16", wma_ll16_p, "pipeline", "lossless"))
+        cases.append(CaseSpec("asf_wma_lossless_24", wma_ll24_p, "pipeline", "lossless"))
+        cases.append(CaseSpec("asf_wma_lossless_2f", wma_ll2f_p, "pipeline", "lossless"))
+
     # Mid-stream seek conformance cases (1000 ms target)
     seek_targets = [
         ("seek_wav_i16", "wav_i16", "decoder"),

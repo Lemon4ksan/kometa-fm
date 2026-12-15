@@ -1043,5 +1043,37 @@ fn main() {
         bench_asf("wma_v1", buf[..], loops);
     }
 
+    let short_loops = loops * 200;
+
+    join_path(data_dir[..], "bench_ape.ape", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("ape", buf[..], short_loops);
+    }
+
+    join_path(data_dir[..], "bench_mpc_sv8.mpc", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("mpc_sv8", buf[..], short_loops);
+    }
+
+    join_path(data_dir[..], "bench_he_aac_sbr.aac", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_audio_decoder("he_aac_sbr", buf[..], short_loops);
+    }
+
+    join_path(data_dir[..], "bench_wma_pro.asf", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_asf("wma_pro", buf[..], short_loops);
+    }
+
+    join_path(data_dir[..], "bench_wma_lossless.asf", p);
+    buf.clear();
+    if read_file(p[..], buf) {
+        bench_asf("wma_lossless", buf[..], short_loops);
+    }
+
     bench_dsp_all(loops);
 }

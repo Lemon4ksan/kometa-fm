@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 Lemon4ksan
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install ruff
+        run: python -m pip install --upgrade ruff
+      - name: Check Python lint
+        run: ruff check tools/
+      - name: Check SPDX license headers
+        run: python tools/licensing.py --check
+      - name: Check Goose formatting
+        run: goose format --check .
+      - name: Check Goose SLOC & smells
+        run: goose-lit sloc .
+
+  c-shims:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile all C11 shims with -Wall -Wextra -Werror
+        shell: bash
+        run: |
+          mkdir -p build/c_shims
+          CC="${CC:-cc}"
+          EXTRA_FLAGS=""
+          if [ "$(uname -s)" = "Linux" ] || [ "$(uname -s)" = "Darwin" ]; then
+            EXTRA_FLAGS="-D_POSIX_C_SOURCE=200809L"
+          fi
+          for src in \
+            audio/shim/audio_bridge.c \
+            audio/shim/capture_bridge.c \
+            ipc/shim/proc_bridge.c \
+            tui/shim/cover_bridge.c \
+            tui/shim/projectm_bridge.c \
+            plugins/sources/soloist/shim/soloist_proc.c; do
+            obj="build/c_shims/$(basename "${src%.c}").o"
+            echo "Compiling $src"
+            "$CC" -std=c11 -Wall -Wextra -Werror $EXTRA_FLAGS -c "$src" -o "$obj"
+          done
+
+  wasm32-and-oracle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: oven-sh/setup-bun@v2
+      - name: Install audio oracle dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg lld
+          python -m pip install --upgrade numpy
+      - name: Verify freestanding wasm32 targets
+        run: python tools/verify_wasm32.py
+      - name: Run ffmpeg differential oracle (release)
+        run: python tools/diff_oracle.py
+      - name: Run ffmpeg differential oracle (debug)
+        run: python tools/diff_oracle.py --debug
+
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run full goose-lit test suite (cold, no cache)
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export GOOSE_CC="$(pwd)/tools/gcc_noavx.cmd"
+          fi
+          goose-lit --no-cache tests
+      - name: Run plugin tests
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            export GOOSE_CC="$(pwd)/tools/gcc_noavx.cmd"
+          fi
+          goose check plugins/sources/soloist/soloist.goose
+          mkdir -p bin
+          goose build -O2 -o bin/soloist_protocol_test plugins/sources/soloist/tests/soloist_protocol_test.goose
+          ./bin/soloist_protocol_test
