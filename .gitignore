@@ -31,6 +31,7 @@ vendor/*
 .worktrees/
 reports/
 .lit/cache/
+tui/platform/
 .clutch-last-build.json
 .agents/scratch/
 .agents/audit_reports/

@@ -6,7 +6,7 @@ namespace kometa_tui;
 
 import std;
 import json;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 import kometa_ipc from "../ipc";
 
 fn tui_sources_find_idx(cat: const TuiSourcesCatalog&, id: const u8[:]) -> i64 {

@@ -6,7 +6,7 @@
 namespace kometa_tui;
 
 import std;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 import kometa_ipc from "../ipc";
 
 extern fn native_pm_probe(search_dir: const u8[:]) -> i32 = "kometa_pm_bridge_probe";

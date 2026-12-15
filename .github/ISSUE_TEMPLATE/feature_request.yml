@@ -1,0 +1,31 @@
+name: "Feature Request"
+description: "Suggest a new codec, DSP node, TUI feature, or plugin capability for kometa-fm"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for suggesting an improvement for kometa-fm.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: Describe the motivation, target format/feature, or playback use case.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the proposed design, keeping `media/` / `codec/` / `dsp/` freestanding and Sans-IO where applicable.
+      render: goose
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Describe any alternative designs or existing workarounds considered.
+    validations:
+      required: false

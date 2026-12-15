@@ -5,7 +5,7 @@
 namespace kometa_tui;
 
 import std;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 import kometa_ipc from "../ipc";
 
 const TUI_TIMER_ID: i32 = 1;
@@ -257,7 +257,7 @@ fn tui_update(
     }
 }
 
-// Runs the TUI event loop cleanly against either `loon_native::Session` or `loon_test::Session`.
+// Runs the TUI event loop cleanly against either `loon_backend::Session` or `loon_test::Session`.
 fn tui_run<Session>(session: Session&, model: TuiModel&, tick_ms: i32 = 33) -> bool {
     tui_widgets_init();
     tui_ws_drain_queues();

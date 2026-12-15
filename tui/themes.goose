@@ -7,7 +7,7 @@ namespace kometa_tui;
 
 import std;
 import json;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 import kometa_ipc from "../ipc";
 
 const TUI_THEME_CAP: i64 = 32;

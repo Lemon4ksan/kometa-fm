@@ -12,7 +12,7 @@
 import std;
 import os;
 import binary;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 
 const DEFAULT_CHUNK_BYTES: i64 = 257;

@@ -6,7 +6,7 @@ namespace kometa_daemon;
 
 import std;
 import os;
-import smtc from "../../goose-smtc";
+import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 import kometa_ipc from "../ipc";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 

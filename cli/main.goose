@@ -4,7 +4,7 @@
 // Standalone CLI entry point for kometa-fm (`version`, `help`, `probe`, `verify-flac`).
 import std;
 import os;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 
 var g_in:   u8[>..]                                       = [];

@@ -5,7 +5,11 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-ExecutionPolicy", "Bypass",
 default:
     @just --list
 
+setup-loon:
+    python tools/gen_loon_platform.py
+
 check target=".":
+    python tools/gen_loon_platform.py
     goose-lit check "{{ target }}"
 
 [unix]
@@ -86,6 +90,7 @@ build-tui:
     #!/usr/bin/env sh
     set -eu
     mkdir -p bin
+    python tools/gen_loon_platform.py
     if [ -z "${CLUTCH_DISABLE:-}" ] || [ "${CLUTCH_DISABLE:-}" = "0" ]; then
         if command -v clutch >/dev/null 2>&1; then
             export GOOSE_CC=clutch
@@ -96,6 +101,7 @@ build-tui:
 [windows]
 build-tui:
     New-Item -ItemType Directory -Force -Path bin | Out-Null
+    python tools/gen_loon_platform.py
     $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose build -O2 -o bin/kometa-tui.exe tui/main.goose
 
 [unix]

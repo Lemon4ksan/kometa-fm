@@ -6,7 +6,7 @@
 namespace kometa_tui;
 
 import std;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 
 // ~30 ms per tick (~33 FPS) comfortable ping-pong marquee cadence.
 const MARQUEE_START_HOLD_TICKS:  u64 = 66;

@@ -6,8 +6,8 @@
 // CHECK: tui loon smoke ok
 import std;
 import os;
-import loon from "../vendor/loon";
-import etch from "../../goose-etch";
+import loon from "nicodes/loon@v0.7.1";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
@@ -27,8 +27,6 @@ fn main() {
     var ph:  f32[2] = [0.0; 2];
     let _ = eq.eval_response(freqs[..], mag[..], ph[..]);
     assert(mag[0] > mag[1]);
-    let native_opts = loon_native::options();
-    assert(native_opts.size.width > 0);
 
     var snap = kometa_ipc::DaemonStateSnapshot { .. };
     snap.playing = true;

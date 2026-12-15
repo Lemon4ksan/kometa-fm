@@ -4,8 +4,10 @@
 // Standalone interactive terminal UI binary (`kometa-tui`) backed by `kometa-d`.
 import std;
 import os;
-import loon from "../vendor/loon";
-import etch from "../../goose-etch";
+import platform.loon;
+import loon from "nicodes/loon@v0.7.1";
+import loon.terminal;
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
@@ -123,7 +125,7 @@ fn main() {
     defer kometa_tui::milk_pool_free_all(kometa_tui::g_milk_pool);
     defer kometa_tui::pm_bridge_shutdown(kometa_tui::g_pm_bridge);
 
-    var opts = loon_native::options();
+    var opts = loon_terminal::options();
     opts.input = loon::InputModes {
         mouse:         loon::MouseMode.Drag,
         paste:         true,
@@ -131,7 +133,7 @@ fn main() {
         ..
     };
 
-    let ok_run = loon_terminal::run<loon_native::Session>(opts) { session =>
+    let ok_run = loon_terminal::run(opts) { session =>
         kometa_tui::tui_run(session, model)
     };
     if !ok_run {

@@ -5,7 +5,7 @@
 namespace kometa;
 
 import std;
-import etch from "../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 
 import media.cp1251;
 import media.icy;

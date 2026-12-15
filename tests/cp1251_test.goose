@@ -5,7 +5,7 @@
 // RUN: %t.exe
 // CHECK: cp1251 tests ok
 import std;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 
 fn test_utf8_validation() {

@@ -5,7 +5,7 @@
 // RUN: %t.exe
 // CHECK: tags tests ok
 import std;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 
 fn push_be16<B>(out: B&, v: u16) {

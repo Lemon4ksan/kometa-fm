@@ -8,7 +8,7 @@ namespace kometa_tui;
 import std;
 import os;
 import json;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 
 const VIS_MAX_LEAVES:            i64 = 9;
 const VIS_MAX_NODES:             i64 = 17;

@@ -6,13 +6,31 @@ namespace kometa_tui;
 
 import std;
 import os;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 
+// Maps Russian ЙЦУКЕН Unicode codepoints (`а-я`, `ё`, `А-Я`, `Ё`) to QWERTY ASCII keys.
+const CYR_LOWER_TO_QWERTY: i64[32] = [
+    'f', ',', 'd', 'u', 'l', 't', ';', 'p', 'b', 'q', 'r', 'k', 'v', 'y', 'j', 'g',
+    'h', 'c', 'n', 'e', 'a', '[', 'w', 'x', 'i', 'o', ']', 's', 'm', '\'', '.', 'z',
+];
+const CYR_UPPER_TO_QWERTY: i64[32] = [
+    'F', '<', 'D', 'U', 'L', 'T', ':', 'P', 'B', 'Q', 'R', 'K', 'V', 'Y', 'J', 'G',
+    'H', 'C', 'N', 'E', 'A', '{', 'W', 'X', 'I', 'O', '}', 'S', 'M', '"', '>', 'Z',
+];
+
+fn tui_cyrillic_to_latin(sc: i64) -> i64 {
+    if sc >= 0x0430 && sc <= 0x044F { return CYR_LOWER_TO_QWERTY[sc - 0x0430]; }
+    if sc >= 0x0410 && sc <= 0x042F { return CYR_UPPER_TO_QWERTY[sc - 0x0410]; }
+    if sc == 0x0451 { return '`'; }
+    if sc == 0x0401 { return '~'; }
+    return 0;
+}
+
 fn tui_hotkey(key: loon_terminal::Key) -> i64 {
     if key.scalar > 0 && key.scalar < 128 { return key.scalar; }
-    let b = key.base_scalar;
+    let b = tui_cyrillic_to_latin(key.scalar);
     guard b > 0 else { return key.scalar; }
     if key.modifiers.shift && b >= 'a' && b <= 'z' {
         return b - 32;

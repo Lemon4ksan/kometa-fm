@@ -5,8 +5,8 @@
 namespace kometa_daemon;
 
 import std;
-import etch from "../../goose-etch";
-import smtc from "../../goose-smtc";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
+import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 import kometa_ipc from "../ipc";
 
 // Tracks last pushed SMTC properties to avoid redundant COM/D-Bus updates each tick.

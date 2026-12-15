@@ -6,8 +6,8 @@
 // CHECK: tui views tests ok
 import std;
 import os;
-import loon from "../vendor/loon";
-import etch from "../../goose-etch";
+import loon from "nicodes/loon@v0.7.1";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
@@ -490,13 +490,13 @@ fn test_step4_rec_clip_cue_and_swap() {
     assert(find(out[..], "Peak:0.0dB") >= 0);
     assert(find(out[..], "⠶") < 0);
 
-    // Language-independent Kitty CSI-u base_layout_key shortcuts (e.g. non-Latin keys carrying Latin base_scalar)
+    // Layout-independent Russian ЙЦУКЕН hotkeys ('я'->'z', 'М'->'V', 'й'->'q')
     var mloc = kometa_tui::TuiModel { .. };
     seed_demo_model(mloc);
     assert(!mloc.vu_analog && !mloc.zen_cassette);
     assert(loon_terminal::run<loon_test::Session>(opts) { sess =>
-        // Send U+03B6 ('ζ', base 'z'), U+03A6 (Shift+'Φ', base 'v' + shift=2), U+03C9 ('ω', base 'q')
-        assert(loon_test::send(sess, "\x1b[950::122;1u\x1b[934::118;2u\x1b[969::113;1u"));
+        // Send 'я' (z), 'М' (V), 'й' (q)
+        assert(loon_test::send(sess, "яМй"));
         assert(kometa_tui::tui_run(sess, mloc, 15));
         true
     });

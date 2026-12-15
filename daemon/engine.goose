@@ -6,7 +6,7 @@ namespace kometa_daemon;
 
 import std;
 import os;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 import kometa_audio from "../audio";
 import kometa_ipc from "../ipc";

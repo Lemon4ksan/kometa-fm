@@ -5,7 +5,7 @@
 // RUN: %t.exe
 // CHECK: player deck_source tests ok
 import std;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 
 var g_file: u8[262144] = [0; 262144];

@@ -7,7 +7,7 @@ namespace kometa_tui;
 
 import std;
 import os;
-import loon from "../vendor/loon";
+import loon from "nicodes/loon@v0.7.1";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 

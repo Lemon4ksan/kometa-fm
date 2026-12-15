@@ -5,7 +5,7 @@
 // RUN: %t.exe
 // CHECK: kometa 0.1.0 ok
 import std;
-import etch from "../../goose-etch";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 
 fn main() {

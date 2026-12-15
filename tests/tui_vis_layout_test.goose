@@ -6,8 +6,8 @@
 // CHECK: tui vis layout tests ok
 import std;
 import os;
-import loon from "../vendor/loon";
-import etch from "../../goose-etch";
+import loon from "nicodes/loon@v0.7.1";
+import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
 import kometa_ipc from "../ipc";
 import crypto from "SorinS/goose-crypto@v0.9.8";
