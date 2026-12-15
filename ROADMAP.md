@@ -1,50 +1,61 @@
 # kometa-fm roadmap
 
-## Phase 1: Pure-Goose media primitives (`v0.1.0`)
+## Phase 1: Pure-Goose media, codec, DSP, and player core (Implemented)
 
-- ICY metadata demuxer (`icy-metaint`, `length_byte * 16` block parser,
-  `StreamTitle` extractor) and `Windows-1251` to `UTF-8` decoder with mojibake
-  repair.
-- MP3 MPEG-1/2/2.5 Layer III and AAC ADTS (`0xFFF`) frame header parser with
-  2-frame lookahead sync confirmation (`checkfree fn`).
-- Zero-allocation HLS `.m3u8` master and media playlist cursor parser.
-- Minimal ID3v2.4 header and `APIC` frame writer for frame-exact clip downloads.
-- Ogg RFC 3533 page scanner, direct MSB-first CRC-32 verifier, BOS codec
-  identification (Opus/Vorbis/FLAC), and chained comment tag cursor.
-- Comprehensive `goose-lit` regression suites covering malformed streams,
-  truncated frames, and encoding edge cases.
+- `media/` Sans-IO primitives: ICY metadata demuxer, `Windows-1251` decoder with
+  mojibake repair, MP3/ADTS `0xFFF` frame sync scanner, HLS `.m3u8` cursor,
+  ID3v2 writer, Ogg RFC 3533 page scanner, ISO BMFF MP4/fMP4 demuxer,
+  WebM/Matroska EBML demuxer, ASF parser, and `tags` over `goose-etch`.
+- `codec/` freestanding pure-Goose decoders (`wasm32`-clean, zero heap, zero
+  `libm`): 38 format variants across WAV/PCM, MS/IMA ADPCM, AIFF/AIFC,
+  DSD64/128, FLAC, Ogg FLAC, ALAC, MP3, AAC-LC 5.1 & HE-AAC SBR/PS, Ogg Vorbis
+  I, Ogg Opus (CELT/SILK), AC-3/E-AC-3, WavPack, APE, Musepack, and WMA
+  (v1/v2/Pro/Lossless), plus MIME probing and `AudioDecoder` facade.
+- `dsp/` freestanding audio DSP (`wasm32`-clean): biquad EQ, Equalizer APO
+  config, EBU R128 LUFS, `FftPlan`/`FftWidePlan`, scope/envelope, mixer, Web
+  Audio nodes, WSOLA time-stretch, visualizer, and signal generator.
+- `player/` Sans-IO `AudioStreamPipeline`, `PlaylistQueue` (`.m3u`/`.m3u8`), and
+  `DeckSource` random-access file prober/seeker.
+- `cli/` standalone `kometa-fm` binary (`version`, `help`, `probe`,
+  `verify-flac`), `ffmpeg` differential oracle, `wasm32` verification, and
+  benchmark suite (`BENCHMARKS.md`).
 
-## Phase 2: `goose-wing` streaming core and RAM DVR (`v0.2.0`)
+## Phase 2: Local daemon, TUI studio deck, and plugins (Implemented)
 
-- Dual-session upstream ingest (`session.unlimited_response_stream`):
-  - Legacy Icecast 2.4 / SHOUTcast v1 session (`SystemOpenSsl` /
-    `SystemSchannel` + `TlsMinVersion.Tls12`, plus `allow_icy_status_line` in
-    `wing_client` or thin `wing_net::Transport` dialer).
-  - Modern CDN resolver session (`PureGoose` + custom `ClientProfile` or
-    external resolver hook) for `stvol.tv` and HLS indie radio hubs.
-- 1-writer / N-reader 60-minute RAM ring buffer on `wing_core::PageRingBuffer`
-  (`total_written`, `page_ring_write`, `page_ring_peek_at`) with slow-consumer
-  cursor recovery.
-- HTTP/1.1 streaming fan-out and WebSocket `TopicTree` retained `now_playing`
-  events, paired with `goose-edge` in front for ACME, HTTP/2, HTTP/3, and QUIC
-  connection migration (also soak-testing `goose-edge` on unbounded audio
-  streams).
-- Retrospective clip cutter endpoint (`/api/v1/stations/{slug}/clip`) and
-  private Podcast RSS feed (`/rss/clips.xml`).
+- `audio/`: `AudioBackend.Null` SPSC ring, `AudioBackend.OsNative` dynamic OS
+  playback (`audio_bridge.c` for WASAPI/WinMM/AudioQueue/Pulse/ALSA), lock-free
+  `AudioCapture` endpoint and process loopback (`capture_bridge.c`), and
+  multi-source `MixerBus` with Hermite resampling.
+- `ipc/` and `daemon/` (`kometa-d`): dual-deck equal-power crossfade engine,
+  `MmapFile` + HTTP/ICY/HLS ingest, 15-second rolling DVR PCM ring and WAV
+  recorder/clip saver, localhost HTTP/1.1 + WebSocket control hub, OS media
+  transport sync (`goose-smtc`), metadata tag reading (`goose-etch`), and
+  `kometa_source_v1` plugin hosting.
+- `tui/` (`kometa-tui`) and `ctl/` (`kometa-ctl`): Loon terminal studio deck
+  with Equalizer APO + FFT analysis, built-in MilkDrop preset/EEL + optional
+  `libprojectM-4` + sandboxed `.wasm` (`gosling`) visualizers, Queue/Playlists,
+  Focus view, Sources manager, cover art C11 decode bridge, and one-shot
+  loopback CLI controller.
+- `plugins/sources/soloist`: `kometa-soloist` external source plugin for
+  Spotify Connect (`kometa_source_v1`).
 
-## Phase 3: Studio deck UI and `wasm32` DSP (`v0.3.0`)
+## Phase 3: Multi-listener `server/` relay and `goose-edge` (Future)
 
-- SolidJS hardware-deck frontend with scrubbable 60-minute tape timeline,
-  ICY track ticks, and live server telemetry HUD.
-- Goose `wasm32` DSP module for 60 FPS phosphor oscilloscope, FFT spectrum, and
-  client-side EBU R128 loudness leveling.
-- Static GitHub Pages demo mode on CORS-friendly streams and single-command
-  Docker image.
-- Optional Telegram clip export reusing `tg_api` multipart `sendAudio`.
+- `server/` directory (planned, not yet implemented): dual-session upstream
+  ingest (`session.unlimited_response_stream`, legacy Icecast TLS 1.2 + modern
+  `PureGoose` CDN resolver), 1-writer / N-reader 60-minute `PageRingBuffer`
+  RAM DVR, HTTP/1.1 streaming fan-out, and WebSocket `TopicTree` `now_playing`
+  pub/sub.
+- Fronted by `goose-edge` for ACME, HTTP/2, HTTP/3, and QUIC connection
+  migration.
+- Frame-exact ID3v2 clip export endpoint (`/api/v1/stations/{slug}/clip`),
+  private Podcast RSS feeds (`/rss/clips.xml`), and optional Telegram export.
 
-## Phase 4: Shared `anser` audio and low-latency WebRTC (`v0.4.0+`)
+## Phase 4: `web/` browser deck and shared `anser` integration (Future)
 
-- Share `media/` parsers and PCM decoder shims with `anser` for native
-  `<audio>` and Web Audio playback.
-- Live WebRTC / WebTransport listening rooms with sub-100 ms sync and one-click
-  browser-to-server DJ broadcast.
+- `web/` directory (planned, not yet implemented): SolidJS hardware-deck UI
+  paired with `kometa_dsp` / `kometa_codec` compiled to `wasm32`, scrubbable
+  60-minute tape timeline, and static CORS-friendly demo mode.
+- Direct integration of `media/`, `codec/`, and `dsp/` into the `anser` web
+  browser engine (`<audio>` and Web Audio) plus low-latency WebRTC /
+  WebTransport listening rooms.

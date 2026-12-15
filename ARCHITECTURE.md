@@ -1,107 +1,111 @@
 # kometa-fm architecture
 
-`kometa-fm` (Goose package `namespace kometa;`) is a single-binary self-hosted
-radio deck and reusable Goose media package. Its design keeps the streaming hot
-path free of heap allocations, garbage collection, and mandatory external
-binaries such as FFmpeg.
+`kometa-fm` is a zero-allocation audio player stack and reusable pure-Goose
+media/codec/DSP library. Its layering keeps the core parsers, 38-variant codec
+suite, and DSP kernels free of heap allocations, `libm`, sockets, and mandatory
+external runtime binaries such as FFmpeg.
 
 ## Package layering
 
-1. `media/` (pure-Goose Sans-IO core):
-   Zero sockets, zero filesystem calls, zero C shims. Every parser accepts
-   `const u8[:]` slices and writes into caller-owned bounded buffers (`icy`,
-   `frame_sync` MP3/ADTS with 2-frame lookahead, `m3u8` zero-copy cursor,
-   `id3v2`, `ogg` RFC 3533 with CRC-32 and chained comments, and `cp1251` with
-   mojibake repair). Because this layer is self-contained, both `kometa/server`
-   and external consumers such as `anser` can import `kometa` media parsers
-   without pulling in server runtime code.
-2. Dual-profile audio codec and output boundary (future `kometa_codec` /
-   `kometa_audio`, mirroring `TlsBackendKind` in `goose-wing`):
-   For PC CLI playback (`kometa-fm play`) and `anser` `<audio>` / Web Audio
-   integration, PCM decoding exposes two selectable profiles behind one
-   Sans-IO frame interface (`decode_frame(in_bytes, out_pcm)`):
-   - `PureGoose`: zero-heap, memory-safe native Goose decoders (WAV, FLAC,
-     followed by MP3/Vorbis/AAC-LC), identical across OSes and `wasm32`.
-   - `SystemOs` / C11 shim: optional platform codecs (`mfplat.dll` Media
-     Foundation, `AudioToolbox`, `libopus`, single-header C decoders) and
-     `miniaudio.h` OS audio output, also serving as a differential PCM oracle
-     for verifying `PureGoose` decoders.
-   Server builds (`kometa-fm serve`) omit `kometa_audio` and require zero audio
-   drivers or FFmpeg.
-2. `server/` (live network engine on `goose-wing` behind `goose-edge`):
-   Owns dual-session upstream ingest, dynamic stream resolvers for stations
-   without static Icecast URLs, 1-writer / N-reader virtual-memory page-mirrored
-   ring buffers (`wing_core::PageRingBuffer`), HTTP/1.1 chunked streaming
-   fan-out, WebSocket `TopicTree` retained pub/sub, and clip export (direct
-   download, Podcast RSS, and optional Telegram Bot API). Public TLS/ACME,
-   HTTP/2, HTTP/3, and QUIC connection migration are terminated in front by
-   `goose-edge` so `kometa` does not duplicate an edge H2/H3/ACME reactor.
-3. `dsp/` (shared audio analysis targeting `wasm32` and native):
-   Computes waveform decimation, FFT bins, and EBU R128 short-term LUFS from
-   browser-decoded `f32` PCM frames inside WebAssembly so the server never
-   spends CPU decoding MP3 or AAC for web listeners.
-4. `web/` (hardware studio deck UI):
-   SolidJS interface paired with `kometa` compiled to `wasm32`, providing a
-   scrubbable 60-minute tape timeline, ICY track markers, one-click frame-exact
-   clip cutting, and live stack telemetry.
+1. `media/` (`namespace kometa`, pure-Goose Sans-IO):
+   Zero sockets, zero filesystem calls, zero C shims. Parsers accept
+   `const u8[:]` slices and write into caller-owned bounded buffers:
+   `cp1251` (with mojibake repair), `icy` metadata demuxer, `frame_sync`
+   (MP3/ADTS `0xFFF` lookahead), `m3u8` zero-copy HLS cursor, `id3v2` writer,
+   `ogg` RFC 3533 page scanner, `mp4` ISO BMFF / fMP4 audio demuxer, `webm`
+   EBML / Matroska audio demuxer, `asf` parser, and `tags` over `goose-etch` +
+   `frame_sync`.
+2. `codec/` (`namespace kometa_codec`, freestanding `wasm32`-clean):
+   Zero heap allocations, zero `libm`, zero OS/C shims. Implements MSB
+   `BitReader`, WAV/PCM (i16, f32, u-law, a-law), MS/IMA ADPCM, AIFF/AIFC,
+   DSD64/128 (DSF/DSDIFF), FLAC (up to 6ch + MD5 + `SEEKTABLE`), Ogg FLAC,
+   ALAC, MP3, AAC-LC 5.1 & HE-AAC SBR/PS, Ogg Vorbis I (Floor 0/1, up to 6ch),
+   Ogg Opus (CELT & SILK, up to 6ch), AC-3 / E-AC-3 (5.1), WavPack, Monkey's
+   Audio (APE), Musepack (SV7/SV8), WMA (v1/v2/Pro/Lossless), MIME probing
+   (`mime.goose`), and the unified `AudioDecoder` facade (`decoder.goose`) with
+   incremental `rebase_input`, `seek_to_frame`/`seek_to_ms`, and ITU stereo
+   downmix. Compiled and tested freestanding under `wasm32-unknown-unknown`
+   (`tools/verify_wasm32.py`) and verified against `ffmpeg` via
+   `tools/diff_oracle.py`.
+3. `dsp/` (`namespace kometa_dsp`, freestanding `wasm32`-clean):
+   Shared audio analysis and processing compiling to native targets and
+   `wasm32`: freestanding `math`, `biquad`, `lufs` (EBU R128), radix-2/4
+   `fft` (`FftPlan` and `FftWidePlan`), `scope`, `mixer`, Web Audio `nodes`
+   (`CompressorStereo`, `DelayLine`/`StereoDelayLine`, `StereoPanner`,
+   `WaveShaper`, `IirFilter`, `AudioParamStepper`), `eq` (parametric/graphic
+   EQ + Equalizer APO config), `timestretch` (WSOLA stereo), `visualizer`
+   (spectrum, scope, goniometer), and `generator`.
+4. `player/` (`namespace kometa`, pure-Goose Sans-IO):
+   Sits above `media/`, `codec/`, and `dsp/` (excluded from `kometa_codec.build`
+   and `kometa_dsp.build`):
+   - `stream_pipeline.goose`: `AudioStreamPipeline` (optional `IcyDemuxer` +
+     CP1251 repair, progressive container/codec auto-detect, O(1) prefix
+     compaction, `seek_to_ms`) and `HlsPlaylistCursor`.
+   - `playlist.goose`: `.m3u`/`.m3u8` parser/formatter and bounded
+     `PlaylistQueue`.
+   - `deck_source.goose`: Chunked random-access file prober, duration resolver,
+     and seek planner.
+5. `audio/` (`namespace kometa_audio`, `audio/kometa_audio.build`):
+   Thin C11 OS audio boundary excluded from `kometa*.build` so core/codec/DSP
+   packages remain C-free:
+   - `kometa_audio.goose` + `shim/audio_bridge.c`: `AudioBackend.Null` SPSC
+     ring and `AudioBackend.OsNative` dynamic OS loader (WASAPI, WinMM,
+     CoreAudio AudioQueue, PulseAudio, ALSA) with zero link-time SDK deps.
+   - `kometa_audio.goose` + `shim/capture_bridge.c`: Lock-free `AudioCapture`
+     for OS endpoint capture and Windows WASAPI process loopback (plus
+     PulseAudio and AudioQueue backends).
+   - `ring_buffer.goose` and `mixer_bus.goose`: SPSC ring buffers and
+     multi-source `MixerBus` with Hermite resampling.
+6. `ipc/` (`namespace kometa_ipc`, `ipc/kometa_ipc.build`):
+   Shared flat POD snapshots, `/api/v1/*` and `/ws*` route constants, `VIS1`
+   telemetry codecs, process spawn/arg helpers (`shim/proc_bridge.c`), and
+   `kometa_source_v1` external plugin manifest/JSON wire codecs.
+7. `daemon/` (`namespace kometa_daemon`, `kometa-d`):
+   Headless background player daemon structured around two isolated domains:
+   - Main thread (`engine.goose`, `runner.goose`, `ingest.goose`, `dvr.goose`,
+     `sources.goose`, `smtc_sync.goose`, `storage.goose`): `PlayerEngine`
+     dual-deck equal-power crossfade, EQ/WSOLA/LUFS/limiter chain, chunked
+     `MmapFile` and HTTP/ICY/HLS ingest over `goose-wing`, 15-second rolling DVR
+     PCM ring + instant WAV clip saver + live WAV recorder, `kometa_source_v1`
+     external source plugin host + capture routing, `goose-smtc` OS media
+     transport sync, and `goose-etch` tag extraction.
+   - Hub worker thread (`hub.goose`): Strictly isolated from `engine.goose` and
+     `kometa_audio` so thread workers never pull in non-flat audio globals;
+     serves localhost `127.0.0.1` HTTP/1.1 routes and RFC 6455 WebSocket topics
+     (`state`, `vis`, `plugin_ui`, `/ws/plugin`).
+8. `tui/` (`namespace kometa_tui`, `kometa-tui`), `ctl/` (`kometa-ctl`),
+   `plugins/` (`plugins/sources/soloist`), and `cli/` (`kometa-fm`):
+   - `tui/`: Loon studio deck connecting to `kometa-d` over loopback HTTP/WS
+     with EQ APO + FFT view (`views_eq`), Visualizer deck (`views_vis`:
+     built-in MilkDrop preset/EEL renderer, optional `libprojectM-4` C11 bridge
+     in `shim/projectm_bridge.c`, and sandboxed `.wasm` `kometa_vis_v1` plugins
+     via `gosling`), Queue/Playlists (`views_queue`), Focus expanded cover view
+     (`views_focus`), Sources (`views_sources`), and cover art decoding via
+     `goose-etch` + C11 bridge (`shim/cover_bridge.c`).
+   - `ctl/`: One-shot loopback HTTP controller (`kometa-ctl`).
+   - `plugins/sources/soloist`: `kometa-soloist` external source plugin
+     implementing `kometa_source_v1` for Spotify Connect (`shim/soloist_proc.c`).
+   - `cli/`: Standalone `kometa-fm` binary (`version`, `help`, `probe`,
+     `verify-flac`).
 
-## RAM time-machine and frame-exact clipping
+## Ingest and `goose-wing` streaming constraints
 
-A 160 kbps MP3 or AAC stream consumes 20 KB/s (1.2 MB/min, 72 MB/hour).
-`wing_core::PageRingBuffer` maps physical pages twice across adjacent virtual
-address ranges (`[0..cap)` and `[cap..2*cap)`), up to `0x7FFF0000` bytes.
-Any historical slice that wraps past the end of the ring reads as one
-contiguous `const u8[:]` slice with zero `memmove` compaction.
+HTTP/ICY/HLS stream ingest in `daemon/ingest.goose` accounts for real-world
+radio server behavior on top of `goose-wing`:
 
-DVR fan-out requires the 1-writer / N-reader `PageRingBuffer` mode in
-`goose-wing`:
+1. Legacy SHOUTcast v1 (`ICY 200 OK`) status lines: normalized without patching
+   core RFC 9112 parsers via `allow_icy_status_line` or transport-level
+   handling.
+2. Unbounded 24/7 response bodies: `session.unlimited_response_stream = true`
+   prevents `open_response_stream` from truncating live streams.
+3. Split TLS profiles: legacy Icecast 2.4 (`SystemOpenSsl` / `SystemSchannel`
+   with `TlsMinVersion.Tls12`) is kept separate from `PureGoose` custom
+   `ClientProfile` sessions.
+4. SSRF boundary discipline: `wing_security::SsrfGuardPolicy` keeps
+   `deny_local_network: true` for untrusted URLs unless explicitly overridden by
+   trusted configuration.
 
-- Monotonic byte counter `total_written: u64`.
-- `page_ring_write(pr, chunk)` writing already-decrypted, de-chunked,
-  ICY-stripped audio frames and overwriting the oldest tail bytes on wrap.
-- `page_ring_peek_at(pr, abs_offset, dst)` (or mirrored slice read) from each
-  listener's independent absolute cursor, detecting writer overrun if a slow
-  reader falls behind `total_written - capacity`.
-
-As raw audio bytes enter the ring after ICY metadata stripping, the `media/`
-frame scanner locates MP3 and AAC ADTS syncwords (`0xFFF`) and records
-monotonic `(timestamp_ms, byte_offset)` index entries. Two features come out of
-this index without transcoding:
-
-- Live rewind: clients open `/stream/{slug}?offset_sec=-1800` and start reading
-  from the nearest valid frame boundary 30 minutes behind live.
-- Retrospective clip cut: clients request `[start_ms, end_ms]` from the active
-  ring, and the server writes an ID3v2 header followed by the exact frame-aligned
-  bytes from RAM in under a millisecond.
-
-## Upstream compatibility constraints with `goose-wing`
-
-Real-world radio servers diverge from strict RFC 9112 and TLS 1.3 defaults.
-`kometa/server` handles five integration boundaries explicitly:
-
-1. Legacy SHOUTcast v1 status line (`ICY 200 OK`): `open_response_stream` reads
-   response headers directly inside `client_internal::open_h1_response_stream`,
-   so callers cannot rewrite the raw status line externally. Legacy SHOUTcast v1
-   requires either opt-in `allow_icy_status_line: bool` inside `wing_client` /
-   `h1_exchange` or a thin dedicated dialer over `wing_net::Transport`.
-2. Unbounded 24/7 response bodies: enable `session.unlimited_response_stream`
-   on upstream radio sessions so `open_response_stream` sets
-   `out_stream.max_body_bytes = 0` cleanly.
-3. Split upstream `Session` pools (TLS 1.2 vs custom fingerprint): `SystemOpenSsl`
-   and `SystemSchannel` ignore `ClientProfile.tls` and emit native OpenSSL or
-   Schannel JA4 fingerprints, while `profile.goose` only ships `Wing/1.0`
-   (no built-in browser presets, and `p0f` does not alter OS SYN options without
-   a C/eBPF layer). Keep two distinct ingest sessions:
-   - Legacy Icecast 2.4 session using `SystemOpenSsl` (Linux/macOS) or
-     `SystemSchannel` (Windows) with `TlsMinVersion.Tls12`.
-   - Modern CDN/resolver session (`stvol.tv`, HLS hubs, Twitch) using `PureGoose`
-     with a custom `ClientProfile` (or an external resolver proxy).
-4. Edge termination via `goose-edge`: `goose-wing`'s built-in `reactor_io_internal`
-   serves HTTP/1.1 (`handle_connection_wire_pipelined_stream`), while
-   `ResponseStream` and `QuicMigrationManager` are sans-IO primitives. Run
-   `goose-edge` in front of `kometa` for ACME, HTTP/2, HTTP/3, and QUIC
-   connection migration, keeping `kometa` on plain HTTP/1.1 streaming and
-   WebSockets internally.
-5. Local-network streams in self-hosted deployments: keep SSRF protection
-   enabled for user-submitted URLs, and allow opting out of `deny_local_network`
-   only for explicitly trusted admin-configured stations.
+Future multi-listener relay components (`server/` on `wing_core::PageRingBuffer`
+behind `goose-edge`, and `web/` browser deck) are tracked in
+[ROADMAP.md](ROADMAP.md) and are not yet implemented directories in this
+repository.
