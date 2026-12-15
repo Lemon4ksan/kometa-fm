@@ -8,10 +8,49 @@ import std;
 import os;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
+namespace core = wing_core;
 namespace net = wing_net;
 namespace rfc = wing_rfc;
 namespace rt = wing_realtime;
 namespace wcli = wing_client;
+
+fn soloist_ws_complete_upgrade(
+    tr:          net::Transport,
+    host:        const u8[:],
+    target:      const u8[:],
+    timeout_ms:  u32,
+    out_conn:    rt::WsConn&,
+    auth_header: const u8[:],
+) -> bool {
+    rt::ws_close(out_conn);
+    var t = tr;
+    var committed = false;
+    defer if !committed { t.close(); };
+
+    var nonce: u8[16] = [0; 16];
+    defer core::secure_zeroize_16(nonce);
+    guard core::csprng_fill(nonce[..]) else { return false; }
+
+    var client_key: u8[..64] = [];
+    rt::generate_websocket_key(nonce, client_key);
+    var req_wire: u8[..2048] = [];
+    defer core::secure_zeroize_slice(req_wire[..]);
+    guard wcli::build_ws_client_upgrade_wire(host, target, client_key[..], auth_header, "", req_wire) else {
+        return false;
+    }
+
+    var head:      u8[..8192] = [];
+    var leftover:  u8[>..]    = [];
+    var neg_proto: u8[..64]   = [];
+    guard rt::send_all_transport(t, req_wire[..]) &&
+        rt::read_http1_head(t, head, leftover, timeout_ms) &&
+        wcli::validate_ws_client_upgrade_head(head[..], client_key[..], "", neg_proto) else {
+        return false;
+    }
+    wcli::finalize_client_ws_conn(out_conn, t, neg_proto[..], leftover[..]);
+    committed = true;
+    return true;
+}
 
 fn ws_dial_loopback(
     host:       const u8[:],
@@ -34,10 +73,10 @@ fn ws_dial_loopback(
     }
     var auth_hdr: u8[>..] = [];
     if auth_token.len > 0 {
-        format(auth_hdr, "Authorization: Bearer ", auth_token);
+        format(auth_hdr, "Bearer ", auth_token);
     }
     let req_path = if path.len > 0 { path } else { "/" };
-    guard wcli::complete_ws_upgrade_on_transport(
+    guard soloist_ws_complete_upgrade(
         tr,
         host_hdr[..],
         req_path,

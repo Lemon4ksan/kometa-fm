@@ -107,7 +107,11 @@ fn tui_http_request(
         http::set_header(req, "Content-Type", content_type);
     }
     if req_body.len > 0 {
-        http::set_request_body(req, req_body);
+        req.body.clear();
+        req.body.append(req_body);
+        req.rewind_buf.clear();
+        req.rewindable = req.rewind_buf.try_set(req_body);
+        req.body_consumed = false;
     } else if method == "POST" {
         http::set_header(req, "Content-Length", "0");
     }
@@ -374,19 +378,50 @@ fn tui_discover_or_spawn(override_dir: const u8[:], port_override: u16, allow_sp
     return 0, false;
 }
 
+fn tui_ws_complete_upgrade(
+    tr:         net::Transport,
+    host:       const u8[:],
+    target:     const u8[:],
+    timeout_ms: u32,
+    out_conn:   rt::WsConn&,
+) -> bool {
+    rt::ws_close(out_conn);
+    var t = tr;
+    var committed = false;
+    defer if !committed { t.close(); };
+
+    var nonce: u8[16] = [0; 16];
+    defer core::secure_zeroize_16(nonce);
+    guard core::csprng_fill(nonce[..]) else { return false; }
+
+    var client_key: u8[..64] = [];
+    rt::generate_websocket_key(nonce, client_key);
+    var req_wire: u8[..2048] = [];
+    defer core::secure_zeroize_slice(req_wire[..]);
+    guard wcli::build_ws_client_upgrade_wire(host, target, client_key[..], "", "", req_wire) else {
+        return false;
+    }
+
+    var head:      u8[..8192] = [];
+    var leftover:  u8[>..]    = [];
+    var neg_proto: u8[..64]   = [];
+    guard rt::send_all_transport(t, req_wire[..]) &&
+        rt::read_http1_head(t, head, leftover, timeout_ms) &&
+        wcli::validate_ws_client_upgrade_head(head[..], client_key[..], "", neg_proto) else {
+        return false;
+    }
+    wcli::finalize_client_ws_conn(out_conn, t, neg_proto[..], leftover[..]);
+    committed = true;
+    return true;
+}
+
 fn tui_ws_dial(port: u16, conn: rt::WsConn&) -> bool {
     guard port > 0 else { return false; }
     let fd = net::tcp_connect("127.0.0.1", port, 1500);
     guard fd > 0 else { return false; }
     let tr = net::Transport.Tcp { fd: fd };
     let host = str("127.0.0.1:", port);
-    guard wcli::complete_ws_upgrade_on_transport(
-        tr,
-        host[..],
-        kometa_ipc::API_ROUTE_WS,
-        1500,
-        conn,
-    ) else {
+    guard tui_ws_complete_upgrade(tr, host[..], kometa_ipc::API_ROUTE_WS, 1500, conn) else {
         return false;
     }
     let _ = rt::ws_send_text(conn, "sub:state");

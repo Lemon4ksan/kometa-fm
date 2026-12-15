@@ -50,7 +50,11 @@ fn ctl_http_request(
         http::set_header(req, "Content-Type", content_type);
     }
     if req_body.len > 0 {
-        http::set_request_body(req, req_body);
+        req.body.clear();
+        req.body.append(req_body);
+        req.rewind_buf.clear();
+        req.rewindable = req.rewind_buf.try_set(req_body);
+        req.body_consumed = false;
     } else if method == "POST" {
         http::set_header(req, "Content-Length", "0");
     }
