@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// audio/shim/capture_bridge.c - Dynamic C11 WASAPI device enumeration and lock-free capture bridge.
+// audio/shim/capture_bridge.c - Dynamic C11 audio device enumeration and lock-free capture bridge.
 //
 // Compiles cleanly with `-std=c11 -Wall -Wextra -Werror -mstackrealign` and `/std:c11`
-// with zero link-time audio SDK dependencies (`ole32.dll`, `mmdevapi.dll`, and
-// `avrt.dll` are loaded dynamically at runtime on Windows; non-Windows targets
-// compile clean no-op stubs).
+// with zero link-time audio SDK dependencies:
+// - Windows: dynamic `ole32.dll`, `mmdevapi.dll`, and `avrt.dll` (WASAPI endpoint + process loopback).
+// - Linux: dynamic `dlopen("libpulse-simple.so.0")` (`pa_simple_new`/`pa_simple_read`) + pthread worker.
+// - macOS: dynamic `dlopen` of `AudioToolbox.framework` (`AudioQueueNewInput`) capture queue.
+// - Other platforms: clean fail-closed stubs returning `KOMETA_CAP_STATUS_UNSUPPORTED`.
 
 #ifndef _WIN32
 #ifndef _POSIX_C_SOURCE
@@ -260,6 +262,21 @@ typedef struct {
     HANDLE            init_done_event;
     HANDLE            thread;
     volatile uint32_t init_status;
+#elif defined(__linux__)
+    void     *pa_lib;
+    void     *pa_handle;
+    int     (*pa_read)(void *s, void *data, size_t bytes, int *err);
+    int     (*pa_flush)(void *s, int *err);
+    void    (*pa_free)(void *s);
+    pthread_t thread;
+    int       thread_started;
+#elif defined(__APPLE__)
+    void     *at_lib;
+    void     *aq_ref;
+    void     *aq_bufs[4];
+    int32_t (*aq_dispose)(void *inAQ, uint8_t inImmediate);
+    int32_t (*aq_stop)(void *inAQ, uint8_t inImmediate);
+    int32_t (*aq_enqueue)(void *inAQ, void *inBuffer, uint32_t inNumPacketDescs, const void *inPacketDescs);
 #endif
 } KometaCaptureSlot;
 
@@ -318,7 +335,6 @@ static KometaCaptureSlot *k_cap_lookup_locked(uint64_t handle) {
     return slot;
 }
 
-#ifdef _WIN32
 static void k_cap_ring_push_silence(KometaCaptureSlot *slot, uint32_t frames) {
     if (!slot || !slot->samples || frames == 0u) {
         return;
@@ -397,6 +413,12 @@ static void k_cap_ring_push_converted(
         }
     }
     k_cap_store_u64_rel(&slot->write_cursor, w + (uint64_t)to_write);
+}
+
+#ifndef _WIN32
+static inline void k_cap_clear_ring_cursors(KometaCaptureSlot *slot) {
+    uint64_t w = k_cap_load_u64_acq(&slot->write_cursor);
+    k_cap_store_u64_rel(&slot->read_cursor, w);
 }
 #endif
 
@@ -1539,6 +1561,366 @@ static void k_cap_platform_flush(KometaCaptureSlot *slot) {
     k_cap_store_u32_rel(&slot->flush_req, next_req);
     SetEvent(slot->wake_event);
     WaitForSingleObject(slot->flush_done_event, 3000u);
+}
+
+#elif defined(__linux__)
+
+#include <dlfcn.h>
+
+#define KCAP_PA_STREAM_RECORD    2
+#define KCAP_PA_SAMPLE_FLOAT32LE 5
+
+typedef struct {
+    int      format;
+    uint32_t rate;
+    uint8_t  channels;
+} KCapPaSampleSpec;
+
+typedef struct {
+    uint32_t maxlength;
+    uint32_t tlength;
+    uint32_t prebuf;
+    uint32_t minreq;
+    uint32_t fragsize;
+} KCapPaBufferAttr;
+
+typedef void *(*kcap_pa_new_fn)(
+    const char *server,
+    const char *name,
+    int dir,
+    const char *dev,
+    const char *stream_name,
+    const KCapPaSampleSpec *ss,
+    const void *map,
+    const KCapPaBufferAttr *attr,
+    int *error);
+
+static int k_cap_linux_is_default_token(const char *dev_id) {
+    return !dev_id || dev_id[0] == '\0' || strcmp(dev_id, "default") == 0;
+}
+
+int64_t kometa_audio_enum_devices(int32_t flow, KometaAudioDeviceEntry *out, int64_t cap) {
+    if (!out || cap <= 0) {
+        return 0;
+    }
+    if (flow != 1 && flow != 2) {
+        return 0;
+    }
+    void *pa = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!pa) {
+        return 0;
+    }
+    dlclose(pa);
+    memset(&out[0], 0, sizeof(out[0]));
+    const char *id = "default";
+    const char *name = "PulseAudio Default Capture";
+    memcpy(out[0].id, id, 7u);
+    out[0].id_len = 7u;
+    memcpy(out[0].name, name, 26u);
+    out[0].name_len = 26u;
+    out[0].flow = 1u;
+    out[0].is_default = 1u;
+    return 1;
+}
+
+static void *k_cap_linux_worker(void *arg) {
+    KometaCaptureSlot *slot = (KometaCaptureSlot *)arg;
+    float tmp[512 * KOMETA_CAP_CHANNELS];
+    while (!k_cap_load_u32_acq(&slot->stop_flag)) {
+        uint32_t freq = k_cap_load_u32_acq(&slot->flush_req);
+        uint32_t fack = k_cap_load_u32_acq(&slot->flush_ack);
+        if (freq != fack) {
+            int ferr = 0;
+            if (slot->pa_flush && slot->pa_handle) {
+                (void)slot->pa_flush(slot->pa_handle, &ferr);
+            }
+            k_cap_clear_ring_cursors(slot);
+            k_cap_store_u32_rel(&slot->flush_ack, freq);
+        }
+        int rerr = 0;
+        if (!slot->pa_read || !slot->pa_handle ||
+            slot->pa_read(slot->pa_handle, tmp, sizeof(tmp), &rerr) < 0) {
+            break;
+        }
+        k_cap_ring_push_converted(slot, (const uint8_t *)tmp, 512u, 1, KOMETA_CAP_CHANNELS);
+    }
+    return NULL;
+}
+
+static void k_cap_platform_cleanup(KometaCaptureSlot *slot) {
+    if (!slot) {
+        return;
+    }
+    k_cap_store_u32_rel(&slot->stop_flag, 1u);
+    if (slot->thread_started) {
+        pthread_join(slot->thread, NULL);
+        slot->thread_started = 0;
+    }
+    if (slot->pa_handle && slot->pa_free) {
+        slot->pa_free(slot->pa_handle);
+        slot->pa_handle = NULL;
+    }
+    if (slot->pa_lib) {
+        dlclose(slot->pa_lib);
+        slot->pa_lib = NULL;
+    }
+    slot->pa_read = NULL;
+    slot->pa_flush = NULL;
+    slot->pa_free = NULL;
+}
+
+static int k_cap_platform_open(KometaCaptureSlot *slot, int32_t *out_status) {
+    if (slot->mode == KOMETA_CAP_MODE_PROCESS_LOOPBACK) {
+        *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
+        return 0;
+    }
+    void *pa = dlopen("libpulse-simple.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!pa) {
+        *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
+        return 0;
+    }
+    kcap_pa_new_fn pa_new = NULL;
+    void *sym_new = dlsym(pa, "pa_simple_new");
+    void *sym_read = dlsym(pa, "pa_simple_read");
+    void *sym_flush = dlsym(pa, "pa_simple_flush");
+    void *sym_free = dlsym(pa, "pa_simple_free");
+    memcpy(&pa_new, &sym_new, sizeof(pa_new));
+    memcpy(&slot->pa_read, &sym_read, sizeof(slot->pa_read));
+    memcpy(&slot->pa_flush, &sym_flush, sizeof(slot->pa_flush));
+    memcpy(&slot->pa_free, &sym_free, sizeof(slot->pa_free));
+    if (!pa_new || !slot->pa_read || !slot->pa_free) {
+        dlclose(pa);
+        *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
+        return 0;
+    }
+    slot->pa_lib = pa;
+
+    KCapPaSampleSpec ss;
+    ss.format = KCAP_PA_SAMPLE_FLOAT32LE;
+    ss.rate = KOMETA_CAP_SAMPLE_RATE;
+    ss.channels = (uint8_t)KOMETA_CAP_CHANNELS;
+
+    KCapPaBufferAttr ba;
+    ba.maxlength = (uint32_t)-1;
+    ba.tlength = (uint32_t)-1;
+    ba.prebuf = (uint32_t)-1;
+    ba.minreq = (uint32_t)-1;
+    ba.fragsize = 512u * KOMETA_CAP_CHANNELS * (uint32_t)sizeof(float);
+
+    const char *dev = k_cap_linux_is_default_token(slot->device_id) ? NULL : slot->device_id;
+    int pa_err = 0;
+    slot->pa_handle = pa_new(
+        NULL, "kometa-fm", KCAP_PA_STREAM_RECORD, dev, "capture", &ss, NULL, &ba, &pa_err);
+    if (!slot->pa_handle) {
+        *out_status = dev ? KOMETA_CAP_STATUS_DEVICE_NOT_FOUND : KOMETA_CAP_STATUS_INIT_FAILED;
+        k_cap_platform_cleanup(slot);
+        return 0;
+    }
+    if (pthread_create(&slot->thread, NULL, k_cap_linux_worker, slot) != 0) {
+        *out_status = KOMETA_CAP_STATUS_INIT_FAILED;
+        k_cap_platform_cleanup(slot);
+        return 0;
+    }
+    slot->thread_started = 1;
+    *out_status = KOMETA_CAP_STATUS_OK;
+    return 1;
+}
+
+static void k_cap_platform_flush(KometaCaptureSlot *slot) {
+    if (!slot || !slot->thread_started) {
+        return;
+    }
+    uint32_t next_req = k_cap_load_u32_acq(&slot->flush_req) + 1u;
+    k_cap_store_u32_rel(&slot->flush_req, next_req);
+}
+
+#elif defined(__APPLE__)
+
+#include <dlfcn.h>
+
+typedef struct {
+    double   mSampleRate;
+    uint32_t mFormatID;
+    uint32_t mFormatFlags;
+    uint32_t mBytesPerPacket;
+    uint32_t mFramesPerPacket;
+    uint32_t mBytesPerFrame;
+    uint32_t mChannelsPerFrame;
+    uint32_t mBitsPerChannel;
+    uint32_t mReserved;
+} KCapMacAsbd;
+
+typedef struct {
+    uint32_t mAudioDataBytesCapacity;
+    void    *mAudioData;
+    uint32_t mAudioDataByteSize;
+    void    *mUserData;
+    uint32_t mPacketDescriptionCapacity;
+    void    *mPacketDescriptions;
+    uint32_t mPacketDescriptionCount;
+} KCapMacAqBuffer;
+
+typedef void (*kcap_mac_aq_cb)(
+    void *inUserData,
+    void *inAQ,
+    void *inBuffer,
+    const void *inStartTime,
+    uint32_t inNumPacketDescs,
+    const void *inPacketDescs);
+
+typedef int32_t (*kcap_mac_aq_new_in_fn)(
+    const KCapMacAsbd *inFormat,
+    kcap_mac_aq_cb inCallbackProc,
+    void *inUserData,
+    void *inCallbackRunLoop,
+    const void *inCallbackRunLoopMode,
+    uint32_t inFlags,
+    void **outAQ);
+typedef int32_t (*kcap_mac_aq_alloc_fn)(void *inAQ, uint32_t inSize, void **outBuf);
+typedef int32_t (*kcap_mac_aq_start_fn)(void *inAQ, const void *inStartTime);
+typedef int32_t (*kcap_mac_aq_stop_fn)(void *inAQ, uint8_t inImmediate);
+typedef int32_t (*kcap_mac_aq_dispose_fn)(void *inAQ, uint8_t inImmediate);
+typedef int32_t (*kcap_mac_aq_enqueue_fn)(void *inAQ, void *inBuf, uint32_t nDesc, const void *descs);
+
+static void k_cap_mac_aq_callback(
+    void *user_data,
+    void *aq,
+    void *buf_ptr,
+    const void *start_time,
+    uint32_t num_pkt_descs,
+    const void *pkt_descs) {
+    (void)start_time;
+    (void)num_pkt_descs;
+    (void)pkt_descs;
+    KometaCaptureSlot *slot = (KometaCaptureSlot *)user_data;
+    KCapMacAqBuffer *buf = (KCapMacAqBuffer *)buf_ptr;
+    if (!slot || !buf) {
+        return;
+    }
+    if (!k_cap_load_u32_acq(&slot->stop_flag) && buf->mAudioData && buf->mAudioDataByteSize > 0u) {
+        uint32_t frames = buf->mAudioDataByteSize / (KOMETA_CAP_CHANNELS * (uint32_t)sizeof(float));
+        if (frames > 0u) {
+            k_cap_ring_push_converted(slot, (const uint8_t *)buf->mAudioData, frames, 1, KOMETA_CAP_CHANNELS);
+        }
+        if (slot->aq_enqueue) {
+            (void)slot->aq_enqueue(aq, buf_ptr, 0u, NULL);
+        }
+    }
+}
+
+int64_t kometa_audio_enum_devices(int32_t flow, KometaAudioDeviceEntry *out, int64_t cap) {
+    if (!out || cap <= 0) {
+        return 0;
+    }
+    if (flow != 1 && flow != 2) {
+        return 0;
+    }
+    void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY | RTLD_LOCAL);
+    if (!at) {
+        return 0;
+    }
+    dlclose(at);
+    memset(&out[0], 0, sizeof(out[0]));
+    const char *id = "default";
+    const char *name = "CoreAudio Default Input";
+    memcpy(out[0].id, id, 7u);
+    out[0].id_len = 7u;
+    memcpy(out[0].name, name, 23u);
+    out[0].name_len = 23u;
+    out[0].flow = 1u;
+    out[0].is_default = 1u;
+    return 1;
+}
+
+static void k_cap_platform_cleanup(KometaCaptureSlot *slot) {
+    if (!slot) {
+        return;
+    }
+    k_cap_store_u32_rel(&slot->stop_flag, 1u);
+    if (slot->aq_ref) {
+        if (slot->aq_stop) { (void)slot->aq_stop(slot->aq_ref, 1u); }
+        if (slot->aq_dispose) { (void)slot->aq_dispose(slot->aq_ref, 1u); }
+        slot->aq_ref = NULL;
+    }
+    if (slot->at_lib) {
+        dlclose(slot->at_lib);
+        slot->at_lib = NULL;
+    }
+    slot->aq_stop = NULL;
+    slot->aq_dispose = NULL;
+    slot->aq_enqueue = NULL;
+}
+
+static int k_cap_platform_open(KometaCaptureSlot *slot, int32_t *out_status) {
+    if (slot->mode == KOMETA_CAP_MODE_PROCESS_LOOPBACK) {
+        *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
+        return 0;
+    }
+    void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY | RTLD_LOCAL);
+    if (!at) {
+        *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
+        return 0;
+    }
+    kcap_mac_aq_new_in_fn aq_new = NULL;
+    kcap_mac_aq_alloc_fn aq_alloc = NULL;
+    kcap_mac_aq_start_fn aq_start = NULL;
+    void *s_new = dlsym(at, "AudioQueueNewInput");
+    void *s_alloc = dlsym(at, "AudioQueueAllocateBuffer");
+    void *s_start = dlsym(at, "AudioQueueStart");
+    void *s_stop = dlsym(at, "AudioQueueStop");
+    void *s_disp = dlsym(at, "AudioQueueDispose");
+    void *s_enq = dlsym(at, "AudioQueueEnqueueBuffer");
+    memcpy(&aq_new, &s_new, sizeof(aq_new));
+    memcpy(&aq_alloc, &s_alloc, sizeof(aq_alloc));
+    memcpy(&aq_start, &s_start, sizeof(aq_start));
+    memcpy(&slot->aq_stop, &s_stop, sizeof(slot->aq_stop));
+    memcpy(&slot->aq_dispose, &s_disp, sizeof(slot->aq_dispose));
+    memcpy(&slot->aq_enqueue, &s_enq, sizeof(slot->aq_enqueue));
+    if (!aq_new || !aq_alloc || !aq_start || !slot->aq_stop || !slot->aq_dispose || !slot->aq_enqueue) {
+        dlclose(at);
+        *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
+        return 0;
+    }
+    slot->at_lib = at;
+
+    KCapMacAsbd fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = (double)KOMETA_CAP_SAMPLE_RATE;
+    fmt.mFormatID = 0x6C70636Du; // 'lpcm'
+    fmt.mFormatFlags = 1u | 4u;    // kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+    fmt.mBytesPerFrame = KOMETA_CAP_CHANNELS * (uint32_t)sizeof(float);
+    fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+    fmt.mFramesPerPacket = 1u;
+    fmt.mChannelsPerFrame = KOMETA_CAP_CHANNELS;
+    fmt.mBitsPerChannel = 32u;
+
+    if (aq_new(&fmt, k_cap_mac_aq_callback, slot, NULL, NULL, 0u, &slot->aq_ref) != 0 || !slot->aq_ref) {
+        *out_status = KOMETA_CAP_STATUS_INIT_FAILED;
+        k_cap_platform_cleanup(slot);
+        return 0;
+    }
+    uint32_t buf_bytes = 512u * KOMETA_CAP_CHANNELS * (uint32_t)sizeof(float);
+    for (int i = 0; i < 4; i++) {
+        if (aq_alloc(slot->aq_ref, buf_bytes, &slot->aq_bufs[i]) != 0 ||
+            slot->aq_enqueue(slot->aq_ref, slot->aq_bufs[i], 0u, NULL) != 0) {
+            *out_status = KOMETA_CAP_STATUS_INIT_FAILED;
+            k_cap_platform_cleanup(slot);
+            return 0;
+        }
+    }
+    if (aq_start(slot->aq_ref, NULL) != 0) {
+        *out_status = KOMETA_CAP_STATUS_INIT_FAILED;
+        k_cap_platform_cleanup(slot);
+        return 0;
+    }
+    *out_status = KOMETA_CAP_STATUS_OK;
+    return 1;
+}
+
+static void k_cap_platform_flush(KometaCaptureSlot *slot) {
+    if (slot) {
+        k_cap_clear_ring_cursors(slot);
+    }
 }
 
 #else
