@@ -19,8 +19,8 @@ const DVR_CLIP_CHUNK_FR: i64         = 16384;
 const DVR_CLIPS_DIR:     const u8[:] = "clips";
 
 // Single-daemon global DVR/staging buffers (zero stack bloat on callers).
-var g_dvr_pcm:   i16[>..] = [];
-var g_rec_stage: u8[>..]  = [];
+var g_dvr_pcm:   i16[>..]    = [];
+var g_rec_stage: u8[..65536] = [];
 
 // Stateful tracker for the 15-second DVR ring and live WAV session recording.
 struct DvrRecorder {
@@ -178,10 +178,17 @@ fn dvr_push_stereo(dvr: DvrRecorder&, pcm: const f32[:]) -> bool {
         dvr.total_frames += 1;
 
         if dvr.recording {
-            dvr_push_i16le(g_rec_stage, sl);
-            dvr_push_i16le(g_rec_stage, sr);
-            dvr.rec_frames += 1;
-            dvr.rec_bytes += 4;
+            if g_rec_stage.len + 4 > g_rec_stage.cap {
+                if !dvr_flush_rec_stage(dvr) {
+                    dvr.recording = false;
+                }
+            }
+            if dvr.recording && g_rec_stage.len + 4 <= g_rec_stage.cap {
+                dvr_push_i16le(g_rec_stage, sl);
+                dvr_push_i16le(g_rec_stage, sr);
+                dvr.rec_frames += 1;
+                dvr.rec_bytes += 4;
+            }
         }
     }
 

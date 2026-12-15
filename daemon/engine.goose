@@ -26,11 +26,13 @@ const ENGINE_SMTC_MAX_PROBE_CAP: i64 = 2097152;
 const ENGINE_SMTC_COVER_CAP:     i64 = 1048576;
 
 // Top-level MixerBus, PlaylistQueue, and decode/artwork scratch owners (Goose forbids nested `root struct` fields).
-var g_bus:            kometa_audio::MixerBus                        = kometa_audio::MixerBus { .. };
-var g_queue:          kometa::PlaylistQueue                         = kometa::PlaylistQueue { .. };
-var g_pump_pcm_raw:   f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
-var g_smtc_probe_buf: u8[>..]                                       = [];
-var g_smtc_cover:     u8[>..]                                       = [];
+var g_bus:               kometa_audio::MixerBus                        = kometa_audio::MixerBus { .. };
+var g_queue:             kometa::PlaylistQueue                         = kometa::PlaylistQueue { .. };
+var g_pump_pcm_raw:      f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
+var g_smtc_probe_buf:    u8[>..]                                       = [];
+var g_smtc_cover:        u8[>..]                                       = [];
+var g_ext_cover_url:     u8[192]                                       = [0; 192];
+var g_ext_cover_url_len: u8                                            = 0;
 
 // One physical playback deck owning decode handles, WSOLA time-stretch, and LUFS metering.
 struct DeckSlot {
@@ -614,6 +616,7 @@ fn engine_probe_local_tags(eng: PlayerEngine&, uri: const u8[:]) {
     if uri == cur_u { return; }
 
     eng.cur_meta = etch::TagMeta { .. };
+    g_ext_cover_url_len = 0;
     g_smtc_cover.clear();
     kometa_ipc::ipc_set_text16(eng.cur_meta_uri, eng.cur_meta_uri_len, uri);
     eng.cur_cover_seq += 1;
@@ -669,6 +672,9 @@ fn init(
     dvr_reset(eng.dvr);
     eng.ext = ExtSourceRuntime { .. };
     g_ext_queue = kometa_ipc::PluginQueueMsg { .. };
+    g_ext_cover_url_len = 0;
+    g_smtc_cover.clear();
+    eng.cur_cover_seq += 1;
     eng.cur_meta = etch::TagMeta { .. };
     eng.cur_meta_uri_len = 0;
     g_smtc_cover.clear();
@@ -1153,9 +1159,6 @@ fn engine_setup_ext_capture(eng: PlayerEngine&) {
 
 fn engine_pump_ext_capture(eng: PlayerEngine&) {
     guard eng.ext.active && eng.ext.cap.is_open else { return; }
-    if g_ext_cap_pcm.len < EXT_CAP_PCM_CAP {
-        g_ext_cap_pcm.resize(EXT_CAP_PCM_CAP, 0.0);
-    }
     if eng.ext.route_mode == kometa_ipc::EXT_ROUTE_VIRTUAL_CABLE && eng.ext.slot_handle != 0 {
         if eng.paused {
             let _ = g_bus.slot_pause(eng.ext.slot_handle);
@@ -1212,6 +1215,9 @@ fn engine_deactivate_source(eng: PlayerEngine&) {
     }
     eng.ext = ExtSourceRuntime { .. };
     g_ext_queue = kometa_ipc::PluginQueueMsg { .. };
+    g_ext_cover_url_len = 0;
+    g_smtc_cover.clear();
+    eng.cur_cover_seq += 1;
     eng.playing = false;
     eng.paused = false;
     eng.sources_rev += 1;
@@ -1361,7 +1367,17 @@ fn engine_handle_plugin_state(eng: PlayerEngine&, st: const kometa_ipc::PluginSt
     kometa_ipc::ipc_set_text8(eng.ext.artist, eng.ext.artist_len, kometa_ipc::ipc_text(st.artist, st.artist_len));
     kometa_ipc::ipc_set_text8(eng.ext.album, eng.ext.album_len, kometa_ipc::ipc_text(st.album, st.album_len));
     kometa_ipc::ipc_set_text8(eng.ext.url, eng.ext.url_len, kometa_ipc::ipc_text(st.external_url, st.external_url_len));
-    kometa_ipc::ipc_set_text8(eng.ext.cover_url, eng.ext.cover_url_len, kometa_ipc::ipc_text(st.cover_url, st.cover_url_len));
+    let new_cov_url = kometa_ipc::ipc_text(st.cover_url, st.cover_url_len);
+    kometa_ipc::ipc_set_text8(eng.ext.cover_url, eng.ext.cover_url_len, new_cov_url);
+    let prev_cov_url = kometa_ipc::ipc_text(g_ext_cover_url, g_ext_cover_url_len);
+    if new_cov_url != prev_cov_url {
+        kometa_ipc::ipc_set_text8(g_ext_cover_url, g_ext_cover_url_len, new_cov_url);
+        g_smtc_cover.clear();
+        eng.cur_cover_seq += 1;
+        if new_cov_url.len > 0 {
+            let _ = ingest_fetch_ext_cover(new_cov_url, ENGINE_SMTC_COVER_CAP, g_smtc_cover);
+        }
+    }
     kometa_ipc::ipc_set_text8(eng.ext.audio_badge, eng.ext.audio_badge_len, kometa_ipc::ipc_text(st.audio_badge, st.audio_badge_len));
     if st.notice_len > 0 {
         kometa_ipc::ipc_set_text8(eng.ext.notice, eng.ext.notice_len, kometa_ipc::ipc_text(st.notice, st.notice_len));

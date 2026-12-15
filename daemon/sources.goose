@@ -80,7 +80,7 @@ struct ExtSourceRuntime {
 var g_plugins:     kometa_ipc::PluginManifest[>..] = [];
 var g_plugin_cfgs: PluginSavedConfig[>..]          = [];
 var g_ext_queue:   kometa_ipc::PluginQueueMsg      = kometa_ipc::PluginQueueMsg { .. };
-var g_ext_cap_pcm: f32[>..]                        = [];
+var g_ext_cap_pcm: f32[EXT_CAP_PCM_CAP]            = [0.0; EXT_CAP_PCM_CAP];
 
 fn sources_find_manifest_idx(id: const u8[:]) -> i64 {
     for &m, i in g_plugins {
@@ -422,9 +422,6 @@ fn sources_write_saved_config(
 
 // Discovers all source plugins and loads private saved configs into `g_plugins` / `g_plugin_cfgs`.
 fn sources_discover_all(data_dir: const u8[:]) {
-    if g_ext_cap_pcm.len < EXT_CAP_PCM_CAP {
-        g_ext_cap_pcm.resize(EXT_CAP_PCM_CAP, 0.0);
-    }
     g_plugins.clear();
     g_plugin_cfgs.clear();
     let _ = kometa_ipc::discover_source_plugins(data_dir, g_plugins);

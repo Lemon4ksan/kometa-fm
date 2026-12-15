@@ -390,12 +390,16 @@ var g_stream_a:         wcli::ResponseStream        = wcli::ResponseStream { .. 
 var g_stream_b:         wcli::ResponseStream        = wcli::ResponseStream { .. };
 var g_sig_a:            wcli::AbortSignal           = wcli::AbortSignal { .. };
 var g_sig_b:            wcli::AbortSignal           = wcli::AbortSignal { .. };
-var g_hdr_a:            u8[>..]                     = [];
-var g_hdr_b:            u8[>..]                     = [];
+var g_hdr_a:            u8[..8192]                  = [];
+var g_hdr_b:            u8[..8192]                  = [];
 var g_hls_a:            kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
 var g_hls_b:            kometa::HlsPlaylistCursor   = kometa::HlsPlaylistCursor { .. };
-var g_m3u8_a:           u8[>..]                     = [];
-var g_m3u8_b:           u8[>..]                     = [];
+var g_m3u8_a:           u8[..32768]                 = [];
+var g_m3u8_b:           u8[..32768]                 = [];
+var g_cov_sess:         wcli::Client                = wcli::Client { .. };
+var g_cov_ready:        bool                        = false;
+var g_cov_sig:          wcli::AbortSignal           = wcli::AbortSignal { .. };
+var g_cov_strm:         wcli::ResponseStream        = wcli::ResponseStream { .. };
 
 inline fn feeder_ds(id: u8) -> kometa::DeckSource& { return if id == 0 { g_ds_a } else { g_ds_b }; }
 inline fn feeder_pipe(id: u8) -> kometa::AudioStreamPipeline& { return if id == 0 { g_pipe_a } else { g_pipe_b }; }
@@ -403,9 +407,9 @@ inline fn feeder_dec(id: u8) -> DaemonLazyCodec& { return if id == 0 { g_dec_a }
 inline fn feeder_sess(_id: u8) -> wcli::Client& { return g_sess; }
 inline fn feeder_stream(id: u8) -> wcli::ResponseStream& { return if id == 0 { g_stream_a } else { g_stream_b }; }
 inline fn feeder_sig(id: u8) -> wcli::AbortSignal& { return if id == 0 { g_sig_a } else { g_sig_b }; }
-inline fn feeder_hdr(id: u8) -> u8[>..]& { return if id == 0 { g_hdr_a } else { g_hdr_b }; }
+inline fn feeder_hdr(id: u8) -> u8[..8192]& { return if id == 0 { g_hdr_a } else { g_hdr_b }; }
 inline fn feeder_hls(id: u8) -> kometa::HlsPlaylistCursor& { return if id == 0 { g_hls_a } else { g_hls_b }; }
-inline fn feeder_m3u8_buf(id: u8) -> u8[>..]& { return if id == 0 { g_m3u8_a } else { g_m3u8_b }; }
+inline fn feeder_m3u8_buf(id: u8) -> u8[..32768]& { return if id == 0 { g_m3u8_a } else { g_m3u8_b }; }
 
 // Unified chunked media feeder supporting MmapFile local seeking and non-blocking HTTP/ICY/HLS.
 struct DeckFeeder {
@@ -633,7 +637,7 @@ fn ingest_resolve_url<B>(base: const u8[:], rel: const u8[:], out: B&) -> bool {
     return true;
 }
 
-fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[>..]&) -> bool {
+fn feeder_fetch_small<B>(id: u8, url: const u8[:], allow_local: bool, out: B&) -> bool {
     out.clear();
     guard feeder_wing_open_stream(id, url, allow_local, 300) else { return false; }
     let sess .= feeder_sess(id);
@@ -641,11 +645,13 @@ fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[>..]&
     let sig .= feeder_sig(id);
     var tmp: u8[8192] = [0; 8192];
     for _ in 64 {
-        let space = 65536 - out.len;
+        let space = out.cap - out.len;
         if space <= 0 { break; }
         let want = min(space, 8192);
         let n, rst = wcli::read_response_stream_chunk(sess, strm, tmp[..want], sig);
-        if n > 0 { out.append(tmp[..n]); }
+        if n > 0 && n <= out.cap - out.len {
+            out.append(tmp[..n]);
+        }
         if rst == wcli::ResponseStreamReadStatus.Eof { break; }
         if rst == wcli::ResponseStreamReadStatus.Error || rst == wcli::ResponseStreamReadStatus.Aborted {
             wcli::close_response_stream(sess, strm);
@@ -654,6 +660,79 @@ fn feeder_fetch_small(id: u8, url: const u8[:], allow_local: bool, out: u8[>..]&
     }
     wcli::close_response_stream(sess, strm);
     return out.len > 0;
+}
+
+fn ingest_is_image_magic(src: const u8[:]) -> bool {
+    if src.len >= 3 && src[0] == 0xFF && src[1] == 0xD8 && src[2] == 0xFF { return true; }
+    if src.len >= 8 && src[0] == 0x89 && src[1] == 'P' && src[2] == 'N' && src[3] == 'G'
+        && src[4] == 0x0D && src[5] == 0x0A && src[6] == 0x1A && src[7] == 0x0A {
+        return true;
+    }
+    if src.len >= 12 && src[0] == 'R' && src[1] == 'I' && src[2] == 'F' && src[3] == 'F'
+        && src[8] == 'W' && src[9] == 'E' && src[10] == 'B' && src[11] == 'P' {
+        return true;
+    }
+    return false;
+}
+
+// Fetches bounded HTTPS artwork bytes into `out`, validating JPEG/PNG/WebP magic headers.
+// Fails closed silently on SSRF, HTTP error, size overflow, or unrecognized payload.
+fn ingest_fetch_ext_cover(url: const u8[:], max_cap: i64, out: u8[>..]&) -> bool {
+    out.clear();
+    guard url.len > 8 && max_cap > 0 && ingest_starts_with_ci(url, "https://") else { return false; }
+
+    if !g_cov_ready {
+        let cfg = wcli::Config {
+            timeout_ms:          1500,
+            connect_timeout_ms:  1000,
+            read_timeout_ms:     1000,
+            allow_loopback_ssrf: false,
+            tls_min_version:     tls::TlsMinVersion.Tls12,
+            ..
+        };
+        g_cov_sess = wcli::new_client(cfg);
+        g_cov_ready = true;
+    }
+    if g_cov_strm.active {
+        wcli::close_response_stream(g_cov_sess, g_cov_strm);
+    }
+    var req = http::Request { .. };
+    guard req.url.try_set(url) else { return false; }
+    g_cov_sig = wcli::AbortSignal { .. };
+    let err = wcli::open_response_stream(g_cov_sess, req, g_cov_sig, g_cov_strm);
+    guard http::ok(err) && g_cov_strm.status_code >= 200 && g_cov_strm.status_code < 300 else {
+        if g_cov_strm.active { wcli::close_response_stream(g_cov_sess, g_cov_strm); }
+        return false;
+    }
+
+    var tmp: u8[8192] = [0; 8192];
+    for _ in 160 {
+        let rem = max_cap - out.len;
+        if rem <= 0 { break; }
+        let want = min(rem, 8192);
+        let n, rst = wcli::read_response_stream_chunk(g_cov_sess, g_cov_strm, tmp[..want], g_cov_sig);
+        if n > 0 {
+            if out.len + n > max_cap {
+                out.clear();
+                wcli::close_response_stream(g_cov_sess, g_cov_strm);
+                return false;
+            }
+            out.append(tmp[..n]);
+        }
+        if rst == wcli::ResponseStreamReadStatus.Eof { break; }
+        if rst == wcli::ResponseStreamReadStatus.Error || rst == wcli::ResponseStreamReadStatus.Aborted {
+            out.clear();
+            wcli::close_response_stream(g_cov_sess, g_cov_strm);
+            return false;
+        }
+    }
+    wcli::close_response_stream(g_cov_sess, g_cov_strm);
+
+    guard out.len > 0 && out.len <= max_cap && ingest_is_image_magic(out[..]) else {
+        out.clear();
+        return false;
+    }
+    return true;
 }
 
 fn feeder_hls_has_magic(src: const u8[:]) -> bool {
@@ -694,7 +773,7 @@ fn feeder_hls_advance_segment(f: DeckFeeder&, allow_reload: bool) -> bool {
     var resolved: u8[..1024] = [];
     if seg.has_init_map && seg.init_changed && seg.init_uri.len > 0 {
         guard ingest_resolve_url(base_url, seg.init_uri[..], resolved) else { return false; }
-        var init_buf: u8[>..] = [];
+        var init_buf: u8[..32768] = [];
         guard feeder_fetch_small(id, resolved[..], f.allow_local, init_buf) else { return false; }
         let _ = pipe.feed_bytes(init_buf[..]);
     }

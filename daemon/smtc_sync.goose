@@ -202,11 +202,7 @@ fn smtc_sync_push(ctx: smtc::SmtcContext&, trk: SmtcSyncTracker&, eng: const Pla
     }
 
     if first || eng.ext.active != trk.last_ext_active || eng.cur_cover_seq != trk.last_cover_seq {
-        if eng.ext.active {
-            let _ = ctx.set_thumbnail("");
-        } else {
-            let _ = ctx.set_thumbnail(g_smtc_cover[..]);
-        }
+        let _ = ctx.set_thumbnail(g_smtc_cover[..]);
         trk.last_ext_active = eng.ext.active;
         trk.last_cover_seq = eng.cur_cover_seq;
     }

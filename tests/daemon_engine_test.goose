@@ -1137,7 +1137,7 @@ fn measure_sink_mean_sq(eng: kometa_daemon::PlayerEngine&, steps: i64, dt_ms: i6
             }
         }
     }
-    let mean_sq = if total_fr > 0 { sum_sq / ((total_fr * 2) as f64) } else { 0.0 };
+    let mean_sq = if total_fr > 0 { sum_sq / (total_fr * 2) } else { 0.0 };
     return mean_sq, total_fr;
 }
 
