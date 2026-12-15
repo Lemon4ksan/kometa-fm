@@ -215,7 +215,7 @@ fn vorbis_parse_floor0(
     for j in nb {
         let bk, ok_bk = r.read_bits(src, 8);
         guard ok_bk else { return CodecError.CorruptedBitstream; }
-        guard bk < pool.count else { return CodecError.InvalidHeader; }
+        guard bk < pool.count && bk < pool.books.len else { return CodecError.InvalidHeader; }
         let ltype = pool.books[bk].lookup_type;
         guard ltype >= 1 && ltype <= 2 else { return CodecError.InvalidHeader; }
         f.book_list[j] = bk as! u8;
@@ -246,6 +246,7 @@ fn vorbis_parse_floor1(
         }
     }
 
+    guard max_class >= -1 && max_class < f.class_dim.len else { return CodecError.InvalidHeader; }
     for i in (max_class + 1) {
         let d_m1, ok_d = r.read_bits(src, 3);
         let subs, ok_s = r.read_bits(src, 2);
@@ -280,7 +281,8 @@ fn vorbis_parse_floor1(
     f.x_list[1] = 1 << rbits;
     var vals: i64 = 2;
     for i in parts {
-        let c:   i64 = f.part_class[i];
+        let c: i64 = f.part_class[i];
+        guard c < f.class_dim.len else { return CodecError.InvalidHeader; }
         let dim: i64 = f.class_dim[c];
         guard vals + dim <= VORBIS_MAX_FLOOR_PTS else { return CodecError.InvalidHeader; }
         for _ in dim {
@@ -293,6 +295,7 @@ fn vorbis_parse_floor1(
     f.values = vals;
 
     // Precompute low_neighbor and high_neighbor per Xiph Section 9.2.4/9.2.5 and check uniqueness.
+    guard vals >= 2 && vals <= f.x_list.len else { return CodecError.InvalidHeader; }
     for i in 2..vals {
         let xi = f.x_list[i];
         var lo_idx: i64 = 0;
@@ -313,6 +316,7 @@ fn vorbis_parse_floor1(
         }
         f.low_nb[i] = lo_idx as! u8;
         f.high_nb[i] = hi_idx as! u8;
+        guard hi_idx < f.x_list.len && lo_idx < f.x_list.len else { return CodecError.InvalidHeader; }
         let adx: i64 = f.x_list[hi_idx] - f.x_list[lo_idx];
         f.pred_adx_recip[i] = if adx > 0 {
             (((1 as u64) << 40) + (adx as! u64) - 1) / (adx as! u64)
@@ -327,9 +331,16 @@ fn vorbis_parse_floor1(
     }
     for i in 1..vals {
         let key = f.sort_order[i];
-        let key_x = f.x_list[key];
+        let key_i: i64 = key;
+        guard key_i < f.x_list.len else { return CodecError.InvalidHeader; }
+        let key_x = f.x_list[key_i];
         var j = i - 1;
-        while j >= 0 && f.x_list[f.sort_order[j]] > key_x {
+        while j >= 0 {
+            let sj: i64 = f.sort_order[j];
+            guard sj < f.x_list.len else { break; }
+            if f.x_list[sj] <= key_x {
+                break;
+            }
             f.sort_order[j + 1] = f.sort_order[j];
             j -= 1;
         }
@@ -368,7 +379,9 @@ fn vorbis_parse_residue(
     res.max_pass = 0;
     res.classbook = cbk;
 
-    for i in res.classifications {
+    let n_cls = res.classifications;
+    guard n_cls >= 1 && n_cls <= res.cascade.len else { return CodecError.InvalidHeader; }
+    for i in n_cls {
         let low, ok_l = r.read_bits(src, 3);
         let has_hi, ok_h = r.read_bits(src, 1);
         guard ok_l && ok_h else { return CodecError.CorruptedBitstream; }
@@ -381,7 +394,7 @@ fn vorbis_parse_residue(
         res.cascade[i] = ((high << 3) | low) as! u8;
     }
 
-    for i in res.classifications {
+    for i in n_cls {
         let c = res.cascade[i];
         for b in 8 {
             if ((c >> b) & 1) != 0 {
@@ -536,7 +549,11 @@ fn vorbis_parse_setup_packets(
             guard ok_cs else { return CodecError.CorruptedBitstream; }
             mp.coupling_steps = (cs as i64) + 1;
             guard mp.coupling_steps <= 16 else { return CodecError.UnsupportedFormat; }
-            for k in mp.coupling_steps {
+            let csteps = mp.coupling_steps;
+            guard csteps <= mp.magnitude.len && csteps <= mp.angle.len else {
+                return CodecError.UnsupportedFormat;
+            }
+            for k in csteps {
                 let mg, ok_mg = r.read_bits(p2, ch_bits);
                 let ag, ok_ag = r.read_bits(p2, ch_bits);
                 guard ok_mg && ok_ag && mg < dec.info.channels && ag < dec.info.channels && mg != ag else {
@@ -549,13 +566,19 @@ fn vorbis_parse_setup_packets(
         let resv, ok_rv = r.read_bits(p2, 2);
         guard ok_rv && resv == 0 else { return CodecError.InvalidHeader; }
         if mp.submaps > 1 {
-            for c in (dec.info.channels as i64) {
+            let nch_i: i64 = dec.info.channels;
+            guard nch_i <= mp.mux.len else { return CodecError.InvalidHeader; }
+            for c in nch_i {
                 let mx, ok_mx = r.read_bits(p2, 4);
                 guard ok_mx && mx < mp.submaps else { return CodecError.InvalidHeader; }
                 mp.mux[c] = mx as! u8;
             }
         }
-        for s in mp.submaps {
+        let smaps = mp.submaps;
+        guard smaps >= 1 && smaps <= mp.submap_floor.len && smaps <= mp.submap_residue.len else {
+            return CodecError.InvalidHeader;
+        }
+        for s in smaps {
             let _, ok_t = r.read_bits(p2, 8);
             let sf, ok_f = r.read_bits(p2, 8);
             let sr, ok_r = r.read_bits(p2, 8);
@@ -594,13 +617,23 @@ fn vorbis_parse_setup_packets(
     // Precompute windows (forward + reversed for unit-stride SSE2 windowing) and O(N log N) IMDCT tables.
     let h0_w = dec.info.blocksize_0 >> 1;
     let h1_w = dec.info.blocksize_1 >> 1;
+    guard h0_w >= 0 && h0_w <= dec.win0.len && h0_w <= dec.win0_rev.len &&
+          h1_w >= 0 && h1_w <= dec.win1.len && h1_w <= dec.win1_rev.len else {
+        return CodecError.InvalidHeader;
+    }
     vorbis_fill_window(dec.win0[..], h0_w);
     vorbis_fill_window(dec.win1[..], h1_w);
     for i in h0_w {
-        dec.win0_rev[i] = dec.win0[h0_w - 1 - i];
+        let rev = h0_w - 1 - i;
+        if rev >= 0 && rev < dec.win0.len {
+            dec.win0_rev[i] = dec.win0[rev];
+        }
     }
     for i in h1_w {
-        dec.win1_rev[i] = dec.win1[h1_w - 1 - i];
+        let rev = h1_w - 1 - i;
+        if rev >= 0 && rev < dec.win1.len {
+            dec.win1_rev[i] = dec.win1[rev];
+        }
     }
     vorbis_init_imdct_tables(dec.info.blocksize_0, dec.tw_re0[..], dec.tw_im0[..], dec.tw_re_br0[..], dec.tw_im_br0[..], dec.fft_re0[..], dec.fft_im0[..], dec.r4_tw0[..], dec.bitrev0[..]);
     vorbis_init_imdct_tables(dec.info.blocksize_1, dec.tw_re1[..], dec.tw_im1[..], dec.tw_re_br1[..], dec.tw_im_br1[..], dec.fft_re1[..], dec.fft_im1[..], dec.r4_tw1[..], dec.bitrev1[..]);
@@ -641,7 +674,7 @@ fn parse_headers(dec: OggVorbisDecoder&, src: const u8[:]) -> CodecError {
     if !e1.ok() {
         return e1;
     }
-    guard pkt1.len >= 30 && pkt1.len <= 64 else { return CodecError.InvalidHeader; }
+    guard pkt1.len >= 30 && pkt1.len <= 64 && pkt1.len <= dec.ogg.pkt_buf.len else { return CodecError.InvalidHeader; }
     var p0_buf: u8[64] = [0; 64];
     for i in pkt1.len {
         p0_buf[i] = dec.ogg.pkt_buf[i];
@@ -664,7 +697,7 @@ fn parse_headers(dec: OggVorbisDecoder&, src: const u8[:]) -> CodecError {
     if !e3.ok() {
         return e3;
     }
-    guard pkt3.len >= 8 else { return CodecError.InvalidHeader; }
+    guard pkt3.len >= 8 && pkt3.len <= dec.ogg.pkt_buf.len else { return CodecError.InvalidHeader; }
 
     let empty_p1: u8[0] = [];
     let serr = vorbis_parse_setup_packets(dec, p0_buf[..pkt1.len], empty_p1[..], dec.ogg.pkt_buf[..pkt3.len]);
@@ -795,11 +828,12 @@ fn vorbis_floor1_decode(
     f:     const VorbisFloor1&,
     y_out: i32[:],
 ) -> bool {
+    guard y_out.len >= 65 && f.partitions >= 0 && f.partitions <= f.part_class.len else { return false; }
     let nz, ok_nz = r.read_bits(src, 1);
     if !ok_nz || nz == 0 {
         return false;
     }
-    let range = VORBIS_FLOOR1_RANGES[clamp(f.multiplier - 1, 0, 3)];
+    let range = VORBIS_FLOOR1_RANGES[clamp(f.multiplier - 1, 0, 3) & 3];
     let bits = vorbis_ilog(range - 1);
     let y0, ok0 = r.read_bits(src, bits);
     let y1, ok1 = r.read_bits(src, bits);
@@ -810,8 +844,11 @@ fn vorbis_floor1_decode(
     y_out[1] = y1 as! i32;
 
     var off: i64 = 2;
-    for i in f.partitions {
-        let cls:   i64 = f.part_class[i];
+    let n_parts = f.partitions;
+    guard n_parts >= 0 && n_parts <= f.part_class.len else { return false; }
+    for i in n_parts {
+        let cls: i64 = f.part_class[i];
+        guard cls >= 0 && cls < f.class_dim.len && cls < f.class_subs.len && cls < f.class_master.len else { return false; }
         let cdim:  i64 = f.class_dim[cls];
         let cbits: i32 = f.class_subs[cls];
         let csub:  i32 = (1 << (cbits as! u32)) - 1;
@@ -823,9 +860,13 @@ fn vorbis_floor1_decode(
             }
             cval = v;
         }
+        guard off >= 0 && cdim >= 0 && off + cdim <= y_out.len else { return false; }
         for _ in cdim {
-            let book: i64 = f.subclass_books[cls * 8 + (cval & csub)];
+            let sc_idx = cls * 8 + (cval & csub);
+            guard sc_idx >= 0 && sc_idx < f.subclass_books.len else { return false; }
+            let book: i64 = f.subclass_books[sc_idx];
             cval >>= (cbits as! u32);
+            guard off >= 0 && off < y_out.len else { return false; }
             if book >= 0 {
                 let v, ok_b = vorbis_decode_scalar(r, src, pool, book);
                 if !ok_b {
@@ -876,7 +917,7 @@ fn vorbis_floor0_decode(
     }
     let bk_bits = vorbis_ilog(f.num_books as! i32);
     let bk_idx, ok_bk = r.read_bits(src, bk_bits);
-    if !ok_bk || bk_idx >= f.num_books {
+    if !ok_bk || bk_idx >= f.num_books || bk_idx >= f.book_list.len {
         return false;
     }
     let cb_idx: i64 = f.book_list[bk_idx];
@@ -888,6 +929,7 @@ fn vorbis_floor0_decode(
     var last: f32 = 0.0;
     var i:    i64 = 0;
     while i < order {
+        guard i >= 0 else { return false; }
         let step, ok_vq = vorbis_decode_vq_add_last(r, src, pool, cb_idx, lsp_out[i..order], last);
         if !ok_vq || step <= 0 {
             return false;
@@ -1089,18 +1131,23 @@ fn vorbis_decode_r2_multi_part(
             let b2 = sub_chs[2] * VORBIS_MAX_HALF_BLOCK;
             let b3 = sub_chs[3] * VORBIS_MAX_HALF_BLOCK;
             let b4 = sub_chs[4] * VORBIS_MAX_HALF_BLOCK;
-            if b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b1 >= 0 && b1 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b2 >= 0 && b2 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b3 >= 0 && b3 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b4 >= 0 && b4 + VORBIS_MAX_HALF_BLOCK <= spec.len {
+            let e0 = b0 + VORBIS_MAX_HALF_BLOCK;
+            let e1 = b1 + VORBIS_MAX_HALF_BLOCK;
+            let e2 = b2 + VORBIS_MAX_HALF_BLOCK;
+            let e3 = b3 + VORBIS_MAX_HALF_BLOCK;
+            let e4 = b4 + VORBIS_MAX_HALF_BLOCK;
+            if b0 >= 0 && e0 >= b0 && e0 <= spec.len
+                && b1 >= 0 && e1 >= b1 && e1 <= spec.len
+                && b2 >= 0 && e2 >= b2 && e2 <= spec.len
+                && b3 >= 0 && e3 >= b3 && e3 <= spec.len
+                && b4 >= 0 && e4 >= b4 && e4 <= spec.len {
                 return vorbis_decode_r2_5ch_fast(
                     r, src, pool, book, off, psize, n,
-                    spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b1..b1 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b2..b2 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b3..b3 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b4..b4 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b0..e0],
+                    spec[b1..e1],
+                    spec[b2..e2],
+                    spec[b3..e3],
+                    spec[b4..e4],
                 );
             }
         }
@@ -1113,20 +1160,26 @@ fn vorbis_decode_r2_multi_part(
             let b3 = sub_chs[3] * VORBIS_MAX_HALF_BLOCK;
             let b4 = sub_chs[4] * VORBIS_MAX_HALF_BLOCK;
             let b5 = sub_chs[5] * VORBIS_MAX_HALF_BLOCK;
-            if b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b1 >= 0 && b1 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b2 >= 0 && b2 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b3 >= 0 && b3 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b4 >= 0 && b4 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                && b5 >= 0 && b5 + VORBIS_MAX_HALF_BLOCK <= spec.len {
+            let e0 = b0 + VORBIS_MAX_HALF_BLOCK;
+            let e1 = b1 + VORBIS_MAX_HALF_BLOCK;
+            let e2 = b2 + VORBIS_MAX_HALF_BLOCK;
+            let e3 = b3 + VORBIS_MAX_HALF_BLOCK;
+            let e4 = b4 + VORBIS_MAX_HALF_BLOCK;
+            let e5 = b5 + VORBIS_MAX_HALF_BLOCK;
+            if b0 >= 0 && e0 >= b0 && e0 <= spec.len
+                && b1 >= 0 && e1 >= b1 && e1 <= spec.len
+                && b2 >= 0 && e2 >= b2 && e2 <= spec.len
+                && b3 >= 0 && e3 >= b3 && e3 <= spec.len
+                && b4 >= 0 && e4 >= b4 && e4 <= spec.len
+                && b5 >= 0 && e5 >= b5 && e5 <= spec.len {
                 return vorbis_decode_r2_6ch_fast(
                     r, src, pool, book, off, psize, n,
-                    spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b1..b1 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b2..b2 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b3..b3 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b4..b4 + VORBIS_MAX_HALF_BLOCK],
-                    spec[b5..b5 + VORBIS_MAX_HALF_BLOCK],
+                    spec[b0..e0],
+                    spec[b1..e1],
+                    spec[b2..e2],
+                    spec[b3..e3],
+                    spec[b4..e4],
+                    spec[b5..e5],
                 );
             }
         }
@@ -1353,6 +1406,7 @@ fn vorbis_decode_residue(
     r2_buf:    f32[:],
     spec:      f32[:],
 ) {
+    guard sub_ch >= 1 && sub_ch <= sub_chs.len && sub_ch <= no_decode.len else { return; }
     var all_skip = true;
     for c in sub_ch {
         if !no_decode[c] {
@@ -1372,10 +1426,10 @@ fn vorbis_decode_residue(
     let psize = res.partition_size;
     let parts = r_size / psize;
     let eff_ch: i64 = if res.res_type == 2 { 1 } else { sub_ch };
-    guard parts > 0 && eff_ch > 0 && eff_ch * parts <= classes.len else { return; }
+    guard parts > 0 && eff_ch > 0 && eff_ch <= no_decode.len && eff_ch * parts <= classes.len else { return; }
 
     let classbook = res.classbook;
-    guard classbook >= 0 && classbook < pool.count else { return; }
+    guard classbook >= 0 && classbook < pool.count && classbook < pool.books.len else { return; }
     let c_per_cw = pool.books[classbook].dim;
     guard c_per_cw >= 1 else { return; }
 
@@ -1391,7 +1445,8 @@ fn vorbis_decode_residue(
 
     let cls_cnt = res.classifications;
     let cls_recip = res.cls_recip;
-    for pass in res.max_pass {
+    let max_pass = min(res.max_pass, 8);
+    for pass in max_pass {
         var p_idx: i64 = 0;
         while p_idx < parts {
             if pass == 0 {
@@ -1413,8 +1468,9 @@ fn vorbis_decode_residue(
                             temp = q;
                             guard c_val >= 0 && c_val < cls_cnt else { return; }
                         }
-                        if p_idx + k < parts {
-                            classes[ch * parts + p_idx + k] = c_val as! u8;
+                        let cl_idx = ch * parts + p_idx + k;
+                        if p_idx + k < parts && cl_idx >= 0 && cl_idx < classes.len {
+                            classes[cl_idx] = c_val as! u8;
                         }
                         k -= 1;
                     }
@@ -1427,9 +1483,13 @@ fn vorbis_decode_residue(
                     if res.res_type != 2 && no_decode[ch] {
                         continue;
                     }
-                    let cls: i64 = classes[ch * parts + p_idx];
-                    let bk:  i64 = res.books[cls * 8 + pass];
-                    if bk < 0 || bk >= pool.count {
+                    let cl_idx = ch * parts + p_idx;
+                    guard cl_idx >= 0 && cl_idx < classes.len else { return; }
+                    let cls: i64 = classes[cl_idx];
+                    let b_idx = cls * 8 + pass;
+                    guard cls >= 0 && cls < 64 && b_idx >= 0 && b_idx < res.books.len else { continue; }
+                    let bk: i64 = res.books[b_idx];
+                    if bk < 0 || bk >= pool.count || bk >= pool.books.len {
                         continue;
                     }
                     let dim = pool.books[bk].dim;
@@ -1447,16 +1507,18 @@ fn vorbis_decode_residue(
                             }
                             for d in dim {
                                 let idx = off + s + d * step;
-                                if idx < n && ch_base + idx < spec.len {
-                                    spec[ch_base + idx] += vq_tmp[d];
+                                let s_idx = ch_base + idx;
+                                if idx >= 0 && idx < n && s_idx >= 0 && s_idx < spec.len {
+                                    spec[s_idx] += vq_tmp[d];
                                 }
                             }
                         }
                     } else if res.res_type == 1 {
                         let ch_base = sub_chs[ch] * VORBIS_MAX_HALF_BLOCK;
-                        guard ch_base >= 0 && ch_base + VORBIS_MAX_HALF_BLOCK <= spec.len else { return; }
+                        let ch_end = ch_base + VORBIS_MAX_HALF_BLOCK;
+                        guard ch_base >= 0 && ch_end >= ch_base && ch_end <= spec.len else { return; }
                         if !vorbis_decode_r1_part(
-                            r, src, pool, bk, off, psize, n, spec[ch_base..ch_base + VORBIS_MAX_HALF_BLOCK],
+                            r, src, pool, bk, off, psize, n, spec[ch_base..ch_end],
                         ) {
                             return;
                         }
@@ -1473,23 +1535,26 @@ fn vorbis_decode_residue(
                     } else if sub_ch == 2 {
                         let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
                         let b1 = sub_chs[1] * VORBIS_MAX_HALF_BLOCK;
+                        let e0 = b0 + VORBIS_MAX_HALF_BLOCK;
+                        let e1 = b1 + VORBIS_MAX_HALF_BLOCK;
                         guard sub_chs[0] != sub_chs[1]
-                            && b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len
-                            && b1 >= 0 && b1 + VORBIS_MAX_HALF_BLOCK <= spec.len else {
+                            && b0 >= 0 && e0 >= b0 && e0 <= spec.len
+                            && b1 >= 0 && e1 >= b1 && e1 <= spec.len else {
                             return;
                         }
                         if !vorbis_decode_r2_stereo_part(
                             r, src, pool, bk, off, psize, n,
-                            spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
-                            spec[b1..b1 + VORBIS_MAX_HALF_BLOCK],
+                            spec[b0..e0],
+                            spec[b1..e1],
                         ) {
                             return;
                         }
                     } else if sub_ch == 1 {
                         let b0 = sub_chs[0] * VORBIS_MAX_HALF_BLOCK;
-                        guard b0 >= 0 && b0 + VORBIS_MAX_HALF_BLOCK <= spec.len else { return; }
+                        let e0 = b0 + VORBIS_MAX_HALF_BLOCK;
+                        guard b0 >= 0 && e0 >= b0 && e0 <= spec.len else { return; }
                         if !vorbis_decode_r1_part(
-                            r, src, pool, bk, off, psize, n, spec[b0..b0 + VORBIS_MAX_HALF_BLOCK],
+                            r, src, pool, bk, off, psize, n, spec[b0..e0],
                         ) {
                             return;
                         }
@@ -1835,7 +1900,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
 
     let mode_bits = vorbis_ilog((dec.mode_count as! i32) - 1);
     let mode_u, ok_m = r.read_bits(p, mode_bits);
-    guard ok_m && mode_u < dec.mode_count else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+    guard ok_m && mode_u < dec.mode_count && mode_u < dec.modes.len else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
 
     let mode = dec.modes[mode_u];
     let cur_n = if mode.blockflag != 0 { dec.info.blocksize_1 } else { dec.info.blocksize_0 };
@@ -1864,11 +1929,14 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     }
 
     let map_idx: i64 = mode.mapping;
-    guard map_idx < VORBIS_MAX_MAPPINGS else {
+    guard map_idx >= 0 && map_idx < dec.mappings.len else {
         return DecodeResult { err: CodecError.CorruptedBitstream };
     }
     let mp .= dec.mappings[map_idx];
-    guard mp.submaps >= 1 && mp.submaps <= 16 && mp.coupling_steps >= 0 && mp.coupling_steps <= 16 else {
+    let submaps = mp.submaps;
+    let csteps = mp.coupling_steps;
+    guard submaps >= 1 && submaps <= mp.submap_floor.len && submaps <= mp.submap_residue.len &&
+          csteps >= 0 && csteps <= mp.magnitude.len && csteps <= mp.angle.len else {
         return DecodeResult { err: CodecError.CorruptedBitstream };
     }
 
@@ -1879,9 +1947,11 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     var no_decode: bool[6]  = [false; 6];
     for ch in nch {
         let sm: i64 = mp.mux[ch];
-        guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+        guard sm >= 0 && sm < submaps else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
-        guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+        guard fl_idx >= 0 && fl_idx < dec.floor_types.len && fl_idx < dec.floors.len && fl_idx < dec.floors0.len else {
+            return DecodeResult { err: CodecError.CorruptedBitstream };
+        }
         var nz = false;
         if dec.floor_types[fl_idx] == 0 {
             let lsp_off = ch * 256;
@@ -1897,10 +1967,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     }
 
     // Propagate non-zero flag across coupled channel pairs (Xiph Section 4.3.3).
-    guard mp.coupling_steps >= 0 && mp.coupling_steps <= mp.magnitude.len && mp.coupling_steps <= mp.angle.len else {
-        return DecodeResult { err: CodecError.CorruptedBitstream };
-    }
-    for k in mp.coupling_steps {
+    for k in csteps {
         let m_ch: i64 = mp.magnitude[k];
         let a_ch: i64 = mp.angle[k];
         if m_ch >= 0 && a_ch >= 0 && m_ch < nch && a_ch < nch && m_ch < VORBIS_MAX_CHANNELS && a_ch < VORBIS_MAX_CHANNELS && (!no_decode[m_ch] || !no_decode[a_ch]) {
@@ -1915,7 +1982,7 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
         vorbis_zero_f32(dec.spec[off..off + VORBIS_MAX_HALF_BLOCK], n2);
     }
     var ch_max_bin: i64[6] = [0; 6];
-    for sm in mp.submaps {
+    for sm in submaps {
         var sub_skip: bool[6] = [true; 6];
         var sub_chs:  i64[6]  = [0; 6];
         var sub_ch:   i64     = 0;
@@ -1927,22 +1994,29 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
             }
         }
         if sub_ch > 0 {
+            guard sub_ch <= sub_chs.len && sub_ch <= sub_skip.len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
             let res_idx: i64 = mp.submap_residue[sm];
-            guard res_idx < VORBIS_MAX_RESIDUES else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+            guard res_idx >= 0 && res_idx < dec.residues.len else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
             let res .= dec.residues[res_idx];
             if res.res_type == 2 {
                 let r_end = min(res.end, n2 * sub_ch);
                 let eff = min((r_end + sub_ch - 1) / sub_ch, n2);
                 for c in sub_ch {
                     let rc = sub_chs[c];
-                    ch_max_bin[rc] = max(ch_max_bin[rc], eff);
+                    if rc >= 0 && rc < ch_max_bin.len {
+                        ch_max_bin[rc] = max(ch_max_bin[rc], eff);
+                    }
                 }
             } else {
                 let r_end = min(res.end, n2);
                 for c in sub_ch {
                     if !sub_skip[c] {
                         let rc = sub_chs[c];
-                        ch_max_bin[rc] = max(ch_max_bin[rc], r_end);
+                        if rc >= 0 && rc < ch_max_bin.len {
+                            ch_max_bin[rc] = max(ch_max_bin[rc], r_end);
+                        }
                     }
                 }
             }
@@ -1954,11 +2028,12 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     }
 
     // Phase 3: Inverse channel polar coupling (reverse order, Xiph Section 4.3.4).
-    var k = mp.coupling_steps - 1;
+    var k = csteps - 1;
     while k >= 0 {
+        guard k < csteps else { break; }
         let m_ch: i64 = mp.magnitude[k];
         let a_ch: i64 = mp.angle[k];
-        if m_ch != a_ch && m_ch < nch && a_ch < nch && m_ch < VORBIS_MAX_CHANNELS && a_ch < VORBIS_MAX_CHANNELS {
+        if m_ch >= 0 && a_ch >= 0 && m_ch != a_ch && m_ch < nch && a_ch < nch && m_ch < ch_max_bin.len && a_ch < ch_max_bin.len {
             let mb = max(ch_max_bin[m_ch], ch_max_bin[a_ch]);
             ch_max_bin[m_ch] = mb;
             ch_max_bin[a_ch] = mb;
@@ -1983,6 +2058,9 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
             let ch_spec = dec.spec[sp_off..sp_off + VORBIS_MAX_HALF_BLOCK];
             let prev_s = dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK];
             if !floor_nz[ch] {
+                guard n2 >= 0 && n2 <= ch_spec.len && n2 <= prev_s.len else {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
                 for i in n2 {
                     ch_spec[i] = prev_s[i];
                     prev_s[i] = 0.0;
@@ -1990,9 +2068,11 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
                 continue;
             }
             let sm: i64 = mp.mux[ch];
-            guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+            guard sm >= 0 && sm < submaps else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
             let fl_idx: i64 = mp.submap_floor[sm];
-            guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+            guard fl_idx >= 0 && fl_idx < dec.floor_types.len && fl_idx < dec.floors.len && fl_idx < dec.floors0.len else {
+                return DecodeResult { err: CodecError.CorruptedBitstream };
+            }
             if dec.floor_types[fl_idx] == 0 {
                 let lsp_off = ch * 256;
                 if mode.blockflag == 0 {
@@ -2075,15 +2155,20 @@ fn decode_raw_packet(dec: OggVorbisDecoder&, p: const u8[:], out_pcm: f32[:]) ->
     }
     for ch in nch {
         let sm: i64 = mp.mux[ch];
-        guard sm < 16 else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+        guard sm >= 0 && sm < submaps else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
         let fl_idx: i64 = mp.submap_floor[sm];
-        guard fl_idx < VORBIS_MAX_FLOORS else { return DecodeResult { err: CodecError.CorruptedBitstream }; }
+        guard fl_idx >= 0 && fl_idx < dec.floor_types.len && fl_idx < dec.floors.len && fl_idx < dec.floors0.len else {
+            return DecodeResult { err: CodecError.CorruptedBitstream };
+        }
         let prev_off = ch * VORBIS_MAX_HALF_BLOCK;
         if fast_fused_6ch {
             let sp_off = ch * VORBIS_MAX_HALF_BLOCK;
             let ch_spec = dec.spec[sp_off..sp_off + VORBIS_MAX_HALF_BLOCK];
             let prev_s = dec.prev_right[prev_off..prev_off + VORBIS_MAX_HALF_BLOCK];
             if !floor_nz[ch] {
+                guard n2 >= 0 && n2 <= ch_spec.len && n2 <= prev_s.len else {
+                    return DecodeResult { err: CodecError.CorruptedBitstream };
+                }
                 for i in n2 {
                     ch_spec[i] = prev_s[i];
                     prev_s[i] = 0.0;
@@ -2219,7 +2304,11 @@ fn decode_packet(dec: OggVorbisDecoder&, src: const u8[:], out_pcm: f32[:]) -> D
     if !perr.ok() {
         return DecodeResult { err: perr };
     }
-    return dec.decode_raw_packet(dec.ogg.pkt_buf[..pkt.len], out_pcm);
+    let plen = pkt.len;
+    guard plen >= 0 && plen <= dec.ogg.pkt_buf.len else {
+        return DecodeResult { err: CodecError.CorruptedBitstream };
+    }
+    return dec.decode_raw_packet(dec.ogg.pkt_buf[..plen], out_pcm);
 }
 
 // Seeks inside an Ogg Vorbis stream to the Ogg page containing `target_frame`, resetting

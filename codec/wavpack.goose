@@ -545,8 +545,10 @@ fn wv_parse_decorr_terms(blk: WvBlockState&, payload: const u8[:]) -> CodecError
 
 fn wv_parse_decorr_weights(blk: WvBlockState&, payload: const u8[:]) {
     let nch: i64 = blk.hdr.coded_channels;
+    let np = blk.num_passes;
+    guard np >= 0 && np <= blk.passes.len && nch >= 1 && nch <= 2 else { return; }
     var wpos: i64 = 0;
-    for i in blk.num_passes {
+    for i in np {
         for c in nch {
             if wpos < payload.len {
                 blk.passes[i].weight[c] = wv_restore_weight(payload[wpos]);
@@ -558,8 +560,10 @@ fn wv_parse_decorr_weights(blk: WvBlockState&, payload: const u8[:]) {
 
 fn wv_parse_decorr_samples(blk: WvBlockState&, payload: const u8[:]) {
     let nch: i64 = blk.hdr.coded_channels;
+    let np = blk.num_passes;
+    guard np >= 0 && np <= blk.passes.len && nch >= 1 && nch <= 2 else { return; }
     var spos: i64 = 0;
-    for i in blk.num_passes {
+    for i in np {
         let t: i64 = blk.passes[i].term;
         if t > 8 {
             for c in nch {
@@ -620,27 +624,29 @@ fn wv_parse_subblocks(blk: WvBlockState&, src: const u8[:], block_off: i64, hdr:
 
     var pos = block_off + WV_HEADER_BYTES;
     let end = block_off + hdr.block_bytes;
-    guard end <= src.len else { return CodecError.NeedMoreInput; }
+    guard pos >= 0 && end >= pos && end <= src.len else { return CodecError.NeedMoreInput; }
+    let s = src[..end];
 
-    while pos + 2 <= end {
-        let meta_id = src[pos];
-        var word_sz: i64 = src[pos + 1];
+    while pos + 2 <= s.len {
+        let meta_id = s[pos];
+        var word_sz: i64 = s[pos + 1];
         pos += 2;
         let large = (meta_id & 0x80) != 0;
         let odd = (meta_id & 0x40) != 0;
         if large {
-            guard pos + 2 <= end else { return CodecError.CorruptedBitstream; }
-            let b2: i64 = src[pos];
-            let b3: i64 = src[pos + 1];
+            guard pos + 2 <= s.len else { return CodecError.CorruptedBitstream; }
+            let b2: i64 = s[pos];
+            let b3: i64 = s[pos + 1];
             word_sz |= (b2 << 8) | (b3 << 16);
             pos += 2;
         }
         let padded_len = word_sz * 2;
-        guard pos + padded_len <= end else { return CodecError.CorruptedBitstream; }
+        guard pos + padded_len <= s.len else { return CodecError.CorruptedBitstream; }
         guard !(odd && padded_len == 0) else { return CodecError.CorruptedBitstream; }
         let byte_len = if odd { padded_len - 1 } else { padded_len };
+        guard byte_len >= 0 && pos + byte_len <= s.len else { return CodecError.CorruptedBitstream; }
         let id: u8 = meta_id & 0x3F;
-        let d = src[pos..pos + byte_len];
+        let d = s[pos..pos + byte_len];
 
         match id {
             WV_ID_DUMMY => {},
@@ -672,6 +678,7 @@ fn wv_parse_subblocks(blk: WvBlockState&, src: const u8[:], block_off: i64, hdr:
             },
             WV_ID_HYBRID_PROFILE => {
                 let nch: i64 = hdr.coded_channels;
+                guard nch >= 1 && nch <= 2 else { return CodecError.InvalidHeader; }
                 var hp: i64 = 0;
                 if (hdr.flags & WV_FLAG_HYBRID_BITRATE) != 0 {
                     guard d.len >= nch * 2 else { return CodecError.InvalidHeader; }
@@ -863,6 +870,7 @@ fn wv_decode_word(blk: WvBlockState&, src: const u8[:], ch: i64) -> i32, bool {
     }
 
     let m = if ch == 0 { blk.med0[..] } else { blk.med1[..] };
+    guard m.len >= 3 else { return 0, false; }
     var low:  u32 = 0;
     var high: u32 = 0;
     let m0_s = m[0] >> 4;
@@ -929,10 +937,13 @@ fn wv_decode_word(blk: WvBlockState&, src: const u8[:], ch: i64) -> i32, bool {
 }
 
 fn wv_decorr_mono(blk: WvBlockState&, v0_in: i32, s_idx: i64) -> i32 {
+    let np = blk.num_passes;
+    guard np >= 0 && np <= blk.passes.len else { return v0_in; }
     var v0 = v0_in;
-    var p_idx = blk.num_passes - 1;
+    var p_idx = np - 1;
     let m_idx = s_idx & 7;
     while p_idx >= 0 {
+        guard p_idx < np else { break; }
         let p .= blk.passes[p_idx];
         let t:  i64 = p.term;
         let dl: i32 = p.delta;
@@ -964,11 +975,14 @@ fn wv_decorr_mono(blk: WvBlockState&, v0_in: i32, s_idx: i64) -> i32 {
 }
 
 fn wv_decorr_stereo(blk: WvBlockState&, v0_in: i32, v1_in: i32, s_idx: i64) -> i32, i32 {
+    let np = blk.num_passes;
+    guard np >= 0 && np <= blk.passes.len else { return v0_in, v1_in; }
     var v0 = v0_in;
     var v1 = v1_in;
-    var p_idx = blk.num_passes - 1;
+    var p_idx = np - 1;
     let m_idx = s_idx & 7;
     while p_idx >= 0 {
+        guard p_idx < np else { break; }
         let p .= blk.passes[p_idx];
         let t:  i64 = p.term;
         let dl: i32 = p.delta;
@@ -1189,7 +1203,7 @@ fn wv_prepare_frame(dec: WavPackDecoder&, src: const u8[:]) -> CodecError {
 
     loop {
         guard blk_idx < WV_MAX_BLOCKS_PER_FR else { return CodecError.UnsupportedChannelLayout; }
-        guard src.len - off >= WV_HEADER_BYTES else { return CodecError.NeedMoreInput; }
+        guard off >= 0 && off + WV_HEADER_BYTES <= src.len else { return CodecError.NeedMoreInput; }
         let hdr, herr = wv_parse_block_header(src[off..]);
         if !herr.ok() { return herr; }
         guard off + hdr.block_bytes <= src.len else { return CodecError.NeedMoreInput; }
@@ -1279,21 +1293,24 @@ fn wv_step_block_raw(blk: WvBlockState&, src: const u8[:], s_idx: i64) -> i32, i
 
 // Fast register-cached refill up to 64 bits within `[bpos, lim)`.
 inline fn wv_refill_local(src: const u8[:], lim: i64, bpos: i64&, bbuf: u64&, bcnt: i32&) {
-    guard lim <= src.len else { return; }
-    if bcnt <= 32 && bpos >= 0 && bpos + 3 < lim {
-        let w: u64 = ((src[bpos + 3] as u64) << 24) |
-            ((src[bpos + 2] as u64) << 16) |
-            ((src[bpos + 1] as u64) << 8) |
-            src[bpos];
+    var bp = bpos;
+    let end = if lim < src.len { lim } else { src.len };
+    if bcnt <= 32 && bp >= 0 && bp <= end - 4 && bp <= src.len - 4 {
+        let w: u64 = ((src[bp + 3] as u64) << 24) |
+            ((src[bp + 2] as u64) << 16) |
+            ((src[bp + 1] as u64) << 8) |
+            src[bp];
         bbuf |= w << (bcnt as! u64);
         bcnt += 32;
-        bpos += 4;
+        bp += 4;
     }
-    while bcnt <= 56 && bpos >= 0 && bpos < lim {
-        bbuf |= (src[bpos] as u64) << (bcnt as! u64);
+    while bcnt <= 56 {
+        guard bp >= 0 && bp < end && bp < src.len else { break; }
+        bbuf |= (src[bp] as u64) << (bcnt as! u64);
         bcnt += 8;
-        bpos += 1;
+        bp += 1;
     }
+    bpos = bp;
 }
 
 // Decodes one lossless WavPack entropy word using register-cached bitstream, flags, and median state.
@@ -2008,7 +2025,7 @@ fn wv_finalize_batch_float(
 
 fn wv_emit_samples_f32(dec: WavPackDecoder&, src: const u8[:], frames_to_do: i64, out_f32: f32[:]) -> CodecError {
     let total_ch: i64 = dec.channels;
-    guard out_f32.len >= frames_to_do * total_ch else {
+    guard frames_to_do >= 0 && total_ch >= 1 && dec.num_blocks >= 0 && dec.num_blocks <= dec.blocks.len && out_f32.len >= frames_to_do * total_ch else {
         return CodecError.OutputBufferTooSmall;
     }
 
@@ -2032,12 +2049,17 @@ fn wv_emit_samples_f32(dec: WavPackDecoder&, src: const u8[:], frames_to_do: i64
                         wv_decorr_batch_stereo(blk, s0[..], s1[..], chunk, s_idx);
                     }
                     let out_off = done * total_ch;
+                    let out_end = out_off + chunk * total_ch;
+                    guard out_off >= 0 && out_end >= out_off && out_end <= out_f32.len else {
+                        return CodecError.OutputBufferTooSmall;
+                    }
+                    let out_sl = out_f32[out_off..out_end];
                     if blk.hdr.is_float {
-                        guard wv_finalize_batch_float(blk, src, s0[..], s1[..], chunk, out_f32[out_off..out_off + chunk * total_ch]) else {
+                        guard wv_finalize_batch_float(blk, src, s0[..], s1[..], chunk, out_sl) else {
                             return CodecError.CorruptedBitstream;
                         }
                     } else {
-                        wv_finalize_batch_f32(blk, s0[..], s1[..], chunk, out_f32[out_off..out_off + chunk * total_ch]);
+                        wv_finalize_batch_f32(blk, s0[..], s1[..], chunk, out_sl);
                     }
                     s_idx += chunk;
                     done += chunk;
@@ -2055,9 +2077,14 @@ fn wv_emit_samples_f32(dec: WavPackDecoder&, src: const u8[:], frames_to_do: i64
     }
 
     var ch_off: i64 = 0;
-    for b in dec.num_blocks {
+    let nblocks = dec.num_blocks;
+    guard nblocks >= 0 && nblocks <= dec.blocks.len else { return CodecError.CorruptedBitstream; }
+    for b in nblocks {
         let blk .= dec.blocks[b];
         let blk_ch: i64 = blk.hdr.block_channels;
+        guard ch_off >= 0 && blk_ch >= 1 && blk_ch <= 2 && ch_off + blk_ch <= total_ch else {
+            return CodecError.UnsupportedChannelLayout;
+        }
         let bps = blk.hdr.bytes_per_samp;
         var s_idx = dec.frame_sample_pos;
 
@@ -2066,31 +2093,48 @@ fn wv_emit_samples_f32(dec: WavPackDecoder&, src: const u8[:], frames_to_do: i64
             if !serr.ok() { return serr; }
             let out_base = f * total_ch + ch_off;
 
-            if blk.hdr.is_float {
-                let f0, ok0 = wv_reconstruct_float(blk, src, s0);
-                guard ok0 else { return CodecError.CorruptedBitstream; }
-                out_f32[out_base] = f0;
-                if blk_ch == 2 {
+            if blk_ch == 2 {
+                guard out_base >= 0 && out_base + 2 <= out_f32.len else {
+                    return CodecError.OutputBufferTooSmall;
+                }
+                if blk.hdr.is_float {
+                    let f0, ok0 = wv_reconstruct_float(blk, src, s0);
+                    guard ok0 else { return CodecError.CorruptedBitstream; }
                     if blk.hdr.is_false_stereo {
+                        out_f32[out_base] = f0;
                         out_f32[out_base + 1] = f0;
                     } else {
                         let f1, ok1 = wv_reconstruct_float(blk, src, s1);
                         guard ok1 else { return CodecError.CorruptedBitstream; }
+                        out_f32[out_base] = f0;
                         out_f32[out_base + 1] = f1;
                     }
-                }
-            } else {
-                let i0, ok0 = wv_reconstruct_int32(blk, src, s0);
-                guard ok0 else { return CodecError.CorruptedBitstream; }
-                out_f32[out_base] = wv_int32_to_f32(i0, bps);
-                if blk_ch == 2 {
+                } else {
+                    let i0, ok0 = wv_reconstruct_int32(blk, src, s0);
+                    guard ok0 else { return CodecError.CorruptedBitstream; }
+                    let s0_f = wv_int32_to_f32(i0, bps);
                     if blk.hdr.is_false_stereo {
-                        out_f32[out_base + 1] = out_f32[out_base];
+                        out_f32[out_base] = s0_f;
+                        out_f32[out_base + 1] = s0_f;
                     } else {
                         let i1, ok1 = wv_reconstruct_int32(blk, src, s1);
                         guard ok1 else { return CodecError.CorruptedBitstream; }
+                        out_f32[out_base] = s0_f;
                         out_f32[out_base + 1] = wv_int32_to_f32(i1, bps);
                     }
+                }
+            } else {
+                guard out_base >= 0 && out_base < out_f32.len else {
+                    return CodecError.OutputBufferTooSmall;
+                }
+                if blk.hdr.is_float {
+                    let f0, ok0 = wv_reconstruct_float(blk, src, s0);
+                    guard ok0 else { return CodecError.CorruptedBitstream; }
+                    out_f32[out_base] = f0;
+                } else {
+                    let i0, ok0 = wv_reconstruct_int32(blk, src, s0);
+                    guard ok0 else { return CodecError.CorruptedBitstream; }
+                    out_f32[out_base] = wv_int32_to_f32(i0, bps);
                 }
             }
             s_idx += 1;
@@ -2170,7 +2214,7 @@ fn init(dec: WavPackDecoder&, src: const u8[:]) -> CodecError {
 
     var pos: i64 = 0;
     loop {
-        guard pos < src.len else { return CodecError.NeedMoreInput; }
+        guard pos >= 0 && pos < src.len else { return CodecError.NeedMoreInput; }
         if wv_is_trailing_tag(src[pos..]) {
             return CodecError.InvalidHeader;
         }
@@ -2316,7 +2360,7 @@ fn decode_chunk(dec: WavPackDecoder&, src: const u8[:], out_f32: f32[:]) -> Deco
         }
         var off: i64 = 0;
         loop {
-            if off >= src.len {
+            if off < 0 || off >= src.len {
                 return DecodeResult { bytes_consumed: off, frames_written: 0, err: CodecError.NeedMoreInput };
             }
             if wv_is_trailing_tag(src[off..]) {
