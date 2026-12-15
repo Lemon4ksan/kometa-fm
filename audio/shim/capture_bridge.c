@@ -335,7 +335,8 @@ static KometaCaptureSlot *k_cap_lookup_locked(uint64_t handle) {
     return slot;
 }
 
-static inline void k_cap_ring_push_silence(KometaCaptureSlot *slot, uint32_t frames) {
+#ifdef _WIN32
+static void k_cap_ring_push_silence(KometaCaptureSlot *slot, uint32_t frames) {
     if (!slot || !slot->samples || frames == 0u) {
         return;
     }
@@ -365,6 +366,7 @@ static inline void k_cap_ring_push_silence(KometaCaptureSlot *slot, uint32_t fra
     }
     k_cap_store_u64_rel(&slot->write_cursor, w + (uint64_t)to_write);
 }
+#endif
 
 static void k_cap_ring_push_converted(
     KometaCaptureSlot *slot,

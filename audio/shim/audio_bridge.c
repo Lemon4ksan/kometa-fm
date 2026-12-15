@@ -701,7 +701,8 @@ static KometaAudioSlot *k_lookup_slot_locked(uint64_t handle) {
     return slot;
 }
 
-static inline uint64_t k_ring_available_read(const KometaAudioSlot *slot) {
+#if defined(_WIN32) || defined(__linux__)
+static uint64_t k_ring_available_read(const KometaAudioSlot *slot) {
     uint64_t w = k_load_u64_acq(&slot->write_cursor);
     uint64_t r = k_load_u64_acq(&slot->read_cursor);
     if (w <= r) {
@@ -710,6 +711,7 @@ static inline uint64_t k_ring_available_read(const KometaAudioSlot *slot) {
     uint64_t diff = w - r;
     return (diff > (uint64_t)slot->capacity_frames) ? (uint64_t)slot->capacity_frames : diff;
 }
+#endif
 
 static uint32_t k_ring_pop_converted(
     KometaAudioSlot *slot,

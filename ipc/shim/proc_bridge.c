@@ -634,8 +634,8 @@ void kometa_ipc_file_close(uint64_t handle) {
     free(mf);
 }
 
-static int k_ipc_load_sym(void *lib, void *fn_out, const char *name) {
 #ifdef _WIN32
+static int k_ipc_load_sym(void *lib, void *fn_out, const char *name) {
     FARPROC raw = GetProcAddress((HMODULE)lib, name);
     if (!raw) {
         return 0;
@@ -643,13 +643,8 @@ static int k_ipc_load_sym(void *lib, void *fn_out, const char *name) {
     _Static_assert(sizeof(FARPROC) == sizeof(void *), "FARPROC size mismatch");
     memcpy(fn_out, &raw, sizeof(raw));
     return 1;
-#else
-    (void)lib;
-    (void)fn_out;
-    (void)name;
-    return 0;
-#endif
 }
+#endif
 
 int32_t kometa_proc_platform(void) {
 #ifdef _WIN32
