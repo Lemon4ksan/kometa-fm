@@ -987,6 +987,165 @@ fn silk_decode_channel_frame(
     }
 }
 
+fn silk_decode_ms_weights(
+    ec:       OpusRangeDec&,
+    pkt:      const u8[:],
+    side_vad: i32,
+    pred_q13: i32[:],
+) -> i32 {
+    guard pred_q13.len >= 2 else { return 0; }
+    let joint = ec.ec_dec_icdf(pkt, SILK_STEREO_PRED_JOINT_ICDF[..], 8);
+    var n0 = 3 * (joint / 5) + ec.ec_dec_icdf(pkt, SILK_UNIFORM3_ICDF[..], 8);
+    let f0 = ec.ec_dec_icdf(pkt, SILK_UNIFORM5_ICDF[..], 8);
+    var n1 = 3 * (joint % 5) + ec.ec_dec_icdf(pkt, SILK_UNIFORM3_ICDF[..], 8);
+    let f1 = ec.ec_dec_icdf(pkt, SILK_UNIFORM5_ICDF[..], 8);
+    n0 = clamp(n0, 0, 14);
+    n1 = clamp(n1, 0, 14);
+    let p0_lo: i32 = SILK_STEREO_PRED_QUANT_Q13[n0];
+    let p0_hi: i32 = SILK_STEREO_PRED_QUANT_Q13[n0 + 1];
+    let p1_lo: i32 = SILK_STEREO_PRED_QUANT_Q13[n1];
+    let p1_hi: i32 = SILK_STEREO_PRED_QUANT_Q13[n1 + 1];
+    pred_q13[0] = p0_lo + ((p0_hi - p0_lo) * (2 * f0 + 1)) / 10;
+    pred_q13[1] = p1_lo + ((p1_hi - p1_lo) * (2 * f1 + 1)) / 10;
+    pred_q13[0] -= pred_q13[1];
+    return if side_vad == 0 {
+        ec.ec_dec_icdf(pkt, SILK_STEREO_ONLY_CODE_MID_ICDF[..], 8)
+    } else {
+        0
+    };
+}
+
+fn silk_finish_subframe(
+    st:           OpusSilkState&,
+    mid_nat:      f32[:],
+    side_nat:     f32[:],
+    fs_khz:       i64,
+    native_len:   i64,
+    coded_ch:     i64,
+    channels:     i64,
+    mid_only:     i32,
+    pred_q13:     const i32[:],
+    pcm48_l:      f32[:],
+    pcm48_r:      f32[:],
+    out_48k_pcm:  f32[:],
+    dst_off:      i64,
+    out48_per_fr: i64,
+    scratch:      f32[:],
+) -> CodecError {
+    if coded_ch == 2 {
+        let p0_old: f32 = st.prev_pred_q13[0] * (1.0 / 8192.0);
+        let p1_old: f32 = st.prev_pred_q13[1] * (1.0 / 8192.0);
+        let p0_cur: f32 = pred_q13[0] * (1.0 / 8192.0);
+        let p1_cur: f32 = pred_q13[1] * (1.0 / 8192.0);
+        let trans_n = min(fs_khz * 8, native_len);
+        let inv_trans: f32 = if trans_n > 0 { 1.0 / trans_n } else { 1.0 };
+        var m_m2 = st.prev_mid_hist[0];
+        var m_m1 = st.prev_mid_hist[1];
+        var s_m1 = st.prev_side_hist;
+        for i in native_len {
+            let m0 = mid_nat[i];
+            let s0 = side_nat[i];
+            let w: f32 = if i < trans_n { i * inv_trans } else { 1.0 };
+            let p0 = p0_old + (p0_cur - p0_old) * w;
+            let p1 = p1_old + (p1_cur - p1_old) * w;
+            let pred = p0 * m_m1 + p1 * (0.25 * (m_m2 + 2.0 * m_m1 + m0));
+            let s = s_m1 + pred;
+            mid_nat[i] = clamp(m_m1 + s, -1.0, 1.0);
+            side_nat[i] = clamp(m_m1 - s, -1.0, 1.0);
+            m_m2 = m_m1;
+            m_m1 = m0;
+            s_m1 = s0;
+        }
+        st.prev_mid_hist[0] = m_m2;
+        st.prev_mid_hist[1] = m_m1;
+        st.prev_side_hist = s_m1;
+        st.prev_pred_q13[0] = pred_q13[0];
+        st.prev_pred_q13[1] = pred_q13[1];
+        st.prev_mid_only = mid_only != 0;
+    }
+    st.prev_coded_ch = coded_ch;
+
+    silk_resample_to_48k(st.ch[0], fs_khz, coded_ch, mid_nat[..], native_len, pcm48_l[..], scratch);
+    guard pcm48_l.len >= out48_per_fr && pcm48_r.len >= out48_per_fr else {
+        return CodecError.OutputBufferTooSmall;
+    }
+    if coded_ch == 2 {
+        silk_resample_to_48k(st.ch[1], fs_khz, coded_ch, side_nat[..], native_len, pcm48_r[..], scratch);
+    }
+
+    if channels == 1 {
+        guard dst_off >= 0 && dst_off + out48_per_fr <= out_48k_pcm.len else {
+            return CodecError.OutputBufferTooSmall;
+        }
+        let out_s = out_48k_pcm[dst_off..dst_off + out48_per_fr];
+        if coded_ch == 2 {
+            for i in out48_per_fr {
+                out_s[i] = 0.5 * (pcm48_l[i] + pcm48_r[i]);
+            }
+        } else {
+            for i in out48_per_fr {
+                out_s[i] = pcm48_l[i];
+            }
+        }
+    } else {
+        let d0 = dst_off * 2;
+        let d1 = (dst_off + out48_per_fr) * 2;
+        guard d0 >= 0 && d1 <= out_48k_pcm.len else { return CodecError.OutputBufferTooSmall; }
+        let out_s = out_48k_pcm[d0..d1];
+        if coded_ch == 1 {
+            for i in out48_per_fr {
+                let s = pcm48_l[i];
+                out_s[i * 2] = s;
+                out_s[i * 2 + 1] = s;
+            }
+        } else {
+            for i in out48_per_fr {
+                out_s[i * 2] = pcm48_l[i];
+                out_s[i * 2 + 1] = pcm48_r[i];
+            }
+        }
+    }
+    return CodecError.None;
+}
+
+fn silk_read_header_flags(
+    ec:            OpusRangeDec&,
+    pkt:           const u8[:],
+    n_silk_frames: i64,
+    coded_ch:      i64,
+    vad_flags:     i32[:],
+    lbrr_flags:    i32[:],
+    lbrr_present:  i32[:],
+) -> bool {
+    for ch in coded_ch {
+        let base = ch * 3;
+        guard base >= 0 && base + n_silk_frames <= 6 else { return false; }
+        for f in n_silk_frames {
+            vad_flags[base + f] = ec.ec_dec_bit_logp(pkt, 1);
+        }
+        lbrr_flags[ch] = ec.ec_dec_bit_logp(pkt, 1);
+    }
+    for ch in coded_ch {
+        if lbrr_flags[ch] != 0 {
+            let base = ch * 3;
+            guard base >= 0 && base + n_silk_frames <= 6 else { return false; }
+            if n_silk_frames == 1 {
+                lbrr_present[base] = 1;
+            } else {
+                let mask = if n_silk_frames == 2 {
+                    ec.ec_dec_icdf(pkt, SILK_LBRR_FLAGS_2_ICDF[..], 8) + 1
+                } else {
+                    ec.ec_dec_icdf(pkt, SILK_LBRR_FLAGS_3_ICDF[..], 8) + 1
+                };
+                for f in n_silk_frames {
+                    lbrr_present[base + f] = (mask >> f) & 1;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 // Public RFC 6716 Section 4.2 SILK frame decoder matching the contract required by `codec/opus.goose`.
 fn silk_decode_frame(
     st:          OpusSilkState&,
@@ -1026,37 +1185,12 @@ fn silk_decode_frame(
         return CodecError.OutputBufferTooSmall;
     }
 
-    // 1. Read per-channel VAD flags and LBRR flag (RFC 6716 Section 4.2.3).
-    var vad_flags:    i32[6] = [0; 6]; // up to 2 ch x 3 frames
+    // 1. Read per-channel VAD flags and LBRR flags (RFC 6716 Sections 4.2.3 & 4.2.4).
+    var vad_flags:    i32[6] = [0; 6];
     var lbrr_flags:   i32[2] = [0; 2];
     var lbrr_present: i32[6] = [0; 6];
-    for ch in coded_ch {
-        let base = ch * 3;
-        guard base >= 0 && base + n_silk_frames <= 6 else { return CodecError.CorruptedBitstream; }
-        for f in n_silk_frames {
-            vad_flags[base + f] = ec.ec_dec_bit_logp(pkt, 1);
-        }
-        lbrr_flags[ch] = ec.ec_dec_bit_logp(pkt, 1);
-    }
-
-    // Decode per-frame LBRR presence masks (RFC 6716 Section 4.2.4).
-    for ch in coded_ch {
-        if lbrr_flags[ch] != 0 {
-            let base = ch * 3;
-            guard base >= 0 && base + n_silk_frames <= 6 else { return CodecError.CorruptedBitstream; }
-            if n_silk_frames == 1 {
-                lbrr_present[base] = 1;
-            } else {
-                let mask = if n_silk_frames == 2 {
-                    ec.ec_dec_icdf(pkt, SILK_LBRR_FLAGS_2_ICDF[..], 8) + 1
-                } else {
-                    ec.ec_dec_icdf(pkt, SILK_LBRR_FLAGS_3_ICDF[..], 8) + 1
-                };
-                for f in n_silk_frames {
-                    lbrr_present[base + f] = (mask >> f) & 1;
-                }
-            }
-        }
+    guard silk_read_header_flags(ec, pkt, n_silk_frames, coded_ch, vad_flags[..], lbrr_flags[..], lbrr_present[..]) else {
+        return CodecError.CorruptedBitstream;
     }
 
     // Skip embedded LBRR frames in range coder before decoding regular frames (RFC 6716 Section 4.2.4).
@@ -1088,11 +1222,7 @@ fn silk_decode_frame(
                 guard base >= 0 && base + f < 6 else { break; }
                 if lbrr_present[base + f] != 0 {
                     let prev_has = f > 0 && lbrr_present[base + f - 1] != 0;
-                    let lbrr_cond = if prev_has {
-                        SilkCondCoding.Conditional
-                    } else {
-                        SilkCondCoding.Independent
-                    };
+                    let lbrr_cond = if prev_has { SilkCondCoding.Conditional } else { SilkCondCoding.Independent };
                     let _, _, _, _, _ = silk_decode_channel_indices(
                         lbrr_ec[ch], ec, pkt, fs_khz, nb_subfr, 1, lbrr_cond,
                         d_gains[..], d_cur_nlsf[..], d_prv_nlsf[..], d_lags[..], d_ltp[..], d_pulses[..],
@@ -1122,34 +1252,12 @@ fn silk_decode_frame(
         var pred_q13: i32[2] = [0; 2];
 
         if coded_ch == 2 {
-            // Decode stereo MS predictor weights (RFC 6716 Section 4.2.7.1: n0, f0, n1, f1).
-            let joint = ec.ec_dec_icdf(pkt, SILK_STEREO_PRED_JOINT_ICDF[..], 8);
-            var n0 = 3 * (joint / 5) + ec.ec_dec_icdf(pkt, SILK_UNIFORM3_ICDF[..], 8);
-            let f0 = ec.ec_dec_icdf(pkt, SILK_UNIFORM5_ICDF[..], 8);
-            var n1 = 3 * (joint % 5) + ec.ec_dec_icdf(pkt, SILK_UNIFORM3_ICDF[..], 8);
-            let f1 = ec.ec_dec_icdf(pkt, SILK_UNIFORM5_ICDF[..], 8);
-            n0 = clamp(n0, 0, 14);
-            n1 = clamp(n1, 0, 14);
-            let p0_lo: i32 = SILK_STEREO_PRED_QUANT_Q13[n0];
-            let p0_hi: i32 = SILK_STEREO_PRED_QUANT_Q13[n0 + 1];
-            let p1_lo: i32 = SILK_STEREO_PRED_QUANT_Q13[n1];
-            let p1_hi: i32 = SILK_STEREO_PRED_QUANT_Q13[n1 + 1];
-            pred_q13[0] = p0_lo + ((p0_hi - p0_lo) * (2 * f0 + 1)) / 10;
-            pred_q13[1] = p1_lo + ((p1_hi - p1_lo) * (2 * f1 + 1)) / 10;
-            pred_q13[0] -= pred_q13[1];
-
-            if vad_flags[3 + f] == 0 {
-                mid_only = ec.ec_dec_icdf(pkt, SILK_STEREO_ONLY_CODE_MID_ICDF[..], 8);
-            }
+            mid_only = silk_decode_ms_weights(ec, pkt, vad_flags[3 + f], pred_q13[..]);
         }
 
         silk_decode_channel_frame(st.ch[0], ec, pkt, fs_khz, nb_subfr, vad_flags[f], cond_m, mid_nat[..]);
         if coded_ch == 2 {
-            let cond_s = if f > 0 && !st.prev_mid_only {
-                SilkCondCoding.Conditional
-            } else {
-                SilkCondCoding.Independent
-            };
+            let cond_s = if f > 0 && !st.prev_mid_only { SilkCondCoding.Conditional } else { SilkCondCoding.Independent };
             if mid_only == 0 {
                 silk_decode_channel_frame(st.ch[1], ec, pkt, fs_khz, nb_subfr, vad_flags[3 + f], cond_s, side_nat[..]);
             } else {
@@ -1163,85 +1271,118 @@ fn silk_decode_frame(
                     side_nat[i] = 0.0;
                 }
             }
-            // MS -> L/R unmixing with 1-sample side alignment (`prev_side_hist`) and 8 ms predictor transition.
-            let p0_old: f32 = st.prev_pred_q13[0] * (1.0 / 8192.0);
-            let p1_old: f32 = st.prev_pred_q13[1] * (1.0 / 8192.0);
-            let p0_cur: f32 = pred_q13[0] * (1.0 / 8192.0);
-            let p1_cur: f32 = pred_q13[1] * (1.0 / 8192.0);
-            let trans_n = min(fs_khz * 8, native_len);
-            let inv_trans: f32 = if trans_n > 0 { 1.0 / trans_n } else { 1.0 };
-            var m_m2 = st.prev_mid_hist[0];
-            var m_m1 = st.prev_mid_hist[1];
-            var s_m1 = st.prev_side_hist;
-            for i in native_len {
-                let m0 = mid_nat[i];
-                let s0 = side_nat[i];
-                let w: f32 = if i < trans_n { i * inv_trans } else { 1.0 };
-                let p0 = p0_old + (p0_cur - p0_old) * w;
-                let p1 = p1_old + (p1_cur - p1_old) * w;
-                let pred = p0 * m_m1 + p1 * (0.25 * (m_m2 + 2.0 * m_m1 + m0));
-                let s = s_m1 + pred;
-                mid_nat[i] = clamp(m_m1 + s, -1.0, 1.0);
-                side_nat[i] = clamp(m_m1 - s, -1.0, 1.0);
-                m_m2 = m_m1;
-                m_m1 = m0;
-                s_m1 = s0;
-            }
-            st.prev_mid_hist[0] = m_m2;
-            st.prev_mid_hist[1] = m_m1;
-            st.prev_side_hist = s_m1;
-            st.prev_pred_q13[0] = pred_q13[0];
-            st.prev_pred_q13[1] = pred_q13[1];
-            st.prev_mid_only = mid_only != 0;
         }
-        st.prev_coded_ch = coded_ch;
 
-        // Resample to 48 kHz and write interleaved into `out_48k_pcm`.
-        silk_resample_to_48k(st.ch[0], fs_khz, coded_ch, mid_nat[..], native_len, pcm48_l[..], scratch);
         let dst_off = f * out48_per_fr;
-        guard out48_per_fr >= 0 && dst_off >= 0 && dst_off + out48_per_fr <= out_frames else {
-            return CodecError.OutputBufferTooSmall;
-        }
-        guard pcm48_l.len >= out48_per_fr && pcm48_r.len >= out48_per_fr else {
-            return CodecError.OutputBufferTooSmall;
-        }
-        if coded_ch == 2 {
-            silk_resample_to_48k(st.ch[1], fs_khz, coded_ch, side_nat[..], native_len, pcm48_r[..], scratch);
-        }
-
-        if channels == 1 {
-            guard dst_off + out48_per_fr <= out_48k_pcm.len else { return CodecError.OutputBufferTooSmall; }
-            let out_s = out_48k_pcm[dst_off..dst_off + out48_per_fr];
-            guard out_s.len >= out48_per_fr else { return CodecError.OutputBufferTooSmall; }
-            if coded_ch == 2 {
-                for i in out48_per_fr {
-                    out_s[i] = 0.5 * (pcm48_l[i] + pcm48_r[i]);
-                }
-            } else {
-                for i in out48_per_fr {
-                    out_s[i] = pcm48_l[i];
-                }
-            }
-        } else {
-            let d0 = dst_off * 2;
-            let d1 = (dst_off + out48_per_fr) * 2;
-            guard d0 >= 0 && d1 <= out_48k_pcm.len else { return CodecError.OutputBufferTooSmall; }
-            let out_s = out_48k_pcm[d0..d1];
-            guard out_s.len >= out48_per_fr * 2 else { return CodecError.OutputBufferTooSmall; }
-            if coded_ch == 1 {
-                for i in out48_per_fr {
-                    let s = pcm48_l[i];
-                    out_s[i * 2] = s;
-                    out_s[i * 2 + 1] = s;
-                }
-            } else {
-                for i in out48_per_fr {
-                    out_s[i * 2] = pcm48_l[i];
-                    out_s[i * 2 + 1] = pcm48_r[i];
-                }
-            }
-        }
+        guard dst_off + out48_per_fr <= out_frames else { return CodecError.OutputBufferTooSmall; }
+        let ferr = silk_finish_subframe(
+            st, mid_nat[..], side_nat[..], fs_khz, native_len, coded_ch, channels,
+            mid_only, pred_q13[..], pcm48_l[..], pcm48_r[..], out_48k_pcm, dst_off, out48_per_fr, scratch,
+        );
+        guard ferr.ok() else { return ferr; }
     }
 
     return CodecError.None;
+}
+
+// Decodes embedded RFC 6716 Section 4.2.4 LBRR (Low-Bitrate Redundancy) FEC frames when present
+// in `next_pkt`; returns `(has_lbrr, CodecError.None)`. Leaves `st` ready for subsequent decoding.
+fn silk_decode_lbrr_frame(
+    st:          OpusSilkState&,
+    ec:          OpusRangeDec&,
+    pkt:         const u8[:],
+    fs_khz:      i64,
+    frame_ms:    i64,
+    channels:    i64,
+    coded_ch:    i64,
+    out_48k_pcm: f32[:],
+    scratch:     f32[:],
+) -> bool, CodecError {
+    guard scratch.len >= SILK_RESAMP_SCRATCH_LEN else { return false, CodecError.OutputBufferTooSmall; }
+    guard fs_khz == 8 || fs_khz == 12 || fs_khz == 16 else { return false, CodecError.UnsupportedSampleRate; }
+    guard frame_ms == 10 || frame_ms == 20 || frame_ms == 40 || frame_ms == 60 else {
+        return false, CodecError.UnsupportedBlockSize;
+    }
+    guard (channels == 1 || channels == 2) && (coded_ch == 1 || coded_ch == 2) else {
+        return false, CodecError.UnsupportedChannelLayout;
+    }
+    let out_frames = frame_ms * 48;
+    guard out_48k_pcm.len >= out_frames * channels else { return false, CodecError.OutputBufferTooSmall; }
+
+    if st.last_fs_khz != fs_khz {
+        st.reset();
+        st.last_fs_khz = fs_khz;
+    }
+
+    let n_silk_frames: i64 = if frame_ms <= 20 { 1 } else { frame_ms / 20 };
+    let nb_subfr:      i64 = if frame_ms == 10 { 2 } else { 4 };
+    let native_len:    i64 = fs_khz * (if frame_ms == 10 { 10 } else { 20 });
+    let out48_per_fr:  i64 = (if frame_ms == 10 { 10 } else { 20 }) * 48;
+    guard n_silk_frames >= 1 && n_silk_frames <= 3 && native_len > 0 && native_len <= 320 && out48_per_fr > 0 && out48_per_fr <= 960 else {
+        return false, CodecError.UnsupportedBlockSize;
+    }
+
+    var vad_flags:    i32[6] = [0; 6];
+    var lbrr_flags:   i32[2] = [0; 2];
+    var lbrr_present: i32[6] = [0; 6];
+    guard silk_read_header_flags(ec, pkt, n_silk_frames, coded_ch, vad_flags[..], lbrr_flags[..], lbrr_present[..]) else {
+        return false, CodecError.CorruptedBitstream;
+    }
+    if lbrr_flags[0] == 0 && (coded_ch == 1 || lbrr_flags[1] == 0) {
+        return false, CodecError.None;
+    }
+
+    var mid_nat:  f32[320] = [0.0; 320];
+    var side_nat: f32[320] = [0.0; 320];
+    var pcm48_l:  f32[960] = [0.0; 960];
+    var pcm48_r:  f32[960] = [0.0; 960];
+
+    for f in n_silk_frames {
+        let has_m = lbrr_present[f] != 0;
+        let has_s = coded_ch == 2 && lbrr_present[3 + f] != 0;
+        let dst_off = f * out48_per_fr;
+        guard dst_off + out48_per_fr <= out_frames else { return false, CodecError.OutputBufferTooSmall; }
+
+        if !has_m && !has_s {
+            let s0 = dst_off * channels;
+            let s1 = (dst_off + out48_per_fr) * channels;
+            guard s0 >= 0 && s1 <= out_48k_pcm.len else { return false, CodecError.OutputBufferTooSmall; }
+            for i in s0..s1 {
+                out_48k_pcm[i] = 0.0;
+            }
+            continue;
+        }
+
+        var mid_only: i32    = 0;
+        var pred_q13: i32[2] = [0; 2];
+        if coded_ch == 2 && has_m {
+            mid_only = silk_decode_ms_weights(ec, pkt, if has_s { 1 } else { 0 }, pred_q13[..]);
+        }
+
+        if has_m {
+            let prev_has_m = f > 0 && lbrr_present[f - 1] != 0;
+            let cond_m = if prev_has_m { SilkCondCoding.Conditional } else { SilkCondCoding.Independent };
+            silk_decode_channel_frame(st.ch[0], ec, pkt, fs_khz, nb_subfr, 1, cond_m, mid_nat[..]);
+        } else {
+            for i in native_len { mid_nat[i] = 0.0; }
+        }
+
+        if coded_ch == 2 {
+            if has_s && mid_only == 0 {
+                let prev_has_s = f > 0 && lbrr_present[3 + f - 1] != 0;
+                let cond_s = if prev_has_s && !st.prev_mid_only { SilkCondCoding.Conditional } else { SilkCondCoding.Independent };
+                silk_decode_channel_frame(st.ch[1], ec, pkt, fs_khz, nb_subfr, 1, cond_s, side_nat[..]);
+            } else {
+                for i in native_len { side_nat[i] = 0.0; }
+            }
+        }
+
+        let ferr = silk_finish_subframe(
+            st, mid_nat[..], side_nat[..], fs_khz, native_len, coded_ch, channels,
+            mid_only, pred_q13[..], pcm48_l[..], pcm48_r[..], out_48k_pcm, dst_off, out48_per_fr, scratch,
+        );
+        guard ferr.ok() else { return false, ferr; }
+    }
+
+    return true, CodecError.None;
 }

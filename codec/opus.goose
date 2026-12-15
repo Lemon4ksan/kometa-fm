@@ -46,20 +46,23 @@ struct OpusTocInfo {
 
 // Stateful zero-allocation RFC 7845 Ogg Opus streaming decoder (pass by `OggOpusDecoder&`).
 struct OggOpusDecoder {
-    ogg:            OggPacketReader  = OggPacketReader { .. },
-    head:           OpusHead         = OpusHead { .. },
-    celt:           OpusCeltState    = OpusCeltState { .. },
-    silk:           OpusSilkState    = OpusSilkState { .. },
-    extra_celt:     OpusCeltState[5] = [OpusCeltState { .. }; 5],
-    extra_silk:     OpusSilkState[5] = [OpusSilkState { .. }; 5],
-    streams_used:   i64              = 1,
-    skip_remaining: i64              = 0,
-    gain_linear:    f32              = 1.0,
-    headers_parsed: bool             = false,
-    frame_scratch:  f32[7536]        = [0.0; 7536], // silk(1920) + celt(1920) + red(480) + resamp(3216)
-    stream_pcm:     f32[11520]       = [0.0; 11520],
-    frame_offs:     i64[48]          = [0; 48],
-    frame_lens:     i64[48]          = [0; 48],
+    ogg:             OggPacketReader  = OggPacketReader { .. },
+    head:            OpusHead         = OpusHead { .. },
+    celt:            OpusCeltState    = OpusCeltState { .. },
+    silk:            OpusSilkState    = OpusSilkState { .. },
+    extra_celt:      OpusCeltState[5] = [OpusCeltState { .. }; 5],
+    extra_silk:      OpusSilkState[5] = [OpusSilkState { .. }; 5],
+    streams_used:    i64              = 1,
+    skip_remaining:  i64              = 0,
+    gain_linear:     f32              = 1.0,
+    headers_parsed:  bool             = false,
+    frame_scratch:   f32[7536]        = [0.0; 7536], // silk(1920) + celt(1920) + red(480) + resamp(3216)
+    stream_pcm:      f32[11520]       = [0.0; 11520],
+    frame_offs:      i64[48]          = [0; 48],
+    frame_lens:      i64[48]          = [0; 48],
+    plc_tail:        f32[2880]        = [0.0; 2880],
+    plc_tail_frames: i64              = 0,
+    plc_loss_count:  i64              = 0,
 }
 
 fn opus_reset_streams(dec: OggOpusDecoder&) {
@@ -71,6 +74,8 @@ fn opus_reset_streams(dec: OggOpusDecoder&) {
         dec.extra_celt[i].reset();
         dec.extra_silk[i].reset();
     }
+    dec.plc_tail_frames = 0;
+    dec.plc_loss_count = 0;
 }
 
 // Resets Ogg packet reader, CELT, SILK, and `pre_skip` state.
@@ -677,6 +682,22 @@ fn opus_parse_packet_frames(
     return toc, cnt, pos + used + pad_bytes, CodecError.None;
 }
 
+// Saves trailing `min(kept, 480)` frames into `dec.plc_tail` for pitch-period PLC concealment.
+fn opus_save_plc_tail(dec: OggOpusDecoder&, out_pcm: const f32[:], kept: i64, out_ch: i64) {
+    if kept <= 0 || out_ch < 1 || out_ch > OPUS_MAX_CHANNELS {
+        return;
+    }
+    let tail_n = min(kept, 480);
+    let src_start = (kept - tail_n) * out_ch;
+    let copy_s = tail_n * out_ch;
+    guard src_start >= 0 && src_start + copy_s <= out_pcm.len && copy_s <= dec.plc_tail.len else {
+        return;
+    }
+    dec.plc_tail[..copy_s].copy_from(out_pcm[src_start..src_start + copy_s]);
+    dec.plc_tail_frames = tail_n;
+    dec.plc_loss_count = 0;
+}
+
 // Applies output gain and `skip_remaining` trimming in-place on decoded interleaved PCM.
 fn opus_finalize_pcm(dec: OggOpusDecoder&, out_pcm: f32[:], total_frames: i64, out_ch: i64) -> i64 {
     if dec.gain_linear != 1.0 {
@@ -684,20 +705,21 @@ fn opus_finalize_pcm(dec: OggOpusDecoder&, out_pcm: f32[:], total_frames: i64, o
             out_pcm[i] *= dec.gain_linear;
         }
     }
+    var kept = total_frames;
     if dec.skip_remaining > 0 && total_frames > 0 {
         let drop = if dec.skip_remaining < total_frames { dec.skip_remaining } else { total_frames };
-        let keep = total_frames - drop;
-        if keep > 0 {
+        kept = total_frames - drop;
+        if kept > 0 {
             let drop_s = drop * out_ch;
-            let keep_s = keep * out_ch;
+            let keep_s = kept * out_ch;
             for i in keep_s {
                 out_pcm[i] = out_pcm[drop_s + i];
             }
         }
         dec.skip_remaining -= drop;
-        return keep;
     }
-    return total_frames;
+    opus_save_plc_tail(dec, out_pcm, kept, out_ch);
+    return kept;
 }
 
 // Decodes multi-frame (`toc.count_code != 0`) single-stream Opus packets.
@@ -974,6 +996,116 @@ fn decode_raw_packet(dec: OggOpusDecoder&, pkt: const u8[:], out_pcm: f32[:]) ->
     }
 
     return opus_decode_multistream_packet(dec, ch, pkt, out_pcm);
+}
+
+// Synthesizes Packet Loss Concealment (PLC) audio when an Opus packet is lost.
+// Repeats the estimated pitch period from `dec.plc_tail` with exponential attenuation across
+// consecutive losses and fades to silence after 25 lost frames.
+fn decode_plc(dec: OggOpusDecoder&, frame_size: i64, out_pcm: f32[:]) -> DecodeResult {
+    let ch: i64 = if dec.head.channels > 0 { dec.head.channels } else { 2 };
+    guard ch >= 1 && ch <= OPUS_MAX_CHANNELS && frame_size >= 120 && frame_size <= 2880 else {
+        return DecodeResult { err: CodecError.UnsupportedBlockSize };
+    }
+    let total_s = frame_size * ch;
+    guard out_pcm.len >= total_s else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
+    }
+
+    dec.plc_loss_count += 1;
+    let tail_f = dec.plc_tail_frames;
+    if tail_f < 64 || dec.plc_loss_count > 25 {
+        for i in total_s {
+            out_pcm[i] = 0.0;
+        }
+        return DecodeResult { frames_written: frame_size, err: CodecError.None, .. };
+    }
+
+    // Estimate fundamental pitch lag in [48..min(240, tail_f - 16)] via normalized correlation on ch 0.
+    let win: i64 = min(96, tail_f / 2);
+    let ref_off = tail_f - win;
+    let max_lag = min(240, tail_f - 16);
+    var best_lag:  i64 = min(160, max_lag);
+    var best_corr: f32 = -1.0e30;
+    for lag in 48..(max_lag + 1) {
+        let base_off = tail_f - lag - win;
+        if base_off < 0 { continue; }
+        var dot: f32 = 0.0;
+        var e:   f32 = 1.0e-9;
+        var k:   i64 = 0;
+        while k < win {
+            let a = dec.plc_tail[(ref_off + k) * ch];
+            let b = dec.plc_tail[(base_off + k) * ch];
+            dot += a * b;
+            e += b * b;
+            k += 2;
+        }
+        let score = (dot * dot) / e;
+        if score > best_corr {
+            best_corr = score;
+            best_lag = lag;
+        }
+    }
+
+    let p_start = tail_f - best_lag;
+    var base_gain: f32 = 0.92;
+    for _ in 1..dec.plc_loss_count {
+        base_gain *= 0.82;
+    }
+    let inv_f: f32 = 1.0 / frame_size;
+    for f in frame_size {
+        let src_f = p_start + (f % best_lag);
+        let g = base_gain * (1.0 - 0.18 * (f * inv_f));
+        let d_off = f * ch;
+        let s_off = src_f * ch;
+        for c in ch {
+            out_pcm[d_off + c] = dec.plc_tail[s_off + c] * g;
+        }
+    }
+
+    // Keep rolling tail buffer updated with the concealed audio for smooth consecutive losses.
+    let new_tail = min(frame_size, 480);
+    let tail_src = (frame_size - new_tail) * ch;
+    let tail_s = new_tail * ch;
+    if tail_src >= 0 && tail_src + tail_s <= out_pcm.len && tail_s <= dec.plc_tail.len {
+        dec.plc_tail[..tail_s].copy_from(out_pcm[tail_src..tail_src + tail_s]);
+        dec.plc_tail_frames = new_tail;
+    }
+    return DecodeResult { frames_written: frame_size, err: CodecError.None, .. };
+}
+
+// Decodes embedded SILK LBRR FEC data from `next_pkt` when present (`bytes_consumed == 0`),
+// falling back to `decode_plc` for CELT packets or packets without LBRR redundancy.
+fn decode_fec(dec: OggOpusDecoder&, next_pkt: const u8[:], out_pcm: f32[:]) -> DecodeResult {
+    let fallback_fs = if next_pkt.len >= 1 { opus_parse_toc(next_pkt[0]).frame_size } else { 960 };
+    guard dec.head.mapping_family == 0 && next_pkt.len >= 1 else {
+        return dec.decode_plc(fallback_fs, out_pcm);
+    }
+
+    let toc = opus_parse_toc(next_pkt[0]);
+    if toc.mode <= 1 && toc.count_code == 0 && next_pkt.len > 1 {
+        let ch: i64 = if dec.head.channels > 0 { dec.head.channels } else { 2 };
+        guard ch >= 1 && ch <= OPUS_MAX_CHANNELS && out_pcm.len >= toc.frame_size * ch else {
+            return DecodeResult { err: CodecError.OutputBufferTooSmall };
+        }
+        let silk_fs: i64 = if toc.mode == 1 { 16 } else { toc.fs_khz };
+        let payload = next_pkt[1..next_pkt.len];
+        var ec = OpusRangeDec {};
+        ec.ec_init(payload);
+        let has_lbrr, serr = silk_decode_lbrr_frame(
+            dec.silk, ec, payload, silk_fs, toc.frame_ms, ch, toc.coded_ch,
+            out_pcm, dec.frame_scratch[4320..7536],
+        );
+        if serr.ok() && has_lbrr {
+            let kept = opus_finalize_pcm(dec, out_pcm, toc.frame_size, ch);
+            return DecodeResult {
+                bytes_consumed: 0,
+                frames_written: kept,
+                err:            CodecError.None,
+            };
+        }
+    }
+
+    return dec.decode_plc(toc.frame_size, out_pcm);
 }
 
 // Reads and decodes the next Ogg Opus audio packet, automatically trimming `pre_skip` samples.

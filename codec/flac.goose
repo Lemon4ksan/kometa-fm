@@ -215,14 +215,24 @@ checkfree fn flac_crc16(data: const u8[:]) -> u16 {
 
 // Parsed `STREAMINFO` metadata block (RFC 9639 Section 8.2).
 struct FlacStreamInfo {
-    min_block_size:  u16 = 0,
-    max_block_size:  u16 = 0,
-    min_frame_size:  u32 = 0,
-    max_frame_size:  u32 = 0,
-    sample_rate:     u32 = 0,
-    channels:        u8  = 0,
-    bits_per_sample: u8  = 0,
-    total_samples:   u64 = 0,
+    min_block_size:  u16    = 0,
+    max_block_size:  u16    = 0,
+    min_frame_size:  u32    = 0,
+    max_frame_size:  u32    = 0,
+    sample_rate:     u32    = 0,
+    channels:        u8     = 0,
+    bits_per_sample: u8     = 0,
+    total_samples:   u64    = 0,
+    md5:             u8[16] = [0; 16],
+}
+
+// Incremental RFC 1321 MD5 digest state used for optional RFC 9639 `STREAMINFO` audio checksum verification.
+struct FlacMd5State {
+    h:           u32[4] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476],
+    buf:         u8[64] = [0; 64],
+    buf_len:     i64    = 0,
+    total_bytes: u64    = 0,
+    enabled:     bool   = false,
 }
 
 // Parsed FLAC audio frame header (RFC 9639 Section 9.1).
@@ -252,14 +262,16 @@ struct FlacDecoder {
     seektable_len:   i64                = 0,
     seektable:       FlacSeekPoint[128] = [FlacSeekPoint { .. }; 128],
     ch_buf:          i32[34560]         = [0; 34560],
+    md5:             FlacMd5State       = FlacMd5State { .. },
 }
 
-// Resets FLAC decoder stream metadata and seektable state without touching scratch PCM memory.
+// Resets FLAC decoder stream metadata, seektable, and MD5 verification state.
 fn reset(dec: FlacDecoder&) {
     dec.stream_info = FlacStreamInfo { .. };
     dec.has_stream_info = false;
     dec.first_frame_off = 0;
     dec.seektable_len = 0;
+    dec.md5 = FlacMd5State { .. };
 }
 
 // Converts `FlacStreamInfo` into the shared `AudioStreamInfo` contract.
@@ -319,6 +331,9 @@ fn flac_parse_streaminfo_bytes(src: const u8[:]) -> FlacStreamInfo, CodecError {
         return FlacStreamInfo { .. }, CodecError.UnsupportedBitDepth;
     }
 
+    var md5: u8[16] = [0; 16];
+    md5[..].copy_from(src[18..34]);
+
     return FlacStreamInfo {
         min_block_size:  min_bs,
         max_block_size:  max_bs,
@@ -328,6 +343,7 @@ fn flac_parse_streaminfo_bytes(src: const u8[:]) -> FlacStreamInfo, CodecError {
         channels:        channels,
         bits_per_sample: bits_per_sample,
         total_samples:   total_samples,
+        md5:             md5,
     }, CodecError.None;
 }
 
@@ -1253,6 +1269,208 @@ fn decode_frame_body(
     return body_end + 2, CodecError.None;
 }
 
+// ---- RFC 1321 MD5 verification for RFC 9639 STREAMINFO.md5 -----------------
+
+const FLAC_MD5_K: u32[64] = [
+    0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE, 0xF57C0FAF, 0x4787C62A, 0xA8304613, 0xFD469501,
+    0x698098D8, 0x8B44F7AF, 0xFFFF5BB1, 0x895CD7BE, 0x6B901122, 0xFD987193, 0xA679438E, 0x49B40821,
+    0xF61E2562, 0xC040B340, 0x265E5A51, 0xE9B6C7AA, 0xD62F105D, 0x02441453, 0xD8A1E681, 0xE7D3FBC8,
+    0x21E1CDE6, 0xC33707D6, 0xF4D50D87, 0x455A14ED, 0xA9E3E905, 0xFCEFA3F8, 0x676F02D9, 0x8D2A4C8A,
+    0xFFFA3942, 0x8771F681, 0x6D9D6122, 0xFDE5380C, 0xA4BEEA44, 0x4BDECFA9, 0xF6BB4B60, 0xBEBFBC70,
+    0x289B7EC6, 0xEAA127FA, 0xD4EF3085, 0x04881D05, 0xD9D4D039, 0xE6DB99E5, 0x1FA27CF8, 0xC4AC5665,
+    0xF4292244, 0x432AFF97, 0xAB9423A7, 0xFC93A039, 0x655B59C3, 0x8F0CCC92, 0xFFEFF47D, 0x85845DD1,
+    0x6FA87E4F, 0xFE2CE6E0, 0xA3014314, 0x4E0811A1, 0xF7537E82, 0xBD3AF235, 0x2AD7D2BB, 0xEB86D391,
+];
+
+const FLAC_MD5_S: u32[64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+checkfree inline fn flac_md5_rotl(x: u32, s: u32) -> u32 {
+    return (x << s) | (x >> (32 - s));
+}
+
+checkfree fn flac_md5_init(st: FlacMd5State&) {
+    st = FlacMd5State { .. };
+}
+
+checkfree fn flac_md5_compress(st: FlacMd5State&, src: const u8[:], off: i64) {
+    guard off >= 0 && off + 64 <= src.len else { return; }
+    var m: u32[16] = [0; 16];
+    for i in 16 {
+        let base = off + i * 4;
+        guard base >= 0 && base < src.len && base + 1 < src.len && base + 2 < src.len && base + 3 < src.len else {
+            break;
+        }
+        let b0: u32 = src[base];
+        let b1: u32 = src[base + 1];
+        let b2: u32 = src[base + 2];
+        let b3: u32 = src[base + 3];
+        m[i] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+    var a: u32 = st.h[0];
+    var b: u32 = st.h[1];
+    var c: u32 = st.h[2];
+    var d: u32 = st.h[3];
+
+    for i in 64 {
+        var f: u32 = 0;
+        var g: i64 = 0;
+        if i < 16 {
+            f = (b & c) | ((~b) & d);
+            g = i;
+        } else if i < 32 {
+            f = (d & b) | ((~d) & c);
+            g = (5 * i + 1) & 15;
+        } else if i < 48 {
+            f = b ^ c ^ d;
+            g = (3 * i + 5) & 15;
+        } else {
+            f = c ^ (b | (~d));
+            g = (7 * i) & 15;
+        }
+        let f_sum: u32 = a + f + FLAC_MD5_K[i] + m[g];
+        a = d;
+        d = c;
+        c = b;
+        b = b + flac_md5_rotl(f_sum, FLAC_MD5_S[i]);
+    }
+
+    st.h[0] += a;
+    st.h[1] += b;
+    st.h[2] += c;
+    st.h[3] += d;
+}
+
+checkfree fn flac_md5_update(st: FlacMd5State&, data: const u8[:]) {
+    let n = data.len;
+    guard n > 0 else { return; }
+    guard st.buf_len >= 0 && st.buf_len < 64 else { st.buf_len = 0; return; }
+    st.total_bytes += n as u64;
+    var pos:  i64 = 0;
+    var blen: i64 = st.buf_len;
+    if blen > 0 {
+        let space = 64 - blen;
+        let take = min(space, data.len);
+        for k in take {
+            let di = blen + k;
+            guard di >= 0 && di < st.buf.len && k >= 0 && k < data.len else { break; }
+            st.buf[di] = data[k];
+        }
+        blen += take;
+        pos += take;
+        if blen == 64 {
+            flac_md5_compress(st, st.buf[..], 0);
+            blen = 0;
+        }
+    }
+    while pos >= 0 && pos + 64 <= data.len {
+        flac_md5_compress(st, data, pos);
+        pos += 64;
+    }
+    let rem = data.len - pos;
+    for k in rem {
+        let si = pos + k;
+        guard k >= 0 && k < st.buf.len && si >= 0 && si < data.len else { break; }
+        st.buf[k] = data[si];
+    }
+    st.buf_len = if rem > 0 { rem } else { blen };
+}
+
+checkfree fn flac_md5_finalize(st_in: const FlacMd5State&) -> u8[16] {
+    var st: FlacMd5State = st_in;
+    let bit_len: u64 = st.total_bytes * 8;
+    var pad_buf: u8[128] = [0; 128];
+    pad_buf[0] = 0x80;
+    let rem = st.buf_len & 63;
+    let pad_len: i64 = if rem < 56 { 56 - rem } else { 120 - rem };
+    guard pad_len >= 1 && pad_len <= 64 else { return [0; 16]; }
+    flac_md5_update(st, pad_buf[..pad_len]);
+
+    var len_le: u8[8] = [0; 8];
+    for i in 8 {
+        len_le[i] = (bit_len >> ((i * 8) as u64)) as! u8;
+    }
+    flac_md5_update(st, len_le[..]);
+
+    var out: u8[16] = [0; 16];
+    for w in 4 {
+        let v = st.h[w];
+        out[w * 4] = v as! u8;
+        out[w * 4 + 1] = (v >> 8) as! u8;
+        out[w * 4 + 2] = (v >> 16) as! u8;
+        out[w * 4 + 3] = (v >> 24) as! u8;
+    }
+    return out;
+}
+
+checkfree fn flac_md5_feed_frame(dec: FlacDecoder&, hdr: const FlacFrameHeader&) {
+    let ch:  i64 = hdr.channels;
+    let bs:  i64 = hdr.block_size;
+    let bps: i64 = (hdr.bits_per_sample + 7) >> 3;
+    guard ch >= 1 && ch <= FLAC_MAX_CHANNELS && bs >= 1 && bps >= 1 && bps <= 4 else { return; }
+    guard bs * ch <= dec.ch_buf.len else { return; }
+
+    var chunk: u8[256] = [0; 256];
+    var clen:  i64     = 0;
+    for i in bs {
+        for c in ch {
+            let idx = c * bs + i;
+            guard idx >= 0 && idx < dec.ch_buf.len else { break; }
+            let s: u32 = dec.ch_buf[idx] as! u32;
+            if clen + bps > 256 {
+                guard clen >= 0 && clen <= 256 else { clen = 0; break; }
+                flac_md5_update(dec.md5, chunk[..clen]);
+                clen = 0;
+            }
+            for b in bps {
+                guard clen >= 0 && clen < 256 else { break; }
+                chunk[clen] = (s >> ((b * 8) as u64)) as! u8;
+                clen += 1;
+            }
+        }
+    }
+    if clen > 0 && clen <= 256 {
+        flac_md5_update(dec.md5, chunk[..clen]);
+    }
+}
+
+// Enables incremental MD5 digest accumulation across decoded FLAC frames.
+fn enable_md5(dec: FlacDecoder&) {
+    flac_md5_init(dec.md5);
+    dec.md5.enabled = true;
+}
+
+// Finalizes and returns the 16-byte MD5 digest of decoded PCM audio bytes so far.
+fn md5_digest(dec: const FlacDecoder&) -> u8[16] {
+    return flac_md5_finalize(dec.md5);
+}
+
+// Returns true when `STREAMINFO.md5` is unset (all zeroes) or matches the decoded PCM MD5.
+fn verify_md5(dec: const FlacDecoder&) -> bool {
+    var all_zero = true;
+    for i in 16 {
+        if dec.stream_info.md5[i] != 0 {
+            all_zero = false;
+            break;
+        }
+    }
+    if all_zero {
+        return true;
+    }
+    guard dec.md5.enabled else { return false; }
+    let digest = flac_md5_finalize(dec.md5);
+    for i in 16 {
+        if digest[i] != dec.stream_info.md5[i] {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Decodes one RFC 9639 FLAC frame into bit-exact interleaved `i32` PCM samples.
 //
 // Example:
@@ -1279,6 +1497,9 @@ fn decode_frame_i32(
         return DecodeResult { err: body_err, .. };
     }
 
+    if dec.md5.enabled {
+        flac_md5_feed_frame(dec, hdr);
+    }
     flac_interleave_i32(dec.ch_buf[..], hdr.channels, hdr.block_size, out_i32);
     return DecodeResult {
         bytes_consumed: consumed,
@@ -1313,6 +1534,9 @@ fn decode_frame_f32(
         return DecodeResult { err: body_err, .. };
     }
 
+    if dec.md5.enabled {
+        flac_md5_feed_frame(dec, hdr);
+    }
     flac_interleave_f32(dec.ch_buf[..], hdr.channels, hdr.block_size, hdr.bits_per_sample, out_f32);
     return DecodeResult {
         bytes_consumed: consumed,

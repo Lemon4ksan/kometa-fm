@@ -575,10 +575,71 @@ fn test_error_paths() {
     print("errors_ok: ", !bad_hdr.ok() && small.err == kometa_codec::CodecError.OutputBufferTooSmall, "\n");
 }
 
+fn test_opus_plc_and_fec() {
+    var dec = kometa_codec::OggOpusDecoder { .. };
+    let herr = dec.parse_headers(OPUS_CELT_OGG[..]);
+    assert(herr.ok());
+    var out: f32[11520] = [0.0; 11520];
+    // Decode a couple of real packets to populate `plc_tail`.
+    for _ in 3 {
+        let r = dec.decode_packet(OPUS_CELT_OGG[..], out[..]);
+        assert(r.err.ok());
+    }
+
+    var prev_e: f64 = 1.0e30;
+    var plc_ok = true;
+    for k in 5 {
+        let pr = dec.decode_plc(960, out[..]);
+        if !pr.err.ok() || pr.frames_written != 960 {
+            plc_ok = false;
+            break;
+        }
+        var sum_sq: f64 = 0.0;
+        for i in (960 * 2) {
+            let v: f64 = out[i];
+            if v != v { plc_ok = false; }
+            sum_sq += v * v;
+        }
+        if k == 0 && sum_sq <= 1.0e-9 { plc_ok = false; }
+        if k > 0 && !(sum_sq < prev_e) { plc_ok = false; }
+        prev_e = sum_sq;
+    }
+
+    // CELT packet passed to `decode_fec` falls back to PLC cleanly without consuming bytes.
+    let celt_probe: u8[8] = [0xFC, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+    let fr_celt = dec.decode_fec(celt_probe[..], out[..]);
+    assert(fr_celt.err.ok() && fr_celt.bytes_consumed == 0 && fr_celt.frames_written == 960);
+
+    // Recover with real SILK stream and exercise SILK LBRR FEC path (`toc=0x48`: 20ms WB, `lbrr_flag=1`).
+    var silk_dec = kometa_codec::OggOpusDecoder { .. };
+    assert(silk_dec.parse_headers(OPUS_SILK_OGG[..]).ok());
+    for _ in 2 {
+        let r = silk_dec.decode_packet(OPUS_SILK_OGG[..], out[..]);
+        assert(r.err.ok());
+    }
+    let lbrr_pkt: u8[24] = [
+        0x48,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    let fr_silk = silk_dec.decode_fec(lbrr_pkt[..], out[..]);
+    assert(fr_silk.err.ok() && fr_silk.bytes_consumed == 0 && fr_silk.frames_written == 960);
+    for i in 960 {
+        assert(out[i] == out[i]);
+    }
+    let rec = silk_dec.decode_packet(OPUS_SILK_OGG[..], out[..]);
+    assert(rec.err.ok() && rec.frames_written > 0);
+
+    // CHECK: plc_fec_ok: true
+    print("plc_fec_ok: ", plc_ok, "\n");
+}
+
 fn main() {
     test_celt_ffmpeg_match();
     test_silk_ffmpeg_match();
     test_hybrid_ffmpeg_match();
     test_reset_determinism();
     test_error_paths();
+    test_opus_plc_and_fec();
 }

@@ -751,6 +751,68 @@ fn test_fixed_order2_extreme_wrap() {
     assert(buf[2] == ((2 * v) as! i32));
 }
 
+fn test_streaminfo_md5() {
+    // 1. RFC 1321 MD5("abc") == 900150983cd24fb0d6963f7d28e17f72.
+    var md5_st = kometa_codec::FlacMd5State { .. };
+    kometa_codec::flac_md5_update(md5_st, "abc");
+    let abc_dig = kometa_codec::flac_md5_finalize(md5_st);
+    let abc_exp: u8[16] = [
+        0x90, 0x01, 0x50, 0x98, 0x3C, 0xD2, 0x4F, 0xB0,
+        0xD6, 0x96, 0x3F, 0x7D, 0x28, 0xE1, 0x7F, 0x72,
+    ];
+    for i in 16 {
+        assert(abc_dig[i] == abc_exp[i]);
+    }
+
+    // 2. Real 16-sample mono 16-bit CONSTANT(+1000) FLAC stream with exact non-zero STREAMINFO MD5.
+    var w = TestBitWriter { .. };
+    bw_push_byte(w, 'f');
+    bw_push_byte(w, 'L');
+    bw_push_byte(w, 'a');
+    bw_push_byte(w, 'C');
+    bw_push_byte(w, 0x80);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 0x00);
+    bw_push_byte(w, 34);
+    bw_write_bits(w, 16, 16);
+    bw_write_bits(w, 16, 16);
+    bw_write_bits(w, 0, 24);
+    bw_write_bits(w, 0, 24);
+    bw_write_bits(w, 44100, 20);
+    bw_write_bits(w, 0, 3);  // 1 ch
+    bw_write_bits(w, 15, 5); // 16-bit
+    bw_write_bits(w, 16, 36);
+    let expected_pcm_md5: u8[16] = [
+        0xFC, 0xEE, 0x6C, 0xB8, 0xA9, 0xBC, 0xC1, 0x70,
+        0x6A, 0x67, 0x12, 0x8D, 0x1C, 0x4F, 0x59, 0xB4,
+    ];
+    for i in 16 {
+        bw_push_byte(w, expected_pcm_md5[i]);
+    }
+    let f_start = w.len;
+    bw_write_frame_header(w, 16, 9, 0, 4, 0);
+    bw_write_bits(w, 0x00, 8); // CONSTANT subframe
+    bw_write_signed(w, 1000, 16);
+    bw_finish_frame(w, f_start);
+
+    var dec = kometa_codec::FlacDecoder { .. };
+    let off, herr = dec.parse_stream_header(w.buf[0..w.len]);
+    assert(herr.ok());
+    dec.enable_md5();
+    var out_i32: i32[16] = [0; 16];
+    let res = dec.decode_frame_i32(w.buf[off..w.len], out_i32[..]);
+    assert(res.err.ok() && res.frames_written == 16);
+    assert(dec.verify_md5());
+
+    // 3. Corrupt STREAMINFO MD5 -> verify_md5 fails; all-zero unset MD5 -> verify_md5 passes.
+    dec.stream_info.md5[0] ^= 1;
+    assert(!dec.verify_md5());
+    for i in 16 {
+        dec.stream_info.md5[i] = 0;
+    }
+    assert(dec.verify_md5());
+}
+
 fn main() {
     test_crc_vectors();
     test_stream_header_metadata();
@@ -762,5 +824,6 @@ fn main() {
     test_fail_closed_errors();
     test_high_rate_8192_block_size();
     test_fixed_order2_extreme_wrap();
+    test_streaminfo_md5();
     print("codec flac tests ok\n");
 }
