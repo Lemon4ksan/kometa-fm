@@ -335,7 +335,7 @@ static KometaCaptureSlot *k_cap_lookup_locked(uint64_t handle) {
     return slot;
 }
 
-static void k_cap_ring_push_silence(KometaCaptureSlot *slot, uint32_t frames) {
+static inline void k_cap_ring_push_silence(KometaCaptureSlot *slot, uint32_t frames) {
     if (!slot || !slot->samples || frames == 0u) {
         return;
     }

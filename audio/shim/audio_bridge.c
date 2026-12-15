@@ -701,7 +701,7 @@ static KometaAudioSlot *k_lookup_slot_locked(uint64_t handle) {
     return slot;
 }
 
-static uint64_t k_ring_available_read(const KometaAudioSlot *slot) {
+static inline uint64_t k_ring_available_read(const KometaAudioSlot *slot) {
     uint64_t w = k_load_u64_acq(&slot->write_cursor);
     uint64_t r = k_load_u64_acq(&slot->read_cursor);
     if (w <= r) {

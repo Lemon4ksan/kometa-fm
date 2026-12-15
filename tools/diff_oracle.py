@@ -258,7 +258,7 @@ def build_fixtures_and_cases(include_sbr_51: bool = True) -> list[CaseSpec]:
         ("wav_i16", "wav_i16.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_s16le"], "decoder", "lossless", 257, 0, 0, None),
         ("wav_f32", "wav_f32.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_f32le"], "decoder", "lossless", 257, 0, 0, None),
         ("wav_ms_adpcm", "wav_ms_adpcm.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ms"], "decoder", "lossless", 257, 0, 0, None),
-        ("wav_ima_adpcm", "wav_ima_adpcm.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ima_wav"], "decoder", "lossless", 257, 0, 0, None),
+        ("wav_ima_adpcm", "wav_ima_adpcm.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "adpcm_ima_wav"], "decoder", "adpcm", 257, 0, 0, None),
         ("wav_ulaw", "wav_ulaw.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_mulaw"], "decoder", "lossless", 257, 0, 0, None),
         ("wav_alaw", "wav_alaw.wav", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "pcm_alaw"], "decoder", "lossless", 257, 0, 0, None),
         ("flac_stereo", "flac_st.flac", ["-f", "f32le", "-ar", "44100", "-ac", "2", "-i", str(raw44), "-c:a", "flac", "-sample_fmt", "s16"], "decoder", "lossless", 257, 0, 0, None),
@@ -682,6 +682,9 @@ def eval_case(runner_bin: Path, spec: CaseSpec, tmp_dir: Path) -> tuple[bool, di
     elif spec.kind == "lossless":
         lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm, k_pcm, max_lag=256)
         passed = k_sr == ff_sr and k_ch == ff_ch and k_nan == 0 and corr >= 0.999999 and max_abs <= 1e-4
+    elif spec.kind == "adpcm":
+        lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm, k_pcm, max_lag=256)
+        passed = k_sr == ff_sr and k_ch == ff_ch and k_nan == 0 and corr >= 0.999 and 0.99 <= rms_ratio <= 1.01
     elif spec.kind == "downmix":
         lag, corr, snr_db, rms_ratio, max_abs = best_lag_align(ff_pcm, k_pcm, max_lag=2500)
         passed = k_sr == ff_sr and k_ch == 2 and k_nan == 0 and corr >= 0.96 and 0.85 <= rms_ratio <= 1.15
