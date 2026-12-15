@@ -3,8 +3,8 @@
 
 // RUN: goose build -O2 -o %t.exe %s
 // RUN: %t.exe
-// RUN: goose build -o %t_dbg.exe %s
-// RUN: %t_dbg.exe
+// RUN: goose build --debug -o %t.dbg.exe %s
+// RUN: %t.dbg.exe
 // CHECK: wmav1 pass
 // CHECK: wmav2 pass
 // CHECK: wmapro pass

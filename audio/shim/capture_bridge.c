@@ -1858,6 +1858,10 @@ static int k_cap_platform_open(KometaCaptureSlot *slot, int32_t *out_status) {
         *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;
         return 0;
     }
+    if (slot->device_id[0] != '\0' && strcmp(slot->device_id, "default") != 0) {
+        *out_status = KOMETA_CAP_STATUS_DEVICE_NOT_FOUND;
+        return 0;
+    }
     void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY | RTLD_LOCAL);
     if (!at) {
         *out_status = KOMETA_CAP_STATUS_UNSUPPORTED;

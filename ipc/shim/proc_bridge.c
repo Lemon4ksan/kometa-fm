@@ -1883,6 +1883,22 @@ uint64_t kometa_proc_spawn_supervised(
     memcpy(c_exe, exe.data, (size_t)exe.len);
     c_exe[exe.len] = '\0';
 
+    if (c_exe[0] != '/' && strchr(c_exe, '/') != NULL) {
+        char resolved_exe[PATH_MAX];
+        if (realpath(c_exe, resolved_exe) != NULL) {
+            size_t rlen = strlen(resolved_exe);
+            char *abs_exe = (char *)malloc(rlen + 1u);
+            if (!abs_exe) {
+                free(c_exe);
+                free(sp);
+                return 0;
+            }
+            memcpy(abs_exe, resolved_exe, rlen + 1u);
+            free(c_exe);
+            c_exe = abs_exe;
+        }
+    }
+
     char c_dir[4096];
     c_dir[0] = '\0';
     if (work_dir.len > 0) {
