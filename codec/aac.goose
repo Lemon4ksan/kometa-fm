@@ -211,8 +211,10 @@ struct AacSbrElemState {
 
 // Persistent QMF, envelope/noise delta, and smoothing state for one SBR channel.
 struct AacSbrChanState {
-    x_ana:         f32[320]  = [0.0; 320],
-    v_syn:         f32[1280] = [0.0; 1280],
+    x_ana:         f32[512]  = [0.0; 512],
+    v_syn:         f32[2048] = [0.0; 2048],
+    x_head:        i64       = 0,
+    v_head:        i64       = 0,
     x_low_tail_re: f32[256]  = [0.0; 256],
     x_low_tail_im: f32[256]  = [0.0; 256],
     y_tail_re:     f32[384]  = [0.0; 384],
@@ -227,6 +229,7 @@ struct AacSbrChanState {
     index_noise:   u16       = 0,
     index_sine:    u8        = 0,
     l_a_prev:      i8        = -1,
+    g_hist_head:   i64       = 0,
     reset_flag:    bool      = true,
 }
 
@@ -334,7 +337,8 @@ struct AacPsState {
     prev_h22_im:   f32[34]   = [0.0; 34],
     r_qmf_re:      f32[2048] = [0.0; 2048],
     r_qmf_im:      f32[2048] = [0.0; 2048],
-    v_syn_r:       f32[1280] = [0.0; 1280],
+    v_syn_r:       f32[2048] = [0.0; 2048],
+    v_head_r:      i64       = 0,
     work:          AacPsWork = AacPsWork { .. },
 }
 
@@ -468,8 +472,10 @@ fn set_downmix_stereo(dec: AacDecoder&, enabled: bool) {
 
 // Resets one SBR channel QMF history and smoothing state in place (`&` reference, no struct copy).
 fn sbr_reset_one_chan(ch: AacSbrChanState&) {
-    for i in 320 { ch.x_ana[i] = 0.0; }
-    for i in 1280 { ch.v_syn[i] = 0.0; }
+    for i in 512 { ch.x_ana[i] = 0.0; }
+    for i in 2048 { ch.v_syn[i] = 0.0; }
+    ch.x_head = 0;
+    ch.v_head = 0;
     for i in 256 {
         ch.x_low_tail_re[i] = 0.0;
         ch.x_low_tail_im[i] = 0.0;
@@ -492,6 +498,7 @@ fn sbr_reset_one_chan(ch: AacSbrChanState&) {
     ch.index_noise = 0;
     ch.index_sine = 0;
     ch.l_a_prev = -1;
+    ch.g_hist_head = 0;
     ch.reset_flag = true;
 }
 
@@ -526,9 +533,10 @@ fn ps_reset_channels(ps: AacPsState&) {
         ps.r_qmf_re[i] = 0.0;
         ps.r_qmf_im[i] = 0.0;
     }
-    for i in 1280 {
+    for i in 2048 {
         ps.v_syn_r[i] = 0.0;
     }
+    ps.v_head_r = 0;
 }
 
 // Clears PS allpass/delay lines and transient detector memory (on reset or 20 <-> 34 band switch).
@@ -735,7 +743,10 @@ fn ps_allpass_step(
     g:      f32,
 ) -> f32, f32 {
     guard u >= 0 && u < AAC_PS_AP_CHANS else { return 0.0, 0.0; }
-    let d0_i = u * 2 + ps.ap_d0_pos;
+    guard q_base >= 0 && q_base + 3 <= q_re.len && q_base + 3 <= q_im.len else { return 0.0, 0.0; }
+    let d0_p = (ps.ap_d0_pos as i64) & 1;
+    let d0_i = u * 2 + d0_p;
+    guard d0_i >= 0 && d0_i < 110 else { return 0.0, 0.0; }
     let d0r = ps.ap_d0_re[d0_i];
     let d0i = ps.ap_d0_im[d0_i];
     ps.ap_d0_re[d0_i] = xr;
@@ -743,21 +754,31 @@ fn ps_allpass_step(
     var vr = d0r * phi_r - d0i * phi_i;
     var vi = d0r * phi_i + d0i * phi_r;
 
+    let i0 = ps.ap_idx0 as i64;
+    let i1 = ps.ap_idx1 as i64;
+    let i2 = ps.ap_idx2 as i64;
+    guard i0 >= 0 && i0 < 3 && i1 >= 0 && i1 < 4 && i2 >= 0 && i2 < 5 else { return 0.0, 0.0; }
+    let qb = q_re[q_base..q_base + 3];
+    let qbi = q_im[q_base..q_base + 3];
+
     for m in 3 {
         let a = g * PS_ALLPASS_A[m];
-        let qr = q_re[q_base + m];
-        let qi = q_im[q_base + m];
+        let qr = qb[m];
+        let qi = qbi[m];
         var vor: f32 = 0.0;
         var voi: f32 = 0.0;
         var idx: i64 = 0;
         if m == 0 {
-            idx = u * 3 + ps.ap_idx0;
+            idx = u * 3 + i0;
+            guard idx >= 0 && idx < 165 else { break; }
             vor = ps.ap_link0_re[idx]; voi = ps.ap_link0_im[idx];
         } else if m == 1 {
-            idx = u * 4 + ps.ap_idx1;
+            idx = u * 4 + i1;
+            guard idx >= 0 && idx < 220 else { break; }
             vor = ps.ap_link1_re[idx]; voi = ps.ap_link1_im[idx];
         } else {
-            idx = u * 5 + ps.ap_idx2;
+            idx = u * 5 + i2;
+            guard idx >= 0 && idx < 275 else { break; }
             vor = ps.ap_link2_re[idx]; voi = ps.ap_link2_im[idx];
         }
         let cqr = qr * vor + qi * voi;
@@ -1924,13 +1945,20 @@ fn aac_decode_spectral_data(
     guard sr_idx >= 0 && sr_idx < 13 && quant.len >= frame_len else {
         return CodecError.CorruptedBitstream;
     }
-    guard ics.num_window_groups >= 0 && ics.num_window_groups <= 8 && ics.max_sfb >= 0 && ics.max_sfb <= 51 else {
+    let ng:   i64 = ics.num_window_groups;
+    let msfb: i64 = ics.max_sfb;
+    let grp_len = ics.group_len[..];
+    let sfb_cb = ics.sfb_cb[..];
+    guard ng >= 0 && ng <= 8 && ng <= grp_len.len && msfb >= 0 && msfb <= 51 && sfb_cb.len >= 416 else {
         return CodecError.CorruptedBitstream;
     }
     aac_zero_i32(quant, frame_len);
     let is_short = ics.window_seq == AAC_WIN_EIGHT_SHORT;
     let win_samples: i64 = if is_short { short_len } else { frame_len };
-    let swb_base:    i64 = if is_short { sr_idx * 16 } else { sr_idx * 52 };
+    guard win_samples >= 0 && win_samples <= frame_len else {
+        return CodecError.CorruptedBitstream;
+    }
+    let swb_base: i64 = if is_short { sr_idx * 16 } else { sr_idx * 52 };
     let swb_tab = if is_short {
         if is_960 { AAC_SWB_OFFSET_SHORT_120[..] } else { AAC_SWB_OFFSET_SHORT[..] }
     } else if is_960 {
@@ -1940,23 +1968,28 @@ fn aac_decode_spectral_data(
     };
 
     var win_base: i64 = 0;
-    for g in ics.num_window_groups {
+    for g in ng {
         let g_off = g * 52;
-        let glen: i64 = ics.group_len[g];
+        let glen: i64 = grp_len[g];
         guard glen >= 1 && win_base + glen <= 8 else { return CodecError.CorruptedBitstream; }
 
-        for sfb in ics.max_sfb {
-            guard g_off + sfb < ics.sfb_cb.len && swb_base + sfb + 1 < swb_tab.len else {
+        for sfb in msfb {
+            let g_sfb = g_off + sfb;
+            let swb_i0 = swb_base + sfb;
+            let swb_i1 = swb_i0 + 1;
+            guard g_sfb >= 0 && g_sfb < 416 &&
+                  swb_i0 >= 0 && swb_i0 < swb_tab.len &&
+                  swb_i1 >= 0 && swb_i1 < swb_tab.len else {
                 return CodecError.CorruptedBitstream;
             }
-            let cb = ics.sfb_cb[g_off + sfb];
+            let cb = sfb_cb[g_sfb];
             if cb == AAC_HCB_ZERO || cb >= AAC_HCB_NOISE {
                 continue;
             }
             guard cb >= 1 && cb <= 11 else { return CodecError.InvalidHuffmanCode; }
 
-            let s0:       i64 = swb_tab[swb_base + sfb];
-            let s1:       i64 = swb_tab[swb_base + sfb + 1];
+            let s0:       i64 = swb_tab[swb_i0];
+            let s1:       i64 = swb_tab[swb_i1];
             let root_off: i64 = AAC_HUFF_ROOT_OFF[cb];
             guard s0 >= 0 && s0 <= s1 && s1 <= win_samples else {
                 return CodecError.CorruptedBitstream;
@@ -1964,28 +1997,35 @@ fn aac_decode_spectral_data(
 
             for w in glen {
                 let win_off = (win_base + w) * short_len;
-                guard win_off >= 0 && win_off + win_samples <= quant.len else {
+                let win_end = win_off + win_samples;
+                guard win_off >= 0 && win_end >= win_off && win_end <= quant.len else {
                     return CodecError.CorruptedBitstream;
                 }
-                let q_win = quant[win_off..win_off + win_samples];
+                let q_win = quant[win_off..win_end];
                 guard s1 <= q_win.len else { return CodecError.CorruptedBitstream; }
+                let q_band = q_win[s0..s1];
                 if cb <= 2 {
                     // 4-tuple signed {-1, 0, 1}
                     let k_cnt = (s1 - s0) >> 2;
                     for ki in k_cnt {
-                        let k = s0 + ki * 4;
+                        let k = ki * 4;
+                        let ke = k + 4;
+                        guard k >= 0 && ke >= k && ke <= q_band.len else { return CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
-                        q_win[k] = ((p & 3) as! i32) - 1;
-                        q_win[k + 1] = (((p >> 2) & 3) as! i32) - 1;
-                        q_win[k + 2] = (((p >> 4) & 3) as! i32) - 1;
-                        q_win[k + 3] = (((p >> 6) & 3) as! i32) - 1;
+                        let qw = q_band[k..ke];
+                        qw[0] = ((p & 3) as! i32) - 1;
+                        qw[1] = (((p >> 2) & 3) as! i32) - 1;
+                        qw[2] = (((p >> 4) & 3) as! i32) - 1;
+                        qw[3] = (((p >> 6) & 3) as! i32) - 1;
                     }
                 } else if cb <= 4 {
                     // 4-tuple unsigned {0, 1, 2} + sign bits
                     let k_cnt = (s1 - s0) >> 2;
                     for ki in k_cnt {
-                        let k = s0 + ki * 4;
+                        let k = ki * 4;
+                        let ke = k + 4;
+                        guard k >= 0 && ke >= k && ke <= q_band.len else { return CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 3) as! i32;
@@ -2012,26 +2052,32 @@ fn aac_decode_spectral_data(
                             guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v3 = -v3; }
                         }
-                        q_win[k] = v0;
-                        q_win[k + 1] = v1;
-                        q_win[k + 2] = v2;
-                        q_win[k + 3] = v3;
+                        let qw = q_band[k..ke];
+                        qw[0] = v0;
+                        qw[1] = v1;
+                        qw[2] = v2;
+                        qw[3] = v3;
                     }
                 } else if cb <= 6 {
                     // 2-tuple signed {-4..4}
                     let k_cnt = (s1 - s0) >> 1;
                     for ki in k_cnt {
-                        let k = s0 + ki * 2;
+                        let k = ki * 2;
+                        let ke = k + 2;
+                        guard k >= 0 && ke >= k && ke <= q_band.len else { return CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
-                        q_win[k] = ((p & 15) as! i32) - 4;
-                        q_win[k + 1] = (((p >> 4) & 15) as! i32) - 4;
+                        let qw = q_band[k..ke];
+                        qw[0] = ((p & 15) as! i32) - 4;
+                        qw[1] = (((p >> 4) & 15) as! i32) - 4;
                     }
                 } else if cb <= 10 {
                     // 2-tuple unsigned {0..12} + sign bits
                     let k_cnt = (s1 - s0) >> 1;
                     for ki in k_cnt {
-                        let k = s0 + ki * 2;
+                        let k = ki * 2;
+                        let ke = k + 2;
+                        guard k >= 0 && ke >= k && ke <= q_band.len else { return CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 31) as! i32;
@@ -2046,14 +2092,17 @@ fn aac_decode_spectral_data(
                             guard s >= 0 else { return CodecError.CorruptedBitstream; }
                             if s != 0 { v1 = -v1; }
                         }
-                        q_win[k] = v0;
-                        q_win[k + 1] = v1;
+                        let qw = q_band[k..ke];
+                        qw[0] = v0;
+                        qw[1] = v1;
                     }
                 } else {
                     // Codebook 11: 2-tuple unsigned {0..16} + sign bits + escape sequences
                     let k_cnt = (s1 - s0) >> 1;
                     for ki in k_cnt {
-                        let k = s0 + ki * 2;
+                        let k = ki * 2;
+                        let ke = k + 2;
+                        guard k >= 0 && ke >= k && ke <= q_band.len else { return CodecError.CorruptedBitstream; }
                         let p = aac_huff_decode(br, src, root_off);
                         guard p != AAC_HUFF_INVALID else { return CodecError.InvalidHuffmanCode; }
                         var v0 = (p & 31) as! i32;
@@ -2080,8 +2129,9 @@ fn aac_decode_spectral_data(
                             guard esc >= 0 else { return CodecError.InvalidHuffmanCode; }
                             v1 = esc;
                         }
-                        q_win[k] = if s0_neg { -v0 } else { v0 };
-                        q_win[k + 1] = if s1_neg { -v1 } else { v1 };
+                        let qw = q_band[k..ke];
+                        qw[0] = if s0_neg { -v0 } else { v0 };
+                        qw[1] = if s1_neg { -v1 } else { v1 };
                     }
                 }
             }
@@ -3794,6 +3844,7 @@ fn sbr_calc_limiter_table(
     tbls:    AacSbrTables&,
 ) -> bool {
     let nl = tbls.nl as i64;
+    guard nl >= 1 && nl < 25 else { return false; }
     if hdr.limiter_bands == 0 {
         tbls.n_lim = 1;
         tbls.f_lim[0] = tbls.fl[0];
@@ -3801,8 +3852,10 @@ fn sbr_calc_limiter_table(
         return true;
     }
 
-    let lim_oct = SBR_LIM_BANDS_OCT[hdr.limiter_bands];
+    let lb_idx = (hdr.limiter_bands as i64) & 3;
+    let lim_oct = SBR_LIM_BANDS_OCT[lb_idx];
     let np = tbls.num_patches as i64;
+    guard np >= 0 && np <= 5 else { return false; }
     var pb_val: i32 = tbls.kx;
     var npb:    i64 = 0;
     for p in np {
@@ -3815,12 +3868,13 @@ fn sbr_calc_limiter_table(
 
     var cnt: i64 = 0;
     for i in nl + 1 {
-        guard cnt < 32 else { return false; }
+        guard cnt >= 0 && cnt < 32 else { return false; }
         scratch.t_lim[cnt] = tbls.fl[i];
         cnt += 1;
     }
+    guard npb >= 0 && npb <= 5 else { return false; }
     for i in npb {
-        guard cnt < 32 else { return false; }
+        guard cnt >= 0 && cnt < 32 else { return false; }
         scratch.t_lim[cnt] = scratch.t_pb[i];
         cnt += 1;
     }
@@ -3828,7 +3882,7 @@ fn sbr_calc_limiter_table(
 
     var nr_lim = cnt - 1;
     var k: i64 = 1;
-    while k <= nr_lim {
+    while k <= nr_lim && nr_lim < 32 {
         let a = scratch.t_lim[k - 1];
         let b = scratch.t_lim[k];
         if a == b {
@@ -4284,6 +4338,8 @@ fn sbr_decode_noise_chan(
 ) -> bool {
     let n_q = grid.num_noise as i64;
     let nq = tbls.nq as i64;
+    guard n_q >= 0 && n_q <= AAC_SBR_MAX_NOISE_ENV && nq >= 1 && nq <= AAC_SBR_MAX_Q else { return false; }
+    guard dq.len >= n_q && q_raw.len >= n_q * AAC_SBR_MAX_Q else { return false; }
     let shift:   i32 = if is_bal { 1 } else { 0 };
     let max_val: i32 = if is_bal { 12 } else { 31 };
     let cb:      i64 = if is_bal { 9 } else { 8 };
@@ -4297,20 +4353,23 @@ fn sbr_decode_noise_chan(
 
     for q_env in n_q {
         let row_off = q_env * AAC_SBR_MAX_Q;
+        let q_row = q_raw[row_off..row_off + AAC_SBR_MAX_Q];
         if dq[q_env] == 0 {
             let s0, ok_s = br.read_u32(src, 5);
             guard ok_s else { return false; }
             var acc = s0 as i32;
             guard acc >= 0 && acc <= max_val else { return false; }
-            q_raw[row_off] = (acc << shift) as! i16;
-            prev_vec[0] = q_raw[row_off];
+            let v0 = (acc << shift) as! i16;
+            q_row[0] = v0;
+            prev_vec[0] = v0;
             for k in 1..nq {
                 let d = sbr_huff_decode(br, src, cb);
                 guard d != AAC_HUFF_DELTA_INVALID else { return false; }
                 acc += d;
                 guard acc >= 0 && acc <= max_val else { return false; }
-                q_raw[row_off + k] = (acc << shift) as! i16;
-                prev_vec[k] = q_raw[row_off + k];
+                let vk = (acc << shift) as! i16;
+                q_row[k] = vk;
+                prev_vec[k] = vk;
             }
         } else {
             if q_env == 0 && (reset || prev_ch.reset_flag) {
@@ -4322,8 +4381,9 @@ fn sbr_decode_noise_chan(
                 let prev_scaled = (prev_vec[k] as i32) >> shift;
                 let cur_val = prev_scaled + d;
                 guard cur_val >= 0 && cur_val <= max_val else { return false; }
-                q_raw[row_off + k] = (cur_val << shift) as! i16;
-                prev_vec[k] = q_raw[row_off + k];
+                let vk = (cur_val << shift) as! i16;
+                q_row[k] = vk;
+                prev_vec[k] = vk;
             }
         }
     }
@@ -4334,6 +4394,12 @@ fn sbr_decode_noise_chan(
     return true;
 }
 
+inline fn sbr_pow2_half(exp2_x2: i32) -> f32 {
+    let half = exp2_x2 >> 1;
+    let p2 = binary::f32_of_bits(((127 + half) << 23) as! u32);
+    return if (exp2_x2 & 1) != 0 { p2 * 1.4142135623730951 } else { p2 };
+}
+
 fn sbr_dequant_work(
     work:     AacSbrElemWork&,
     scratch:  const AacSbrScratch&,
@@ -4342,37 +4408,46 @@ fn sbr_dequant_work(
     let tbls = work.tbls;
     let n_ch: i64 = if work.is_cpe { 2 } else { 1 };
     let nq = tbls.nq as i64;
+    guard nq >= 0 && nq <= AAC_SBR_MAX_Q else { return; }
 
     if coupling {
         let g0 = work.grid[0];
         let n_env = g0.num_env as i64;
+        guard n_env >= 0 && n_env <= AAC_SBR_MAX_ENV else { return; }
         for e in n_env {
             let nb: i64 = if g0.fres[e] != 0 { tbls.nh } else { tbls.nl };
+            guard nb >= 0 && nb <= AAC_SBR_MAX_BANDS else { continue; }
             let r0 = e * AAC_SBR_MAX_BANDS;
             let r1 = 5 * AAC_SBR_MAX_BANDS + r0;
+            let e_src0 = scratch.e_raw[r0..r0 + AAC_SBR_MAX_BANDS];
+            let e_src1 = scratch.e_raw[r1..r1 + AAC_SBR_MAX_BANDS];
+            let e_dst0 = work.e_orig[r0..r0 + AAC_SBR_MAX_BANDS];
+            let e_dst1 = work.e_orig[r1..r1 + AAC_SBR_MAX_BANDS];
             for k in nb {
-                let v0 = (scratch.e_raw[r0 + k] as f64) * 0.5;
-                let v1 = ((scratch.e_raw[r1 + k] as f64) - 24.0) * 0.5;
-                let e_base = 64.0 * sbr_pow2_f64(v0);
-                let bal_ratio = sbr_pow2_f64(-v1);
-                let denom = 1.0 + bal_ratio;
-                let e_left = (2.0 * e_base) / denom;
-                work.e_orig[r0 + k] = e_left as f32;
-                work.e_orig[r1 + k] = (e_left * bal_ratio) as f32;
+                let e_base = sbr_pow2_half((e_src0[k] as i32) + 12);
+                let bal_ratio = sbr_pow2_half(24 - (e_src1[k] as i32));
+                let e_left = (2.0 * e_base) / (1.0 + bal_ratio);
+                e_dst0[k] = e_left;
+                e_dst1[k] = e_left * bal_ratio;
             }
         }
         let n_q = g0.num_noise as i64;
+        guard n_q >= 0 && n_q <= AAC_SBR_MAX_NOISE_ENV else { return; }
         for q_env in n_q {
             let r0 = q_env * AAC_SBR_MAX_Q;
             let r1 = 2 * AAC_SBR_MAX_Q + r0;
+            let q_src0 = scratch.q_raw[r0..r0 + AAC_SBR_MAX_Q];
+            let q_src1 = scratch.q_raw[r1..r1 + AAC_SBR_MAX_Q];
+            let q_dst0 = work.q_orig[r0..r0 + AAC_SBR_MAX_Q];
+            let q_dst1 = work.q_orig[r1..r1 + AAC_SBR_MAX_Q];
             for k in nq {
-                let q0 = 6.0 - (scratch.q_raw[r0 + k] as f64);
-                let q1 = (scratch.q_raw[r1 + k] as f64) - 12.0;
-                let q_base = sbr_pow2_f64(q0);
-                let bal_ratio = sbr_pow2_f64(-q1);
+                let q0 = 6 - (q_src0[k] as i32);
+                let q1 = (q_src1[k] as i32) - 12;
+                let q_base = binary::f32_of_bits(((127 + q0) << 23) as! u32);
+                let bal_ratio = binary::f32_of_bits(((127 - q1) << 23) as! u32);
                 let q_left = (2.0 * q_base) / (1.0 + bal_ratio);
-                work.q_orig[r0 + k] = q_left as f32;
-                work.q_orig[r1 + k] = (q_left * bal_ratio) as f32;
+                q_dst0[k] = q_left;
+                q_dst1[k] = q_left * bal_ratio;
             }
         }
         return;
@@ -4381,20 +4456,26 @@ fn sbr_dequant_work(
     for ch in n_ch {
         let gc = work.grid[ch];
         let n_env = gc.num_env as i64;
+        guard n_env >= 0 && n_env <= AAC_SBR_MAX_ENV else { continue; }
         for e in n_env {
             let nb: i64 = if gc.fres[e] != 0 { tbls.nh } else { tbls.nl };
+            guard nb >= 0 && nb <= AAC_SBR_MAX_BANDS else { continue; }
             let r = (ch * 5 + e) * AAC_SBR_MAX_BANDS;
+            let e_src = scratch.e_raw[r..r + AAC_SBR_MAX_BANDS];
+            let e_dst = work.e_orig[r..r + AAC_SBR_MAX_BANDS];
             for k in nb {
-                let v = (scratch.e_raw[r + k] as f64) * 0.5;
-                work.e_orig[r + k] = (64.0 * sbr_pow2_f64(v)) as f32;
+                e_dst[k] = sbr_pow2_half((e_src[k] as i32) + 12);
             }
         }
         let n_q = gc.num_noise as i64;
+        guard n_q >= 0 && n_q <= AAC_SBR_MAX_NOISE_ENV else { continue; }
         for q_env in n_q {
             let r = (ch * 2 + q_env) * AAC_SBR_MAX_Q;
+            let q_src = scratch.q_raw[r..r + AAC_SBR_MAX_Q];
+            let q_dst = work.q_orig[r..r + AAC_SBR_MAX_Q];
             for k in nq {
-                let qv = 6.0 - (scratch.q_raw[r + k] as f64);
-                work.q_orig[r + k] = sbr_pow2_f64(qv) as f32;
+                let q0 = 6 - (q_src[k] as i32);
+                q_dst[k] = binary::f32_of_bits(((127 + q0) << 23) as! u32);
             }
         }
     }
@@ -4551,12 +4632,15 @@ fn ps_parse_data(
         work.enable_ipdopd = ps.enable_ipdopd;
     }
 
-    work.iid_quant = work.iid_mode >= 3;
-    work.nr_iid = if work.enable_iid { PS_NR_PAR_TAB[work.iid_mode] } else { 0 };
-    work.nr_icc = if work.enable_icc { PS_NR_PAR_TAB[work.icc_mode] } else { 0 };
-    work.use34 = (work.enable_iid && (work.iid_mode == 2 || work.iid_mode == 5)) ||
-                 (work.enable_icc && (work.icc_mode == 2 || work.icc_mode == 5));
-    work.nr_ipdopd = if work.enable_iid { PS_NR_IPDOPD_TAB[work.iid_mode] } else { 0 };
+    let im_idx = work.iid_mode as i64;
+    let cm_idx = work.icc_mode as i64;
+    guard im_idx >= 0 && im_idx < 6 && cm_idx >= 0 && cm_idx < 6 else { return false; }
+    work.iid_quant = im_idx >= 3;
+    work.nr_iid = if work.enable_iid { PS_NR_PAR_TAB[im_idx] } else { 0 };
+    work.nr_icc = if work.enable_icc { PS_NR_PAR_TAB[cm_idx] } else { 0 };
+    work.use34 = (work.enable_iid && (im_idx == 2 || im_idx == 5)) ||
+                 (work.enable_icc && (cm_idx == 2 || cm_idx == 5));
+    work.nr_ipdopd = if work.enable_iid { PS_NR_IPDOPD_TAB[im_idx] } else { 0 };
     let n_par: i64 = if work.use34 { 34 } else { 20 };
     let n_ipd: i64 = if work.use34 { 17 } else { 11 };
 
@@ -4567,11 +4651,13 @@ fn ps_parse_data(
     work.border_pos[0] = 0;
     if fclass == 0 {
         raw_num_env = if nidx == 0 { 0 } else if nidx == 1 { 1 } else if nidx == 2 { 2 } else { 4 };
+        guard raw_num_env >= 0 && raw_num_env <= 4 else { return false; }
         for e in raw_num_env {
             work.border_pos[e + 1] = ((num_slots * (e + 1)) / raw_num_env) as! u8;
         }
     } else {
         raw_num_env = (nidx as i64) + 1;
+        guard raw_num_env >= 1 && raw_num_env <= 4 else { return false; }
         for e in raw_num_env {
             let bp, ok_bp = br.read_u32(src, 5);
             guard ok_bp else { return false; }
@@ -4580,6 +4666,7 @@ fn ps_parse_data(
             work.border_pos[e + 1] = bp_i as! u8;
         }
     }
+    let n_env_lim = raw_num_env;
 
     for b in 34 {
         work.last_iid[b] = if ps.has_header { ps.iid_prev[b] } else { 0 };
@@ -4595,7 +4682,8 @@ fn ps_parse_data(
         let iid_max: i32 = if work.iid_quant { 15 } else { 7 };
         let cb_base: i64 = if work.iid_quant { 2 } else { 0 };
         let nr_iid = work.nr_iid as i64;
-        for e in raw_num_env {
+        guard nr_iid >= 0 && nr_iid <= AAC_PS_MAX_BANDS else { return false; }
+        for e in n_env_lim {
             let dt, ok_dt = br.read_u32(src, 1);
             guard ok_dt else { return false; }
             let cb = cb_base + dt;
@@ -4616,15 +4704,17 @@ fn ps_parse_data(
             );
         }
     } else {
-        for e in raw_num_env {
+        for e in n_env_lim {
             let dst_off = e * AAC_PS_MAX_BANDS;
-            for b in AAC_PS_MAX_BANDS { work.iid[dst_off + b] = 0; }
+            let row = work.iid[dst_off..dst_off + AAC_PS_MAX_BANDS];
+            for b in AAC_PS_MAX_BANDS { row[b] = 0; }
         }
     }
 
     if work.enable_icc {
         let nr_icc = work.nr_icc as i64;
-        for e in raw_num_env {
+        guard nr_icc >= 0 && nr_icc <= AAC_PS_MAX_BANDS else { return false; }
+        for e in n_env_lim {
             let dt, ok_dt = br.read_u32(src, 1);
             guard ok_dt else { return false; }
             let cb = 4 + (dt as i64);
@@ -4645,9 +4735,10 @@ fn ps_parse_data(
             );
         }
     } else {
-        for e in raw_num_env {
+        for e in n_env_lim {
             let dst_off = e * AAC_PS_MAX_BANDS;
-            for b in AAC_PS_MAX_BANDS { work.icc[dst_off + b] = 0; }
+            let row = work.icc[dst_off..dst_off + AAC_PS_MAX_BANDS];
+            for b in AAC_PS_MAX_BANDS { row[b] = 0; }
         }
     }
 
@@ -4663,6 +4754,7 @@ fn ps_parse_data(
         var ext_bits: i64 = cnt * 8;
         guard (start_rem - br.bits_remaining(src)) + ext_bits <= bit_budget else { return false; }
         let nr_ipd = work.nr_ipdopd as i64;
+        guard nr_ipd >= 0 && nr_ipd <= AAC_PS_MAX_IPDOPD else { return false; }
         while ext_bits > 7 {
             let ex_id, ok_ei = br.read_u32(src, 2);
             guard ok_ei else { return false; }
@@ -4673,7 +4765,7 @@ fn ps_parse_data(
                 ext_bits -= 1;
                 work.enable_ipdopd = ipd_f != 0;
                 if work.enable_ipdopd {
-                    for e in raw_num_env {
+                    for e in n_env_lim {
                         let e_off = e * AAC_PS_MAX_IPDOPD;
                         let r0 = br.bits_remaining(src);
                         let dt_i, ok_di = br.read_u32(src, 1);
@@ -4694,7 +4786,8 @@ fn ps_parse_data(
                                 work.ipd[e_off..e_off + AAC_PS_MAX_IPDOPD], n_ipd, false,
                             );
                         } else {
-                            for b in AAC_PS_MAX_IPDOPD { work.ipd[e_off + b] = 0; }
+                            let row = work.ipd[e_off..e_off + AAC_PS_MAX_IPDOPD];
+                            for b in AAC_PS_MAX_IPDOPD { row[b] = 0; }
                         }
                         let dt_o, ok_do = br.read_u32(src, 1);
                         guard ok_do else { return false; }
@@ -4714,7 +4807,8 @@ fn ps_parse_data(
                                 work.opd[e_off..e_off + AAC_PS_MAX_IPDOPD], n_ipd, false,
                             );
                         } else {
-                            for b in AAC_PS_MAX_IPDOPD { work.opd[e_off + b] = 0; }
+                            let row = work.opd[e_off..e_off + AAC_PS_MAX_IPDOPD];
+                            for b in AAC_PS_MAX_IPDOPD { row[b] = 0; }
                         }
                         let spent = r0 - br.bits_remaining(src);
                         guard spent >= 0 && spent <= ext_bits else { return false; }
@@ -4734,9 +4828,10 @@ fn ps_parse_data(
             guard ok_sk else { return false; }
         }
     }
-    if work.enable_ipdopd && !work.enable_ext && raw_num_env > 0 {
+    if work.enable_ipdopd && !work.enable_ext && n_env_lim > 0 {
         let nr_ipd = work.nr_ipdopd as i64;
-        for e in raw_num_env {
+        guard nr_ipd >= 0 && nr_ipd <= AAC_PS_MAX_IPDOPD else { return false; }
+        for e in n_env_lim {
             let e_off = e * AAC_PS_MAX_IPDOPD;
             if nr_ipd > 0 {
                 ps_map_band_values(
@@ -4748,9 +4843,11 @@ fn ps_parse_data(
                     work.opd[e_off..e_off + AAC_PS_MAX_IPDOPD], n_ipd, false,
                 );
             } else {
+                let ipd_row = work.ipd[e_off..e_off + AAC_PS_MAX_IPDOPD];
+                let opd_row = work.opd[e_off..e_off + AAC_PS_MAX_IPDOPD];
                 for b in AAC_PS_MAX_IPDOPD {
-                    work.ipd[e_off + b] = 0;
-                    work.opd[e_off + b] = 0;
+                    ipd_row[b] = 0;
+                    opd_row[b] = 0;
                 }
             }
         }
@@ -4862,10 +4959,13 @@ fn sbr_parse_staged_work(
     ignore_prev_hdr: bool,
     allow_ps:        bool,
 ) -> CodecError {
+    let buf_end = buf_off + cnt;
+    guard slot >= 0 && slot < AAC_SBR_MAX_ELEM else { return CodecError.CorruptedBitstream; }
+    guard buf_off >= 0 && buf_end > buf_off && buf_end <= 2048 else { return CodecError.CorruptedBitstream; }
     if slot == 0 {
         ps_work.seen = false;
     }
-    let payload = scratch.stage_buf[buf_off..buf_off + cnt];
+    let payload = scratch.stage_buf[buf_off..buf_end];
     var br = BitReader {};
     let ext_type, ok_et = br.read_u32(payload, 4);
     guard ok_et else { return CodecError.CorruptedBitstream; }
@@ -4959,23 +5059,31 @@ fn sbr_parse_staged_work(
     }
 
     let nq = work.tbls.nq as i64;
+    guard nq >= 0 && nq <= AAC_SBR_MAX_Q else { return CodecError.CorruptedBitstream; }
     let invf_ch: i64 = if work.is_cpe && !coupling { 2 } else { 1 };
     for ch in invf_ch {
+        let row = work.invf[ch * AAC_SBR_MAX_Q..ch * AAC_SBR_MAX_Q + AAC_SBR_MAX_Q];
         for q in nq {
             let inv, ok_iv = br.read_u32(payload, 2);
             guard ok_iv else { return CodecError.CorruptedBitstream; }
-            work.invf[ch * AAC_SBR_MAX_Q + q] = inv as! u8;
+            row[q] = inv as! u8;
         }
     }
     if work.is_cpe && coupling {
+        let r0 = work.invf[0..AAC_SBR_MAX_Q];
+        let r1 = work.invf[AAC_SBR_MAX_Q..2 * AAC_SBR_MAX_Q];
         for q in nq {
-            work.invf[AAC_SBR_MAX_Q + q] = work.invf[q];
+            r1[q] = r0[q];
         }
     }
 
     let n_steps = n_ch * 2;
     for s in n_steps {
         let ch: i64 = if coupling { s >> 1 } else { if s >= n_ch { s - n_ch } else { s } };
+        let ch_idx = ch_base + ch;
+        guard ch >= 0 && ch < n_ch && ch_idx >= 0 && ch_idx < ch_arr.len else {
+            return CodecError.CorruptedBitstream;
+        }
         let is_noise = if coupling { (s & 1) != 0 } else { s >= n_ch };
         let is_bal = work.is_cpe && coupling && ch == 1;
         if !is_noise {
@@ -4985,7 +5093,7 @@ fn sbr_parse_staged_work(
             guard sbr_decode_env_chan(
                 br, payload, work.grid[ch], work.tbls,
                 scratch.de[d_off..d_off + AAC_SBR_MAX_ENV],
-                is_bal, hdr_reset, ch_arr[ch_base + ch],
+                is_bal, hdr_reset, ch_arr[ch_idx],
                 scratch.e_raw[e_off..e_off + 5 * AAC_SBR_MAX_BANDS],
                 work.last_e[l_off..l_off + AAC_SBR_MAX_BANDS],
                 work.last_fres[ch],
@@ -4999,7 +5107,7 @@ fn sbr_parse_staged_work(
             guard sbr_decode_noise_chan(
                 br, payload, work.grid[ch], work.tbls,
                 scratch.dq[d_off..d_off + AAC_SBR_MAX_NOISE_ENV],
-                is_bal, hdr_reset, ch_arr[ch_base + ch],
+                is_bal, hdr_reset, ch_arr[ch_idx],
                 scratch.q_raw[q_off..q_off + 2 * AAC_SBR_MAX_Q],
                 work.last_q[l_off..l_off + AAC_SBR_MAX_Q],
             ) else {
@@ -5009,17 +5117,19 @@ fn sbr_parse_staged_work(
     }
 
     let nh = work.tbls.nh as i64;
+    guard nh >= 0 && nh <= AAC_SBR_MAX_BANDS else { return CodecError.CorruptedBitstream; }
     for ch in n_ch {
         let s_off = ch * AAC_SBR_MAX_BANDS;
+        let sins_ch = work.sins[s_off..s_off + AAC_SBR_MAX_BANDS];
         let add_h, ok_ah = br.read_u32(payload, 1);
         guard ok_ah else { return CodecError.CorruptedBitstream; }
         for k in nh {
             if add_h != 0 {
                 let bit, ok_b = br.read_u32(payload, 1);
                 guard ok_b else { return CodecError.CorruptedBitstream; }
-                work.sins[s_off + k] = bit as! u8;
+                sins_ch[k] = bit as! u8;
             } else {
-                work.sins[s_off + k] = 0;
+                sins_ch[k] = 0;
             }
         }
     }
@@ -5065,39 +5175,107 @@ fn sbr_qmf_analysis(ch: AacSbrChanState&, scratch: AacSbrScratch&, core_pcm: con
         scratch.x_low_im[i] = ch.x_low_tail_im[i];
     }
 
+    var xh = ch.x_head & 15;
+    var u:     f32[64] = [0.0; 64];
+    var in_re: f32[16] = [0.0; 16];
+    var in_im: f32[16] = [0.0; 16];
+    var zd_re: f32[16] = [0.0; 16];
+    var zd_im: f32[16] = [0.0; 16];
+    var zs_re: f32[16] = [0.0; 16];
+    var zs_im: f32[16] = [0.0; 16];
+
     for slot in num_slots {
-        var i: i64 = 287;
-        while i >= 0 {
-            ch.x_ana[i + 32] = ch.x_ana[i];
-            i -= 1;
-        }
+        xh = (xh - 1) & 15;
         let pcm_off = slot * 32;
+        let h0 = xh * 32;
+        let x_dst = ch.x_ana[h0..h0 + 32];
         for j in 32 {
-            ch.x_ana[31 - j] = core_pcm[pcm_off + j] * AAC_SBR_ANA_SCALE;
+            x_dst[31 - j] = core_pcm[pcm_off + j] * AAC_SBR_ANA_SCALE;
         }
 
-        for n in 64 {
-            var acc: f32 = 0.0;
-            for j in 5 {
-                let idx = n + 64 * j;
-                acc += ch.x_ana[idx] * SBR_QMF_C[2 * idx];
+        let h1 = ((xh + 1) & 15) * 32;
+        let h2 = ((xh + 2) & 15) * 32;
+        let h3 = ((xh + 3) & 15) * 32;
+        let h4 = ((xh + 4) & 15) * 32;
+        let h5 = ((xh + 5) & 15) * 32;
+        let h6 = ((xh + 6) & 15) * 32;
+        let h7 = ((xh + 7) & 15) * 32;
+        let h8 = ((xh + 8) & 15) * 32;
+        let h9 = ((xh + 9) & 15) * 32;
+        let b0 = ch.x_ana[h0..h0 + 32];
+        let b1 = ch.x_ana[h1..h1 + 32];
+        let b2 = ch.x_ana[h2..h2 + 32];
+        let b3 = ch.x_ana[h3..h3 + 32];
+        let b4 = ch.x_ana[h4..h4 + 32];
+        let b5 = ch.x_ana[h5..h5 + 32];
+        let b6 = ch.x_ana[h6..h6 + 32];
+        let b7 = ch.x_ana[h7..h7 + 32];
+        let b8 = ch.x_ana[h8..h8 + 32];
+        let b9 = ch.x_ana[h9..h9 + 32];
+
+        for n in 32 {
+            let acc_lo =
+                b0[n] * SBR_QMF_C[2 * n] +
+                b2[n] * SBR_QMF_C[128 + 2 * n] +
+                b4[n] * SBR_QMF_C[256 + 2 * n] +
+                b6[n] * SBR_QMF_C[384 + 2 * n] +
+                b8[n] * SBR_QMF_C[512 + 2 * n];
+            if n > 0 {
+                u[n - 1] = acc_lo;
+            } else {
+                u[63] = -acc_lo;
             }
-            scratch.fft_in_re[n] = acc * SBR_QMF_ANA_COS[n];
-            scratch.fft_in_im[n] = acc * SBR_QMF_ANA_SIN[n];
+            u[31 + n] =
+                b1[n] * SBR_QMF_C[64 + 2 * n] +
+                b3[n] * SBR_QMF_C[192 + 2 * n] +
+                b5[n] * SBR_QMF_C[320 + 2 * n] +
+                b7[n] * SBR_QMF_C[448 + 2 * n] +
+                b9[n] * SBR_QMF_C[576 + 2 * n];
         }
 
-        sbr_ifft64(scratch.fft_in_re[..], scratch.fft_in_im[..], scratch.fft_out_re[..], scratch.fft_out_im[..]);
+        for m in 16 {
+            let pr = SBR_QMF_DCT4_PRE_RE[2 * m];
+            let pi = SBR_QMF_DCT4_PRE_IM[2 * m];
+            let dm0 = u[2 * m] - u[63 - 2 * m];
+            let dm1 = u[31 - 2 * m] - u[32 + 2 * m];
+            in_re[m] = dm0 * pr + dm1 * pi;
+            in_im[m] = dm0 * pi - dm1 * pr;
+        }
+        sbr_ifft16(in_re[..], in_im[..], zd_re[..], zd_im[..]);
+
+        for m in 16 {
+            let pr = SBR_QMF_DCT4_PRE_RE[2 * m];
+            let pi = SBR_QMF_DCT4_PRE_IM[2 * m];
+            let sm0 = u[2 * m] + u[63 - 2 * m];
+            let sm1 = u[31 - 2 * m] + u[32 + 2 * m];
+            in_re[m] = sm0 * pr - sm1 * pi;
+            in_im[m] = sm0 * pi + sm1 * pr;
+        }
+        sbr_ifft16(in_re[..], in_im[..], zs_re[..], zs_im[..]);
 
         let dst = (8 + slot) * 32;
-        for k in 32 {
-            let fr = scratch.fft_out_re[k];
-            let fi = scratch.fft_out_im[k];
-            let pr = SBR_QMF_ANA_POST_RE[k];
-            let pi = SBR_QMF_ANA_POST_IM[k];
-            scratch.x_low_re[dst + k] = fr * pr + fi * pi;
-            scratch.x_low_im[dst + k] = fi * pr - fr * pi;
+        let out_re = scratch.x_low_re[dst..dst + 32];
+        let out_im = scratch.x_low_im[dst..dst + 32];
+        for n in 16 {
+            let qr = SBR_QMF_ANA_DCT4_POST_RE[n];
+            let qi = SBR_QMF_ANA_DCT4_POST_IM[n];
+            let dr = zd_re[n];
+            let di = zd_im[n];
+            let vd_re = dr * qr - di * qi;
+            let vd_im = dr * qi + di * qr;
+
+            let sr = zs_re[n];
+            let si = zs_im[n];
+            let vs_re = sr * qr - si * qi;
+            let vs_im = sr * qi + si * qr;
+
+            out_re[2 * n] = vd_re;
+            out_re[31 - 2 * n] = vd_im;
+            out_im[2 * n] = vs_im;
+            out_im[31 - 2 * n] = vs_re;
         }
     }
+    ch.x_head = xh;
 
     for i in 256 {
         ch.x_low_tail_re[i] = scratch.x_low_re[core_len + i];
@@ -5108,6 +5286,7 @@ fn sbr_qmf_analysis(ch: AacSbrChanState&, scratch: AacSbrScratch&, core_pcm: con
 // Executes one 64-band complex QMF synthesis slot from `low[0..kx-1]` and `hi[kx..k2-1]` into `out_pcm`.
 fn sbr_qmf_synth_slot(
     v_syn:      f32[:],
+    v_head:     i64&,
     low_re:     const f32[:],
     low_im:     const f32[:],
     low_off:    i64,
@@ -5116,87 +5295,138 @@ fn sbr_qmf_synth_slot(
     hi_off:     i64,
     kx:         i64,
     k2:         i64,
-    scratch:    AacSbrScratch&,
     out_pcm:    f32[:],
     out_base:   i64,
     out_stride: i64,
 ) {
-    guard v_syn.len >= 1280 && kx >= 0 && kx <= 64 && k2 >= kx && k2 <= 64 else { return; }
+    guard v_syn.len >= 2048 && kx >= 0 && kx <= 64 && k2 >= kx && k2 <= 64 else { return; }
+    guard low_off >= 0 && low_off + kx <= low_re.len && low_off + kx <= low_im.len else { return; }
+    guard hi_off >= 0 && hi_off + k2 <= hi_re.len && hi_off + k2 <= hi_im.len else { return; }
+    guard out_base >= 0 && out_stride >= 1 && out_base + 63 * out_stride < out_pcm.len else { return; }
 
-    // First half: `Ze = sbr_ifft64(X * (SYN_PRE_RE + i * SYN_PRE_IM))`.
+    var xr: f32[64] = [0.0; 64];
+    var xi: f32[64] = [0.0; 64];
     for k in kx {
-        let xr = low_re[low_off + k];
-        let xi = low_im[low_off + k];
-        let pr = SBR_QMF_SYN_PRE_RE[k];
-        let pi = SBR_QMF_SYN_PRE_IM[k];
-        scratch.fft_in_re[k] = xr * pr - xi * pi;
-        scratch.fft_in_im[k] = xr * pi + xi * pr;
+        xr[k] = low_re[low_off + k];
+        xi[k] = low_im[low_off + k];
     }
     for k in kx..k2 {
-        let xr = hi_re[hi_off + k];
-        let xi = hi_im[hi_off + k];
-        let pr = SBR_QMF_SYN_PRE_RE[k];
-        let pi = SBR_QMF_SYN_PRE_IM[k];
-        scratch.fft_in_re[k] = xr * pr - xi * pi;
-        scratch.fft_in_im[k] = xr * pi + xi * pr;
-    }
-    for k in k2..64 {
-        scratch.fft_in_re[k] = 0.0;
-        scratch.fft_in_im[k] = 0.0;
-    }
-    sbr_ifft64(scratch.fft_in_re[..], scratch.fft_in_im[..], scratch.fft_out_re[..], scratch.fft_out_im[..]);
-
-    var i: i64 = 1151;
-    while i >= 0 {
-        v_syn[i + 128] = v_syn[i];
-        i -= 1;
-    }
-    for m in 64 {
-        let idx = 2 * m;
-        let zr = scratch.fft_out_re[m];
-        let zi = scratch.fft_out_im[m];
-        v_syn[idx] = zr * SBR_QMF_SYN_POST_RE[idx] - zi * SBR_QMF_SYN_POST_IM[idx];
+        xr[k] = hi_re[hi_off + k];
+        xi[k] = hi_im[hi_off + k];
     }
 
-    // Second half: `Zo = sbr_ifft64(X * (SYN_PRE_RE - i * SYN_PRE_IM))`.
-    for k in kx {
-        let xr = low_re[low_off + k];
-        let xi = low_im[low_off + k];
-        let pr = SBR_QMF_SYN_PRE_RE[k];
-        let pi = SBR_QMF_SYN_PRE_IM[k];
-        scratch.fft_in_re[k] = xr * pr + xi * pi;
-        scratch.fft_in_im[k] = xi * pr - xr * pi;
-    }
-    for k in kx..k2 {
-        let xr = hi_re[hi_off + k];
-        let xi = hi_im[hi_off + k];
-        let pr = SBR_QMF_SYN_PRE_RE[k];
-        let pi = SBR_QMF_SYN_PRE_IM[k];
-        scratch.fft_in_re[k] = xr * pr + xi * pi;
-        scratch.fft_in_im[k] = xi * pr - xr * pi;
-    }
-    for k in k2..64 {
-        scratch.fft_in_re[k] = 0.0;
-        scratch.fft_in_im[k] = 0.0;
-    }
-    sbr_ifft64(scratch.fft_in_re[..], scratch.fft_in_im[..], scratch.fft_out_re[..], scratch.fft_out_im[..]);
+    var in_re: f32[32] = [0.0; 32];
+    var in_im: f32[32] = [0.0; 32];
+    var zc_re: f32[32] = [0.0; 32];
+    var zc_im: f32[32] = [0.0; 32];
+    var zs_re: f32[32] = [0.0; 32];
+    var zs_im: f32[32] = [0.0; 32];
 
-    for m in 64 {
-        let io: i64 = if m == 0 { 127 } else { 2 * m - 1 };
-        let zr = scratch.fft_out_re[m];
-        let zi = scratch.fft_out_im[m];
-        v_syn[io] = zr * SBR_QMF_SYN_POST_RE[io] - zi * SBR_QMF_SYN_POST_IM[io];
+    for k in 32 {
+        let a = xr[2 * k];
+        let b = xr[63 - 2 * k];
+        let pr = SBR_QMF_DCT4_PRE_RE[k];
+        let pi = SBR_QMF_DCT4_PRE_IM[k];
+        in_re[k] = a * pr + b * pi;
+        in_im[k] = a * pi - b * pr;
+    }
+    sbr_ifft32(in_re[..], in_im[..], zc_re[..], zc_im[..]);
+
+    for k in 32 {
+        let a = xi[2 * k];
+        let b = xi[63 - 2 * k];
+        let pr = SBR_QMF_DCT4_PRE_RE[k];
+        let pi = SBR_QMF_DCT4_PRE_IM[k];
+        in_re[k] = a * pr - b * pi;
+        in_im[k] = a * pi + b * pr;
+    }
+    sbr_ifft32(in_re[..], in_im[..], zs_re[..], zs_im[..]);
+
+    let vh = (v_head - 1) & 15;
+    v_head = vh;
+    let r0 = vh;
+    let r1 = (vh + 1) & 15;
+    let r2 = (vh + 2) & 15;
+    let r3 = (vh + 3) & 15;
+    let r4 = (vh + 4) & 15;
+    let r5 = (vh + 5) & 15;
+    let r6 = (vh + 6) & 15;
+    let r7 = (vh + 7) & 15;
+    let r8 = (vh + 8) & 15;
+    let r9 = (vh + 9) & 15;
+    guard r0 >= 0 && r0 < 16 && r1 >= 0 && r1 < 16 && r2 >= 0 && r2 < 16 && r3 >= 0 && r3 < 16 && r4 >= 0 && r4 < 16 else { return; }
+    guard r5 >= 0 && r5 < 16 && r6 >= 0 && r6 < 16 && r7 >= 0 && r7 < 16 && r8 >= 0 && r8 < 16 && r9 >= 0 && r9 < 16 else { return; }
+    let h0 = r0 * 128;
+    let h1 = r1 * 128;
+    let h2 = r2 * 128;
+    let h3 = r3 * 128;
+    let h4 = r4 * 128;
+    let h5 = r5 * 128;
+    let h6 = r6 * 128;
+    let h7 = r7 * 128;
+    let h8 = r8 * 128;
+    let h9 = r9 * 128;
+    guard h0 >= 0 && h0 + 128 <= v_syn.len && h1 >= 0 && h1 + 128 <= v_syn.len else { return; }
+    guard h2 >= 0 && h2 + 64 <= v_syn.len && h3 >= 0 && h3 + 128 <= v_syn.len else { return; }
+    guard h4 >= 0 && h4 + 64 <= v_syn.len && h5 >= 0 && h5 + 128 <= v_syn.len else { return; }
+    guard h6 >= 0 && h6 + 64 <= v_syn.len && h7 >= 0 && h7 + 128 <= v_syn.len else { return; }
+    guard h8 >= 0 && h8 + 64 <= v_syn.len && h9 >= 0 && h9 + 128 <= v_syn.len else { return; }
+
+    let dst = v_syn[h0..h0 + 128];
+    for n in 32 {
+        let qr = SBR_QMF_DCT4_POST_RE[n];
+        let qi = SBR_QMF_DCT4_POST_IM[n];
+        let cr = zc_re[n];
+        let ci = zc_im[n];
+        let vc_re = cr * qr - ci * qi;
+        let vc_im = cr * qi + ci * qr;
+
+        let sr = zs_re[n];
+        let si = zs_im[n];
+        let vs_re = sr * qr - si * qi;
+        let vs_im = sr * qi + si * qr;
+
+        let m0 = 2 * n;
+        dst[m0] = vs_im - vc_re;
+        dst[127 - m0] = vc_re + vs_im;
+
+        let m1 = 63 - m0;
+        dst[m1] = vs_re - vc_im;
+        dst[64 + m0] = vc_im + vs_re;
     }
 
+    let b0 = v_syn[h0..h0 + 64];
+    let b1 = v_syn[h1 + 64..h1 + 128];
+    let b2 = v_syn[h2..h2 + 64];
+    let b3 = v_syn[h3 + 64..h3 + 128];
+    let b4 = v_syn[h4..h4 + 64];
+    let b5 = v_syn[h5 + 64..h5 + 128];
+    let b6 = v_syn[h6..h6 + 64];
+    let b7 = v_syn[h7 + 64..h7 + 128];
+    let b8 = v_syn[h8..h8 + 64];
+    let b9 = v_syn[h9 + 64..h9 + 128];
+
+    var pcm64: f32[64] = [0.0; 64];
     for n in 64 {
-        var acc: f32 = 0.0;
-        for j in 5 {
-            let c_base = 128 * j;
-            let v_base = 256 * j;
-            acc += v_syn[v_base + n] * SBR_QMF_C[c_base + n] +
-                   v_syn[v_base + 192 + n] * SBR_QMF_C[c_base + 64 + n];
+        pcm64[n] =
+            b0[n] * SBR_QMF_C[n] + b1[n] * SBR_QMF_C[64 + n] +
+            b2[n] * SBR_QMF_C[128 + n] + b3[n] * SBR_QMF_C[192 + n] +
+            b4[n] * SBR_QMF_C[256 + n] + b5[n] * SBR_QMF_C[320 + n] +
+            b6[n] * SBR_QMF_C[384 + n] + b7[n] * SBR_QMF_C[448 + n] +
+            b8[n] * SBR_QMF_C[512 + n] + b9[n] * SBR_QMF_C[576 + n];
+    }
+    if out_stride == 1 {
+        let dst_p = out_pcm[out_base..out_base + 64];
+        dst_p.copy_from(pcm64[..]);
+    } else if out_stride == 2 {
+        let dst_p = out_pcm[out_base..out_base + 127];
+        for n in 64 {
+            dst_p[n * 2] = pcm64[n];
         }
-        out_pcm[out_base + n * out_stride] = acc;
+    } else {
+        for n in 64 {
+            out_pcm[out_base + n * out_stride] = pcm64[n];
+        }
     }
 }
 
@@ -5217,10 +5447,10 @@ fn sbr_qmf_synthesis(
 
     for slot in num_slots {
         sbr_qmf_synth_slot(
-            ch.v_syn[..],
+            ch.v_syn[..], ch.v_head,
             scratch.x_low_re[..], scratch.x_low_im[..], (2 + slot) * 32,
             scratch.x_high_re[..], scratch.x_high_im[..], (2 + slot) * 64,
-            kx, k2, scratch, out_pcm, slot * 64 * out_stride + pcm_ch, out_stride,
+            kx, k2, out_pcm, slot * 64 * out_stride + pcm_ch, out_stride,
         );
     }
 }
@@ -5406,24 +5636,6 @@ fn sbr_map_sinusoids(
     }
 }
 
-fn sbr_find_noise_val(
-    tbls:   const AacSbrTables&,
-    grid:   const AacSbrGrid&,
-    e:      i64,
-    m_abs:  i64,
-    q_orig: const f32[:],
-) -> f32 {
-    let q_env: i64 = if grid.num_noise > 1 && grid.t_e[e] >= grid.t_q[1] { 1 } else { 0 };
-    let nq = tbls.nq as i64;
-    let row = q_env * AAC_SBR_MAX_Q;
-    for q in nq {
-        if m_abs >= tbls.f_noise[q] && m_abs < tbls.f_noise[q + 1] {
-            return q_orig[row + q];
-        }
-    }
-    return q_orig[row + nq - 1];
-}
-
 // Computes SBR envelope/noise/sine adjustment gains, applies limiter/boost and 5-tap temporal smoothing,
 // and assembles final HF subbands in `scratch.x_high_re/im[2..39]`.
 fn sbr_hf_adjustment(
@@ -5442,46 +5654,62 @@ fn sbr_hf_adjustment(
     let m_bands = tbls.m_bands as i64;
     let n_env = grid.num_env as i64;
     let l_a: i64 = grid.l_a;
+    let nq = tbls.nq as i64;
+    let n_lim = tbls.n_lim as i64;
     guard m_bands >= 1 && m_bands <= AAC_SBR_MAX_BANDS && k2 == kx + m_bands else { return; }
+    guard kx >= 0 && k2 <= 64 && (num_slots == 30 || num_slots == 32) else { return; }
     guard n_env >= 1 && n_env <= AAC_SBR_MAX_ENV else { return; }
+    guard nq >= 1 && nq <= AAC_SBR_MAX_Q && n_lim >= 0 && n_lim < 32 else { return; }
+    guard e_orig.len >= n_env * AAC_SBR_MAX_BANDS && q_orig.len >= 2 * AAC_SBR_MAX_Q else { return; }
 
     sbr_map_sinusoids(ch, scratch, tbls, grid, sins_row);
 
-    let lim_gain = SBR_LIM_GAINS[if hdr.limiter_gains < 4 { hdr.limiter_gains } else { 2 }];
+    let lg_idx: i64 = if hdr.limiter_gains < 4 { hdr.limiter_gains } else { 2 };
+    guard lg_idx >= 0 && lg_idx < 4 else { return; }
+    let lim_gain = SBR_LIM_GAINS[lg_idx];
 
     for e in n_env {
         let ts0: i64 = 2 + grid.t_e[e];
         let ts1: i64 = 2 + grid.t_e[e + 1];
-        guard ts0 >= 2 && ts1 > ts0 && ts1 <= 8 + num_slots else { continue; }
+        guard ts0 >= 2 && ts1 > ts0 && ts1 <= 40 else { continue; }
         let n_slots: f32 = ts1 - ts0;
         let fres = grid.fres[e];
         let nb: i64 = if fres != 0 { tbls.nh } else { tbls.nl };
+        guard nb >= 0 && nb <= AAC_SBR_MAX_BANDS else { continue; }
         let sm_off = e * AAC_SBR_MAX_BANDS;
         let eo_off = e * AAC_SBR_MAX_BANDS;
+        let s_m_env = scratch.s_m[sm_off..sm_off + AAC_SBR_MAX_BANDS];
+        let e_orig_env = e_orig[eo_off..eo_off + AAC_SBR_MAX_BANDS];
+        let f_tab = if fres != 0 { tbls.fh[..] } else { tbls.fl[..] };
+        guard f_tab.len >= nb + 1 else { continue; }
 
         // 1. Estimate patched HF energy `E_curr`.
         if hdr.interp_freq != 0 {
             for m in m_bands {
                 let k_abs = kx + m;
+                guard k_abs >= 0 && k_abs < 64 else { break; }
                 var sum_e: f32 = 0.0;
                 for l in ts0..ts1 {
-                    let xr = scratch.x_high_re[l * 64 + k_abs];
-                    let xi = scratch.x_high_im[l * 64 + k_abs];
+                    let x_idx = l * 64 + k_abs;
+                    let xr = scratch.x_high_re[x_idx];
+                    let xi = scratch.x_high_im[x_idx];
                     sum_e += xr * xr + xi * xi;
                 }
                 scratch.e_curr[m] = sum_e / n_slots;
             }
         } else {
             for j in nb {
-                let lo_m: i64 = (if fres != 0 { tbls.fh[j] } else { tbls.fl[j] }) - kx;
-                let hi_m: i64 = (if fres != 0 { tbls.fh[j + 1] } else { tbls.fl[j + 1] }) - kx;
+                let lo_m: i64 = f_tab[j] - kx;
+                let hi_m: i64 = f_tab[j + 1] - kx;
                 guard lo_m >= 0 && hi_m > lo_m && hi_m <= m_bands else { continue; }
                 var sum_e: f32 = 0.0;
                 for m in lo_m..hi_m {
                     let k_abs = kx + m;
+                    guard k_abs >= 0 && k_abs < 64 else { break; }
                     for l in ts0..ts1 {
-                        let xr = scratch.x_high_re[l * 64 + k_abs];
-                        let xi = scratch.x_high_im[l * 64 + k_abs];
+                        let x_idx = l * 64 + k_abs;
+                        let xr = scratch.x_high_re[x_idx];
+                        let xi = scratch.x_high_im[x_idx];
                         sum_e += xr * xr + xi * xi;
                     }
                 }
@@ -5495,27 +5723,36 @@ fn sbr_hf_adjustment(
 
         // 2. Compute un-limited gains (`G`, `Q_M`, `S_M`) and store per-subband reference energy `q_vec`.
         let delta: i64 = if e == l_a || (e == 0 && ch.l_a_prev == 1) { 0 } else { 1 };
+        let q_env: i64 = if grid.num_noise > 1 && grid.t_e[e] >= grid.t_q[1] { 1 } else { 0 };
+        let q_row = q_orig[q_env * AAC_SBR_MAX_Q..q_env * AAC_SBR_MAX_Q + AAC_SBR_MAX_Q];
+        guard q_row.len >= AAC_SBR_MAX_Q else { continue; }
         for j in nb {
-            let lo_m: i64 = (if fres != 0 { tbls.fh[j] } else { tbls.fl[j] }) - kx;
-            let hi_m: i64 = (if fres != 0 { tbls.fh[j + 1] } else { tbls.fl[j + 1] }) - kx;
+            let lo_m: i64 = f_tab[j] - kx;
+            let hi_m: i64 = f_tab[j + 1] - kx;
             guard lo_m >= 0 && hi_m > lo_m && hi_m <= m_bands else { continue; }
-            let e_ref = e_orig[eo_off + j];
+            let e_ref = e_orig_env[j];
 
             var has_sine = false;
             for m in lo_m..hi_m {
-                if scratch.s_m[sm_off + m] != 0 {
+                if s_m_env[m] != 0 {
                     has_sine = true;
                     break;
                 }
             }
 
+            var q_idx: i64 = 0;
             for m in lo_m..hi_m {
                 scratch.q_vec[m] = e_ref;
-                let q_ref = sbr_find_noise_val(tbls, grid, e, kx + m, q_orig);
+                let m_abs = kx + m;
+                while q_idx + 1 < nq && m_abs >= tbls.f_noise[q_idx + 1] {
+                    q_idx += 1;
+                }
+                guard q_idx >= 0 && q_idx < AAC_SBR_MAX_Q else { break; }
+                let q_ref = q_row[q_idx];
                 let den_q = 1.0 + q_ref;
                 let ec = scratch.e_curr[m] + 1.0;
 
-                if scratch.s_m[sm_off + m] != 0 {
+                if s_m_env[m] != 0 {
                     scratch.g_arr[m] = 0.0;
                     scratch.q_arr[m] = 0.0;
                     scratch.s_arr[m] = aac_sqrt_f32(e_ref / den_q);
@@ -5536,7 +5773,6 @@ fn sbr_hf_adjustment(
         }
 
         // 3. Apply gain limiter and boost compensation per limiter band.
-        let n_lim = tbls.n_lim as i64;
         for lb in n_lim {
             let f_lo: i64 = tbls.f_lim[lb];
             let f_hi: i64 = tbls.f_lim[lb + 1];
@@ -5573,32 +5809,33 @@ fn sbr_hf_adjustment(
             }
         }
 
-        // 4. Temporal gain smoothing (`h_smooth`) and additive noise/sinusoid assembly.
+        // 4. Temporal gain smoothing (`h_smooth`) via 5-row ring and additive noise/sinusoid assembly.
         let smooth_on = hdr.smoothing_mode == 0 && delta == 1;
+        var gh = ch.g_hist_head;
+        if gh < 0 || gh >= 5 { gh = 0; }
         for l in ts0..ts1 {
             if ch.reset_flag {
                 for j in 5 {
                     let row = j * AAC_SBR_MAX_BANDS;
+                    let gd = ch.g_temp_hist[row..row + AAC_SBR_MAX_BANDS];
+                    let qd = ch.q_temp_hist[row..row + AAC_SBR_MAX_BANDS];
                     for m in m_bands {
-                        ch.g_temp_hist[row + m] = scratch.g_arr[m];
-                        ch.q_temp_hist[row + m] = scratch.q_arr[m];
+                        gd[m] = scratch.g_arr[m];
+                        qd[m] = scratch.q_arr[m];
                     }
                 }
+                gh = 0;
                 ch.reset_flag = false;
             } else {
-                var j: i64 = 4;
-                while j >= 1 {
-                    let dst_r = j * AAC_SBR_MAX_BANDS;
-                    let src_r = (j - 1) * AAC_SBR_MAX_BANDS;
-                    for m in m_bands {
-                        ch.g_temp_hist[dst_r + m] = ch.g_temp_hist[src_r + m];
-                        ch.q_temp_hist[dst_r + m] = ch.q_temp_hist[src_r + m];
-                    }
-                    j -= 1;
-                }
+                gh = if gh == 0 { 4 } else { gh - 1 };
+                guard gh >= 0 && gh < 5 else { break; }
+                let row = gh * AAC_SBR_MAX_BANDS;
+                let gd = ch.g_temp_hist[row..row + AAC_SBR_MAX_BANDS];
+                let qd = ch.q_temp_hist[row..row + AAC_SBR_MAX_BANDS];
+                guard gd.len >= AAC_SBR_MAX_BANDS && qd.len >= AAC_SBR_MAX_BANDS else { break; }
                 for m in m_bands {
-                    ch.g_temp_hist[m] = scratch.g_arr[m];
-                    ch.q_temp_hist[m] = scratch.q_arr[m];
+                    gd[m] = scratch.g_arr[m];
+                    qd[m] = scratch.q_arr[m];
                 }
             }
 
@@ -5606,40 +5843,84 @@ fn sbr_hf_adjustment(
             let psi_re: f32 = if sp_idx == 0 { 1.0 } else if sp_idx == 2 { -1.0 } else { 0.0 };
             let psi_im: f32 = if sp_idx == 1 { 1.0 } else if sp_idx == 3 { -1.0 } else { 0.0 };
 
-            for m in m_bands {
-                var g_use: f32 = scratch.g_arr[m];
-                var q_use: f32 = scratch.q_arr[m];
-                if smooth_on {
-                    g_use = 0.0;
-                    q_use = 0.0;
-                    for j in 5 {
-                        let hs = SBR_H_SMOOTH[j];
-                        let row = j * AAC_SBR_MAX_BANDS;
-                        g_use += ch.g_temp_hist[row + m] * hs;
-                        q_use += ch.q_temp_hist[row + m] * hs;
+            let x_lo = l * 64 + kx;
+            let x_hi = x_lo + m_bands;
+            guard x_lo >= 0 && x_hi >= x_lo && x_hi <= 2560 else { break; }
+            let xhr = scratch.x_high_re[x_lo..x_hi];
+            let xhi = scratch.x_high_im[x_lo..x_hi];
+            guard xhr.len >= m_bands && xhi.len >= m_bands else { break; }
+            var n_idx_cur = ch.index_noise as i64;
+
+            if smooth_on {
+                let h0 = gh;
+                let h1 = if h0 >= 4 { 0 } else { h0 + 1 };
+                let h2 = if h1 >= 4 { 0 } else { h1 + 1 };
+                let h3 = if h2 >= 4 { 0 } else { h2 + 1 };
+                let h4 = if h3 >= 4 { 0 } else { h3 + 1 };
+                guard h0 >= 0 && h0 < 5 && h1 >= 0 && h1 < 5 && h2 >= 0 && h2 < 5 && h3 >= 0 && h3 < 5 && h4 >= 0 && h4 < 5 else { break; }
+                let g0 = ch.g_temp_hist[h0 * AAC_SBR_MAX_BANDS..h0 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let g1 = ch.g_temp_hist[h1 * AAC_SBR_MAX_BANDS..h1 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let g2 = ch.g_temp_hist[h2 * AAC_SBR_MAX_BANDS..h2 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let g3 = ch.g_temp_hist[h3 * AAC_SBR_MAX_BANDS..h3 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let g4 = ch.g_temp_hist[h4 * AAC_SBR_MAX_BANDS..h4 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let q0 = ch.q_temp_hist[h0 * AAC_SBR_MAX_BANDS..h0 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let q1 = ch.q_temp_hist[h1 * AAC_SBR_MAX_BANDS..h1 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let q2 = ch.q_temp_hist[h2 * AAC_SBR_MAX_BANDS..h2 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let q3 = ch.q_temp_hist[h3 * AAC_SBR_MAX_BANDS..h3 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                let q4 = ch.q_temp_hist[h4 * AAC_SBR_MAX_BANDS..h4 * AAC_SBR_MAX_BANDS + AAC_SBR_MAX_BANDS];
+                guard g0.len >= m_bands && g1.len >= m_bands && g2.len >= m_bands && g3.len >= m_bands && g4.len >= m_bands else { break; }
+                guard q0.len >= m_bands && q1.len >= m_bands && q2.len >= m_bands && q3.len >= m_bands && q4.len >= m_bands else { break; }
+                for m in m_bands {
+                    let g_use =
+                        g0[m] * SBR_H_SMOOTH[0] + g1[m] * SBR_H_SMOOTH[1] +
+                        g2[m] * SBR_H_SMOOTH[2] + g3[m] * SBR_H_SMOOTH[3] + g4[m] * SBR_H_SMOOTH[4];
+                    let q_use =
+                        q0[m] * SBR_H_SMOOTH[0] + q1[m] * SBR_H_SMOOTH[1] +
+                        q2[m] * SBR_H_SMOOTH[2] + q3[m] * SBR_H_SMOOTH[3] + q4[m] * SBR_H_SMOOTH[4];
+
+                    n_idx_cur = (n_idx_cur + 1) & 511;
+                    let n_off = n_idx_cur * 2;
+                    let vr = SBR_NOISE_TAB[n_off];
+                    let vi = SBR_NOISE_TAB[n_off + 1];
+
+                    let k_abs = kx + m;
+                    var yr = xhr[m] * g_use + q_use * vr;
+                    var yi = xhi[m] * g_use + q_use * vi;
+                    let sm_val = scratch.s_arr[m];
+                    if sm_val != 0.0 {
+                        let rev: f32 = if (k_abs & 1) != 0 { -1.0 } else { 1.0 };
+                        yr += sm_val * psi_re;
+                        yi += sm_val * psi_im * rev;
                     }
+                    xhr[m] = yr;
+                    xhi[m] = yi;
                 }
+            } else {
+                for m in m_bands {
+                    let g_use = scratch.g_arr[m];
+                    let q_use = scratch.q_arr[m];
+                    n_idx_cur = (n_idx_cur + 1) & 511;
+                    let n_off = n_idx_cur * 2;
+                    let vr = SBR_NOISE_TAB[n_off];
+                    let vi = SBR_NOISE_TAB[n_off + 1];
 
-                ch.index_noise = (ch.index_noise + 1) & 511;
-                let n_idx = (ch.index_noise as i64) * 2;
-                let vr = SBR_NOISE_TAB[n_idx];
-                let vi = SBR_NOISE_TAB[n_idx + 1];
-
-                let k_abs = kx + m;
-                let x_idx = l * 64 + k_abs;
-                var yr = scratch.x_high_re[x_idx] * g_use + q_use * vr;
-                var yi = scratch.x_high_im[x_idx] * g_use + q_use * vi;
-                let sm_val = scratch.s_arr[m];
-                if sm_val != 0.0 {
-                    let rev: f32 = if (k_abs & 1) != 0 { -1.0 } else { 1.0 };
-                    yr += sm_val * psi_re;
-                    yi += sm_val * psi_im * rev;
+                    let k_abs = kx + m;
+                    var yr = xhr[m] * g_use + q_use * vr;
+                    var yi = xhi[m] * g_use + q_use * vi;
+                    let sm_val = scratch.s_arr[m];
+                    if sm_val != 0.0 {
+                        let rev: f32 = if (k_abs & 1) != 0 { -1.0 } else { 1.0 };
+                        yr += sm_val * psi_re;
+                        yi += sm_val * psi_im * rev;
+                    }
+                    xhr[m] = yr;
+                    xhi[m] = yi;
                 }
-                scratch.x_high_re[x_idx] = yr;
-                scratch.x_high_im[x_idx] = yi;
             }
+            ch.index_noise = n_idx_cur as! u16;
             ch.index_sine = ((sp_idx + 1) & 3) as! u8;
         }
+        ch.g_hist_head = gh;
     }
 }
 
@@ -5660,6 +5941,7 @@ fn ps_process_frame(
     let hyb_k:  i64 = if ps.use34 { 5 } else { 3 };
     let n_hyb:  i64 = if ps.use34 { 32 } else { 10 };
     let ap_cut: i64 = if ps.use34 { 5 } else { 3 };
+    guard n_par <= 34 && hyb_k <= 5 && n_hyb <= 32 else { return; }
 
     if !ps.dsp_init || ps.prev_use34 != ps.use34 {
         ps_reset_decorrelator(ps);
@@ -5688,6 +5970,7 @@ fn ps_process_frame(
                 var b: i64 = 33;
                 while b >= 0 {
                     let src_b: i64 = PS_MAP_20_TO_34[b];
+                    guard src_b >= 0 && src_b < 34 else { break; }
                     ps.prev_h11_re[b] = ps.prev_h11_re[src_b]; ps.prev_h11_im[b] = ps.prev_h11_im[src_b];
                     ps.prev_h12_re[b] = ps.prev_h12_re[src_b]; ps.prev_h12_im[b] = ps.prev_h12_im[src_b];
                     ps.prev_h21_re[b] = ps.prev_h21_re[src_b]; ps.prev_h21_im[b] = ps.prev_h21_im[src_b];
@@ -5697,6 +5980,7 @@ fn ps_process_frame(
                 var ib: i64 = 16;
                 while ib >= 0 {
                     let src_i: i64 = PS_MAP_20_TO_34[ib];
+                    guard src_i >= 0 && src_i < 17 else { break; }
                     ps.ipd_hist[ib] = ps.ipd_hist[src_i];
                     ps.opd_hist[ib] = ps.opd_hist[src_i];
                     ib -= 1;
@@ -5705,6 +5989,7 @@ fn ps_process_frame(
                 let map34: u8[20] = [0, 2, 3, 5, 6, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 22, 24, 26, 28, 32];
                 for b in 20 {
                     let src_b: i64 = map34[b];
+                    guard src_b >= 0 && src_b < 34 else { break; }
                     ps.prev_h11_re[b] = ps.prev_h11_re[src_b]; ps.prev_h11_im[b] = ps.prev_h11_im[src_b];
                     ps.prev_h12_re[b] = ps.prev_h12_re[src_b]; ps.prev_h12_im[b] = ps.prev_h12_im[src_b];
                     ps.prev_h21_re[b] = ps.prev_h21_re[src_b]; ps.prev_h21_im[b] = ps.prev_h21_im[src_b];
@@ -5712,6 +5997,7 @@ fn ps_process_frame(
                 }
                 for ib in 11 {
                     let src_i: i64 = map34[ib];
+                    guard src_i >= 0 && src_i < 17 else { break; }
                     ps.ipd_hist[ib] = ps.ipd_hist[src_i];
                     ps.opd_hist[ib] = ps.opd_hist[src_i];
                 }
@@ -5783,16 +6069,27 @@ fn ps_process_frame(
             }
         }
 
+        guard s0 >= 0 && s1 > s0 && s1 <= 32 else { continue; }
         for slot in s0..s1 {
             let l_slot = 2 + slot;
             let a_slot = 8 + slot;
+            let l_low_re = scratch.x_low_re[l_slot * 32..l_slot * 32 + 32];
+            let l_low_im = scratch.x_low_im[l_slot * 32..l_slot * 32 + 32];
+            let l_hi_re = scratch.x_high_re[l_slot * 64..l_slot * 64 + 64];
+            let l_hi_im = scratch.x_high_im[l_slot * 64..l_slot * 64 + 64];
+            let a_low_re = scratch.x_low_re[a_slot * 32..a_slot * 32 + 32];
+            let a_low_im = scratch.x_low_im[a_slot * 32..a_slot * 32 + 32];
+            let a_hi_re = scratch.x_high_re[a_slot * 64..a_slot * 64 + 64];
+            let a_hi_im = scratch.x_high_im[a_slot * 64..a_slot * 64 + 64];
+            guard l_low_re.len >= 32 && l_low_im.len >= 32 && l_hi_re.len >= 64 && l_hi_im.len >= 64 else { break; }
+            guard a_low_re.len >= 32 && a_low_im.len >= 32 && a_hi_re.len >= 64 && a_hi_im.len >= 64 else { break; }
             for k in kx {
-                m_raw_r[k] = scratch.x_low_re[l_slot * 32 + k];
-                m_raw_i[k] = scratch.x_low_im[l_slot * 32 + k];
+                m_raw_r[k] = l_low_re[k];
+                m_raw_i[k] = l_low_im[k];
             }
             for k in kx..k2 {
-                m_raw_r[k] = scratch.x_high_re[l_slot * 64 + k];
-                m_raw_i[k] = scratch.x_high_im[l_slot * 64 + k];
+                m_raw_r[k] = l_hi_re[k];
+                m_raw_i[k] = l_hi_im[k];
             }
             for k in k2..64 {
                 m_raw_r[k] = 0.0;
@@ -5802,8 +6099,8 @@ fn ps_process_frame(
             var ahead_r: f32[5] = [0.0; 5];
             var ahead_i: f32[5] = [0.0; 5];
             for k in hyb_k {
-                ahead_r[k] = if k < kx { scratch.x_low_re[a_slot * 32 + k] } else { scratch.x_high_re[a_slot * 64 + k] };
-                ahead_i[k] = if k < kx { scratch.x_low_im[a_slot * 32 + k] } else { scratch.x_high_im[a_slot * 64 + k] };
+                ahead_r[k] = if k < kx { a_low_re[k] } else { a_hi_re[k] };
+                ahead_i[k] = if k < kx { a_low_im[k] } else { a_hi_im[k] };
             }
             ps_hybrid_analyze_slot(ps, ahead_r[..], ahead_i[..], ps.use34, m_hyb_r[..], m_hyb_i[..]);
 
@@ -5812,13 +6109,24 @@ fn ps_process_frame(
                 m_qmf_i[k] = m_raw_i[k];
             }
 
+            let hyb_to_par = if ps.use34 { PS_HYB34_TO_PAR34[..] } else { PS_HYB20_TO_PAR20[..] };
+            let qmf_to_par = if ps.use34 { PS_QMF_TO_PAR34[..] } else { PS_QMF_TO_PAR20[..] };
+            let phi_re = if ps.use34 { PS_HYB34_PHI_RE[..] } else { PS_HYB20_PHI_RE[..] };
+            let phi_im = if ps.use34 { PS_HYB34_PHI_IM[..] } else { PS_HYB20_PHI_IM[..] };
+            let q_re = if ps.use34 { PS_HYB34_Q_RE[..] } else { PS_HYB20_Q_RE[..] };
+            let q_im = if ps.use34 { PS_HYB34_Q_IM[..] } else { PS_HYB20_Q_IM[..] };
+            guard hyb_to_par.len >= n_hyb && qmf_to_par.len >= k2 else { break; }
+            guard phi_re.len >= n_hyb && phi_im.len >= n_hyb && q_re.len >= n_hyb * 3 && q_im.len >= n_hyb * 3 else { break; }
+
             for b in n_par { p_band[b] = 0.0; }
             for c in n_hyb {
-                let pb: i64 = if ps.use34 { PS_HYB34_TO_PAR34[c] } else { PS_HYB20_TO_PAR20[c] };
+                let pb: i64 = hyb_to_par[c];
+                guard pb >= 0 && pb < 34 else { break; }
                 p_band[pb] += m_hyb_r[c] * m_hyb_r[c] + m_hyb_i[c] * m_hyb_i[c];
             }
             for k in hyb_k..k2 {
-                let pb: i64 = if ps.use34 { PS_QMF_TO_PAR34[k] } else { PS_QMF_TO_PAR20[k] };
+                let pb: i64 = qmf_to_par[k];
+                guard pb >= 0 && pb < 34 else { break; }
                 p_band[pb] += m_qmf_r[k] * m_qmf_r[k] + m_qmf_i[k] * m_qmf_i[k];
             }
             for b in n_par {
@@ -5834,29 +6142,20 @@ fn ps_process_frame(
             }
 
             for c in n_hyb {
-                let pb: i64 = if ps.use34 { PS_HYB34_TO_PAR34[c] } else { PS_HYB20_TO_PAR20[c] };
-                var dr: f32 = 0.0;
-                var di: f32 = 0.0;
-                if ps.use34 {
-                    dr, di = ps_allpass_step(
-                        ps, c, m_hyb_r[c], m_hyb_i[c],
-                        PS_HYB34_PHI_RE[c], PS_HYB34_PHI_IM[c],
-                        PS_HYB34_Q_RE[..], PS_HYB34_Q_IM[..], c * 3, 1.0,
-                    );
-                } else {
-                    dr, di = ps_allpass_step(
-                        ps, c, m_hyb_r[c], m_hyb_i[c],
-                        PS_HYB20_PHI_RE[c], PS_HYB20_PHI_IM[c],
-                        PS_HYB20_Q_RE[..], PS_HYB20_Q_IM[..], c * 3, 1.0,
-                    );
-                }
+                let pb: i64 = hyb_to_par[c];
+                guard pb >= 0 && pb < 34 else { break; }
+                let dr, di = ps_allpass_step(
+                    ps, c, m_hyb_r[c], m_hyb_i[c],
+                    phi_re[c], phi_im[c], q_re, q_im, c * 3, 1.0,
+                );
                 let tr = g_tr[pb];
                 d_hyb_r[c] = dr * tr;
                 d_hyb_i[c] = di * tr;
             }
             for k in hyb_k..23 {
-                let pb: i64 = if ps.use34 { PS_QMF_TO_PAR34[k] } else { PS_QMF_TO_PAR20[k] };
-                let g:  f32 = if k <= ap_cut { 1.0 } else { max(0.0, 1.0 - 0.05 * ((k - ap_cut) as f32)) };
+                let pb: i64 = qmf_to_par[k];
+                guard pb >= 0 && pb < 34 else { break; }
+                let g: f32 = if k <= ap_cut { 1.0 } else { max(0.0, 1.0 - 0.05 * ((k - ap_cut) as f32)) };
                 let dr, di = ps_allpass_step(
                     ps, 32 + k, m_qmf_r[k], m_qmf_i[k],
                     PS_QMF_PHI_RE[k], PS_QMF_PHI_IM[k],
@@ -5866,15 +6165,21 @@ fn ps_process_frame(
                 d_qmf_r[k] = dr * tr;
                 d_qmf_i[k] = di * tr;
             }
-            let hi_wr = (ps.hi_delay_pos as i64) * 41;
+            let hi_wr = ((ps.hi_delay_pos as i64) & 15) * 41;
             let hi_rd = (((ps.hi_delay_pos as i64) + 2) & 15) * 41;
+            guard hi_wr >= 0 && hi_wr + 41 <= 656 && hi_rd >= 0 && hi_rd + 41 <= 656 else { break; }
+            let hi_w_re = ps.hi_delay_re[hi_wr..hi_wr + 41];
+            let hi_w_im = ps.hi_delay_im[hi_wr..hi_wr + 41];
+            let hi_r_re = ps.hi_delay_re[hi_rd..hi_rd + 41];
+            let hi_r_im = ps.hi_delay_im[hi_rd..hi_rd + 41];
             for k in 23..k2 {
-                let pb: i64 = if ps.use34 { PS_QMF_TO_PAR34[k] } else { PS_QMF_TO_PAR20[k] };
+                let pb: i64 = qmf_to_par[k];
+                guard pb >= 0 && pb < 34 else { break; }
                 let hk = k - 23;
-                let dr = ps.hi_delay_re[hi_rd + hk];
-                let di = ps.hi_delay_im[hi_rd + hk];
-                ps.hi_delay_re[hi_wr + hk] = m_qmf_r[k];
-                ps.hi_delay_im[hi_wr + hk] = m_qmf_i[k];
+                let dr = hi_r_re[hk];
+                let di = hi_r_im[hk];
+                hi_w_re[hk] = m_qmf_r[k];
+                hi_w_im[hk] = m_qmf_i[k];
                 let tr = g_tr[pb];
                 d_qmf_r[k] = dr * tr;
                 d_qmf_i[k] = di * tr;
@@ -5898,7 +6203,8 @@ fn ps_process_frame(
                 r_qmf_r[k] = 0.0; r_qmf_i[k] = 0.0;
             }
             for c in n_hyb {
-                let pb: i64 = if ps.use34 { PS_HYB34_TO_PAR34[c] } else { PS_HYB20_TO_PAR20[c] };
+                let pb: i64 = hyb_to_par[c];
+                guard pb >= 0 && pb < 34 else { break; }
                 let qk: i64 = if !ps.use34 {
                     if c < 6 { 0 } else if c < 8 { 1 } else { 2 }
                 } else {
@@ -5916,7 +6222,8 @@ fn ps_process_frame(
                                (ps.prev_h22_re[pb] * di + ps.prev_h22_im[pb] * dr);
             }
             for k in hyb_k..k2 {
-                let pb: i64 = if ps.use34 { PS_QMF_TO_PAR34[k] } else { PS_QMF_TO_PAR20[k] };
+                let pb: i64 = qmf_to_par[k];
+                guard pb >= 0 && pb < 34 else { break; }
                 let mr = m_qmf_r[k]; let mi = m_qmf_i[k];
                 let dr = d_qmf_r[k]; let di = d_qmf_i[k];
                 l_qmf_r[k] = (ps.prev_h11_re[pb] * mr - ps.prev_h11_im[pb] * mi) +
@@ -5930,17 +6237,22 @@ fn ps_process_frame(
             }
 
             let r_off = slot * 64;
+            let r_end = r_off + 64;
+            guard r_off >= 0 && r_end >= r_off && r_end <= 2048 else { break; }
+            let r_re_out = ps.r_qmf_re[r_off..r_end];
+            let r_im_out = ps.r_qmf_im[r_off..r_end];
+            guard r_re_out.len >= k2 && r_im_out.len >= k2 else { break; }
             for k in kx {
-                scratch.x_low_re[l_slot * 32 + k] = l_qmf_r[k];
-                scratch.x_low_im[l_slot * 32 + k] = l_qmf_i[k];
-                ps.r_qmf_re[r_off + k] = r_qmf_r[k];
-                ps.r_qmf_im[r_off + k] = r_qmf_i[k];
+                l_low_re[k] = l_qmf_r[k];
+                l_low_im[k] = l_qmf_i[k];
+                r_re_out[k] = r_qmf_r[k];
+                r_im_out[k] = r_qmf_i[k];
             }
             for k in kx..k2 {
-                scratch.x_high_re[l_slot * 64 + k] = l_qmf_r[k];
-                scratch.x_high_im[l_slot * 64 + k] = l_qmf_i[k];
-                ps.r_qmf_re[r_off + k] = r_qmf_r[k];
-                ps.r_qmf_im[r_off + k] = r_qmf_i[k];
+                l_hi_re[k] = l_qmf_r[k];
+                l_hi_im[k] = l_qmf_i[k];
+                r_re_out[k] = r_qmf_r[k];
+                r_im_out[k] = r_qmf_i[k];
             }
         }
     }
@@ -6022,17 +6334,25 @@ fn sbr_process_channel(
             for slot in num_slots {
                 let r_off = slot * 64;
                 sbr_qmf_synth_slot(
-                    ps.v_syn_r[..],
+                    ps.v_syn_r[..], ps.v_head_r,
                     ps.r_qmf_re[..], ps.r_qmf_im[..], r_off,
                     ps.r_qmf_re[..], ps.r_qmf_im[..], r_off,
-                    k2, k2, scratch, out_pcm, slot * 64 * out_stride + 1, out_stride,
+                    k2, k2, out_pcm, slot * 64 * out_stride + 1, out_stride,
                 );
             }
         } else {
             sbr_qmf_synthesis(ch, scratch, kx, k2, num_slots, out_pcm, 0, out_stride);
             let tot_fr = num_slots * 64;
-            for i in tot_fr {
-                out_pcm[i * out_stride + 1] = out_pcm[i * out_stride];
+            guard out_stride >= 2 && out_pcm.len >= tot_fr * out_stride else { return; }
+            if out_stride == 2 {
+                let dst_p = out_pcm[0..tot_fr * 2];
+                for i in tot_fr {
+                    dst_p[i * 2 + 1] = dst_p[i * 2];
+                }
+            } else {
+                for i in tot_fr {
+                    out_pcm[i * out_stride + 1] = out_pcm[i * out_stride];
+                }
             }
         }
         return;
@@ -6087,7 +6407,7 @@ fn aac_decode_rdb(
         }
 
         if id == AAC_ID_SCE || id == AAC_ID_LFE {
-            guard ch_decoded < AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
+            guard ch_decoded >= 0 && ch_decoded < AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
             let _tag, ok_t = br.read_u32(src, 4);
             guard ok_t else { return CodecError.CorruptedBitstream; }
             let s_off = ch_decoded * AAC_FRAME_SAMPLES;
@@ -6112,7 +6432,7 @@ fn aac_decode_rdb(
             }
             ch_decoded += 1;
         } else if id == AAC_ID_CPE {
-            guard ch_decoded + 2 <= AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
+            guard ch_decoded >= 0 && ch_decoded + 2 <= AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
             let _tag, ok_t = br.read_u32(src, 4);
             let cw, ok_cw = br.read_u32(src, 1);
             guard ok_t && ok_cw else { return CodecError.CorruptedBitstream; }
@@ -6138,25 +6458,33 @@ fn aac_decode_rdb(
                 guard ms_p != 3 else { return CodecError.ReservedField; }
                 ms_mask_present = ms_p;
                 if ms_p == 1 {
-                    guard dec.ics0.num_window_groups <= AAC_MAX_GROUPS &&
-                          dec.ics0.max_sfb <= 52 else {
+                    let ms_ng = dec.ics0.num_window_groups;
+                    let ms_sfb = dec.ics0.max_sfb;
+                    guard ms_ng >= 0 && ms_ng <= AAC_MAX_GROUPS && ms_sfb >= 0 && ms_sfb <= 52 else {
                         return CodecError.CorruptedBitstream;
                     }
-                    for g in dec.ics0.num_window_groups {
+                    for g in ms_ng {
                         let g_off = g * 52;
-                        for sfb in dec.ics0.max_sfb {
+                        let ms_row = dec.ms_used[g_off..g_off + 52];
+                        for sfb in ms_sfb {
                             let bit, ok_b = br.read_u32(src, 1);
                             guard ok_b else { return CodecError.CorruptedBitstream; }
-                            dec.ms_used[g_off + sfb] = bit as! u8;
+                            ms_row[sfb] = bit as! u8;
                         }
                     }
                 }
             }
 
             let s0_off = ch_decoded * AAC_FRAME_SAMPLES;
+            let s0_end = s0_off + AAC_FRAME_SAMPLES;
             let s1_off = (ch_decoded + 1) * AAC_FRAME_SAMPLES;
-            let sp0 = dec.chan_spec[s0_off..s0_off + AAC_FRAME_SAMPLES];
-            let sp1 = dec.chan_spec[s1_off..s1_off + AAC_FRAME_SAMPLES];
+            let s1_end = s1_off + AAC_FRAME_SAMPLES;
+            guard s0_off >= 0 && s0_end >= s0_off && s0_end <= dec.chan_spec.len &&
+                  s1_off >= 0 && s1_end >= s1_off && s1_end <= dec.chan_spec.len else {
+                return CodecError.UnsupportedChannelLayout;
+            }
+            let sp0 = dec.chan_spec[s0_off..s0_end];
+            let sp1 = dec.chan_spec[s1_off..s1_end];
 
             let nz0, e0 = aac_decode_ics_spec(br, src, cur_sr_idx, is_960, common_win, dec.ics0, dec.quant0[..], sp0, rng);
             if !e0.ok() { return e0; }
@@ -6180,19 +6508,22 @@ fn aac_decode_rdb(
             }
             aac_apply_tns(cur_sr_idx, is_960, dec.ics0, sp0);
             aac_apply_tns(cur_sr_idx, is_960, dec.ics1, sp1);
-            chan_max_nz[ch_decoded] = c0_nz;
-            chan_max_nz[ch_decoded + 1] = c1_nz;
+            let ch0 = ch_decoded;
+            let ch1 = ch_decoded + 1;
+            guard ch0 >= 0 && ch1 < AAC_MAX_CHANNELS else { return CodecError.UnsupportedChannelLayout; }
+            chan_max_nz[ch0] = c0_nz;
+            chan_max_nz[ch1] = c1_nz;
 
-            dec.chan_wseq[ch_decoded] = dec.ics0.window_seq;
-            dec.chan_wshp[ch_decoded] = dec.ics0.window_shape;
-            dec.chan_is_lfe[ch_decoded] = false;
-            dec.chan_wseq[ch_decoded + 1] = dec.ics1.window_seq;
-            dec.chan_wshp[ch_decoded + 1] = dec.ics1.window_shape;
-            dec.chan_is_lfe[ch_decoded + 1] = false;
+            dec.chan_wseq[ch0] = dec.ics0.window_seq;
+            dec.chan_wshp[ch0] = dec.ics0.window_shape;
+            dec.chan_is_lfe[ch0] = false;
+            dec.chan_wseq[ch1] = dec.ics1.window_seq;
+            dec.chan_wshp[ch1] = dec.ics1.window_shape;
+            dec.chan_is_lfe[ch1] = false;
             last_elem_valid = true;
             last_elem_claimed = false;
             last_is_cpe = true;
-            last_ch_base = ch_decoded;
+            last_ch_base = ch0;
             last_elem_idx = next_elem_idx;
             next_elem_idx += 1;
             ch_decoded += 2;
@@ -6238,26 +6569,32 @@ fn aac_decode_rdb(
                 guard ok_b0 else { return CodecError.CorruptedBitstream; }
                 let ext_type = (b0 >> 4) & 0xF;
                 if (ext_type == 0xD || ext_type == 0xE) && !dec.sbr_explicit_off {
+                    let s_end = stage_off + cnt;
+                    let cb = last_ch_base;
                     guard last_elem_valid && !last_elem_claimed &&
-                          n_staged < AAC_SBR_MAX_ELEM && last_elem_idx < AAC_SBR_MAX_ELEM &&
-                          cnt <= AAC_SBR_MAX_FIL && stage_off + cnt <= 2048 else {
+                          n_staged >= 0 && n_staged < AAC_SBR_MAX_ELEM &&
+                          last_elem_idx >= 0 && last_elem_idx < AAC_SBR_MAX_ELEM &&
+                          cb >= 0 && cb < AAC_MAX_CHANNELS && (!last_is_cpe || cb + 1 < AAC_MAX_CHANNELS) &&
+                          cnt >= 1 && cnt <= AAC_SBR_MAX_FIL && stage_off >= 0 && s_end > stage_off && s_end <= 2048 else {
                         return CodecError.CorruptedBitstream;
                     }
-                    dec.sbr.scratch.stage_buf[stage_off] = b0 as! u8;
+                    let s_buf = dec.sbr.scratch.stage_buf[stage_off..s_end];
+                    guard s_buf.len >= cnt else { return CodecError.CorruptedBitstream; }
+                    s_buf[0] = b0 as! u8;
                     for i in 1..cnt {
                         let bi, ok_bi = br.read_u32(src, 8);
                         guard ok_bi else { return CodecError.CorruptedBitstream; }
-                        dec.sbr.scratch.stage_buf[stage_off + i] = bi as! u8;
+                        s_buf[i] = bi as! u8;
                     }
                     dec.sbr.scratch.stage_len[n_staged] = cnt as! u16;
-                    dec.sbr.scratch.stage_ch[n_staged] = last_ch_base as! u8;
+                    dec.sbr.scratch.stage_ch[n_staged] = cb as! u8;
                     dec.sbr.scratch.stage_cpe[n_staged] = last_is_cpe;
                     dec.sbr.scratch.stage_elem[n_staged] = last_elem_idx as! u8;
-                    ch_work_local[last_ch_base] = n_staged as! i8;
-                    ch_sub_local[last_ch_base] = 0;
+                    ch_work_local[cb] = n_staged as! i8;
+                    ch_sub_local[cb] = 0;
                     if last_is_cpe {
-                        ch_work_local[last_ch_base + 1] = n_staged as! i8;
-                        ch_sub_local[last_ch_base + 1] = 1;
+                        ch_work_local[cb + 1] = n_staged as! i8;
+                        ch_sub_local[cb + 1] = 1;
                     }
                     last_elem_claimed = true;
                     stage_off += cnt;
@@ -6280,11 +6617,13 @@ fn aac_decode_rdb(
     let nch: i64 = if cur_channels > 0 { cur_channels } else { ch_decoded };
     guard ch_decoded == nch else { return CodecError.UnsupportedChannelLayout; }
 
+    guard n_staged >= 0 && n_staged <= AAC_SBR_MAX_ELEM else { return CodecError.CorruptedBitstream; }
+    guard cur_sr_idx >= 0 && cur_sr_idx < 13 else { return CodecError.InvalidHeader; }
     let has_sbr_this_blk = !dec.sbr_explicit_off && (n_staged > 0 || (!reset_on_commit && dec.sbr_present));
     let allow_ps_this_blk = !dec.ps_explicit_off && nch == 1;
     dec.sbr.ps.work.seen = false;
     if n_staged > 0 {
-        guard cur_sr_idx >= 0 && cur_sr_idx < 12 else { return CodecError.InvalidHeader; }
+        guard cur_sr_idx < 12 else { return CodecError.InvalidHeader; }
         let sbr_fs_parse: u32 = if !reset_on_commit && dec.sbr_sample_rate > 0 {
             dec.sbr_sample_rate
         } else {
@@ -6381,6 +6720,7 @@ fn aac_decode_rdb(
                 let sub_i: i64 = dec.sbr.scratch.ch_sub[c];
                 let has_w = w_idx >= 0 && w_idx < n_staged && !dec.chan_is_lfe[c];
                 let use_w = if has_w { w_idx } else { 0 };
+                guard use_w >= 0 && use_w < AAC_SBR_MAX_ELEM else { return CodecError.CorruptedBitstream; }
                 sbr_process_channel(
                     dec.sbr.ch[c], dec.sbr.ps, dec.sbr.scratch, dec.sbr.work[use_w],
                     sub_i, has_w, false, num_slots, dec.core_pcm[..], dec.time_buf[..], 0, 1,
@@ -6406,6 +6746,7 @@ fn aac_decode_rdb(
             let sub_i: i64 = dec.sbr.scratch.ch_sub[c];
             let has_w = w_idx >= 0 && w_idx < n_staged && !dec.chan_is_lfe[c];
             let use_w = if has_w { w_idx } else { 0 };
+            guard use_w >= 0 && use_w < AAC_SBR_MAX_ELEM else { return CodecError.CorruptedBitstream; }
             sbr_process_channel(
                 dec.sbr.ch[c], dec.sbr.ps, dec.sbr.scratch, dec.sbr.work[use_w],
                 sub_i, has_w, has_ps_this_blk && c == 0, num_slots,
@@ -6491,12 +6832,22 @@ fn aac_decode_rdb(
                 }
                 dec.prev_win_shape[c] = dec.chan_wshp[c];
             }
-            let o0 = slot_src[0] * AAC_FRAME_SAMPLES;
-            let o1 = slot_src[1] * AAC_FRAME_SAMPLES;
-            let o2 = slot_src[2] * AAC_FRAME_SAMPLES;
-            let o3 = slot_src[3] * AAC_FRAME_SAMPLES;
-            let o4 = slot_src[4] * AAC_FRAME_SAMPLES;
-            let o5 = slot_src[5] * AAC_FRAME_SAMPLES;
+            let c0 = slot_src[0];
+            let c1 = slot_src[1];
+            let c2 = slot_src[2];
+            let c3 = slot_src[3];
+            let c4 = slot_src[4];
+            let c5 = slot_src[5];
+            guard c0 >= 0 && c0 < 6 && c1 >= 0 && c1 < 6 && c2 >= 0 && c2 < 6 &&
+                  c3 >= 0 && c3 < 6 && c4 >= 0 && c4 < 6 && c5 >= 0 && c5 < 6 else {
+                return CodecError.UnsupportedChannelLayout;
+            }
+            let o0 = c0 * AAC_FRAME_SAMPLES;
+            let o1 = c1 * AAC_FRAME_SAMPLES;
+            let o2 = c2 * AAC_FRAME_SAMPLES;
+            let o3 = c3 * AAC_FRAME_SAMPLES;
+            let o4 = c4 * AAC_FRAME_SAMPLES;
+            let o5 = c5 * AAC_FRAME_SAMPLES;
             aac_interleave_6ch(
                 dec.chan_spec[o0..o0 + AAC_FRAME_SAMPLES],
                 dec.chan_spec[o1..o1 + AAC_FRAME_SAMPLES],
@@ -6603,6 +6954,9 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
         return DecodeResult { err: CodecError.OutputBufferTooSmall };
     }
 
+    guard hdr.frame_bytes <= src.len && hdr.num_raw_blocks >= 1 && hdr.num_raw_blocks <= 4 else {
+        return DecodeResult { err: CodecError.InvalidHeader };
+    }
     let frame_slice = src[..hdr.frame_bytes];
     if hdr.num_raw_blocks == 1 || hdr.protection_absent {
         var br = BitReader { byte_pos: hdr.header_bytes };
@@ -6618,7 +6972,7 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
                 0
             };
             let out_off: i64 = if cur_out_ch > 0 { total_frames * cur_out_ch } else { 0 };
-            guard out_off <= out_pcm.len else {
+            guard out_off >= 0 && out_off <= out_pcm.len else {
                 return DecodeResult { err: CodecError.OutputBufferTooSmall };
             }
             let rem_blks = hdr.num_raw_blocks - b;
@@ -6673,13 +7027,18 @@ fn decode_adts_frame(dec: AacDecoder&, src: const u8[:], out_pcm: f32[:]) -> Dec
             0
         };
         let out_off: i64 = if cur_out_ch > 0 { total_frames * cur_out_ch } else { 0 };
-        guard out_off <= out_pcm.len else {
+        guard out_off >= 0 && out_off <= out_pcm.len else {
             return DecodeResult { err: CodecError.OutputBufferTooSmall };
+        }
+        let bs = blk_starts[b];
+        let be = blk_ends[b];
+        guard bs >= 0 && be >= bs && be <= frame_slice.len else {
+            return DecodeResult { err: CodecError.InvalidHeader };
         }
         let rem_blks = hdr.num_raw_blocks - b;
         var br = BitReader {};
         let rerr = aac_decode_rdb(
-            dec, br, frame_slice[blk_starts[b]..blk_ends[b]], out_pcm[out_off..],
+            dec, br, frame_slice[bs..be], out_pcm[out_off..],
             cur_sr_idx, hdr.channel_config, cur_raw_ch, rem_blks, b == 0 && need_reset,
         );
         if !rerr.ok() {
