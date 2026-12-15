@@ -483,6 +483,15 @@ fn alac_dyn_decomp(
     return CodecError.None;
 }
 
+// Wrapping +/-1 helpers for ALAC adaptive 16-bit predictor coefficients.
+checkfree inline fn alac_inc_i16(v: i16) -> i16 {
+    return (((v as! u16) + 1) as! i16);
+}
+
+checkfree inline fn alac_dec_i16(v: i16) -> i16 {
+    return (((v as! u16) - 1) as! i16);
+}
+
 // In-place adaptive FIR predictor reconstruction (`dp_dec.c`), orders 0..31.
 checkfree fn alac_predictor_fir_adapt(
     buf:       i32[:],
@@ -543,22 +552,22 @@ checkfree fn alac_predictor_fir_adapt(
             buf[i] = alac_sign_extend_i32((w0 + (s1 >> q_shift) + ev) as! u32, chan_bits);
             if ev > 0 {
                 let d1 = w0 - w1;
-                if d1 > 0 { c5 -= 1; ev -= d1 >> q_shift; } else if d1 < 0 { c5 += 1; ev -= (-d1) >> q_shift; }
+                if d1 > 0 { c5 = alac_dec_i16(c5); ev -= d1 >> q_shift; } else if d1 < 0 { c5 = alac_inc_i16(c5); ev -= (-d1) >> q_shift; }
                 if ev > 0 {
                     let d2 = w0 - w2;
-                    if d2 > 0 { c4 -= 1; ev -= (d2 >> q_shift) * 2; } else if d2 < 0 { c4 += 1; ev -= ((-d2) >> q_shift) * 2; }
+                    if d2 > 0 { c4 = alac_dec_i16(c4); ev -= (d2 >> q_shift) * 2; } else if d2 < 0 { c4 = alac_inc_i16(c4); ev -= ((-d2) >> q_shift) * 2; }
                     if ev > 0 {
                         let d3 = w0 - w3;
-                        if d3 > 0 { c3 -= 1; ev -= (d3 >> q_shift) * 3; } else if d3 < 0 { c3 += 1; ev -= ((-d3) >> q_shift) * 3; }
+                        if d3 > 0 { c3 = alac_dec_i16(c3); ev -= (d3 >> q_shift) * 3; } else if d3 < 0 { c3 = alac_inc_i16(c3); ev -= ((-d3) >> q_shift) * 3; }
                         if ev > 0 {
                             let d4 = w0 - w4;
-                            if d4 > 0 { c2 -= 1; ev -= (d4 >> q_shift) * 4; } else if d4 < 0 { c2 += 1; ev -= ((-d4) >> q_shift) * 4; }
+                            if d4 > 0 { c2 = alac_dec_i16(c2); ev -= (d4 >> q_shift) * 4; } else if d4 < 0 { c2 = alac_inc_i16(c2); ev -= ((-d4) >> q_shift) * 4; }
                             if ev > 0 {
                                 let d5 = w0 - w5;
-                                if d5 > 0 { c1 -= 1; ev -= (d5 >> q_shift) * 5; } else if d5 < 0 { c1 += 1; ev -= ((-d5) >> q_shift) * 5; }
+                                if d5 > 0 { c1 = alac_dec_i16(c1); ev -= (d5 >> q_shift) * 5; } else if d5 < 0 { c1 = alac_inc_i16(c1); ev -= ((-d5) >> q_shift) * 5; }
                                 if ev > 0 {
                                     let d6 = w0 - w6;
-                                    if d6 > 0 { c0 -= 1; } else if d6 < 0 { c0 += 1; }
+                                    if d6 > 0 { c0 = alac_dec_i16(c0); } else if d6 < 0 { c0 = alac_inc_i16(c0); }
                                 }
                             }
                         }
@@ -566,22 +575,22 @@ checkfree fn alac_predictor_fir_adapt(
                 }
             } else if ev < 0 {
                 let d1 = w0 - w1;
-                if d1 > 0 { c5 += 1; ev -= (-d1) >> q_shift; } else if d1 < 0 { c5 -= 1; ev -= d1 >> q_shift; }
+                if d1 > 0 { c5 = alac_inc_i16(c5); ev -= (-d1) >> q_shift; } else if d1 < 0 { c5 = alac_dec_i16(c5); ev -= d1 >> q_shift; }
                 if ev < 0 {
                     let d2 = w0 - w2;
-                    if d2 > 0 { c4 += 1; ev -= ((-d2) >> q_shift) * 2; } else if d2 < 0 { c4 -= 1; ev -= (d2 >> q_shift) * 2; }
+                    if d2 > 0 { c4 = alac_inc_i16(c4); ev -= ((-d2) >> q_shift) * 2; } else if d2 < 0 { c4 = alac_dec_i16(c4); ev -= (d2 >> q_shift) * 2; }
                     if ev < 0 {
                         let d3 = w0 - w3;
-                        if d3 > 0 { c3 += 1; ev -= ((-d3) >> q_shift) * 3; } else if d3 < 0 { c3 -= 1; ev -= (d3 >> q_shift) * 3; }
+                        if d3 > 0 { c3 = alac_inc_i16(c3); ev -= ((-d3) >> q_shift) * 3; } else if d3 < 0 { c3 = alac_dec_i16(c3); ev -= (d3 >> q_shift) * 3; }
                         if ev < 0 {
                             let d4 = w0 - w4;
-                            if d4 > 0 { c2 += 1; ev -= ((-d4) >> q_shift) * 4; } else if d4 < 0 { c2 -= 1; ev -= (d4 >> q_shift) * 4; }
+                            if d4 > 0 { c2 = alac_inc_i16(c2); ev -= ((-d4) >> q_shift) * 4; } else if d4 < 0 { c2 = alac_dec_i16(c2); ev -= (d4 >> q_shift) * 4; }
                             if ev < 0 {
                                 let d5 = w0 - w5;
-                                if d5 > 0 { c1 += 1; ev -= ((-d5) >> q_shift) * 5; } else if d5 < 0 { c1 -= 1; ev -= (d5 >> q_shift) * 5; }
+                                if d5 > 0 { c1 = alac_inc_i16(c1); ev -= ((-d5) >> q_shift) * 5; } else if d5 < 0 { c1 = alac_dec_i16(c1); ev -= (d5 >> q_shift) * 5; }
                                 if ev < 0 {
                                     let d6 = w0 - w6;
-                                    if d6 > 0 { c0 += 1; } else if d6 < 0 { c0 -= 1; }
+                                    if d6 > 0 { c0 = alac_inc_i16(c0); } else if d6 < 0 { c0 = alac_dec_i16(c0); }
                                 }
                             }
                         }
@@ -614,10 +623,10 @@ checkfree fn alac_predictor_fir_adapt(
                 guard hist_idx >= 0 && hist_idx < buf.len && coef_idx >= 0 && coef_idx < coefs.len else { break; }
                 let val: i64 = top - buf[hist_idx];
                 if val > 0 {
-                    coefs[coef_idx] -= 1;
+                    coefs[coef_idx] = alac_dec_i16(coefs[coef_idx]);
                     ev -= (val >> q_shift) * (j + 1);
                 } else if val < 0 {
-                    coefs[coef_idx] += 1;
+                    coefs[coef_idx] = alac_inc_i16(coefs[coef_idx]);
                     ev -= ((-val) >> q_shift) * (j + 1);
                 }
                 if ev <= 0 { break; }
@@ -629,10 +638,10 @@ checkfree fn alac_predictor_fir_adapt(
                 guard hist_idx >= 0 && hist_idx < buf.len && coef_idx >= 0 && coef_idx < coefs.len else { break; }
                 let val: i64 = top - buf[hist_idx];
                 if val > 0 {
-                    coefs[coef_idx] += 1;
+                    coefs[coef_idx] = alac_inc_i16(coefs[coef_idx]);
                     ev -= ((-val) >> q_shift) * (j + 1);
                 } else if val < 0 {
-                    coefs[coef_idx] -= 1;
+                    coefs[coef_idx] = alac_dec_i16(coefs[coef_idx]);
                     ev -= (val >> q_shift) * (j + 1);
                 }
                 if ev >= 0 { break; }

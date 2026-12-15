@@ -6453,11 +6453,36 @@ fn test_corrupt_and_rollback(dec: kometa_codec::AlacDecoder&) {
     }
 }
 
+fn test_predictor_coef_wrap() {
+    // order == 6: warm-up sets buf[1] = buf[0] + (-1) = 9 so d1 = w0 - w1 = 1 > 0.
+    var buf6_dec:  i32[8] = [10, -1, 0, 0, 0, 0, 0, 1];
+    var coef6_dec: i16[6] = [0, 0, 0, 0, 0, -32768];
+    kometa_codec::alac_predictor_fir_adapt(buf6_dec[..], 8, coef6_dec[..], 6, 0, 16);
+    expect(coef6_dec[5] == 32767, "order 6 dec wrap");
+
+    var buf6_inc:  i32[8] = [10, -1, 0, 0, 0, 0, 0, -1];
+    var coef6_inc: i16[6] = [0, 0, 0, 0, 0, 32767];
+    kometa_codec::alac_predictor_fir_adapt(buf6_inc[..], 8, coef6_inc[..], 6, 0, 16);
+    expect(coef6_inc[5] == -32768, "order 6 inc wrap");
+
+    // order == 4: warm-up sets buf[1] = 9 so val = top - buf[1] = 1 > 0 updates coefs[3].
+    var buf4_dec:  i32[6] = [10, -1, 0, 0, 0, 1];
+    var coef4_dec: i16[4] = [0, 0, 0, -32768];
+    kometa_codec::alac_predictor_fir_adapt(buf4_dec[..], 6, coef4_dec[..], 4, 0, 16);
+    expect(coef4_dec[3] == 32767, "order 4 dec wrap");
+
+    var buf4_inc:  i32[6] = [10, -1, 0, 0, 0, -1];
+    var coef4_inc: i16[4] = [0, 0, 0, 32767];
+    kometa_codec::alac_predictor_fir_adapt(buf4_inc[..], 6, coef4_inc[..], 4, 0, 16);
+    expect(coef4_inc[3] == -32768, "order 4 inc wrap");
+}
+
 fn main() {
     var dec = kometa_codec::AlacDecoder { .. };
     test_ffmpeg_vectors(dec);
     test_magic_cookie_unwrapping(dec);
     test_downmix_and_extended_depths(dec);
     test_corrupt_and_rollback(dec);
+    test_predictor_coef_wrap();
     print("codec alac tests ok\n");
 }

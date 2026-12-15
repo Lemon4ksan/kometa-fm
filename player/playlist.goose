@@ -381,6 +381,7 @@ fn playlist_trim_ws(src: const u8[:]) -> const u8[:] {
 
 fn playlist_parse_extinf(line: const u8[:]) -> u64, const u8[:] {
     // Strip "#EXTINF:" (8 bytes).
+    guard playlist_starts_with_ci(line, "#extinf:") else { return 0, ""; }
     let body = line[8..];
     var comma: i64 = -1;
     for i in body.len {

@@ -207,9 +207,25 @@ fn test_m3u_parse_and_roundtrip() {
     assert(q_rel.len == 1 && bytes_eq(q_rel.items[0].uri_slice(), "ok2.mp3"));
 }
 
+fn test_extinf_short_and_malformed() {
+    let d0, t0 = kometa::playlist_parse_extinf("");
+    assert(d0 == 0 && t0.len == 0);
+    let d1, t1 = kometa::playlist_parse_extinf("#EXT");
+    assert(d1 == 0 && t1.len == 0);
+    let d2, t2 = kometa::playlist_parse_extinf("#EXTINF");
+    assert(d2 == 0 && t2.len == 0);
+    let d3, t3 = kometa::playlist_parse_extinf("#EXTINF:");
+    assert(d3 == 0 && t3.len == 0);
+    let d4, t4 = kometa::playlist_parse_extinf("not_extinf_at_all");
+    assert(d4 == 0 && t4.len == 0);
+    let d5, t5 = kometa::playlist_parse_extinf("#extinf:12,Song");
+    assert(d5 == 12000 && bytes_eq(t5, "Song"));
+}
+
 fn main() {
     test_queue_and_repeat_modes();
     test_deterministic_shuffle();
     test_m3u_parse_and_roundtrip();
+    test_extinf_short_and_malformed();
     print("player playlist tests ok\n");
 }
