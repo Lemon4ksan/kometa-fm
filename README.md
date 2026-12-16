@@ -57,6 +57,36 @@ freestanding DSP (`wasm32`-clean) from OS audio shims, daemon IPC, and UI:
   ([`BENCHMARKS.md`](BENCHMARKS.md)), `goose-lit` regression suites, `ffmpeg`
   differential oracle, `wasm32` verifier, and fuzz harnesses.
 
+## Benchmarks
+
+Single-threaded decode throughput (`goose build -O2` via GCC 16.2.0 `-mno-avx`, zero heap allocations, zero `libm`, zero C shims, zero hand-written SIMD) compared against single-threaded `ffmpeg 9.0.2` (`-threads 1 -f null -`) on Intel Core i5-12400F / Windows 11 x86_64; differential oracle passes `107/107` cases in release and `--debug`:
+
+| Format | kometa (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg | Heap allocs |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `flac` | 1,482.7x RT | 130.78 MS/s | 628.3x RT | 236.0% | 0 |
+| `mp3_128k` | 1,381.8x RT | 121.88 MS/s | 491.3x RT | 281.2% | 0 |
+| `aac_adts_128k` | 2,157.1x RT | 190.26 MS/s | 776.0x RT | 278.0% | 0 |
+| `he_aac_sbr` | 1,951.1x RT | 93.65 MS/s | 1,562.2x RT | 124.9% | 0 |
+| `ogg_vorbis` | 1,407.7x RT | 124.15 MS/s | 636.9x RT | 221.0% | 0 |
+| `ogg_opus_celt` | 458.9x RT | 44.06 MS/s | 307.3x RT | 149.3% | 0 |
+| `ogg_opus_silk` | 1,727.3x RT | 82.91 MS/s | 640.4x RT | 269.7% | 0 |
+| `ogg_opus_51` | 165.4x RT | 47.64 MS/s | 162.4x RT | 101.9% | 0 |
+| `mp4_alac` | 504.7x RT | 44.51 MS/s | 304.4x RT | 165.8% | 0 |
+| `ac3` | 1,624.0x RT | 155.91 MS/s | 741.8x RT | 218.9% | 0 |
+| `eac3` | 2,102.5x RT | 201.84 MS/s | 715.4x RT | 293.9% | 0 |
+| `wavpack` | 577.0x RT | 50.89 MS/s | 350.1x RT | 164.8% | 0 |
+| `ape` | 795.3x RT | 70.15 MS/s | 802.3x RT | 99.1% | 0 |
+| `mpc_sv8` | 3,800.3x RT | 182.41 MS/s | 3,796.2x RT | 100.1% | 0 |
+| `wma_v2` | 2,705.5x RT | 238.63 MS/s | 805.8x RT | 335.8% | 0 |
+| `wma_pro` | 3,145.0x RT | 277.39 MS/s | 1,404.2x RT | 224.0% | 0 |
+| `wma_lossless` | 1,296.6x RT | 114.36 MS/s | 693.2x RT | 187.0% | 0 |
+| `dsd_dsf` | 1,443.5x RT | 127.32 MS/s | 372.2x RT | 387.8% | 0 |
+| `pipeline_mp4_aac` | 2,093.7x RT | 184.67 MS/s | 787.6x RT | 265.8% | 0 |
+
+Freestanding DSP throughput at 48 kHz (`0` heap allocs): `fft_wide_2048` 645.7x RT, `biquad_stereo` 2,586.5x RT, `compressor_stereo` 978.5x RT, `iir_filter` 1,945.8x RT.
+
+See [`BENCHMARKS.md`](BENCHMARKS.md) for all 38 format variants, DSP kernels, optimization notes, and reproduction commands.
+
 ## Quick start
 
 Prerequisites: Goose `v2026.5+`, `goose-lit`, GCC or Clang (on Windows via
