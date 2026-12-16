@@ -12,7 +12,7 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 import kometa from "..";
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 import kometa_daemon from "../daemon";
 
@@ -58,7 +58,7 @@ fn test_local_mmap_playback_and_seek() {
     write_test_wav_i16(wav_a[..], 48000, 48000, 12000);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir, kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir, audio::AudioBackend.Null));
     defer eng.shutdown();
 
     var open_cmd = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
@@ -87,7 +87,7 @@ fn test_generator_eq_and_limiter() {
     let dir = str(".lit/cache/daemon_eng_gen_", kometa_ipc::proc_pid());
     assert(kometa_daemon::storage_ensure_dirs(dir));
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir, kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir, audio::AudioBackend.Null));
     defer eng.shutdown();
 
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
@@ -135,7 +135,7 @@ fn test_dual_deck_equal_power_crossfade() {
     write_test_wav_i16(wav_b[..], 48000, 48000, 13000);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir, kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir, audio::AudioBackend.Null));
     defer eng.shutdown();
 
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd {
@@ -199,7 +199,7 @@ fn test_phase3_regressions() {
     assert(make_dir(".lit/cache"));
     assert(kometa_daemon::storage_ensure_dirs(dir[..]));
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     // Crossfade curve must survive SetCrossfade with sentinel u8=255
@@ -287,7 +287,7 @@ fn test_step1_reconnect_ssrf_and_trim() {
     let wav_s = str(dir[..], "/sil.wav");
     write_test_wav_i16(wav_s[..], 48000, 96000, 0);
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetSilenceTrim, arg_bool: true, .. }));
     var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
@@ -309,7 +309,7 @@ fn test_step2_probe_resume_and_gapless() {
 
     // 1. QueueAddUri auto-probes local WAV duration_ms and basename title without playing
     var eng1 = kometa_daemon::PlayerEngine { .. };
-    assert(eng1.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng1.init(dir[..], audio::AudioBackend.Null));
     var add_a = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueAddUri, .. };
     kometa_ipc::ipc_set_text16(add_a.text, add_a.text_len, wav_a[..]);
     assert(eng1.apply_cmd(add_a));
@@ -329,7 +329,7 @@ fn test_step2_probe_resume_and_gapless() {
 
     // 2. Startup resumes saved track paused at saved position
     var eng2 = kometa_daemon::PlayerEngine { .. };
-    assert(eng2.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng2.init(dir[..], audio::AudioBackend.Null));
     defer eng2.shutdown();
     var snap2 = kometa_ipc::DaemonStateSnapshot { .. };
     eng2.export_snapshot(snap2);
@@ -344,7 +344,7 @@ fn test_step2_probe_resume_and_gapless() {
     let wav_g1 = str(gdir[..], "/g1.wav");
     write_test_wav_i16(wav_g1[..], 48000, 24000, 2500);
     var eng3 = kometa_daemon::PlayerEngine { .. };
-    assert(eng3.init(gdir[..], kometa_audio::AudioBackend.Null));
+    assert(eng3.init(gdir[..], audio::AudioBackend.Null));
     defer eng3.shutdown();
     assert(eng3.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: 0, arg_u8: 2, .. }));
     var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
@@ -399,7 +399,7 @@ fn test_step3_dvr_clip_rec_and_cue_swap() {
     write_test_wav_i16(wav_b[..], 48000, 96000, 5500);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: 200, arg_u8: 0, .. }));
 
@@ -494,7 +494,7 @@ fn test_flac_4608_24bit_playback() {
     write_test_flac_4608_24bit(flac_path[..], 12);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     var oc = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
@@ -516,7 +516,7 @@ fn test_eq_mode_preserve_and_flatten() {
     let dir = str(".lit/cache/daemon_eq_pres_", kometa_ipc::proc_pid());
     assert(kometa_daemon::storage_ensure_dirs(dir[..]));
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     assert(eng.apply_apo_text("Preamp: -1.5 dB\nFilter 1: ON PK Fc 220 Hz Gain 5.0 dB Q 1.2\n", true));
@@ -651,7 +651,7 @@ fn test_utf8_cyrillic_and_em_dash_local_paths() {
     assert(dur_mp3 > 400 && title_mp3[..] == "HLEB - Чай, сахар.mp3");
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(base[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(base[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     var cmd_flac = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
@@ -919,7 +919,7 @@ fn test_stage2_mp4_reject_large_moov_and_downmix() {
     let aiff_51 = str(dir[..], "/surround51.aiff");
     write_test_aiff_51(aiff_51[..], 48000, 24000, 12000);
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     var open_51 = kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.QueueOpenUri, .. };
@@ -955,7 +955,7 @@ fn test_queue_revs_playlists_and_telemetry() {
     write_test_wav_i16(wav_path[..], 48000, 48000, 9000);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     var snap = kometa_ipc::DaemonStateSnapshot { .. };
@@ -1148,7 +1148,7 @@ fn test_repeat_gain_and_lufs_consistency() {
     write_test_sq_wav(wav_p[..], 44100, 44100 * 5, 22000, 2205);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     assert(eng.apply_cmd(kometa_ipc::DaemonCmd { kind: kometa_ipc::DaemonCmdKind.SetCrossfade, arg_i64: 500, arg_u8: 0, .. }));

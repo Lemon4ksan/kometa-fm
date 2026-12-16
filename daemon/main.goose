@@ -9,7 +9,7 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 import kometa from "..";
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 import kometa_daemon from ".";
 
@@ -27,7 +27,7 @@ fn parse_u16_arg(s: const u8[:]) -> u16, bool {
 fn main() {
     var req_port:     u16     = 0;
     var override_dir: u8[>..] = [];
-    var backend = kometa_audio::AudioBackend.Auto;
+    var backend = audio::AudioBackend.Auto;
 
     let argc = kometa_ipc::proc_arg_count();
     var av: u8[>..] = [];
@@ -50,9 +50,9 @@ fn main() {
             av.clear();
             kometa_ipc::proc_arg(i, av);
             if av[..] == "null" {
-                backend = kometa_audio::AudioBackend.Null;
+                backend = audio::AudioBackend.Null;
             } else if av[..] == "native" {
-                backend = kometa_audio::AudioBackend.OsNative;
+                backend = audio::AudioBackend.OsNative;
             }
         }
         i += 1;

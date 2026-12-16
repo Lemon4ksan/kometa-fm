@@ -12,7 +12,7 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 import kometa from "..";
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 import kometa_daemon from "../daemon";
 import kometa_ctl from "../ctl";
@@ -124,7 +124,7 @@ fn test_csrf_tokens_and_plugin_ws_auth() {
     assert(kometa_ipc::random_token_hex(plug_tok, 32) && plug_tok.len == 64);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
     var init_snap = kometa_ipc::DaemonStateSnapshot { .. };
     eng.export_snapshot(init_snap);
@@ -260,7 +260,7 @@ fn test_sources_api_secret_masking_and_plugin_ui_bridge() {
     assert(kometa_ipc::random_token_hex(plug_tok, 32));
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
     var init_snap = kometa_ipc::DaemonStateSnapshot { .. };
     eng.export_snapshot(init_snap);
@@ -421,7 +421,7 @@ fn test_policy_lockouts_smtc_and_capture_fallback() {
     drain_outbound_msgs(ign_cnt, ign_js);
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     // Seed local generator + DVR buffer so we can verify DVR is zeroed on external activation.
@@ -525,7 +525,7 @@ fn test_safe_playlist_new_and_adaptive_eq() {
     let dir = str(".lit/cache/daemon_pl_eq_", kometa_ipc::proc_pid());
     assert(kometa_daemon::storage_ensure_dirs(dir[..]));
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     // Queue safety: PlaylistNew & PlaylistNewPreserve do not clear active queue

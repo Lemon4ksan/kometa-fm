@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Non-blocking localhost HTTP/1.1 + RFC 6455 WebSocket hub thread.
-// NOTE: Strictly isolated from `engine.goose` / `ingest.goose` / `kometa_audio` so
+// NOTE: Strictly isolated from `engine.goose` / `ingest.goose` / `audio` so
 // `thread_fn hub_worker` never pulls in non-flat audio globals.
 namespace kometa_daemon;
 

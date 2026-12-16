@@ -11,7 +11,7 @@ import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 
 namespace net = wing_net;
@@ -44,12 +44,12 @@ fn test_thread_wing_and_audio_smoke() {
     let p = qget<SmokeHubPort>();
     assert(p.port > 0);
 
-    var sink = kometa_audio::AudioSink { .. };
-    let opened = sink.open(kometa_audio::AudioOutputConfig {
+    var sink = audio::AudioSink { .. };
+    let opened = sink.open(audio::AudioOutputConfig {
         sample_rate:   48000,
         channels:      2,
         buffer_frames: 2048,
-        backend:       kometa_audio::AudioBackend.Null,
+        backend:       audio::AudioBackend.Null,
     });
     assert(opened);
     sink.close();

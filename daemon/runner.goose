@@ -194,10 +194,10 @@ fn daemon_run_with_engine(
     eng:      PlayerEngine&,
     data_dir: const u8[:],
     port:     u16,
-    backend:  kometa_audio::AudioBackend,
+    backend:  audio::AudioBackend,
 ) -> bool {
     let _ = net::install_shutdown_signals();
-    if backend != kometa_audio::AudioBackend.Null {
+    if backend != audio::AudioBackend.Null {
         let _ = kometa_ipc::proc_boost_audio_priority();
     }
     var api_tok:  u8[..128] = [];
@@ -263,7 +263,7 @@ fn daemon_run_with_engine(
 fn daemon_run(
     data_dir: const u8[:],
     port:     u16,
-    backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
+    backend:  audio::AudioBackend = audio::AudioBackend.Auto,
 ) -> bool {
     return daemon_run_with_engine(g_daemon_eng, data_dir, port, backend);
 }

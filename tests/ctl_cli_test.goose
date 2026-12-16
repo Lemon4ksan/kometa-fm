@@ -11,7 +11,7 @@ import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 import kometa from "..";
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 import kometa_daemon from "../daemon";
 import kometa_ctl from "../ctl";
@@ -124,7 +124,7 @@ fn test_ctl_loopback_http() {
     assert(kometa_daemon::storage_ensure_dirs(dir[..]));
 
     var eng = kometa_daemon::PlayerEngine { .. };
-    assert(eng.init(dir[..], kometa_audio::AudioBackend.Null));
+    assert(eng.init(dir[..], audio::AudioBackend.Null));
     defer eng.shutdown();
 
     var init_snap = kometa_ipc::DaemonStateSnapshot { .. };

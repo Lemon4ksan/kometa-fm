@@ -37,20 +37,14 @@ freestanding codec/DSP suite, and pure-Goose Sans-IO media package built on
   [`player/stream_pipeline.goose`](file:///player/stream_pipeline.goose)
   (`AudioStreamPipeline`, `HlsPlaylistCursor`), `PlaylistQueue`, and
   `DeckSource`; excluded from `kometa_codec.build` and `kometa_dsp.build`.
-- `audio/` (`namespace kometa_audio`, `audio/kometa_audio.build`): Thin C11 OS
-  playback and capture boundary (`AudioBackend.Null` SPSC ring,
-  `AudioBackend.OsNative` via `audio/shim/audio_bridge.c`, endpoint/process
-  loopback `AudioCapture` via `audio/shim/capture_bridge.c`, `ring_buffer`, and
-  `mixer_bus`); excluded from `kometa.build`, `kometa_codec.build`, and
-  `kometa_dsp.build`.
 - `ipc/` (`namespace kometa_ipc`, `ipc/kometa_ipc.build`): Shared flat POD
   snapshots, route constants, `VIS1` codecs, process helpers
   (`ipc/shim/proc_bridge.c`), and `kometa_source_v1` plugin protocol codecs.
 - `daemon/` (`namespace kometa_daemon`, `daemon/kometa_daemon.build`): Headless
   `kometa-d` player daemon (dual-deck crossfade `engine`, `MmapFile` + HTTP/ICY/HLS
   `ingest`, 15-second rolling DVR PCM ring + WAV `dvr` recorder, localhost
-  HTTP/1.1 + WS `hub`, `smtc_sync` via `goose-smtc`, tags via `goose-etch`,
-  `sources` plugin host, `storage`, `runner`).
+  HTTP/1.1 + WS `hub`, OS audio via `goose-audio`, `smtc_sync` via `goose-smtc`,
+  tags via `goose-etch`, `sources` plugin host, `storage`, `runner`).
 - `tui/` (`namespace kometa_tui`, `tui/kometa_tui.build`): Loon studio deck
   (`kometa-tui`) with EQ APO + FFT view, MilkDrop/EEL + optional
   `libprojectM-4` (`tui/shim/projectm_bridge.c`) + sandboxed `.wasm`
@@ -79,13 +73,11 @@ Note: `server/` and `web/` are future roadmap items in
 - `player/` sits above `media/`, `codec/`, and `dsp/` (imported by
   `kometa.goose`), and must remain in `exclude` of `kometa_codec.build` and
   `kometa_dsp.build`.
-- `audio/` (`kometa_audio`) imports only `std`, `slice_pool`, and siblings plus
-  `audio/shim/*.c`, and must remain in `exclude` of `kometa*.build`.
 - `ipc/` (`kometa_ipc`) imports only `std`, `os`, `binary`, `json`, and
-  `ipc/shim/proc_bridge.c`; never import `kometa`, `kometa_audio`, or `wing`.
+  `ipc/shim/proc_bridge.c`; never import `kometa`, `audio`, or `wing`.
 - `daemon/`, `tui/`, `ctl/`, and `plugins/` sit above `kometa`, `kometa_ipc`,
-  and `wing` (plus `kometa_audio` and `smtc` in `daemon/`, `loon` and `gosling`
-  in `tui/`), and remain excluded from `kometa*.build`.
+  and `wing` (plus `audio` via `goose-audio` and `smtc` via `goose-smtc` in
+  `daemon/`, `loon` and `gosling` in `tui/`), and remain excluded from `kometa*.build`.
 - `tests/*_test.goose` imports `std` and target packages from `".."`.
 
 ## Goose-First Design Gate (mandatory before hot-path or data-structure work)

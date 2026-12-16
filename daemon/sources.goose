@@ -8,7 +8,7 @@ namespace kometa_daemon;
 import std;
 import os;
 import json;
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 
 const EXT_CAP_PCM_CAP:     i64 = 4096;
@@ -28,52 +28,52 @@ struct PluginSavedConfig {
 
 // Active external source plugin runtime state owned by `PlayerEngine`.
 struct ExtSourceRuntime {
-    active:          bool                       = false,
-    id:              u8[32]                     = [0; 32],
-    id_len:          u8                         = 0,
-    name:            u8[48]                     = [0; 48],
-    name_len:        u8                         = 0,
-    artist:          u8[96]                     = [0; 96],
-    artist_len:      u8                         = 0,
-    album:           u8[96]                     = [0; 96],
-    album_len:       u8                         = 0,
-    title:           u8[128]                    = [0; 128],
-    title_len:       u8                         = 0,
-    attrib_label:    u8[32]                     = [0; 32],
-    attrib_len:      u8                         = 0,
-    attrib_url:      u8[128]                    = [0; 128],
-    attrib_url_len:  u8                         = 0,
-    url:             u8[192]                    = [0; 192],
-    url_len:         u8                         = 0,
-    cover_url:       u8[192]                    = [0; 192],
-    cover_url_len:   u8                         = 0,
-    audio_badge:     u8[32]                     = [0; 32],
-    audio_badge_len: u8                         = 0,
-    device_name:     u8[64]                     = [0; 64],
-    device_name_len: u8                         = 0,
-    notice:          u8[128]                    = [0; 128],
-    notice_len:      u8                         = 0,
-    cap_dev_id:      u8[128]                    = [0; 128],
-    cap_dev_len:     u8                         = 0,
-    route_mode:      u8                         = 0,
-    connected:       bool                       = false,
-    logged_in:       bool                       = false,
-    is_active:       bool                       = false,
-    status:          u8                         = 0,
-    shuffle:         bool                       = false,
-    repeat:          u8                         = 0,
-    volume:          u8                         = 100,
-    pos_ms:          u64                        = 0,
-    sync_mono_ms:    u64                        = 0,
-    speed:           f32                        = 1.0,
-    dur_ms:          u64                        = 0,
-    actions_mask:    u16                        = 0,
-    policy:          kometa_ipc::SourcePolicy   = kometa_ipc::SourcePolicy { .. },
-    target_pid:      u64                        = 0,
-    proc_handle:     u64                        = 0,
-    cap:             kometa_audio::AudioCapture = kometa_audio::AudioCapture { .. },
-    slot_handle:     u64                        = 0,
-    drift_rate:      f64                        = 1.0,
+    active:          bool                     = false,
+    id:              u8[32]                   = [0; 32],
+    id_len:          u8                       = 0,
+    name:            u8[48]                   = [0; 48],
+    name_len:        u8                       = 0,
+    artist:          u8[96]                   = [0; 96],
+    artist_len:      u8                       = 0,
+    album:           u8[96]                   = [0; 96],
+    album_len:       u8                       = 0,
+    title:           u8[128]                  = [0; 128],
+    title_len:       u8                       = 0,
+    attrib_label:    u8[32]                   = [0; 32],
+    attrib_len:      u8                       = 0,
+    attrib_url:      u8[128]                  = [0; 128],
+    attrib_url_len:  u8                       = 0,
+    url:             u8[192]                  = [0; 192],
+    url_len:         u8                       = 0,
+    cover_url:       u8[192]                  = [0; 192],
+    cover_url_len:   u8                       = 0,
+    audio_badge:     u8[32]                   = [0; 32],
+    audio_badge_len: u8                       = 0,
+    device_name:     u8[64]                   = [0; 64],
+    device_name_len: u8                       = 0,
+    notice:          u8[128]                  = [0; 128],
+    notice_len:      u8                       = 0,
+    cap_dev_id:      u8[128]                  = [0; 128],
+    cap_dev_len:     u8                       = 0,
+    route_mode:      u8                       = 0,
+    connected:       bool                     = false,
+    logged_in:       bool                     = false,
+    is_active:       bool                     = false,
+    status:          u8                       = 0,
+    shuffle:         bool                     = false,
+    repeat:          u8                       = 0,
+    volume:          u8                       = 100,
+    pos_ms:          u64                      = 0,
+    sync_mono_ms:    u64                      = 0,
+    speed:           f32                      = 1.0,
+    dur_ms:          u64                      = 0,
+    actions_mask:    u16                      = 0,
+    policy:          kometa_ipc::SourcePolicy = kometa_ipc::SourcePolicy { .. },
+    target_pid:      u64                      = 0,
+    proc_handle:     u64                      = 0,
+    cap:             audio::AudioCapture      = audio::AudioCapture { .. },
+    slot_handle:     u64                      = 0,
+    drift_rate:      f64                      = 1.0,
 }
 
 // Top-level plugin registry and external queue owners (kept out of `PlayerEngine` stack frames).
@@ -689,10 +689,10 @@ fn sources_encode_audio_devices_json(
     rev:             u64 = 0,
 ) -> bool {
     out = kometa_ipc::DaemonAudioDevicesJson { rev: rev, .. };
-    var render_devs: kometa_audio::AudioDeviceEntry[32] = [kometa_audio::AudioDeviceEntry { .. }; 32];
-    var cap_devs:    kometa_audio::AudioDeviceEntry[32] = [kometa_audio::AudioDeviceEntry { .. }; 32];
-    let rn = clamp(kometa_audio::audio_enum_devices(kometa_audio::AudioDeviceFlow.Render, render_devs[..]), 0, 32);
-    let cn = clamp(kometa_audio::audio_enum_devices(kometa_audio::AudioDeviceFlow.Capture, cap_devs[..]), 0, 32);
+    var render_devs: audio::AudioDeviceEntry[32] = [audio::AudioDeviceEntry { .. }; 32];
+    var cap_devs:    audio::AudioDeviceEntry[32] = [audio::AudioDeviceEntry { .. }; 32];
+    let rn = clamp(audio::audio_enum_devices(audio::AudioDeviceFlow.Render, render_devs[..]), 0, 32);
+    let cn = clamp(audio::audio_enum_devices(audio::AudioDeviceFlow.Capture, cap_devs[..]), 0, 32);
 
     var buf: u8[>..] = [];
     buf.push('{');
@@ -701,7 +701,7 @@ fn sources_encode_audio_devices_json(
     kometa_ipc::json_kv_str(buf, true, "resolved_output_id", resolved_out_id);
     kometa_ipc::json_kv_bool(buf, true, "fallback_used", fallback_used);
 
-    fn append_dev_list(key: const u8[:], devs: const kometa_audio::AudioDeviceEntry[:], count: i64, flow_s: const u8[:]) {
+    fn append_dev_list(key: const u8[:], devs: const audio::AudioDeviceEntry[:], count: i64, flow_s: const u8[:]) {
         buf.push(',');
         json::format_key(buf, key);
         buf.push('[');

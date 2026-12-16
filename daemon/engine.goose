@@ -8,7 +8,7 @@ import std;
 import os;
 import etch from "github.com/Lemon4ksan/goose-etch@v0.1.0";
 import kometa from "..";
-import kometa_audio from "../audio";
+import audio from "github.com/Lemon4ksan/goose-audio@v0.1.0";
 import kometa_ipc from "../ipc";
 
 const ENGINE_SAMPLE_RATE:        u32 = 48000;
@@ -26,7 +26,7 @@ const ENGINE_SMTC_MAX_PROBE_CAP: i64 = 2097152;
 const ENGINE_SMTC_COVER_CAP:     i64 = 1048576;
 
 // Top-level MixerBus, PlaylistQueue, and decode/artwork scratch owners (Goose forbids nested `root struct` fields).
-var g_bus:               kometa_audio::MixerBus                        = kometa_audio::MixerBus { .. };
+var g_bus:               audio::MixerBus                               = audio::MixerBus { .. };
 var g_queue:             kometa::PlaylistQueue                         = kometa::PlaylistQueue { .. };
 var g_pump_pcm_raw:      f32[kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32] = [0.0; kometa_codec::AUDIO_DECODE_CHUNK_MIN_F32];
 var g_smtc_probe_buf:    u8[>..]                                       = [];
@@ -304,7 +304,7 @@ fn deck_slot_ensure_mixer(slot: DeckSlot&, cfg: const DaemonConfig&, playing: bo
     slot.lufs_gain = 1.0;
 
     let rate = if cfg.pitch_preserve { 1.0 } else { cfg.playback_rate };
-    let h = g_bus.slot_open(kometa_audio::MixerSlotConfig {
+    let h = g_bus.slot_open(audio::MixerSlotConfig {
         sample_rate:   sr,
         channels:      2,
         ring_frames:   ENGINE_SLOT_RING_FRAMES,
@@ -520,7 +520,7 @@ fn deck_slot_position_ms(slot: const DeckSlot&) -> u64 {
 struct PlayerEngine {
     deck_a:              DeckSlot                       = DeckSlot { .. },
     deck_b:              DeckSlot                       = DeckSlot { .. },
-    sink:                kometa_audio::AudioSink        = kometa_audio::AudioSink { .. },
+    sink:                audio::AudioSink               = audio::AudioSink { .. },
     eq:                  kometa_dsp::EqualizerRack      = kometa_dsp::EqualizerRack { .. },
     limiter:             kometa_dsp::CompressorStereo   = kometa_dsp::CompressorStereo { .. },
     vis:                 kometa_dsp::VisualizerEngine   = kometa_dsp::VisualizerEngine { .. },
@@ -557,7 +557,7 @@ struct PlayerEngine {
     limiter_active:      bool                           = false,
     initialized:         bool                           = false,
     ext:                 ExtSourceRuntime               = ExtSourceRuntime { .. },
-    audio_backend:       kometa_audio::AudioBackend     = kometa_audio::AudioBackend.Auto,
+    audio_backend:       audio::AudioBackend            = audio::AudioBackend.Auto,
     out_dev_id:          u8[128]                        = [0; 128],
     out_dev_id_len:      u8                             = 0,
     out_dev_fallback:    bool                           = false,
@@ -593,7 +593,7 @@ fn engine_capture_pos(eng: PlayerEngine&) {
 }
 
 fn engine_open_output_sink(eng: PlayerEngine&, req_dev_id: const u8[:]) -> bool {
-    let out_cfg = kometa_audio::AudioOutputConfig {
+    let out_cfg = audio::AudioOutputConfig {
         sample_rate:   ENGINE_SAMPLE_RATE,
         channels:      2,
         buffer_frames: ENGINE_SINK_BUF_FRAMES,
@@ -667,7 +667,7 @@ fn engine_probe_local_tags(eng: PlayerEngine&, uri: const u8[:]) {
 fn init(
     eng:      PlayerEngine&,
     data_dir: const u8[:],
-    backend:  kometa_audio::AudioBackend = kometa_audio::AudioBackend.Auto,
+    backend:  audio::AudioBackend = audio::AudioBackend.Auto,
 ) -> bool {
     dvr_reset(eng.dvr);
     eng.ext = ExtSourceRuntime { .. };
@@ -687,12 +687,12 @@ fn init(
     sources_discover_all(data_dir);
 
     g_bus.close();
-    let bus_ok = g_bus.init(kometa_audio::MixerBusConfig {
+    let bus_ok = g_bus.init(audio::MixerBusConfig {
         sample_rate:         ENGINE_SAMPLE_RATE,
         max_slots:           4,
         default_ring_frames: ENGINE_SLOT_RING_FRAMES,
         master_gain:         clamp(eng.cfg.volume, 0.0, 2.0) as f32,
-        clip_mode:           kometa_audio::BusClipMode.HardClamp,
+        clip_mode:           audio::BusClipMode.HardClamp,
     });
     guard bus_ok else { return false; }
 
@@ -1104,7 +1104,7 @@ fn engine_setup_ext_capture(eng: PlayerEngine&) {
     let cap_dev = kometa_ipc::ipc_text(eng.ext.cap_dev_id, eng.ext.cap_dev_len);
     if cap_dev.len > 0 {
         if eng.ext.cap.open_endpoint(cap_dev) {
-            let h = g_bus.slot_open(kometa_audio::MixerSlotConfig {
+            let h = g_bus.slot_open(audio::MixerSlotConfig {
                 sample_rate:   ENGINE_SAMPLE_RATE,
                 channels:      2,
                 ring_frames:   ENGINE_SLOT_RING_FRAMES,
@@ -1123,7 +1123,7 @@ fn engine_setup_ext_capture(eng: PlayerEngine&) {
             }
             eng.ext.cap.close();
             vc_reason.append("Live mixer slot unavailable");
-        } else if eng.ext.cap.status == kometa_audio::CaptureStatus.FeedbackBlocked {
+        } else if eng.ext.cap.status == audio::CaptureStatus.FeedbackBlocked {
             vc_reason.append("Virtual cable blocked (feedback loop)");
         } else {
             vc_reason.append("Virtual cable unavailable");
@@ -1601,7 +1601,7 @@ fn step_tick(eng: PlayerEngine&, dt_ms: i64, out_changed: bool&) -> i64 {
     let should_mix_out = (!eng.ext.active || ext_has_audio) && ((eng.playing && !eng.paused) || (ext_queued && !eng.paused));
 
     var total_out: i64 = 0;
-    if eng.sink.active_backend == kometa_audio::AudioBackend.Null {
+    if eng.sink.active_backend == audio::AudioBackend.Null {
         let want_fr = clamp((ENGINE_SAMPLE_RATE * max(1, dt_ms)) / 1000, 128, 2048);
         let sink_free = eng.sink.available_write();
         let max_fr = min(want_fr, sink_free);

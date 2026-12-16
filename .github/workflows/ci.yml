@@ -104,8 +104,6 @@ jobs:
             EXTRA_FLAGS="-D_POSIX_C_SOURCE=200809L"
           fi
           for src in \
-            audio/shim/audio_bridge.c \
-            audio/shim/capture_bridge.c \
             ipc/shim/proc_bridge.c \
             tui/shim/cover_bridge.c \
             tui/shim/projectm_bridge.c \

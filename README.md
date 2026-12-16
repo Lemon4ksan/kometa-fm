@@ -35,19 +35,14 @@ freestanding DSP (`wasm32`-clean) from OS audio shims, daemon IPC, and UI:
   native CPUs and `wasm32`.
 - `player/` (`namespace kometa`): Sans-IO `AudioStreamPipeline`, `PlaylistQueue`
   (`.m3u`/`.m3u8`), and `DeckSource` random-access file prober/seeker.
-- `audio/` (`namespace kometa_audio`): Thin C11 OS playback and capture boundary
-  (`AudioBackend.Null` SPSC ring, `AudioBackend.OsNative` dynamic OS loader via
-  `audio/shim/audio_bridge.c`, endpoint & process loopback `AudioCapture` via
-  `audio/shim/capture_bridge.c`, and multi-source `MixerBus` with Hermite
-  resampling).
 - `ipc/` (`namespace kometa_ipc`): Shared flat POD structs, `VIS1` telemetry
   codecs, loopback HTTP/WS constants, process helpers (`ipc/shim/proc_bridge.c`),
   and `kometa_source_v1` external plugin protocol/manifest codecs.
 - `daemon/` (`namespace kometa_daemon`): Headless `kometa-d` player daemon with
   dual-deck crossfade engine, HTTP/ICY/HLS ingest, 15-second rolling DVR PCM
-  ring and WAV recorder, localhost HTTP/1.1 + WebSocket control hub, OS media
-  transport sync (`goose-smtc`), metadata tag reading (`goose-etch`), and
-  external source plugin hosting.
+  ring and WAV recorder, localhost HTTP/1.1 + WebSocket control hub, OS audio
+  output/capture (`goose-audio`), OS media transport sync (`goose-smtc`),
+  metadata tag reading (`goose-etch`), and external source plugin hosting.
 - `tui/` (`namespace kometa_tui`): Loon studio deck (`kometa-tui`) featuring
   Equalizer APO + FFT analysis, MilkDrop/EEL + optional `libprojectM-4` +
   sandboxed `.wasm` (`gosling`) visualizers, Queue/Playlists, Focus view,
