@@ -42,6 +42,8 @@ jobs:
         run: ruff check tools/
       - name: Check SPDX license headers
         run: python tools/licensing.py --check
+      - name: Check logbook annotations and docs/internals.md
+        run: python tools/logbook.py --check
       - name: Check Goose formatting
         run: goose format --check .
       - name: Generate Loon platform file and warm package cache

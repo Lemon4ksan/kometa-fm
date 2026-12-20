@@ -56,6 +56,8 @@ typedef struct {
 _Static_assert(sizeof(SoloistRo) == 16, "SoloistRo must match Goose slice ABI");
 _Static_assert(sizeof(SoloistMut) == 16, "SoloistMut must match Goose mut slice ABI");
 
+// Defense(secret-scrub): wipes API keys and command buffers through a volatile byte pointer.
+// Cost: optimizing compilers eliminate plain memset() calls on stack buffers before return.
 static void k_scrub_mem(void *ptr, size_t n) {
     if (!ptr || n == 0) {
         return;
@@ -231,6 +233,8 @@ int64_t soloist_native_validate_path(SoloistRo path, SoloistMut out_canon) {
     if (!k_cstr(path, c_path, sizeof(c_path)) || c_path[0] == '\0') {
         return -1;
     }
+    // Defense(path-traversal): rejects `..` segments before opening or resolving the plugin binary.
+    // Cost: relative traversal escapes the expected plugin directory prior to canonicalization.
     if (k_has_dotdot_segment_utf8(c_path, (size_t)path.len)) {
         return -2;
     }
@@ -329,6 +333,8 @@ int64_t soloist_native_validate_path(SoloistRo path, SoloistMut out_canon) {
     if (strcmp(base, "soloist") != 0) {
         return -5;
     }
+    // Defense(bounds-copy): refuses canonical paths larger than the caller output slice before memcpy.
+    // Cost: writing past out_canon.len corrupts caller stack memory on long resolved paths.
     if (!out_canon.data || out_canon.len < (int64_t)rlen) {
         return -6;
     }
@@ -525,6 +531,8 @@ int32_t soloist_native_spawn(
         return -4;
     }
 
+    // Defense(job-containment): assigns the suspended child to its kill-on-close Job before resuming.
+    // Cost: crashing or killing the host leaves an unsupervised soloist child running on Windows.
     if (!AssignProcessToJobObject(hJob, pi.hProcess)) {
         TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hThread);
@@ -551,6 +559,8 @@ int32_t soloist_native_spawn(
         free(ch);
         return -3;
     }
+    // Defense(fd-leak): sets FD_CLOEXEC and O_NONBLOCK so reads never stall and forks drop pipe fds.
+    // Cost: blocking reads stall daemon event ticks or hang EOF after child exit.
     (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
     int fl = fcntl(pfd[0], F_GETFL, 0);

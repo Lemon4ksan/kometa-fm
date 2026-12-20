@@ -8,7 +8,6 @@ namespace kometa_tui;
 import std;
 import os;
 import loon from "nicodes/loon@v0.7.1";
-import kometa from "..";
 import kometa_ipc from "../ipc";
 
 // Kept in `views_queue.goose` so `tui/client.goose`'s `thread_fn tui_ws_worker` stays isolated.

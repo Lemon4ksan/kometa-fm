@@ -175,6 +175,12 @@ clutch-doctor:
 clutch-doctor:
     $clutch = (Get-Command clutch.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source); if (-not $clutch -and (Test-Path 'C:\dev\tools\bin\clutch.exe')) { $clutch = 'C:\dev\tools\bin\clutch.exe' }; if (-not $clutch) { throw 'clutch.exe not found on PATH or C:\dev\tools\bin\clutch.exe' }; & $clutch doctor
 
+logbook:
+    python tools/logbook.py
+
+logbook-check:
+    python tools/logbook.py --check
+
 license-check:
     python tools/licensing.py --check
 

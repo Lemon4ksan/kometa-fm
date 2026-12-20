@@ -191,6 +191,8 @@ fn hub_trim_ows(s: const u8[:]) -> const u8[:] {
     return s[lo..hi];
 }
 
+// Defense(timing-oracle): compares API and bearer tokens via XOR accumulation without early exit.
+// Cost: short-circuit byte comparison leaks token prefix length over loopback latency.
 fn hub_const_time_eq(a: const u8[:], b: const u8[:]) -> bool {
     if a.len == 0 || a.len != b.len { return false; }
     var diff: u8 = 0;
@@ -242,6 +244,8 @@ fn hub_is_loopback_host(host_raw: const u8[:], bound_port: u16) -> bool {
     return true;
 }
 
+// Defense(CSRF-loopback): requires one loopback Host, zero Origin headers, and same-origin Fetch-Site.
+// Cost: browser pages on arbitrary origins can invoke mutating daemon control endpoints.
 fn hub_check_loopback_csrf(head: const u8[:], bound_port: u16) -> bool {
     let host_v, host_cnt = rt::find_http1_header_counted(head, "Host");
     guard host_cnt == 1 && hub_is_loopback_host(host_v, bound_port) else { return false; }
@@ -1059,6 +1063,8 @@ fn hub_pump_conn(
     sub_changed:     bool&,
 ) {
     guard c.kind != HubConnKind.Free && c.fd > 0 else { return; }
+    // Defense(slowloris-timeout): closes HTTP config requests waiting longer than HUB_CFG_WAIT_MS.
+    // Cost: stalled config saves pin a HUB_MAX_CONNS slot and block new local clients.
     if c.kind == HubConnKind.Http && c.pending_cfg_req_id != 0 {
         let now_ms = max(0, clock_ns() / 1_000_000);
         if now_ms - c.pending_cfg_start_ms >= HUB_CFG_WAIT_MS {
@@ -1068,6 +1074,8 @@ fn hub_pump_conn(
         return;
     }
     for _ in 4 {
+        // Invariant(rx-bound): drops connections when rx_buf fills to HUB_RX_CAP instead of growing.
+        // Cost: oversized frames or stalled parsers exhaust memory or freeze the hub loop.
         let room = HUB_RX_CAP - c.rx_len;
         if room <= 0 {
             if c.sub_vis { sub_changed = true; }

@@ -7,7 +7,7 @@
   ID3v2 writer, Ogg RFC 3533 page scanner, ISO BMFF MP4/fMP4 demuxer,
   WebM/Matroska EBML demuxer, ASF parser, and `tags` over `goose-etch`.
 - `codec/` freestanding pure-Goose decoders (`wasm32`-clean, zero heap, zero
-  `libm`): 38 format variants across WAV/PCM, MS/IMA ADPCM, AIFF/AIFC,
+  `libm`): 37 format variants across WAV/PCM, MS/IMA ADPCM, AIFF/AIFC,
   DSD64/128, FLAC, Ogg FLAC, ALAC, MP3, AAC-LC 5.1 & HE-AAC SBR/PS, Ogg Vorbis
   I, Ogg Opus (CELT/SILK), AC-3/E-AC-3, WavPack, APE, Musepack, and WMA
   (v1/v2/Pro/Lossless), plus MIME probing and `AudioDecoder` facade.
@@ -22,10 +22,10 @@
 
 ## Phase 2: Local daemon, TUI studio deck, and plugins (Implemented)
 
-- `audio/`: `AudioBackend.Null` SPSC ring, `AudioBackend.OsNative` dynamic OS
-  playback (`audio_bridge.c` for WASAPI/WinMM/AudioQueue/Pulse/ALSA), lock-free
-  `AudioCapture` endpoint and process loopback (`capture_bridge.c`), and
-  multi-source `MixerBus` with Hermite resampling.
+- External `github.com/Lemon4ksan/goose-audio@v0.1.0`: `AudioBackend.Null` SPSC
+  ring, `AudioBackend.OsNative` dynamic OS playback (WASAPI/WinMM/AudioQueue/Pulse/ALSA),
+  lock-free `AudioCapture` endpoint and process loopback, and multi-source
+  `MixerBus` with Hermite resampling (extracted out of `kometa-fm`).
 - `ipc/` and `daemon/` (`kometa-d`): dual-deck equal-power crossfade engine,
   `MmapFile` + HTTP/ICY/HLS ingest, 15-second rolling DVR PCM ring and WAV
   recorder/clip saver, localhost HTTP/1.1 + WebSocket control hub, OS media
@@ -41,11 +41,15 @@
 
 ## Phase 3: Multi-listener `server/` relay and `goose-edge` (Future)
 
+- `relay/` (`namespace kometa_relay`, sidecar `relay/kometa_relay.build`): pure
+  zero-global streaming relay slice with SSRF Redirect Fence, HLS Sequence
+  Anchor, and seeded simulator (`relay/sim.goose`).
 - `server/` directory (planned, not yet implemented): dual-session upstream
-  ingest (`session.unlimited_response_stream`, legacy Icecast TLS 1.2 + modern
-  `PureGoose` CDN resolver), 1-writer / N-reader 60-minute `PageRingBuffer`
-  RAM DVR, HTTP/1.1 streaming fan-out, and WebSocket `TopicTree` `now_playing`
-  pub/sub.
+  ingest (`unlimited_response_stream`, planned split TLS 1.2 + CDN resolver
+  sessions), planned 1-writer / N-reader 60-minute `PageRingBuffer` RAM DVR
+  (external/not yet wired in `kometa-fm`), HTTP/1.1 streaming fan-out, and
+  planned WebSocket `now_playing` pub/sub topic (only the TUI renderer
+  `tui_draw_now_playing_card` exists today).
 - Fronted by `goose-edge` for ACME, HTTP/2, HTTP/3, and QUIC connection
   migration.
 - Frame-exact ID3v2 clip export endpoint (`/api/v1/stations/{slug}/clip`),

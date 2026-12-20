@@ -24,7 +24,7 @@ freestanding codec/DSP suite, and pure-Goose Sans-IO media package built on
   [`media/webm.goose`](file:///media/webm.goose), `asf`, and `tags` over
   `goose-etch`).
 - `codec/` (`namespace kometa_codec`): Freestanding pure-Goose audio decoders
-  with zero `libm` and zero heap allocations (38 format variants across WAV/PCM,
+  with zero `libm` and zero heap allocations (37 format variants across WAV/PCM,
   ADPCM, AIFF/AIFC, DSD64/128, FLAC, Ogg FLAC, ALAC, MP3, AAC-LC 5.1 & HE-AAC
   SBR/PS, Ogg Vorbis I, Ogg Opus CELT/SILK, AC-3/E-AC-3, WavPack, APE,
   Musepack, and WMA v1/v2/Pro/Lossless), `mime.goose`, and unified
@@ -54,7 +54,9 @@ freestanding codec/DSP suite, and pure-Goose Sans-IO media package built on
   HTTP controller (`kometa-ctl`).
 - `plugins/` (`plugins/sources/soloist`): External source plugins
   (`kometa-soloist` `kometa_source_v1` Spotify Connect bridge +
-  `shim/soloist_proc.c`).
+  `plugins/sources/soloist/shim/soloist_proc.c`).
+- `relay/` (`namespace kometa_relay`, `relay/kometa_relay.build`): Pure-Goose
+  zero-global streaming relay vertical slice (excluded from `kometa*.build`).
 - `cli/` ([`cli/main.goose`](file:///cli/main.goose)): Standalone `kometa-fm`
   CLI (`version`, `help`, `probe`, `verify-flac`).
 - `benches/` & [`BENCHMARKS.md`](file:///BENCHMARKS.md), `tests/`, `tools/`
@@ -137,7 +139,7 @@ questions:
   UFCS via ADL in the receiver's namespace. Keep module prefixes only on
   constants, factory constructors (`icy_init`, `m3u8_open`, `biquad_design`,
   `lufs_init`, `wav_init`), and free functions taking raw slices or scalars
-  (`flac_crc8`, `ogg_crc32`, `cp1251_decode`, `dsp_sqrt`, `codec_detect_format`).
+  (`flac_crc8`, `ogg_crc32`, `cp1251_decode_to_utf8`, `dsp_sqrt`, `codec_detect_format`).
 - **Zero `import ... as ...`**: Use file-local namespace aliases
   (`namespace core = wing_core;`).
 - **`print` spacing in LIT tests**: `print(a, b)` concatenates without spaces;

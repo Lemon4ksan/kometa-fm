@@ -4,4 +4,4 @@
 // kometa_codec freestanding pure-Goose audio codec package build sidecar.
 c_flags_cc = ["-mstackrealign"];
 c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,33554432"];
-exclude = ["scratch", "vendor", "tools", "docs", "web", "cli", "tests", "media", "dsp", "server", "player", "daemon", "ctl", "tui", "plugins"];
+exclude = ["scratch", "vendor", "tools", "docs", "web", "cli", "tests", "media", "dsp", "server", "player", "daemon", "ctl", "tui", "plugins", "relay"];

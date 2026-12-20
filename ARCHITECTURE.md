@@ -1,7 +1,7 @@
 # kometa-fm architecture
 
 `kometa-fm` is a zero-allocation audio player stack and reusable pure-Goose
-media/codec/DSP library. Its layering keeps the core parsers, 38-variant codec
+media/codec/DSP library. Its layering keeps the core parsers, 37-variant codec
 suite, and DSP kernels free of heap allocations, `libm`, sockets, and mandatory
 external runtime binaries such as FFmpeg.
 
@@ -45,20 +45,15 @@ external runtime binaries such as FFmpeg.
      `PlaylistQueue`.
    - `deck_source.goose`: Chunked random-access file prober, duration resolver,
      and seek planner.
-5. `audio/` (`namespace kometa_audio`, `audio/kometa_audio.build`):
-   Thin C11 OS audio boundary excluded from `kometa*.build` so core/codec/DSP
-   packages remain C-free:
-   - `kometa_audio.goose` + `shim/audio_bridge.c`: `AudioBackend.Null` SPSC
-     ring and `AudioBackend.OsNative` dynamic OS loader (WASAPI, WinMM,
-     CoreAudio AudioQueue, PulseAudio, ALSA) with zero link-time SDK deps.
-   - `kometa_audio.goose` + `shim/capture_bridge.c`: Lock-free `AudioCapture`
-     for OS endpoint capture and Windows WASAPI process loopback (plus
-     PulseAudio and AudioQueue backends).
-   - `ring_buffer.goose` and `mixer_bus.goose`: SPSC ring buffers and
-     multi-source `MixerBus` with Hermite resampling.
+5. External `github.com/Lemon4ksan/goose-audio@v0.1.0` (`namespace audio`):
+   Extracted out of this repository into a standalone dependency so core, codec,
+   and DSP packages remain C-free. Provides `AudioBackend.Null` SPSC ring,
+   `AudioBackend.OsNative` playback (WASAPI, WinMM, CoreAudio AudioQueue,
+   PulseAudio, ALSA), `AudioCapture`, `ring_buffer`, and `MixerBus` with Hermite
+   resampling.
 6. `ipc/` (`namespace kometa_ipc`, `ipc/kometa_ipc.build`):
    Shared flat POD snapshots, `/api/v1/*` and `/ws*` route constants, `VIS1`
-   telemetry codecs, process spawn/arg helpers (`shim/proc_bridge.c`), and
+   telemetry codecs, process spawn/arg helpers (`ipc/shim/proc_bridge.c`), and
    `kometa_source_v1` external plugin manifest/JSON wire codecs.
 7. `daemon/` (`namespace kometa_daemon`, `kometa-d`):
    Headless background player daemon structured around two isolated domains:
@@ -70,7 +65,7 @@ external runtime binaries such as FFmpeg.
      external source plugin host + capture routing, `goose-smtc` OS media
      transport sync, and `goose-etch` tag extraction.
    - Hub worker thread (`hub.goose`): Strictly isolated from `engine.goose` and
-     `kometa_audio` so thread workers never pull in non-flat audio globals;
+     `goose-audio` (`audio`) so thread workers never pull in non-flat audio globals;
      serves localhost `127.0.0.1` HTTP/1.1 routes and RFC 6455 WebSocket topics
      (`state`, `vis`, `plugin_ui`, `/ws/plugin`).
 8. `tui/` (`namespace kometa_tui`, `kometa-tui`), `ctl/` (`kometa-ctl`),
@@ -78,34 +73,41 @@ external runtime binaries such as FFmpeg.
    - `tui/`: Loon studio deck connecting to `kometa-d` over loopback HTTP/WS
      with EQ APO + FFT view (`views_eq`), Visualizer deck (`views_vis`:
      built-in MilkDrop preset/EEL renderer, optional `libprojectM-4` C11 bridge
-     in `shim/projectm_bridge.c`, and sandboxed `.wasm` `kometa_vis_v1` plugins
+     in `tui/shim/projectm_bridge.c`, and sandboxed `.wasm` `kometa_vis_v1` plugins
      via `gosling`), Queue/Playlists (`views_queue`), Focus expanded cover view
      (`views_focus`), Sources (`views_sources`), and cover art decoding via
-     `goose-etch` + C11 bridge (`shim/cover_bridge.c`).
+     `goose-etch` + C11 bridge (`tui/shim/cover_bridge.c`).
    - `ctl/`: One-shot loopback HTTP controller (`kometa-ctl`).
    - `plugins/sources/soloist`: `kometa-soloist` external source plugin
-     implementing `kometa_source_v1` for Spotify Connect (`shim/soloist_proc.c`).
+     implementing `kometa_source_v1` for Spotify Connect (`plugins/sources/soloist/shim/soloist_proc.c`).
    - `cli/`: Standalone `kometa-fm` binary (`version`, `help`, `probe`,
      `verify-flac`).
+9. `relay/` (`namespace kometa_relay`, `relay/kometa_relay.build`):
+   Standalone pure-Goose vertical slice sitting beside `kometa`/`daemon` with
+   zero mutable globals, zero `goose-wing` dependency, and a seeded simulator
+   (`relay/sim.goose`). See [docs/architecture.md](docs/architecture.md).
 
 ## Ingest and `goose-wing` streaming constraints
 
 HTTP/ICY/HLS stream ingest in `daemon/ingest.goose` accounts for real-world
 radio server behavior on top of `goose-wing`:
 
-1. Legacy SHOUTcast v1 (`ICY 200 OK`) status lines: normalized without patching
-   core RFC 9112 parsers via `allow_icy_status_line` or transport-level
-   handling.
-2. Unbounded 24/7 response bodies: `session.unlimited_response_stream = true`
+1. Legacy SHOUTcast v1 (`ICY 200 OK`) status lines: parsed directly by
+   `ingest_parse_http_head` in `daemon/ingest.goose` on plain TCP sockets rather
+   than relying on `goose-wing` HTTP/1.1 parsing (`allow_icy_status_line` is a
+   planned external option not referenced in `kometa-fm`).
+2. Unbounded 24/7 response bodies: `cfg.unlimited_response_stream = true`
    prevents `open_response_stream` from truncating live streams.
-3. Split TLS profiles: legacy Icecast 2.4 (`SystemOpenSsl` / `SystemSchannel`
-   with `TlsMinVersion.Tls12`) is kept separate from `PureGoose` custom
-   `ClientProfile` sessions.
-4. SSRF boundary discipline: `wing_security::SsrfGuardPolicy` keeps
-   `deny_local_network: true` for untrusted URLs unless explicitly overridden by
-   trusted configuration.
+3. TLS floor: `daemon/ingest.goose` sets `tls_min_version: tls::TlsMinVersion.Tls12`.
+   Separate `SystemOpenSsl`/`SystemSchannel` vs `PureGoose` custom `ClientProfile`
+   session pools are planned for future multi-listener ingest and are not yet
+   defined in `kometa-fm`.
+4. SSRF boundary discipline: `daemon/ingest.goose` configures
+   `allow_loopback_ssrf` explicitly per request origin and blocks local hosts on
+   redirects (`wing_security::SsrfGuardPolicy` with `deny_local_network` is
+   external to `kometa-fm`).
 
-Future multi-listener relay components (`server/` on `wing_core::PageRingBuffer`
-behind `goose-edge`, and `web/` browser deck) are tracked in
-[ROADMAP.md](ROADMAP.md) and are not yet implemented directories in this
-repository.
+Future multi-listener relay components (`server/` on planned external
+`wing_core::PageRingBuffer` behind `goose-edge`, and `web/` browser deck) are
+tracked in [ROADMAP.md](ROADMAP.md) and are not yet implemented directories in
+this repository.

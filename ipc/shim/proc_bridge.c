@@ -76,6 +76,8 @@ typedef struct {
 _Static_assert(sizeof(KometaIpcRo) == 16, "KometaIpcRo must match Goose slice ABI");
 _Static_assert(sizeof(KometaIpcMut) == 16, "KometaIpcMut must match Goose mut slice ABI");
 
+// Defense(embedded-nul): rejects Goose slices containing NUL bytes or exceeding cap before C calls.
+// Cost: embedded NUL truncates paths and command arguments passed to OS syscalls.
 static int k_ipc_cstr(KometaIpcRo s, char *dst, size_t cap) {
     if (s.len < 0 || (size_t)s.len >= cap) {
         return 0;
@@ -143,6 +145,8 @@ static int k_append_utf8_quoted(wchar_t *buf, size_t cap, size_t *pos, const cha
         return 0;
     }
     MultiByteToWideChar(CP_UTF8, 0, utf8, -1, tmp, wlen);
+    // Defense(bounds-escape): checks remaining UTF-16 space before escaping quotes and always frees tmp.
+    // Cost: long argv strings overflow cmdline or leak the temporary conversion buffer on early exit.
     for (int i = 0; i < wlen - 1; i++) {
         if (*pos + 3 >= cap) {
             free(tmp);
@@ -2000,6 +2004,8 @@ uint64_t kometa_proc_spawn_supervised(
         free(sp);
         return 0;
     }
+    // Defense(fd-leak): marks both pipe ends FD_CLOEXEC so unrelated forks never keep the log pipe open.
+    // Cost: parent log readers hang waiting for EOF after the supervised child process exits.
     (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
     (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
     int devnull = open("/dev/null", O_RDONLY);
@@ -2021,6 +2027,8 @@ uint64_t kometa_proc_spawn_supervised(
 #ifdef __linux__
         (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
 #endif
+        // Quirk(POSIX-fork-race): exits immediately if the parent died between fork() and prctl().
+        // Cost: orphaned plugin child runs indefinitely with no parent to send SIGTERM.
         if (getppid() != parent_pid) {
             _exit(127);
         }
