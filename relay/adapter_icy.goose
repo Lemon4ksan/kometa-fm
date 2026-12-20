@@ -92,8 +92,9 @@ fn relay_icy_feed(
 
     let base_off = clamp(chunk_span.off as i64, 0, buf.len);
     let view = chunk_span.slice(buf);
+    let view_len = view.len;
     var pos: i64 = 0;
-    while pos < view.len {
+    while pos < view_len {
         let consumed, ev = ad.demux.step(view[pos..]);
         match ev {
             Audio a => {

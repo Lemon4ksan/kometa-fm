@@ -29,6 +29,14 @@ inline fn relay_m3u8_span(base_off: u32, sp: kometa::M3u8Span, body_len: i64) ->
     };
 }
 
+struct M3u8ScanAcc {
+    best_var_span: ByteSpan = ByteSpan { .. },
+    best_bw:       u64      = 0,
+    has_var:       bool     = false,
+    init_span:     ByteSpan = ByteSpan { .. },
+    saw_segment:   bool     = false,
+}
+
 // Parses an HLS playlist slice via `kometa::m3u8_open` and emits deduplicated
 // `FetchSegment`, redirect `ConnectHttp`, `BlockRedirect`, `WaitUntil`, or `FailDeck` effects.
 fn relay_dispatch_m3u8_playlist(
@@ -54,11 +62,7 @@ fn relay_dispatch_m3u8_playlist(
         return count;
     }
 
-    var best_var_span = ByteSpan { .. };
-    var best_bw: u64 = 0;
-    var has_var = false;
-    var init_span = st.decks[d_idx].init_map_span;
-    var saw_segment = false;
+    var acc = M3u8ScanAcc { init_span: st.decks[d_idx].init_map_span, .. };
 
     loop {
         let item = cur.next(body);
@@ -80,18 +84,18 @@ fn relay_dispatch_m3u8_playlist(
                         return count;
                     }
                 }
-                init_span = relay_m3u8_span(base_off, m.map.uri, body.len);
-                st.decks[d_idx].init_map_span = init_span;
+                acc.init_span = relay_m3u8_span(base_off, m.map.uri, body.len);
+                st.decks[d_idx].init_map_span = acc.init_span;
             },
             Variant v => {
-                if !has_var || v.var_info.bandwidth > best_bw {
-                    best_bw = v.var_info.bandwidth;
-                    best_var_span = relay_m3u8_span(base_off, v.var_info.uri, body.len);
-                    has_var = true;
+                if !acc.has_var || v.var_info.bandwidth > acc.best_bw {
+                    acc.best_bw = v.var_info.bandwidth;
+                    acc.best_var_span = relay_m3u8_span(base_off, v.var_info.uri, body.len);
+                    acc.has_var = true;
                 }
             },
             Segment s => {
-                saw_segment = true;
+                acc.saw_segment = true;
                 let seg_uri_raw = s.seg.uri.slice(body);
                 let seg_sp = relay_m3u8_span(base_off, s.seg.uri, body.len);
                 if relay_is_abs_or_scheme_rel(seg_uri_raw) {
@@ -110,7 +114,7 @@ fn relay_dispatch_m3u8_playlist(
                     deck,
                     s.seg.sequence,
                     seg_sp,
-                    init_span,
+                    acc.init_span,
                     br_off,
                     br_len,
                     out_fx,
@@ -150,29 +154,29 @@ fn relay_dispatch_m3u8_playlist(
         return count;
     }
 
-    if has_var {
-        let var_raw = best_var_span.slice(buf);
+    if acc.has_var {
+        let var_raw = acc.best_var_span.slice(buf);
         if relay_is_abs_or_scheme_rel(var_raw) {
             let sec = relay_check_redirect(st.decks[d_idx], var_raw, st.decks[d_idx].allow_local, true);
             if sec != SecurityReason.None {
                 st.decks[d_idx].phase = DeckPhase.Failed;
-                relay_push_fx(out_fx, count, RelayEffect.BlockRedirect { deck: deck, target: best_var_span, reason: sec });
+                relay_push_fx(out_fx, count, RelayEffect.BlockRedirect { deck: deck, target: acc.best_var_span, reason: sec });
                 relay_push_fx(out_fx, count, RelayEffect.FailDeck { deck: deck, reason: FailReason.RedirectDenied });
                 return count;
             }
         }
         st.decks[d_idx].redirect_hops += 1;
         st.decks[d_idx].phase = DeckPhase.Redirecting;
-        st.decks[d_idx].last_uri = best_var_span;
+        st.decks[d_idx].last_uri = acc.best_var_span;
         relay_push_fx(out_fx, count, RelayEffect.ConnectHttp {
             deck:    deck,
-            uri:     best_var_span,
+            uri:     acc.best_var_span,
             attempt: 1,
         });
         return count;
     }
 
-    if !saw_segment {
+    if !acc.saw_segment {
         st.decks[d_idx].phase = DeckPhase.Failed;
         relay_push_fx(out_fx, count, RelayEffect.FailDeck { deck: deck, reason: FailReason.BadPlaylist });
     }

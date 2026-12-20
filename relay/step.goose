@@ -245,14 +245,15 @@ fn relay_step_chunk(
 }
 
 fn relay_has_extm3u_magic(raw: const u8[:]) -> bool {
+    let rlen = raw.len;
     var i: i64 = 0;
-    if raw.len >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+    if rlen >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
         i = 3;
     }
-    while i < raw.len && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+    while i < rlen && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
         i += 1;
     }
-    return raw.len - i >= 7 && raw[i..(i + 7)] == "#EXTM3U";
+    return rlen - i >= 7 && raw[i..(i + 7)] == "#EXTM3U";
 }
 
 fn relay_step_playlist(

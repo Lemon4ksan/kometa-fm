@@ -126,7 +126,7 @@ Cost: blocking reads stall daemon event ticks or hang EOF after child exit.
 
 ### `relay/uri_guard.goose`
 
-[`relay/uri_guard.goose:130`](../relay/uri_guard.goose#L130) (`SSRF`)
+[`relay/uri_guard.goose:121`](../relay/uri_guard.goose#L121) (`SSRF`)
 
 strips IPv6 brackets and checks `::ffff:` mapped dotted quads before allowing
 redirects.
@@ -134,7 +134,7 @@ redirects.
 Cost: attackers redirect public URLs to `[::ffff:127.0.0.1]` or
 `169.254.169.254` to reach host-local metadata services.
 
-[`relay/uri_guard.goose:234`](../relay/uri_guard.goose#L234) (`redirect-fence`)
+[`relay/uri_guard.goose:225`](../relay/uri_guard.goose#L225) (`redirect-fence`)
 
 blocks loops, >8 hops, and non-public hosts unless `allow_local` is explicitly
 enabled.
@@ -177,7 +177,7 @@ loops.
 
 ### `relay/uri_guard.goose`
 
-[`relay/uri_guard.goose:43`](../relay/uri_guard.goose#L43) (`RFC-3629`)
+[`relay/uri_guard.goose:30`](../relay/uri_guard.goose#L30) (`RFC-3629`)
 
 walks back to the lead byte and verifies the full encoded width fits within
 `max_bytes`.

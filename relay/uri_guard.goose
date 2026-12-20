@@ -26,19 +26,6 @@ fn relay_starts_with_ci(s: const u8[:], prefix: const u8[:]) -> bool {
     return relay_eq_ci(s[..prefix.len], prefix);
 }
 
-// Trims leading and trailing ASCII spaces, tabs, CR, and LF bytes.
-fn relay_trim_ws(s: const u8[:]) -> const u8[:] {
-    var lo: i64 = 0;
-    var hi = s.len;
-    while lo < hi && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r' || s[lo] == '\n') {
-        lo += 1;
-    }
-    while hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\r' || s[hi - 1] == '\n') {
-        hi -= 1;
-    }
-    return s[lo..hi];
-}
-
 // Clamps `s` to at most `max_bytes` without splitting a multi-byte UTF-8 sequence.
 // Invariant(RFC-3629): walks back to the lead byte and verifies the full encoded
 // width fits within `max_bytes`. Cost: backing up only over 0x80..0xBF leaves
@@ -69,14 +56,18 @@ fn relay_utf8_clamp(s: const u8[:], max_bytes: i64) -> const u8[:] {
     return s[..end];
 }
 
+struct FnvAcc {
+    val: u64 = 0xCBF2_9CE4_8422_2325,
+}
+
 // Computes an ASCII-case-folded FNV-1a 64-bit digest for redirect-loop tracking.
 fn relay_fnv1a_ci(s: const u8[:]) -> u64 {
-    var h: u64 = 0xCBF2_9CE4_8422_2325;
+    var acc = FnvAcc { .. };
     for b in s {
-        h ^= relay_ascii_lower(b);
-        h *= 0x0000_0100_0000_01B3;
+        acc.val ^= relay_ascii_lower(b);
+        acc.val *= 0x0000_0100_0000_01B3;
     }
-    return h;
+    return acc.val;
 }
 
 fn relay_parse_u8_octet(s: const u8[:]) -> u32, bool {
