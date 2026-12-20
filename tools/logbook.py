@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import subprocess
 import sys
 import textwrap
 from collections.abc import Sequence
@@ -126,9 +127,53 @@ def is_excluded(
     return any(rel_posix.startswith(prefix + "/") for prefix in excluded_prefixes)
 
 
+def collect_git_source_files(
+    repo_root: Path, excluded_names: set[str], excluded_prefixes: tuple[str, ...]
+) -> list[tuple[str, Path]] | None:
+    if not (repo_root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_root),
+                "ls-files",
+                "-z",
+                "--",
+                "*.goose",
+                "*.c",
+                "*.h",
+            ],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+    found: list[tuple[str, Path]] = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel_posix = Path(raw.decode("utf-8", errors="surrogateescape")).as_posix()
+        abs_path = repo_root / rel_posix
+        if abs_path.suffix.lower() not in SOURCE_EXTS or not abs_path.is_file():
+            continue
+        if is_excluded(rel_posix, excluded_names, excluded_prefixes):
+            continue
+        found.append((rel_posix, abs_path))
+
+    found.sort(key=lambda item: item[0])
+    return found
+
+
 def collect_source_files(
     repo_root: Path, excluded_names: set[str], excluded_prefixes: tuple[str, ...]
 ) -> list[tuple[str, Path]]:
+    git_files = collect_git_source_files(repo_root, excluded_names, excluded_prefixes)
+    if git_files is not None:
+        return git_files
+
     found: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(repo_root):
         dir_rel = Path(dirpath).relative_to(repo_root).as_posix()
