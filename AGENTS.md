@@ -24,7 +24,7 @@ freestanding codec/DSP suite, and pure-Goose Sans-IO media package built on
   [`media/webm.goose`](file:///media/webm.goose), `asf`, and `tags` over
   `goose-etch`).
 - `codec/` (`namespace kometa_codec`): Freestanding pure-Goose audio decoders
-  with zero `libm` and zero heap allocations (38 format variants across WAV/PCM,
+  with zero `libm` and zero heap allocations (37 format variants across WAV/PCM,
   ADPCM, AIFF/AIFC, DSD64/128, FLAC, Ogg FLAC, ALAC, MP3, AAC-LC 5.1 & HE-AAC
   SBR/PS, Ogg Vorbis I, Ogg Opus CELT/SILK, AC-3/E-AC-3, WavPack, APE,
   Musepack, and WMA v1/v2/Pro/Lossless), `mime.goose`, and unified
@@ -54,7 +54,12 @@ freestanding codec/DSP suite, and pure-Goose Sans-IO media package built on
   HTTP controller (`kometa-ctl`).
 - `plugins/` (`plugins/sources/soloist`): External source plugins
   (`kometa-soloist` `kometa_source_v1` Spotify Connect bridge +
-  `shim/soloist_proc.c`).
+  `plugins/sources/soloist/shim/soloist_proc.c`).
+- `relay/` (`namespace kometa_relay`, `relay/kometa_relay.build`): Pure-Goose
+  zero-global streaming relay vertical slice with `relay_run_sim(seed)`
+  (`relay/sim.goose`), excluded from `kometa.build`, `kometa_codec.build`, and
+  `kometa_dsp.build`; zero `goose-wing` dep. See
+  [`docs/architecture.md`](docs/architecture.md).
 - `cli/` ([`cli/main.goose`](file:///cli/main.goose)): Standalone `kometa-fm`
   CLI (`version`, `help`, `probe`, `verify-flac`).
 - `benches/` & [`BENCHMARKS.md`](file:///BENCHMARKS.md), `tests/`, `tools/`
@@ -79,6 +84,36 @@ Note: `server/` and `web/` are future roadmap items in
   and `wing` (plus `audio` via `goose-audio` and `smtc` via `goose-smtc` in
   `daemon/`, `loon` and `gosling` in `tui/`), and remain excluded from `kometa*.build`.
 - `tests/*_test.goose` imports `std` and target packages from `".."`.
+- `relay/` (`kometa_relay`) imports `std`, `etch`, and `kometa from ".."`, and
+  is excluded from `kometa*.build`.
+- Root-file package rule: Goose requires every package dependency (including
+  transitive pins like `etch` and `crypto`, and packages used only via
+  sub-namespaces like `wing_*`, `kometa_codec`, `kometa_dsp`) to be declared in
+  the root file of each package, test, or binary entrypoint. Never drop a root
+  import solely because `alias::` is absent.
+
+## Verified traps and latent bugs (do not fix silently out of scope)
+
+- Do not rename existing public APIs (`DeckSlot`, `DeckSource`,
+  `AudioStreamPipeline`, `DeckFeeder`) or refactor `daemon/ingest.goose`'s 26
+  globals without user approval.
+- `daemon/ingest.goose:1076-1079` (`feeder_handle_tcp_redirect`): HTTP to
+  HTTPS/HLS redirect calls `feeder_open_uri`, resetting `allow_initial =
+  is_local` (lines 878-879) and `redirects = 0` on subsequent HTTP hops.
+  `ingest_split_url:99-108` breaks IPv6 literals on the last `:`, and
+  `ingest_is_local_host:227-250` omits `::ffff:` IPv4-mapped IPv6 addresses.
+- `ipc/shim/proc_bridge.c:146-155` (`k_append_utf8_quoted`): escapes `L'"'`
+  without doubling preceding backslashes (unlike
+  `plugins/sources/soloist/shim/soloist_proc.c:179-201`).
+- `tests/codec_ac3_wavpack_test.goose:4,6` and
+  `tests/codec_alac_test.goose:4,6`: `--debug` build overwrites `%t.exe`.
+- Dependency pin drift: `kometa-fm` pins `goose-wing@v0.3.0` and
+  `goose-crypto@v0.9.8` (vs `@v0.4.0` and `@v0.9.9` in `anser`/`goose-mcp`).
+- External `goose-audio` (`github.com/Lemon4ksan/goose-audio@v0.1.0`) lives
+  outside this repo; do not re-introduce local `audio/` paths in docs.
+- Explicit workflow guards: do not delete old test files until consolidated
+  suites (`docs/test_consolidation_plan.md`) are green; do not silence `SKIP`s;
+  do not edit unrelated files or silently fix out-of-scope latent bugs.
 
 ## Goose-First Design Gate (mandatory before hot-path or data-structure work)
 
@@ -113,7 +148,7 @@ questions:
 | `while i < s.len` or `u64` loop index | `for &x, i in s` / `i64` index + entry `guard` + `checkfree fn` |
 | Runtime closure / function pointer | Compile-time `<T, F>` trailing block or flat state machine |
 
-## Goose language rules and compiler idioms (`v2026.5`)
+## Goose language rules and compiler idioms (CI `v2026.5`; local/laptop `v2026.6`)
 
 - **Memory model**: No heap allocator, GC, ref-counting, destructors, or
   lifetime annotations. Fixed types (`T[k]`, `T[..k]`, plain structs) copy on
@@ -137,7 +172,7 @@ questions:
   UFCS via ADL in the receiver's namespace. Keep module prefixes only on
   constants, factory constructors (`icy_init`, `m3u8_open`, `biquad_design`,
   `lufs_init`, `wav_init`), and free functions taking raw slices or scalars
-  (`flac_crc8`, `ogg_crc32`, `cp1251_decode`, `dsp_sqrt`, `codec_detect_format`).
+  (`flac_crc8`, `ogg_crc32`, `cp1251_decode_to_utf8`, `dsp_sqrt`, `codec_detect_format`).
 - **Zero `import ... as ...`**: Use file-local namespace aliases
   (`namespace core = wing_core;`).
 - **`print` spacing in LIT tests**: `print(a, b)` concatenates without spaces;

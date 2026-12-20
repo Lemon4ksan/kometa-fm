@@ -9,7 +9,6 @@ namespace kometa_tui;
 import std;
 import json;
 import loon from "nicodes/loon@v0.7.1";
-import kometa from "..";
 import kometa_ipc from "../ipc";
 
 const UI_HIT_CAP:       i64 = 128;

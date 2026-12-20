@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// kometa_relay freestanding pure-Goose streaming relay sidecar (zero goose-wing dep).
+c_flags_cc = ["-mstackrealign"];
+c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,33554432"];

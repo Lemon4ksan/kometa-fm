@@ -21,9 +21,21 @@ Run all applicable checks and observe exit code `0` before claiming completion:
 just check                    # goose-lit check .
 just test                     # goose-lit tests
 just fmt-check                # goose format --check
+just logbook-check            # python tools/logbook.py --check
 just license-check            # python tools/licensing.py --check
 just lint                     # ruff check tools/
 ```
+
+Run `just logbook` (`python tools/logbook.py`) to regenerate
+`docs/internals.md`; do not edit `docs/internals.md` by hand. `logbook` tag
+grammar: `// Defense(<class>):`, `// Invariant(<ref>):`, or
+`// Quirk(<peer/OS>):` with a reason >= 15 chars and a `Cost:` clause >= 15
+chars. Place ASCII diagrams in lines 1-80 only. Avoid Go-style `if/else`
+narration, AI buzzwords, and `TODO`/`FIXME`/`HACK`/`XXX`.
+
+Remote `laptop` offload (`laptop-run`): check `laptop-run --status` first.
+Use `-j 4` (or `-j 2` if untracked heavy `goose.exe` PIDs are active) and do
+not run `kometa-fm` and `kometa-tv` full builds/tests concurrently.
 
 Every `tests/*_test.goose` file must start with SPDX headers and LIT directives:
 
@@ -46,40 +58,32 @@ in `.gitignore`.
    ICY demuxing, MP3/ADTS frame sync scanning, ring-buffer writes, and client
    fan-out must operate on pre-allocated buffers (`PageRingBuffer` and
    stack-fixed `u8[..N]` slices).
-2. **1-writer / N-reader `PageRingBuffer` contract**:
-   DVR writes only already-decrypted, de-chunked, ICY-stripped frames via
-   `page_ring_write(pr, chunk)` with a monotonic `total_written: u64` counter.
-   Each listener tracks an independent absolute byte offset via
-   `page_ring_peek_at(pr, abs_offset, dst)` and checks against writer overrun
-   (`abs_offset + cap < total_written`).
+2. **1-writer / N-reader `PageRingBuffer` contract (planned Phase 3)**:
+   `PageRingBuffer` is not yet wired in `kometa-fm` (`daemon/dvr.goose` uses a
+   15-second `i16[>..]` ring today). Planned `server/` DVR writes only
+   already-decrypted, de-chunked, ICY-stripped frames with a monotonic
+   `total_written: u64` counter and overrun checks per reader.
 3. **Legacy SHOUTcast v1 (`ICY 200 OK`) handling**:
-   `open_response_stream` reads response headers internally in
-   `client_internal::open_h1_response_stream`, so callers cannot rewrite
-   `"ICY "` externally. Support SHOUTcast v1 either via `allow_icy_status_line`
-   inside `wing_client` / `h1_exchange` or via a thin dialer directly over
-   `wing_net::Transport`.
-4. **Unbounded live streams via `session.unlimited_response_stream`**:
-   Enable `session.unlimited_response_stream = true` on upstream radio sessions
-   so `open_response_stream` sets `out_stream.max_body_bytes = 0` without
-   truncating 24/7 audio streams.
-5. **Dual upstream `Session` pools (TLS 1.2 vs custom fingerprint)**:
-   Never mix `SystemOpenSsl` / `SystemSchannel` with custom `ClientProfile.tls`
-   assumptions (system backends emit native OpenSSL/Schannel JA4, and
-   `profile.goose` only provides `Wing/1.0` without browser presets or OS-level
-   TCP SYN mutation). Maintain two separate ingest sessions:
-   - Legacy Icecast 2.4 session (`SystemOpenSsl` / `SystemSchannel` +
-     `TlsMinVersion.Tls12`).
-   - Modern CDN resolver session (`PureGoose` + custom `ClientProfile`, or an
-     external resolver proxy).
-6. **Edge termination via `goose-edge`**:
-   Keep `kometa/server` on HTTP/1.1 streaming (`reactor_io_internal`) and
-   WebSockets. Delegate ACME, HTTP/2, HTTP/3, and QUIC connection migration to
-   `goose-edge` in front of `kometa` rather than building a second H2/H3/ACME
-   reactor inside `kometa`.
+   `open_response_stream` reads response headers internally in `goose-wing`.
+   Today `daemon/ingest.goose` handles `ICY 200 OK` via `ingest_parse_http_head`
+   on plain TCP sockets (`allow_icy_status_line` is a planned external option,
+   not present in `kometa-fm`).
+4. **Unbounded live streams via `cfg.unlimited_response_stream`**:
+   Enable `unlimited_response_stream = true` on upstream radio client configs
+   so `open_response_stream` does not truncate 24/7 audio streams.
+5. **TLS floor and planned dual `Session` pools**:
+   `daemon/ingest.goose` sets `tls_min_version: tls::TlsMinVersion.Tls12`.
+   Separate legacy Icecast 2.4 (`SystemOpenSsl`/`SystemSchannel`) and custom
+   `PureGoose` `ClientProfile` pools are planned external designs, not yet
+   defined in `kometa-fm`.
+6. **Edge termination via `goose-edge` (planned Phase 3)**:
+   `server/` does not exist yet. When added, delegate ACME, HTTP/2, HTTP/3, and
+   QUIC connection migration to `goose-edge` rather than building a second
+   H2/H3/ACME reactor inside `kometa-fm`.
 7. **SSRF boundary discipline**:
-   Keep `wing_security::SsrfGuardPolicy` enabled with `deny_local_network: true`
-   for user-supplied URLs and resolver redirects. Only allow local-network
-   upstreams when explicitly configured by the host administrator.
+   Keep local-host redirect blocking enabled for user-supplied URLs
+   (`allow_loopback_ssrf` in `daemon/ingest.goose`; `wing_security::SsrfGuardPolicy`
+   is external). Only allow local-network upstreams when explicitly configured.
 8. **Slow-consumer isolation and frame-aligned clip output**:
    A stalled listener must never block upstream ingest or drop frames for other
    listeners. Advance slow reader cursors to the next indexed `0xFFF` frame

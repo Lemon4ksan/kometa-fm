@@ -49,6 +49,8 @@ fn tui_hex_val(b: u8) -> i64 {
     return -1;
 }
 
+// Defense(embedded-nul): skips `%00` when percent-decoding dropped `file://` URIs.
+// Cost: NUL bytes truncate downstream OS path checks when forwarded into C shims.
 fn tui_append_pct_decoded(src: const u8[:], out: u8[>..]&) {
     let n = src.len;
     var i: i64 = 0;
@@ -100,7 +102,8 @@ fn tui_clean_dropped_uri(raw: const u8[:], out: u8[>..]&) {
     } else {
         out.append(sl);
     }
-    // Recover Windows drive letter (e.g. `C:`) if an external console split it before `\Users\...`.
+    // Quirk(Windows-console-drop): restores missing drive letters when drag-and-drop omits `C:`.
+    // Cost: dropped local file paths fail to open when the terminal strips the drive prefix.
     if out.len >= 2 && out[0] == '\\' && out[1] != '\\' && !file_exists(out[..]) {
         for d in 'C'..('Z' + 1) {
             var cand: u8[>..] = [];
@@ -545,6 +548,8 @@ fn tui_handle_num_key(
         if key.modifiers.control || key.modifiers.alt || key.modifiers.super_key {
             return loon_terminal::LoopAction.Wait;
         }
+        // Defense(bounds-input): limits numeric edits to ASCII digits/signs/`k` and 16 bytes max.
+        // Cost: stray control or Unicode characters corrupt frequency, Q, and gain parsing.
         let c = key.scalar;
         let allow_k = (m.num_edit == NumEditTarget.ParamFreq) && (c == 'k' || c == 'K');
         let ok_ch = (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '-' || c == '+' || allow_k;

@@ -6,7 +6,6 @@ namespace kometa_tui;
 
 import std;
 import loon from "nicodes/loon@v0.7.1";
-import kometa from "..";
 import kometa_ipc from "../ipc";
 
 fn tui_focus_tint_text_style(base: loon::Style, backdrop_bg: loon::Color, is_bold: bool = false) -> loon::Style {

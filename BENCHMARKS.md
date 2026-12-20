@@ -11,7 +11,7 @@ Public, reproducible single-threaded decode, container demuxing, streaming pipel
 - Reference baseline: `ffmpeg 9.0.2-full_build-www.gyan.dev` (GCC 16.2.0, `-threads 1 -f null -`)
 - Workload: Deterministic musical chords with percussive transients (`50.0` audio seconds for long 10 s fixtures; `loops * 200` passes for short fixtures `ape`, `mpc_sv8`, `he_aac_sbr`, `wma_pro`, `wma_lossless`; `85.3` audio seconds per DSP kernel at 48 kHz), warmed up once before timing.
 
-## Decode and container throughput (38 format variants, single thread)
+## Decode and container throughput (37 format variants + 1 pipeline row, single thread)
 
 | Format | Fixture | kometa (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg | Heap allocs |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
