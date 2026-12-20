@@ -132,34 +132,98 @@ int32_t kometa_proc_is_alive(uint64_t pid) {
 
 #ifdef _WIN32
 static int k_append_utf8_quoted(wchar_t *buf, size_t cap, size_t *pos, const char *utf8) {
+    if (!buf || !pos || !utf8 || *pos >= cap) {
+        return 0;
+    }
     int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
-    if (wlen <= 0 || (size_t)wlen + 4 >= cap - *pos) {
+    if (wlen <= 0) {
         return 0;
     }
-    if (*pos > 0) {
-        buf[(*pos)++] = L' ';
-    }
-    buf[(*pos)++] = L'"';
-    wchar_t *tmp = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
-    if (!tmp) {
-        return 0;
-    }
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, tmp, wlen);
-    // Defense(bounds-escape): checks remaining UTF-16 space before escaping quotes and always frees tmp.
+    // Defense(bounds-escape): checks remaining UTF-16 space before appending separators, quotes, or escapes,
+    // restores NUL at *pos, and frees tmp on every exit path.
     // Cost: long argv strings overflow cmdline or leak the temporary conversion buffer on early exit.
-    for (int i = 0; i < wlen - 1; i++) {
-        if (*pos + 3 >= cap) {
-            free(tmp);
+    size_t out_pos = *pos;
+    if (out_pos > 0) {
+        if (cap - out_pos < 2) {
             return 0;
         }
-        if (tmp[i] == L'"') {
-            buf[(*pos)++] = L'\\';
+        buf[out_pos++] = L' ';
+    }
+    if (cap - out_pos < 3) {
+        return 0;
+    }
+    buf[out_pos++] = L'"';
+    wchar_t *tmp = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!tmp) {
+        buf[*pos] = L'\0';
+        return 0;
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8, -1, tmp, wlen) <= 0) {
+        free(tmp);
+        buf[*pos] = L'\0';
+        return 0;
+    }
+    for (int i = 0; i < wlen - 1;) {
+        if (tmp[i] == L'\\') {
+            size_t slashes = 0;
+            while (i < wlen - 1 && tmp[i] == L'\\') {
+                slashes++;
+                i++;
+            }
+            size_t emit = slashes;
+            if (i == wlen - 1 || tmp[i] == L'"') {
+                if (slashes > (SIZE_MAX / 2)) {
+                    free(tmp);
+                    buf[*pos] = L'\0';
+                    return 0;
+                }
+                emit = slashes * 2;
+            }
+            if (emit > cap - out_pos || cap - out_pos - emit < 2) {
+                free(tmp);
+                buf[*pos] = L'\0';
+                return 0;
+            }
+            for (size_t k = 0; k < emit; k++) {
+                buf[out_pos++] = L'\\';
+            }
+            if (i < wlen - 1 && tmp[i] == L'"') {
+                if (cap - out_pos < 4) {
+                    free(tmp);
+                    buf[*pos] = L'\0';
+                    return 0;
+                }
+                buf[out_pos++] = L'\\';
+                buf[out_pos++] = L'"';
+                i++;
+            }
+        } else if (tmp[i] == L'"') {
+            if (cap - out_pos < 4) {
+                free(tmp);
+                buf[*pos] = L'\0';
+                return 0;
+            }
+            buf[out_pos++] = L'\\';
+            buf[out_pos++] = L'"';
+            i++;
+        } else {
+            if (cap - out_pos < 3) {
+                free(tmp);
+                buf[*pos] = L'\0';
+                return 0;
+            }
+            buf[out_pos++] = tmp[i];
+            i++;
         }
-        buf[(*pos)++] = tmp[i];
     }
     free(tmp);
-    buf[(*pos)++] = L'"';
-    buf[*pos] = L'\0';
+    if (cap - out_pos < 2) {
+        buf[*pos] = L'\0';
+        return 0;
+    }
+    buf[out_pos++] = L'"';
+    buf[out_pos] = L'\0';
+    *pos = out_pos;
     return 1;
 }
 #endif

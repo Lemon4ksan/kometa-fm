@@ -74,14 +74,15 @@ rejects Goose slices containing NUL bytes or exceeding cap before C calls.
 
 Cost: embedded NUL truncates paths and command arguments passed to OS syscalls.
 
-[`ipc/shim/proc_bridge.c:148`](../ipc/shim/proc_bridge.c#L148) (`bounds-escape`)
+[`ipc/shim/proc_bridge.c:142`](../ipc/shim/proc_bridge.c#L142) (`bounds-escape`)
 
-checks remaining UTF-16 space before escaping quotes and always frees tmp.
+checks remaining UTF-16 space before appending separators, quotes, or escapes,
+restores NUL at *pos, and frees tmp on every exit path.
 
 Cost: long argv strings overflow cmdline or leak the temporary conversion buffer
 on early exit.
 
-[`ipc/shim/proc_bridge.c:2007`](../ipc/shim/proc_bridge.c#L2007) (`fd-leak`)
+[`ipc/shim/proc_bridge.c:2071`](../ipc/shim/proc_bridge.c#L2071) (`fd-leak`)
 
 marks both pipe ends FD_CLOEXEC so unrelated forks never keep the log pipe open.
 
@@ -189,7 +190,7 @@ sequence overruns `max_bytes`.
 
 ### `ipc/shim/proc_bridge.c`
 
-[`ipc/shim/proc_bridge.c:2030`](../ipc/shim/proc_bridge.c#L2030) (`POSIX-fork-race`)
+[`ipc/shim/proc_bridge.c:2094`](../ipc/shim/proc_bridge.c#L2094) (`POSIX-fork-race`)
 
 exits immediately if the parent died between fork() and prctl().
 

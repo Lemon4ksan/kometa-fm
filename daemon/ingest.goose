@@ -95,14 +95,48 @@ fn ingest_split_url(
     var slash = off;
     while slash < ulen && uri[slash] != '/' { slash += 1; }
     let authority = uri[off..slash];
-    var colon: i64 = -1;
-    for ch, i in authority {
-        if ch == ':' { colon = i; }
+    guard authority.len > 0 else { return IngestScheme.LocalFile; }
+
+    var host:     const u8[:] = authority;
+    var port_str: const u8[:] = authority[..0];
+    var has_port = false;
+    if authority[0] == '[' {
+        var rbracket: i64 = -1;
+        for ch, i in authority {
+            if ch == ']' {
+                rbracket = i;
+                break;
+            }
+        }
+        guard rbracket > 1 else { return IngestScheme.LocalFile; }
+        for i in 1..rbracket {
+            guard authority[i] != '[' else { return IngestScheme.LocalFile; }
+        }
+        host = authority[..(rbracket + 1)];
+        let after = rbracket + 1;
+        if after < authority.len {
+            guard authority[after] == ':' else { return IngestScheme.LocalFile; }
+            port_str = authority[(after + 1)..];
+            has_port = true;
+        }
+    } else {
+        var colon: i64 = -1;
+        for ch, i in authority {
+            guard ch != '[' && ch != ']' else { return IngestScheme.LocalFile; }
+            if ch == ':' {
+                guard colon < 0 else { return IngestScheme.LocalFile; }
+                colon = i;
+            }
+        }
+        if colon >= 0 {
+            host = authority[..colon];
+            port_str = authority[(colon + 1)..];
+            has_port = true;
+        }
     }
-    let host = if colon >= 0 { authority[..colon] } else { authority };
     guard host.len > 0 && host.len <= 128 else { return IngestScheme.LocalFile; }
-    if colon >= 0 {
-        let p_u64, ok_p = ingest_parse_u64(authority[(colon + 1)..]);
+    if has_port {
+        let p_u64, ok_p = ingest_parse_u64(port_str);
         guard ok_p && p_u64 > 0 && p_u64 <= 65535 else { return IngestScheme.LocalFile; }
         out_port = p_u64 as! u16;
     }
@@ -215,13 +249,119 @@ fn ingest_parse_http_head(
     return true, true;
 }
 
-fn ingest_parse_dotted_octet2(host: const u8[:], prefix: const u8[:]) -> u64, bool {
-    let hlen = host.len;
-    guard hlen > prefix.len && host[..prefix.len] == prefix else { return 0, false; }
-    var end = prefix.len;
-    while end < hlen && host[end] != '.' { end += 1; }
-    guard end < hlen else { return 0, false; }
-    return ingest_parse_u64(host[prefix.len..end]);
+fn ingest_parse_ipv4(s: const u8[:], out: u8[4]&) -> bool {
+    var part:   i64 = 0;
+    var val:    i64 = 0;
+    var digits: i64 = 0;
+    for ch in s {
+        if ch == '.' {
+            guard digits > 0 && part < 3 else { return false; }
+            out[part] = val as! u8;
+            part += 1;
+            val = 0;
+            digits = 0;
+        } else if ch >= '0' && ch <= '9' {
+            guard digits < 3 else { return false; }
+            val = val * 10 + (ch - '0');
+            guard val <= 255 else { return false; }
+            digits += 1;
+        } else {
+            return false;
+        }
+    }
+    guard part == 3 && digits > 0 else { return false; }
+    out[3] = val as! u8;
+    return true;
+}
+
+fn ingest_is_local_ipv4_bytes(a: u8, b: u8, _c: u8, _d: u8) -> bool {
+    if a == 0 || a == 10 || a == 127 { return true; }
+    if a == 192 && b == 168 { return true; }
+    if a == 169 && b == 254 { return true; }
+    if a == 172 && b >= 16 && b <= 31 { return true; }
+    if a == 100 && b >= 64 && b <= 127 { return true; }
+    return false;
+}
+
+fn ingest_hex_digit(ch: u8) -> i64 {
+    if ch >= '0' && ch <= '9' { return ch - '0'; }
+    if ch >= 'a' && ch <= 'f' { return ch - 'a' + 10; }
+    if ch >= 'A' && ch <= 'F' { return ch - 'A' + 10; }
+    return -1;
+}
+
+fn ingest_parse_ipv6(s: const u8[:], out: u16[8]&) -> bool {
+    out = [0; 8];
+    let slen = s.len;
+    guard slen >= 2 else { return false; }
+    var words:       u16[8] = [0; 8];
+    var count:       i64    = 0;
+    var compress_at: i64    = -1;
+    var i:           i64    = 0;
+
+    if s[0] == ':' {
+        guard s[1] == ':' else { return false; }
+        compress_at = 0;
+        i = 2;
+        if i == slen { return true; }
+    }
+
+    while i < slen {
+        if count >= 8 { return false; }
+        var seg_end = i;
+        var has_dot = false;
+        while seg_end < slen && s[seg_end] != ':' {
+            if s[seg_end] == '.' { has_dot = true; }
+            seg_end += 1;
+        }
+        let seg = s[i..seg_end];
+        if has_dot {
+            guard seg_end == slen && count <= 6 else { return false; }
+            var ip4: u8[4] = [0; 4];
+            guard ingest_parse_ipv4(seg, ip4) else { return false; }
+            words[count] = (((ip4[0] as u16) << 8) | ip4[1]);
+            words[count + 1] = (((ip4[2] as u16) << 8) | ip4[3]);
+            count += 2;
+            break;
+        }
+        guard seg.len >= 1 && seg.len <= 4 else { return false; }
+        var val: i64 = 0;
+        for ch in seg {
+            let d = ingest_hex_digit(ch);
+            guard d >= 0 else { return false; }
+            val = (val << 4) | d;
+        }
+        words[count] = val as! u16;
+        count += 1;
+        i = seg_end;
+        if i < slen {
+            if i + 1 < slen && s[i + 1] == ':' {
+                guard compress_at < 0 else { return false; }
+                compress_at = count;
+                i += 2;
+                if i == slen { break; }
+            } else {
+                i += 1;
+                guard i < slen else { return false; }
+            }
+        }
+    }
+
+    if compress_at >= 0 {
+        guard count < 8 else { return false; }
+        let tail_len = count - compress_at;
+        let dst_tail = 8 - tail_len;
+        for k in compress_at {
+            out[k] = words[k];
+        }
+        for k in tail_len {
+            out[dst_tail + k] = words[compress_at + k];
+        }
+        return true;
+    }
+    guard count == 8 else { return false; }
+    out = words;
+    return true;
 }
 
 fn ingest_is_local_host(raw_host: const u8[:]) -> bool {
@@ -229,20 +369,31 @@ fn ingest_is_local_host(raw_host: const u8[:]) -> bool {
     if host.len >= 2 && host[0] == '[' && host[host.len - 1] == ']' {
         host = host[1..(host.len - 1)];
     }
-    if ingest_eq_ci(host, "localhost") || host == "127.0.0.1" || host == "::1" || host == "::" || host == "0.0.0.0" {
+    if ingest_eq_ci(host, "localhost") || host == "::1" || host == "::" {
         return true;
     }
-    if (host.len >= 2 && host[..2] == "0.")
-        || (host.len >= 3 && host[..3] == "10.")
-        || (host.len >= 4 && host[..4] == "127.")
-        || (host.len >= 8 && (host[..8] == "192.168." || host[..8] == "169.254."))
-    {
-        return true;
+    var ip4: u8[4] = [0; 4];
+    if ingest_parse_ipv4(host, ip4) {
+        return ingest_is_local_ipv4_bytes(ip4[0], ip4[1], ip4[2], ip4[3]);
     }
-    let oct2, ok172 = ingest_parse_dotted_octet2(host, "172.");
-    if ok172 && oct2 >= 16 && oct2 <= 31 { return true; }
-    let cg2, ok100 = ingest_parse_dotted_octet2(host, "100.");
-    if ok100 && cg2 >= 64 && cg2 <= 127 { return true; }
+    var ip6: u16[8] = [0; 8];
+    if ingest_parse_ipv6(host, ip6) {
+        let zero_head = ip6[0] == 0 && ip6[1] == 0 && ip6[2] == 0 && ip6[3] == 0 && ip6[4] == 0;
+        if zero_head && ip6[5] == 0 && ip6[6] == 0 && (ip6[7] == 0 || ip6[7] == 1) {
+            return true;
+        }
+        if zero_head && ip6[5] == 0xFFFF {
+            return ingest_is_local_ipv4_bytes(
+                (ip6[6] >> 8) as! u8,
+                (ip6[6] & 0xFF) as! u8,
+                (ip6[7] >> 8) as! u8,
+                (ip6[7] & 0xFF) as! u8,
+            );
+        }
+        if (ip6[0] & 0xFE00) == 0xFC00 || (ip6[0] & 0xFFC0) == 0xFE80 {
+            return true;
+        }
+    }
     if ingest_starts_with_ci(host, "fc") || ingest_starts_with_ci(host, "fd") || ingest_starts_with_ci(host, "fe80:") {
         return true;
     }
@@ -837,7 +988,14 @@ fn feeder_open_hls_or_m3u<B>(
     return feeder_hls_advance_segment(f, false);
 }
 
-fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) -> bool {
+fn feeder_open_uri_with_policy(
+    f:                 DeckFeeder&,
+    uri:               const u8[:],
+    reset_retry:       bool,
+    initial_redirects: u8,
+    inherit_policy:    bool,
+    allow_local_in:    bool,
+) -> bool {
     let saved_attempts: u8 = if reset_retry { 0 } else { f.reconnect_attempts };
     let saved_reconn = !reset_retry && f.reconnecting;
     let id = f.slot_id;
@@ -849,13 +1007,17 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
         return false;
     }
     cur_uri.append(uri);
-    var allow_initial = false;
+    var allow_initial = allow_local_in;
+    let start_r: i64 = initial_redirects;
 
     for iter in 4 {
+        let total_r = start_r + iter;
+        if total_r > 3 { break; }
         feeder_close(f);
         g_slot_busy[(id & 1) as i64] = true;
         f.reconnect_attempts = saved_attempts;
         f.reconnecting = saved_reconn;
+        f.redirects = total_r as! u8;
         if reset_retry {
             f.next_retry_ns = 0;
             f.last_err_len = 0;
@@ -875,9 +1037,10 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
         var path: u8[..256] = [];
         let scheme = ingest_split_url(cur_uri[..], host, port, path);
         let is_local = ingest_is_local_host(host[..]);
-        if iter == 0 {
+        if !inherit_policy && iter == 0 {
             allow_initial = is_local;
         } else if !allow_initial && is_local {
+            f.allow_local = false;
             feeder_set_err(f, "SSRF blocked local redirect");
             return false;
         }
@@ -899,7 +1062,7 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
             return true;
         }
         if scheme == IngestScheme.HttpPlain {
-            if feeder_open_tcp_icy(f, host[..], port, path[..], 0) {
+            if feeder_open_tcp_icy(f, host[..], port, path[..], total_r as! u8) {
                 opened = true;
                 return true;
             }
@@ -930,6 +1093,10 @@ fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) ->
     }
     feeder_set_err(f, "Too many redirects");
     return false;
+}
+
+fn feeder_open_uri_inner(f: DeckFeeder&, uri: const u8[:], reset_retry: bool) -> bool {
+    return feeder_open_uri_with_policy(f, uri, reset_retry, 0, false, false);
 }
 
 // Opens a local path (via MmapFile) or HTTP/HTTPS/ICY/HLS URI into `f`.
@@ -1072,11 +1239,12 @@ fn feeder_handle_tcp_redirect(f: DeckFeeder&, loc: const u8[:]) -> bool {
     if !f.allow_local && ingest_is_local_host(host[..]) {
         return false;
     }
+    let prev_allow = f.allow_local;
     let next_r: u8 = f.redirects + 1;
     if scheme == IngestScheme.HlsPlaylist || scheme == IngestScheme.HttpsStream {
         net::tcp_close(f.sock_fd);
         f.sock_fd = -1;
-        return feeder_open_uri(f, loc);
+        return feeder_open_uri_with_policy(f, loc, false, next_r, true, prev_allow);
     }
     guard scheme == IngestScheme.HttpPlain else { return false; }
     net::tcp_close(f.sock_fd);
