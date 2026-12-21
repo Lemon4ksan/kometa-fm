@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="kometa-fm">
+<title>kometa-fm</title>
+<rect x="4" y="4" width="56" height="56" rx="4" fill="#F4F4F6" stroke="#18181B" stroke-width="2"/>
+  <rect x="10" y="10" width="11" height="44" fill="#08080A"/>
+  <rect x="27" y="24" width="6" height="30" fill="#4D6B00"/>
+  <rect x="37" y="14" width="6" height="40" fill="#08080A"/>
+  <rect x="47" y="30" width="6" height="24" fill="#4D6B00"/>
+</svg>
