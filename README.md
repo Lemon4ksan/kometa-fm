@@ -1,9 +1,6 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kometa_fm-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/kometa_fm-light.svg">
-    <img alt="kometa-fm" src=".github/assets/kometa_fm-light.svg" width="60">
-  </picture>
+  <img src=".github/assets/kometa_fm-dark.svg#gh-dark-mode-only" alt="kometa-fm" width="60">
+  <img src=".github/assets/kometa_fm-light.svg#gh-light-mode-only" alt="kometa-fm" width="60">
 </p>
 <h1 align="center">kometa-fm</h1>
 <p align="center">
