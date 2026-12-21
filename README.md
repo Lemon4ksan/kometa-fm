@@ -1,6 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/kometa_fm-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/kometa_fm-light.svg">
     <img alt="kometa-fm" src=".github/assets/kometa_fm-light.svg" width="60">
   </picture>
 </p>
@@ -80,4 +81,6 @@ See [ARCHITECTURE.md](ARCHITECTURE.md), [BENCHMARKS.md](BENCHMARKS.md), and [ROA
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
+Apache License 2.0. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
