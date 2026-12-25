@@ -98,6 +98,8 @@ const APE_HINT_3970: u8[256] = [
     7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 9, 9, 10, 10, 11, 13,
 ];
 
+const APE_COUNT1_3990: u32 = 19578;
+
 const APE_COUNTS_3990: u32[65] = [
     0, 19578, 36160, 48417, 56323, 60899, 63265, 64435,
     64971, 65232, 65351, 65416, 65447, 65466, 65476, 65482,
@@ -194,6 +196,204 @@ const APE_HINT_3990_FAST: u8[1024] = [
     5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6,
     6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7,
     7, 7, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 10, 13,
+];
+
+// Exact Granlund-Montgomery reciprocal multipliers for n <= 2^31 and d in 1..1023.
+const APE_RECIP_M: u32[1024] = [
+    0x00000000, 0x80000000, 0x80000000, 0xAAAAAAAB, 0x80000000, 0xCCCCCCCD, 0xAAAAAAAB, 0x92492493,
+    0x80000000, 0xE38E38E4, 0xCCCCCCCD, 0xBA2E8BA3, 0xAAAAAAAB, 0x9D89D89E, 0x92492493, 0x88888889,
+    0x80000000, 0xF0F0F0F1, 0xE38E38E4, 0xD79435E6, 0xCCCCCCCD, 0xC30C30C4, 0xBA2E8BA3, 0xB21642C9,
+    0xAAAAAAAB, 0xA3D70A3E, 0x9D89D89E, 0x97B425EE, 0x92492493, 0x8D3DCB09, 0x88888889, 0x84210843,
+    0x80000000, 0xF83E0F84, 0xF0F0F0F1, 0xEA0EA0EB, 0xE38E38E4, 0xDD67C8A7, 0xD79435E6, 0xD20D20D3,
+    0xCCCCCCCD, 0xC7CE0C7D, 0xC30C30C4, 0xBE82FA0C, 0xBA2E8BA3, 0xB60B60B7, 0xB21642C9, 0xAE4C415D,
+    0xAAAAAAAB, 0xA72F053A, 0xA3D70A3E, 0xA0A0A0A1, 0x9D89D89E, 0x9A90E7DA, 0x97B425EE, 0x94F20950,
+    0x92492493, 0x8FB823EF, 0x8D3DCB09, 0x8AD8F2FC, 0x88888889, 0x864B8A7E, 0x84210843, 0x82082083,
+    0x80000000, 0xFC0FC0FD, 0xF83E0F84, 0xF4898D60, 0xF0F0F0F1, 0xED7303B6, 0xEA0EA0EB, 0xE6C2B449,
+    0xE38E38E4, 0xE070381D, 0xDD67C8A7, 0xDA740DA8, 0xD79435E6, 0xD4C77B04, 0xD20D20D3, 0xCF6474A9,
+    0xCCCCCCCD, 0xCA4587E7, 0xC7CE0C7D, 0xC565C87C, 0xC30C30C4, 0xC0C0C0C1, 0xBE82FA0C, 0xBC52640C,
+    0xBA2E8BA3, 0xB81702E1, 0xB60B60B7, 0xB40B40B5, 0xB21642C9, 0xB02C0B03, 0xAE4C415D, 0xAC769185,
+    0xAAAAAAAB, 0xA8E83F58, 0xA72F053A, 0xA57EB503, 0xA3D70A3E, 0xA237C32C, 0xA0A0A0A1, 0x9F1165E8,
+    0x9D89D89E, 0x9C09C09D, 0x9A90E7DA, 0x991F1A52, 0x97B425EE, 0x964FDA6D, 0x94F20950, 0x939A85C5,
+    0x92492493, 0x90FDBC0A, 0x8FB823EF, 0x8E78356E, 0x8D3DCB09, 0x8C08C08D, 0x8AD8F2FC, 0x89AE408A,
+    0x88888889, 0x8767AB60, 0x864B8A7E, 0x85340854, 0x84210843, 0x83126E98, 0x82082083, 0x81020409,
+    0x80000000, 0xFE03F810, 0xFC0FC0FD, 0xFA232CF3, 0xF83E0F84, 0xF6603D99, 0xF4898D60, 0xF2B9D649,
+    0xF0F0F0F1, 0xEF2EB720, 0xED7303B6, 0xEBBDB2A6, 0xEA0EA0EB, 0xE865AC7C, 0xE6C2B449, 0xE525982B,
+    0xE38E38E4, 0xE1FC780F, 0xE070381D, 0xDEE95C4D, 0xDD67C8A7, 0xDBEB61EF, 0xDA740DA8, 0xD901B204,
+    0xD79435E6, 0xD62B80D7, 0xD4C77B04, 0xD3680D37, 0xD20D20D3, 0xD0B69FCC, 0xCF6474A9, 0xCE168A78,
+    0xCCCCCCCD, 0xCB8727C1, 0xCA4587E7, 0xC907DA4F, 0xC7CE0C7D, 0xC6980C6A, 0xC565C87C, 0xC4372F86,
+    0xC30C30C4, 0xC1E4BBD6, 0xC0C0C0C1, 0xBFA02FE9, 0xBE82FA0C, 0xBD691048, 0xBC52640C, 0xBB3EE722,
+    0xBA2E8BA3, 0xB92143FB, 0xB81702E1, 0xB70FBB5B, 0xB60B60B7, 0xB509E68B, 0xB40B40B5, 0xB30F6353,
+    0xB21642C9, 0xB11FD3B9, 0xB02C0B03, 0xAF3ADDC7, 0xAE4C415D, 0xAD602B59, 0xAC769185, 0xAB8F69E3,
+    0xAAAAAAAB, 0xA9C84A48, 0xA8E83F58, 0xA80A80A9, 0xA72F053A, 0xA655C43A, 0xA57EB503, 0xA4A9CF1E,
+    0xA3D70A3E, 0xA3065E40, 0xA237C32C, 0xA16B312F, 0xA0A0A0A1, 0x9FD809FE, 0x9F1165E8, 0x9E4CAD24,
+    0x9D89D89E, 0x9CC8E161, 0x9C09C09D, 0x9B4C6F9F, 0x9A90E7DA, 0x99D722DB, 0x991F1A52, 0x9868C80A,
+    0x97B425EE, 0x97012E03, 0x964FDA6D, 0x95A02569, 0x94F20950, 0x94458095, 0x939A85C5, 0x92F11385,
+    0x92492493, 0x91A2B3C5, 0x90FDBC0A, 0x905A3864, 0x8FB823EF, 0x8F1779DA, 0x8E78356E, 0x8DDA5203,
+    0x8D3DCB09, 0x8CA29C05, 0x8C08C08D, 0x8B70344B, 0x8AD8F2FC, 0x8A42F871, 0x89AE408A, 0x891AC73B,
+    0x88888889, 0x87F78088, 0x8767AB60, 0x86D90545, 0x864B8A7E, 0x85BF3762, 0x85340854, 0x84A9F9C9,
+    0x84210843, 0x83993053, 0x83126E98, 0x828CBFBF, 0x82082083, 0x81848DA9, 0x81020409, 0x80808081,
+    0x80000000, 0xFF00FF01, 0xFE03F810, 0xFD08E551, 0xFC0FC0FD, 0xFB188566, 0xFA232CF3, 0xF92FB222,
+    0xF83E0F84, 0xF74E3FC3, 0xF6603D99, 0xF57403D6, 0xF4898D60, 0xF3A0D52D, 0xF2B9D649, 0xF1D48BCF,
+    0xF0F0F0F1, 0xF00F00F1, 0xEF2EB720, 0xEE500EE6, 0xED7303B6, 0xEC979119, 0xEBBDB2A6, 0xEAE56404,
+    0xEA0EA0EB, 0xE9396520, 0xE865AC7C, 0xE79372E3, 0xE6C2B449, 0xE5F36CB1, 0xE525982B, 0xE45932D8,
+    0xE38E38E4, 0xE2C4A689, 0xE1FC780F, 0xE135A9CA, 0xE070381D, 0xDFAC1F75, 0xDEE95C4D, 0xDE27EB2D,
+    0xDD67C8A7, 0xDCA8F159, 0xDBEB61EF, 0xDB2F171E, 0xDA740DA8, 0xD9BA4257, 0xD901B204, 0xD84A598F,
+    0xD79435E6, 0xD6DF43FD, 0xD62B80D7, 0xD578E97D, 0xD4C77B04, 0xD417328A, 0xD3680D37, 0xD2BA083C,
+    0xD20D20D3, 0xD161543F, 0xD0B69FCC, 0xD00D00D1, 0xCF6474A9, 0xCEBCF8BC, 0xCE168A78, 0xCD712753,
+    0xCCCCCCCD, 0xCC29786D, 0xCB8727C1, 0xCAE5D860, 0xCA4587E7, 0xC9A633FD, 0xC907DA4F, 0xC86A7891,
+    0xC7CE0C7D, 0xC73293D8, 0xC6980C6A, 0xC5FE7404, 0xC565C87C, 0xC4CE07B1, 0xC4372F86, 0xC3A13DE7,
+    0xC30C30C4, 0xC2780614, 0xC1E4BBD6, 0xC152500D, 0xC0C0C0C1, 0xC0300C04, 0xBFA02FE9, 0xBF112A8B,
+    0xBE82FA0C, 0xBDF59C92, 0xBD691048, 0xBCDD535E, 0xBC52640C, 0xBBC8408D, 0xBB3EE722, 0xBAB65611,
+    0xBA2E8BA3, 0xB9A7862B, 0xB92143FB, 0xB89BC36D, 0xB81702E1, 0xB79300B8, 0xB70FBB5B, 0xB68D3135,
+    0xB60B60B7, 0xB58A4856, 0xB509E68B, 0xB48A39D5, 0xB40B40B5, 0xB38CF9B1, 0xB30F6353, 0xB2927C2A,
+    0xB21642C9, 0xB19AB5C5, 0xB11FD3B9, 0xB0A59B42, 0xB02C0B03, 0xAFB321A2, 0xAF3ADDC7, 0xAEC33E20,
+    0xAE4C415D, 0xADD5E633, 0xAD602B59, 0xACEB0F8A, 0xAC769185, 0xAC02B00B, 0xAB8F69E3, 0xAB1CBDD4,
+    0xAAAAAAAB, 0xAA392F36, 0xA9C84A48, 0xA957FAB6, 0xA8E83F58, 0xA8791709, 0xA80A80A9, 0xA79C7B17,
+    0xA72F053A, 0xA6C21DF7, 0xA655C43A, 0xA5E9F6EE, 0xA57EB503, 0xA513FD6C, 0xA4A9CF1E, 0xA4402911,
+    0xA3D70A3E, 0xA36E71A3, 0xA3065E40, 0xA29ECF17, 0xA237C32C, 0xA1D13986, 0xA16B312F, 0xA105A933,
+    0xA0A0A0A1, 0xA03C1689, 0x9FD809FE, 0x9F747A16, 0x9F1165E8, 0x9EAECC8E, 0x9E4CAD24, 0x9DEB06CA,
+    0x9D89D89E, 0x9D2921C4, 0x9CC8E161, 0x9C69169C, 0x9C09C09D, 0x9BAADE8F, 0x9B4C6F9F, 0x9AEE72FD,
+    0x9A90E7DA, 0x9A33CD68, 0x99D722DB, 0x997AE76C, 0x991F1A52, 0x98C3BAC8, 0x9868C80A, 0x980E4157,
+    0x97B425EE, 0x975A7510, 0x97012E03, 0x96A8500A, 0x964FDA6D, 0x95F7CC73, 0x95A02569, 0x9548E498,
+    0x94F20950, 0x949B92DE, 0x94458095, 0x93EFD1C6, 0x939A85C5, 0x93459BE7, 0x92F11385, 0x929CEBF5,
+    0x92492493, 0x91F5BCB9, 0x91A2B3C5, 0x91500916, 0x90FDBC0A, 0x90ABCC03, 0x905A3864, 0x90090091,
+    0x8FB823EF, 0x8F67A1E4, 0x8F1779DA, 0x8EC7AB3A, 0x8E78356E, 0x8E2917E1, 0x8DDA5203, 0x8D8BE340,
+    0x8D3DCB09, 0x8CF008D0, 0x8CA29C05, 0x8C55841D, 0x8C08C08D, 0x8BBC50C9, 0x8B70344B, 0x8B246A88,
+    0x8AD8F2FC, 0x8A8DCD20, 0x8A42F871, 0x89F8746A, 0x89AE408A, 0x89645C50, 0x891AC73B, 0x88D180CE,
+    0x88888889, 0x883FDDF1, 0x87F78088, 0x87AF6FD6, 0x8767AB60, 0x872032AD, 0x86D90545, 0x869222B2,
+    0x864B8A7E, 0x86053C35, 0x85BF3762, 0x85797B92, 0x85340854, 0x84EEDD36, 0x84A9F9C9, 0x84655D9C,
+    0x84210843, 0x83DCF94E, 0x83993053, 0x8355ACE4, 0x83126E98, 0x82CF7504, 0x828CBFBF, 0x824A4E61,
+    0x82082083, 0x81C635BD, 0x81848DA9, 0x814327E4, 0x81020409, 0x80C121B3, 0x80808081, 0x80402011,
+    0x80000000, 0xFF803FE1, 0xFF00FF01, 0xFE823CA6, 0xFE03F810, 0xFD863087, 0xFD08E551, 0xFC8C15B5,
+    0xFC0FC0FD, 0xFB93E673, 0xFB188566, 0xFA9D9D20, 0xFA232CF3, 0xF9A9342D, 0xF92FB222, 0xF8B6A623,
+    0xF83E0F84, 0xF7C5ED9D, 0xF74E3FC3, 0xF6D7054E, 0xF6603D99, 0xF5E9E7FD, 0xF57403D6, 0xF4FE9083,
+    0xF4898D60, 0xF414F9CE, 0xF3A0D52D, 0xF32D1EE0, 0xF2B9D649, 0xF246FACC, 0xF1D48BCF, 0xF16288B9,
+    0xF0F0F0F1, 0xF07FC3E1, 0xF00F00F1, 0xEF9EA78C, 0xEF2EB720, 0xEEBF2F19, 0xEE500EE6, 0xEDE155F4,
+    0xED7303B6, 0xED05179D, 0xEC979119, 0xEC2A6FA1, 0xEBBDB2A6, 0xEB5159A0, 0xEAE56404, 0xEA79D14A,
+    0xEA0EA0EB, 0xE9A3D25F, 0xE9396520, 0xE8CF58AB, 0xE865AC7C, 0xE7FC600F, 0xE79372E3, 0xE72AE476,
+    0xE6C2B449, 0xE65AE1DC, 0xE5F36CB1, 0xE58C544A, 0xE525982B, 0xE4BF37D9, 0xE45932D8, 0xE3F388AF,
+    0xE38E38E4, 0xE32942FF, 0xE2C4A689, 0xE260630B, 0xE1FC780F, 0xE198E520, 0xE135A9CA, 0xE0D2C59A,
+    0xE070381D, 0xE00E00E1, 0xDFAC1F75, 0xDF4A9369, 0xDEE95C4D, 0xDE8879B3, 0xDE27EB2D, 0xDDC7B04D,
+    0xDD67C8A7, 0xDD0833CE, 0xDCA8F159, 0xDC4A00DD, 0xDBEB61EF, 0xDB8D1428, 0xDB2F171E, 0xDAD16A6B,
+    0xDA740DA8, 0xDA17006E, 0xD9BA4257, 0xD95DD300, 0xD901B204, 0xD8A5DEFF, 0xD84A598F, 0xD7EF2152,
+    0xD79435E6, 0xD73996E9, 0xD6DF43FD, 0xD6853CC1, 0xD62B80D7, 0xD5D20FDF, 0xD578E97D, 0xD5200D53,
+    0xD4C77B04, 0xD46F3235, 0xD417328A, 0xD3BF7BA9, 0xD3680D37, 0xD310E6DB, 0xD2BA083C, 0xD2637101,
+    0xD20D20D3, 0xD1B71759, 0xD161543F, 0xD10BD72C, 0xD0B69FCC, 0xD061ADCA, 0xD00D00D1, 0xCFB8988C,
+    0xCF6474A9, 0xCF1094D4, 0xCEBCF8BC, 0xCE69A00D, 0xCE168A78, 0xCDC3B7AA, 0xCD712753, 0xCD1ED924,
+    0xCCCCCCCD, 0xCC7B0200, 0xCC29786D, 0xCBD82FC7, 0xCB8727C1, 0xCB36600D, 0xCAE5D860, 0xCA95906C,
+    0xCA4587E7, 0xC9F5BE86, 0xC9A633FD, 0xC956E804, 0xC907DA4F, 0xC8B90A96, 0xC86A7891, 0xC81C23F6,
+    0xC7CE0C7D, 0xC78031E1, 0xC73293D8, 0xC6E5321D, 0xC6980C6A, 0xC64B2279, 0xC5FE7404, 0xC5B200C6,
+    0xC565C87C, 0xC519CAE1, 0xC4CE07B1, 0xC4827EA9, 0xC4372F86, 0xC3EC1A06, 0xC3A13DE7, 0xC3569AE6,
+    0xC30C30C4, 0xC2C1FF3E, 0xC2780614, 0xC22E4507, 0xC1E4BBD6, 0xC19B6A42, 0xC152500D, 0xC1096CF6,
+    0xC0C0C0C1, 0xC0784B2F, 0xC0300C04, 0xBFE80300, 0xBFA02FE9, 0xBF589280, 0xBF112A8B, 0xBEC9F7CE,
+    0xBE82FA0C, 0xBE3C310C, 0xBDF59C92, 0xBDAF3C64, 0xBD691048, 0xBD231803, 0xBCDD535E, 0xBC97C21F,
+    0xBC52640C, 0xBC0D38EF, 0xBBC8408D, 0xBB837AB1, 0xBB3EE722, 0xBAFA85AA, 0xBAB65611, 0xBA725821,
+    0xBA2E8BA3, 0xB9EAF063, 0xB9A7862B, 0xB9644CC4, 0xB92143FB, 0xB8DE6B9A, 0xB89BC36D, 0xB8594B41,
+    0xB81702E1, 0xB7D4EA1A, 0xB79300B8, 0xB7514689, 0xB70FBB5B, 0xB6CE5EFA, 0xB68D3135, 0xB64C31D9,
+    0xB60B60B7, 0xB5CABD9B, 0xB58A4856, 0xB54A00B6, 0xB509E68B, 0xB4C9F9A5, 0xB48A39D5, 0xB44AA6EA,
+    0xB40B40B5, 0xB3CC0706, 0xB38CF9B1, 0xB34E1884, 0xB30F6353, 0xB2D0D9EF, 0xB2927C2A, 0xB25449D7,
+    0xB21642C9, 0xB1D866D2, 0xB19AB5C5, 0xB15D2F76, 0xB11FD3B9, 0xB0E2A261, 0xB0A59B42, 0xB068BE31,
+    0xB02C0B03, 0xAFEF818C, 0xAFB321A2, 0xAF76EB19, 0xAF3ADDC7, 0xAEFEF982, 0xAEC33E20, 0xAE87AB77,
+    0xAE4C415D, 0xAE10FFA9, 0xADD5E633, 0xAD9AF4D0, 0xAD602B59, 0xAD2589A4, 0xACEB0F8A, 0xACB0BCE2,
+    0xAC769185, 0xAC3C8D4A, 0xAC02B00B, 0xABC8F9A1, 0xAB8F69E3, 0xAB5600AC, 0xAB1CBDD4, 0xAAE3A136,
+    0xAAAAAAAB, 0xAA71DA0D, 0xAA392F36, 0xAA00AA01, 0xA9C84A48, 0xA9900FE6, 0xA957FAB6, 0xA9200A93,
+    0xA8E83F58, 0xA8B098E1, 0xA8791709, 0xA841B9AD, 0xA80A80A9, 0xA7D36BD8, 0xA79C7B17, 0xA765AE44,
+    0xA72F053A, 0xA6F87FD7, 0xA6C21DF7, 0xA68BDF79, 0xA655C43A, 0xA61FCC17, 0xA5E9F6EE, 0xA5B4449D,
+    0xA57EB503, 0xA54947FE, 0xA513FD6C, 0xA4DED52D, 0xA4A9CF1E, 0xA474EB20, 0xA4402911, 0xA40B88D0,
+    0xA3D70A3E, 0xA3A2AD3A, 0xA36E71A3, 0xA33A575B, 0xA3065E40, 0xA2D28634, 0xA29ECF17, 0xA26B38C9,
+    0xA237C32C, 0xA2046E20, 0xA1D13986, 0xA19E2540, 0xA16B312F, 0xA1385D35, 0xA105A933, 0xA0D3150C,
+    0xA0A0A0A1, 0xA06E4BD5, 0xA03C1689, 0xA00A00A1, 0x9FD809FE, 0x9FA63284, 0x9F747A16, 0x9F42E096,
+    0x9F1165E8, 0x9EE009EF, 0x9EAECC8E, 0x9E7DADA9, 0x9E4CAD24, 0x9E1BCAE3, 0x9DEB06CA, 0x9DBA60BC,
+    0x9D89D89E, 0x9D596E55, 0x9D2921C4, 0x9CF8F2D2, 0x9CC8E161, 0x9C98ED58, 0x9C69169C, 0x9C395D11,
+    0x9C09C09D, 0x9BDA4125, 0x9BAADE8F, 0x9B7B98C0, 0x9B4C6F9F, 0x9B1D6312, 0x9AEE72FD, 0x9ABF9F49,
+    0x9A90E7DA, 0x9A624C97, 0x9A33CD68, 0x9A056A31, 0x99D722DB, 0x99A8F74C, 0x997AE76C, 0x994CF321,
+    0x991F1A52, 0x98F15CE7, 0x98C3BAC8, 0x989633DC, 0x9868C80A, 0x983B773B, 0x980E4157, 0x97E12645,
+    0x97B425EE, 0x97874039, 0x975A7510, 0x972DC45B, 0x97012E03, 0x96D4B1EF, 0x96A8500A, 0x967C083B,
+    0x964FDA6D, 0x9623C687, 0x95F7CC73, 0x95CBEC1B, 0x95A02569, 0x95747844, 0x9548E498, 0x951D6A4E,
+    0x94F20950, 0x94C6C187, 0x949B92DE, 0x94707D3F, 0x94458095, 0x941A9CC9, 0x93EFD1C6, 0x93C51F76,
+    0x939A85C5, 0x9370049C, 0x93459BE7, 0x931B4B91, 0x92F11385, 0x92C6F3AD, 0x929CEBF5, 0x9272FC49,
+    0x92492493, 0x921F64BF, 0x91F5BCB9, 0x91CC2C6D, 0x91A2B3C5, 0x917952AF, 0x91500916, 0x9126D6E5,
+    0x90FDBC0A, 0x90D4B86F, 0x90ABCC03, 0x9082F6B0, 0x905A3864, 0x9031910A, 0x90090091, 0x8FE086E3,
+    0x8FB823EF, 0x8F8FD7A0, 0x8F67A1E4, 0x8F3F82A9, 0x8F1779DA, 0x8EEF8766, 0x8EC7AB3A, 0x8E9FE543,
+    0x8E78356E, 0x8E509BA9, 0x8E2917E1, 0x8E01AA05, 0x8DDA5203, 0x8DB30FC7, 0x8D8BE340, 0x8D64CC5C,
+    0x8D3DCB09, 0x8D16DF36, 0x8CF008D0, 0x8CC947C5, 0x8CA29C05, 0x8C7C057D, 0x8C55841D, 0x8C2F17D3,
+    0x8C08C08D, 0x8BE27E3A, 0x8BBC50C9, 0x8B96382A, 0x8B70344B, 0x8B4A451A, 0x8B246A88, 0x8AFEA484,
+    0x8AD8F2FC, 0x8AB355E1, 0x8A8DCD20, 0x8A6858AB, 0x8A42F871, 0x8A1DAC61, 0x89F8746A, 0x89D3507D,
+    0x89AE408A, 0x89894480, 0x89645C50, 0x893F87E9, 0x891AC73B, 0x88F61A38, 0x88D180CE, 0x88ACFAEE,
+    0x88888889, 0x8864298F, 0x883FDDF1, 0x881BA59E, 0x87F78088, 0x87D36EA0, 0x87AF6FD6, 0x878B841B,
+    0x8767AB60, 0x8743E595, 0x872032AD, 0x86FC9297, 0x86D90545, 0x86B58AA8, 0x869222B2, 0x866ECD54,
+    0x864B8A7E, 0x86285A24, 0x86053C35, 0x85E230A4, 0x85BF3762, 0x859C5061, 0x85797B92, 0x8556B8E8,
+    0x85340854, 0x851169C8, 0x84EEDD36, 0x84CC6290, 0x84A9F9C9, 0x8487A2D1, 0x84655D9C, 0x84432A1C,
+    0x84210843, 0x83FEF803, 0x83DCF94E, 0x83BB0C18, 0x83993053, 0x837765F1, 0x8355ACE4, 0x83340521,
+    0x83126E98, 0x82F0E93E, 0x82CF7504, 0x82AE11DE, 0x828CBFBF, 0x826B7E9A, 0x824A4E61, 0x82292F08,
+    0x82082083, 0x81E722C3, 0x81C635BD, 0x81A55963, 0x81848DA9, 0x8163D283, 0x814327E4, 0x81228DBF,
+    0x81020409, 0x80E18AB3, 0x80C121B3, 0x80A0C8FC, 0x80808081, 0x80604837, 0x80402011, 0x80200803,
+];
+const APE_RECIP_S: u8[1024] = [
+    31, 31, 32, 33, 33, 34, 34, 34, 34, 35, 35, 35, 35, 35, 35, 35,
+    35, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36, 36,
+    36, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37,
+    37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37, 37,
+    37, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38,
+    38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38,
+    38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38,
+    38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38, 38,
+    38, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39, 39,
+    39, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40,
+    40, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
 ];
 
 const APE_CRC32_LUT: u32[256] = [
@@ -371,19 +571,16 @@ struct ApeRiceState {
 }
 
 // Stereo/mono linear predictor state reset at every APE frame boundary.
+// Note: `x_b[0..3]` stores channel A history (and mono history); `x_a[0..3]` stores channel B history.
 struct ApePredState {
-    o_a:  i32[4] = [0; 4],
     x_a:  i32[5] = [0; 5],
     c_aa: i32[4] = [360, 317, -109, 98],
     c_ba: i32[5] = [0; 5],
     f_a:  i32    = 0,
-    l_a:  i32    = 0,
-    o_b:  i32[4] = [0; 4],
     x_b:  i32[5] = [0; 5],
     c_ab: i32[4] = [360, 317, -109, 98],
     c_bb: i32[5] = [0; 5],
     f_b:  i32    = 0,
-    l_b:  i32    = 0,
 }
 
 // Streaming Monkey's Audio (`.ape`) decoder with zero heap and zero data-stack allocations.
@@ -699,30 +896,30 @@ fn ape_pred_reset(p: ApePredState&) {
 }
 
 inline fn ape_pred_step_mono(p: ApePredState&, v0: i32) -> i32 {
-    let pred_a: i64 = (p.o_a[0] as i64) * p.c_aa[0]
-                    + (p.o_a[1] as i64) * p.c_aa[1]
-                    + (p.o_a[2] as i64) * p.c_aa[2]
-                    + (p.o_a[3] as i64) * p.c_aa[3];
+    let pred_a: i64 = (p.x_b[0] as i64) * p.c_aa[0]
+                    + (p.x_b[1] as i64) * p.c_aa[1]
+                    + (p.x_b[2] as i64) * p.c_aa[2]
+                    + (p.x_b[3] as i64) * p.c_aa[3];
     let cur_a: i32 = ape_wrap_i32((v0 as i64) + (ape_wrap_i32(pred_a) >> 10));
     if v0 != 0 {
         let s: i32 = if v0 > 0 { 1 } else { -1 };
         for k in 4 {
-            p.c_aa[k] = ape_wrap_i32(p.c_aa[k] + (s as i64) * ape_sgn(p.o_a[k]));
+            p.c_aa[k] = ape_wrap_i32(p.c_aa[k] + (s as i64) * ape_sgn(p.x_b[k]));
         }
     }
-    p.o_a[3] = p.o_a[2];
-    p.o_a[2] = p.o_a[1];
-    p.o_a[1] = ape_wrap_i32((cur_a as i64) - p.o_a[0]);
-    p.o_a[0] = cur_a;
+    p.x_b[3] = p.x_b[2];
+    p.x_b[2] = p.x_b[1];
+    p.x_b[1] = ape_wrap_i32((cur_a as i64) - p.x_b[0]);
+    p.x_b[0] = cur_a;
     p.f_a = ape_wrap_i32(cur_a + (((p.f_a as i64) * 31) >> 5));
     return p.f_a;
 }
 
 inline fn ape_pred_step_stereo(p: ApePredState&, v0: i32, v1: i32, out_left: i32&, out_right: i32&) {
-    let pa_o: u32 = (p.o_a[0] as! u32) * (p.c_aa[0] as! u32)
-                  + (p.o_a[1] as! u32) * (p.c_aa[1] as! u32)
-                  + (p.o_a[2] as! u32) * (p.c_aa[2] as! u32)
-                  + (p.o_a[3] as! u32) * (p.c_aa[3] as! u32);
+    let pa_o: u32 = (p.x_b[0] as! u32) * (p.c_aa[0] as! u32)
+                  + (p.x_b[1] as! u32) * (p.c_aa[1] as! u32)
+                  + (p.x_b[2] as! u32) * (p.c_aa[2] as! u32)
+                  + (p.x_b[3] as! u32) * (p.c_aa[3] as! u32);
     let pa_x: u32 = (p.x_a[0] as! u32) * (p.c_ba[0] as! u32)
                   + (p.x_a[1] as! u32) * (p.c_ba[1] as! u32)
                   + (p.x_a[2] as! u32) * (p.c_ba[2] as! u32)
@@ -733,29 +930,23 @@ inline fn ape_pred_step_stereo(p: ApePredState&, v0: i32, v1: i32, out_left: i32
     let s0:     i32 = ape_sgn(v0);
     if s0 != 0 {
         for k in 4 {
-            p.c_aa[k] = ((p.c_aa[k] as! u32) + ((s0 * ape_sgn(p.o_a[k])) as! u32)) as! i32;
+            p.c_aa[k] = ((p.c_aa[k] as! u32) + ((s0 * ape_sgn(p.x_b[k])) as! u32)) as! i32;
         }
         for k in 5 {
             p.c_ba[k] = ((p.c_ba[k] as! u32) + ((s0 * ape_sgn(p.x_a[k])) as! u32)) as! i32;
         }
     }
-    p.o_a[3] = p.o_a[2];
-    p.o_a[2] = p.o_a[1];
-    p.o_a[1] = ((cur_a as! u32) - (p.o_a[0] as! u32)) as! i32;
-    p.o_a[0] = cur_a;
-    p.f_a = ((cur_a as! u32) + ((((p.f_a as i64) * 31) >> 5) as! u32)) as! i32;
-
     p.x_b[4] = p.x_b[3];
     p.x_b[3] = p.x_b[2];
     p.x_b[2] = p.x_b[1];
-    p.x_b[1] = ((cur_a as! u32) - (p.l_a as! u32)) as! i32;
+    p.x_b[1] = ((cur_a as! u32) - (p.x_b[0] as! u32)) as! i32;
     p.x_b[0] = cur_a;
-    p.l_a = cur_a;
+    p.f_a = ((cur_a as! u32) + ((((p.f_a as i64) * 31) >> 5) as! u32)) as! i32;
 
-    let pb_o: u32 = (p.o_b[0] as! u32) * (p.c_ab[0] as! u32)
-                  + (p.o_b[1] as! u32) * (p.c_ab[1] as! u32)
-                  + (p.o_b[2] as! u32) * (p.c_ab[2] as! u32)
-                  + (p.o_b[3] as! u32) * (p.c_ab[3] as! u32);
+    let pb_o: u32 = (p.x_a[0] as! u32) * (p.c_ab[0] as! u32)
+                  + (p.x_a[1] as! u32) * (p.c_ab[1] as! u32)
+                  + (p.x_a[2] as! u32) * (p.c_ab[2] as! u32)
+                  + (p.x_a[3] as! u32) * (p.c_ab[3] as! u32);
     let pb_x: u32 = (p.x_b[0] as! u32) * (p.c_bb[0] as! u32)
                   + (p.x_b[1] as! u32) * (p.c_bb[1] as! u32)
                   + (p.x_b[2] as! u32) * (p.c_bb[2] as! u32)
@@ -766,24 +957,18 @@ inline fn ape_pred_step_stereo(p: ApePredState&, v0: i32, v1: i32, out_left: i32
     let s1:     i32 = ape_sgn(v1);
     if s1 != 0 {
         for k in 4 {
-            p.c_ab[k] = ((p.c_ab[k] as! u32) + ((s1 * ape_sgn(p.o_b[k])) as! u32)) as! i32;
+            p.c_ab[k] = ((p.c_ab[k] as! u32) + ((s1 * ape_sgn(p.x_a[k])) as! u32)) as! i32;
         }
         for k in 5 {
             p.c_bb[k] = ((p.c_bb[k] as! u32) + ((s1 * ape_sgn(p.x_b[k])) as! u32)) as! i32;
         }
     }
-    p.o_b[3] = p.o_b[2];
-    p.o_b[2] = p.o_b[1];
-    p.o_b[1] = ((cur_b as! u32) - (p.o_b[0] as! u32)) as! i32;
-    p.o_b[0] = cur_b;
-    p.f_b = ((cur_b as! u32) + ((((p.f_b as i64) * 31) >> 5) as! u32)) as! i32;
-
     p.x_a[4] = p.x_a[3];
     p.x_a[3] = p.x_a[2];
     p.x_a[2] = p.x_a[1];
-    p.x_a[1] = ((cur_b as! u32) - (p.l_b as! u32)) as! i32;
+    p.x_a[1] = ((cur_b as! u32) - (p.x_a[0] as! u32)) as! i32;
     p.x_a[0] = cur_b;
-    p.l_b = cur_b;
+    p.f_b = ((cur_b as! u32) + ((((p.f_b as i64) * 31) >> 5) as! u32)) as! i32;
 
     let fa64:    i64 = p.f_a;
     let half_fa: i64 = (fa64 + (((fa64 as! u64) >> 63) as! i64)) >> 1;
@@ -1305,32 +1490,37 @@ inline fn ape_fast_decode_val_3990(
 
     ape_fast_norm(rc_buf, rc_low, rc_range, rc_ptr, rc_overrun, src);
     let help: u32 = rc_range >> 16;
-    let cf:   u32 = rc_low / help;
+    let c1:   u32 = help * APE_COUNT1_3990;
     var lt: u32 = 0;
-    var sy: u32 = 0;
+    var sy: u32 = APE_COUNT1_3990;
     var ov: u32 = 0;
-    if cf < 65344 {
-        var lo: i64 = APE_HINT_3990_FAST[(cf >> 6) as! i64];
-        guard lo >= 0 && lo <= 62 else { return 0; }
-        let c_next = APE_COUNTS_3990[lo + 1];
-        if c_next <= cf {
-            lo += 1;
-            lt = c_next;
-            sy = APE_COUNTS_3990[lo + 1] - lt;
+    if rc_low >= c1 {
+        let cf: u32 = rc_low / help;
+        if cf < 65344 {
+            var lo: i64 = APE_HINT_3990_FAST[(cf >> 6) as! i64];
+            guard lo >= 0 && lo <= 62 else { return 0; }
+            let c_next = APE_COUNTS_3990[lo + 1];
+            if c_next <= cf {
+                lo += 1;
+                lt = c_next;
+                sy = APE_COUNTS_3990[lo + 1] - lt;
+            } else {
+                lt = APE_COUNTS_3990[lo];
+                sy = c_next - lt;
+            }
+            ov = lo as! u32;
         } else {
+            let lo = ape_counts_3990_tail(cf);
+            guard lo >= 0 && lo <= 63 else { return 0; }
             lt = APE_COUNTS_3990[lo];
-            sy = c_next - lt;
+            sy = APE_COUNTS_3990[lo + 1] - lt;
+            ov = lo as! u32;
         }
-        ov = lo as! u32;
+        rc_low = rc_low - help * lt;
+        rc_range = help * sy;
     } else {
-        let lo = ape_counts_3990_tail(cf);
-        guard lo >= 0 && lo <= 63 else { return 0; }
-        lt = APE_COUNTS_3990[lo];
-        sy = APE_COUNTS_3990[lo + 1] - lt;
-        ov = lo as! u32;
+        rc_range = c1;
     }
-    rc_low = rc_low - help * lt;
-    rc_range = help * sy;
 
     if ov == 63 || pivot >= 65536 {
         var tmp_rc = ApeRangeState {
@@ -1351,11 +1541,21 @@ inline fn ape_fast_decode_val_3990(
         return out;
     }
 
-    ape_fast_norm(rc_buf, rc_low, rc_range, rc_ptr, rc_overrun, src);
-    let phelp: u32 = rc_range / pivot;
-    let b:     u32 = rc_low / phelp;
-    rc_low = rc_low - phelp * b;
-    rc_range = phelp;
+    var b: u32 = 0;
+    if pivot != 1 || rc_low >= rc_range {
+        ape_fast_norm(rc_buf, rc_low, rc_range, rc_ptr, rc_overrun, src);
+        let phelp: u32 = if pivot < 1024 && rc_range <= 0x80000000 {
+            let pidx: i64 = pivot;
+            let pm:   u64 = APE_RECIP_M[pidx];
+            let ps:   u64 = APE_RECIP_S[pidx];
+            ((rc_range * pm) >> ps) as! u32
+        } else {
+            rc_range / pivot
+        };
+        b = rc_low / phelp;
+        rc_low = rc_low - phelp * b;
+        rc_range = phelp;
+    }
 
     let res: u32 = ov * pivot + b;
     ksum = ksum + ((res >> 1) + (res & 1)) - ((ksum + 16) >> 5);
