@@ -245,20 +245,48 @@ fn reset(ws: FftWideWorkspace&) {
     }
 }
 
+// 8-bit reversal table for branchless O(1) FFT bit-reversal permutation.
+const FFT_REV8: u8[256] = [
+    0x00, 0x80, 0x40, 0xc0, 0x20, 0xa0, 0x60, 0xe0, 0x10, 0x90, 0x50, 0xd0, 0x30, 0xb0, 0x70, 0xf0,
+    0x08, 0x88, 0x48, 0xc8, 0x28, 0xa8, 0x68, 0xe8, 0x18, 0x98, 0x58, 0xd8, 0x38, 0xb8, 0x78, 0xf8,
+    0x04, 0x84, 0x44, 0xc4, 0x24, 0xa4, 0x64, 0xe4, 0x14, 0x94, 0x54, 0xd4, 0x34, 0xb4, 0x74, 0xf4,
+    0x0c, 0x8c, 0x4c, 0xcc, 0x2c, 0xac, 0x6c, 0xec, 0x1c, 0x9c, 0x5c, 0xdc, 0x3c, 0xbc, 0x7c, 0xfc,
+    0x02, 0x82, 0x42, 0xc2, 0x22, 0xa2, 0x62, 0xe2, 0x12, 0x92, 0x52, 0xd2, 0x32, 0xb2, 0x72, 0xf2,
+    0x0a, 0x8a, 0x4a, 0xca, 0x2a, 0xaa, 0x6a, 0xea, 0x1a, 0x9a, 0x5a, 0xda, 0x3a, 0xba, 0x7a, 0xfa,
+    0x06, 0x86, 0x46, 0xc6, 0x26, 0xa6, 0x66, 0xe6, 0x16, 0x96, 0x56, 0xd6, 0x36, 0xb6, 0x76, 0xf6,
+    0x0e, 0x8e, 0x4e, 0xce, 0x2e, 0xae, 0x6e, 0xee, 0x1e, 0x9e, 0x5e, 0xde, 0x3e, 0xbe, 0x7e, 0xfe,
+    0x01, 0x81, 0x41, 0xc1, 0x21, 0xa1, 0x61, 0xe1, 0x11, 0x91, 0x51, 0xd1, 0x31, 0xb1, 0x71, 0xf1,
+    0x09, 0x89, 0x49, 0xc9, 0x29, 0xa9, 0x69, 0xe9, 0x19, 0x99, 0x59, 0xd9, 0x39, 0xb9, 0x79, 0xf9,
+    0x05, 0x85, 0x45, 0xc5, 0x25, 0xa5, 0x65, 0xe5, 0x15, 0x95, 0x55, 0xd5, 0x35, 0xb5, 0x75, 0xf5,
+    0x0d, 0x8d, 0x4d, 0xcd, 0x2d, 0xad, 0x6d, 0xed, 0x1d, 0x9d, 0x5d, 0xdd, 0x3d, 0xbd, 0x7d, 0xfd,
+    0x03, 0x83, 0x43, 0xc3, 0x23, 0xa3, 0x63, 0xe3, 0x13, 0x93, 0x53, 0xd3, 0x33, 0xb3, 0x73, 0xf3,
+    0x0b, 0x8b, 0x4b, 0xcb, 0x2b, 0xab, 0x6b, 0xeb, 0x1b, 0x9b, 0x5b, 0xdb, 0x3b, 0xbb, 0x7b, 0xfb,
+    0x07, 0x87, 0x47, 0xc7, 0x27, 0xa7, 0x67, 0xe7, 0x17, 0x97, 0x57, 0xd7, 0x37, 0xb7, 0x77, 0xf7,
+    0x0f, 0x8f, 0x4f, 0xcf, 0x2f, 0xaf, 0x6f, 0xef, 0x1f, 0x9f, 0x5f, 0xdf, 0x3f, 0xbf, 0x7f, 0xff,
+];
+
+inline fn fft_rev16(x: i64, shift: i64) -> i64 {
+    let lo: i64 = FFT_REV8[x & 0xff];
+    let hi: i64 = FFT_REV8[(x >> 8) & 0xff];
+    return ((lo << 8) | hi) >> shift;
+}
+
 // Performs in-place bit-reversal permutation on `re[0..n]` and `im[0..n]`.
 checkfree fn fft_bit_reverse(re: f32[:], im: f32[:], n: i64) {
-    guard n >= FFT_WIDE_MIN_SIZE && n <= FFT_WIDE_MAX_SIZE && (n & (n - 1)) == 0 else {
+    guard n >= 16 && n <= FFT_WIDE_MAX_SIZE && (n & (n - 1)) == 0 else {
         return;
     }
-    var j: i64 = 0;
+    guard re.len >= n && im.len >= n else {
+        return;
+    }
+    let log2_n = fft_calc_log2_pow2(n);
+    guard log2_n >= 4 && log2_n <= 15 else {
+        return;
+    }
+    let shift = 16 - log2_n;
     for i in 1..n {
-        var bit: i64 = n >> 1;
-        while bit > 0 && (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j && i >= 0 && j >= 0 && i < re.len && i < im.len && j < re.len && j < im.len {
+        let j = fft_rev16(i, shift);
+        if i < j && j < n {
             let tmp_re = re[i];
             re[i] = re[j];
             re[j] = tmp_re;
@@ -284,30 +312,87 @@ checkfree fn fft_butterfly_stage_slices(
     guard tw_cap > 0 && tw_im.len == tw_cap && half_len > 0 && group_len > 0 && group_len <= n && step > 0 else {
         return;
     }
+    guard n > 0 && n <= re.len && n <= im.len else {
+        return;
+    }
+    if half_len == 1 {
+        let pairs = n >> 1;
+        guard pairs * 2 <= n else { return; }
+        for g in 0..pairs {
+            let b = g * 2;
+            let u_re = re[b];
+            let u_im = im[b];
+            let v_re = re[b + 1];
+            let v_im = im[b + 1];
+            re[b] = u_re + v_re;
+            im[b] = u_im + v_im;
+            re[b + 1] = u_re - v_re;
+            im[b + 1] = u_im - v_im;
+        }
+        return;
+    }
+    if half_len == 2 {
+        let quads = n >> 2;
+        guard quads * 4 <= n else { return; }
+        for g in 0..quads {
+            let b = g * 4;
+            let u0r = re[b];
+            let u0i = im[b];
+            let v0r = re[b + 2];
+            let v0i = im[b + 2];
+            re[b] = u0r + v0r;
+            im[b] = u0i + v0i;
+            re[b + 2] = u0r - v0r;
+            im[b + 2] = u0i - v0i;
+
+            let u1r = re[b + 1];
+            let u1i = im[b + 1];
+            let v1r = re[b + 3];
+            let v1i = im[b + 3];
+            // W_4^1 = (0, -1): t = (v1i, -v1r)
+            re[b + 1] = u1r + v1i;
+            im[b + 1] = u1i - v1r;
+            re[b + 3] = u1r - v1i;
+            im[b + 3] = u1i + v1r;
+        }
+        return;
+    }
+    guard (tw_cap & (tw_cap - 1)) == 0 else {
+        return;
+    }
+    let tw_mask = tw_cap - 1;
     var base: i64 = 0;
     while base + group_len <= n {
+        let mid = base + half_len;
+        let end = base + group_len;
+        guard base >= 0 && base <= mid && mid <= end && end <= re.len && end <= im.len else {
+            break;
+        }
+        let r0 = re[base..mid];
+        let r1 = re[mid..end];
+        let i0 = im[base..mid];
+        let i1 = im[mid..end];
+        guard r0.len >= half_len && r1.len >= half_len && i0.len >= half_len && i1.len >= half_len else {
+            break;
+        }
         var tw_idx: i64 = 0;
         for k in 0..half_len {
-            let idx0 = base + k;
-            let idx1 = idx0 + half_len;
-            let tw = tw_idx % tw_cap;
+            let tw = tw_idx & tw_mask;
             let wr = tw_re[tw];
             let wi = tw_im[tw];
-            if idx0 >= 0 && idx1 >= 0 && idx0 < re.len && idx0 < im.len && idx1 < re.len && idx1 < im.len {
-                let u_re = re[idx0];
-                let u_im = im[idx0];
-                let v_re = re[idx1];
-                let v_im = im[idx1];
-                let t_re = wr * v_re - wi * v_im;
-                let t_im = wr * v_im + wi * v_re;
-                re[idx0] = u_re + t_re;
-                im[idx0] = u_im + t_im;
-                re[idx1] = u_re - t_re;
-                im[idx1] = u_im - t_im;
-            }
+            let u_re = r0[k];
+            let u_im = i0[k];
+            let v_re = r1[k];
+            let v_im = i1[k];
+            let t_re = wr * v_re - wi * v_im;
+            let t_im = wr * v_im + wi * v_re;
+            r0[k] = u_re + t_re;
+            i0[k] = u_im + t_im;
+            r1[k] = u_re - t_re;
+            i1[k] = u_im - t_im;
             tw_idx += step;
         }
-        base += group_len;
+        base = end;
     }
 }
 
@@ -395,19 +480,57 @@ checkfree fn execute_inplace(plan: const FftWidePlan&, re: f32[:], im: f32[:]) -
     );
 }
 
-inline fn fft_bin_to_db(re_val: f32, im_val: f32, norm_denom: f64, prev_db: f32, alpha: f32) -> f32 {
-    let re_f64: f64 = re_val;
-    let im_f64: f64 = im_val;
-    let mag:    f64 = dsp_sqrt(re_f64 * re_f64 + im_f64 * im_f64);
-    let norm:   f64 = mag / norm_denom;
-    var db: f32 = FFT_DB_FLOOR;
-    if norm > DSP_MIN_LIN_EPS {
-        let raw_db: f64 = 20.0 * dsp_log10(norm);
-        db = clamp(raw_db as f32, FFT_DB_FLOOR, FFT_DB_CEIL);
+// Computes `log2(x)` for `x` in `(2^-47, 1.0]` via unrolled binary range reduction (zero while loops).
+inline fn fft_fast_log2_unit(x: f64) -> f64 {
+    var m = x;
+    var exp: i64 = 0;
+    if m < 1.52587890625e-5 { m *= 65536.0; exp -= 16; }
+    if m < 1.52587890625e-5 { m *= 65536.0; exp -= 16; }
+    if m < 0.00390625 { m *= 256.0; exp -= 8; }
+    if m < 0.0625 { m *= 16.0; exp -= 4; }
+    if m < 0.25 { m *= 4.0; exp -= 2; }
+    if m < 0.5 { m *= 2.0; exp -= 1; }
+    if m < DSP_INV_SQRT2 { m *= 2.0; exp -= 1; }
+    let u = (m - 1.0) / (m + 1.0);
+    let u2 = u * u;
+    var p: f64 = 1.0 / 9.0;
+    p = p * u2 + (1.0 / 7.0);
+    p = p * u2 + (1.0 / 5.0);
+    p = p * u2 + (1.0 / 3.0);
+    p = p * u2 + 1.0;
+    return exp + 2.0 * u * p * DSP_INV_LN2;
+}
+
+inline fn fft_mag2_to_db(re_val: f32, im_val: f32, inv_scale_sq: f64) -> f32 {
+    let re_f64:  f64 = re_val;
+    let im_f64:  f64 = im_val;
+    let norm_sq: f64 = (re_f64 * re_f64 + im_f64 * im_f64) * inv_scale_sq;
+    if !(norm_sq > 1e-10) {
+        return FFT_DB_FLOOR;
     }
-    if alpha > FFT_ZERO_F32 && dsp_is_finite_f32(prev_db) && prev_db >= FFT_DB_FLOOR {
-        let blended: f32 = alpha * prev_db + (FFT_ONE_F32 - alpha) * db;
+    if norm_sq >= 1.0 {
+        return FFT_DB_CEIL;
+    }
+    let raw_db: f64 = (10.0 * DSP_LOG10_2) * fft_fast_log2_unit(norm_sq);
+    return clamp(raw_db as f32, FFT_DB_FLOOR, FFT_DB_CEIL);
+}
+
+inline fn fft_smooth_db(db: f32, prev_db: f32, alpha: f32, one_minus_alpha: f32) -> f32 {
+    if dsp_is_finite_f32(prev_db) && prev_db >= FFT_DB_FLOOR {
+        let blended: f32 = alpha * prev_db + one_minus_alpha * db;
         return clamp(blended, FFT_DB_FLOOR, FFT_DB_CEIL);
+    }
+    return db;
+}
+
+inline fn fft_bin_to_db(re_val: f32, im_val: f32, norm_denom: f64, prev_db: f32, alpha: f32) -> f32 {
+    guard dsp_is_finite(norm_denom) && norm_denom > 0.0 else {
+        return FFT_DB_FLOOR;
+    }
+    let inv_scale_sq: f64 = 1.0 / (norm_denom * norm_denom);
+    let db = fft_mag2_to_db(re_val, im_val, inv_scale_sq);
+    if alpha > FFT_ZERO_F32 {
+        return fft_smooth_db(db, prev_db, alpha, FFT_ONE_F32 - alpha);
     }
     return db;
 }
@@ -437,6 +560,48 @@ checkfree fn fft_fill_windowed(
     }
 }
 
+checkfree fn fft_pack_windowed_real(
+    re:       f32[:],
+    im:       f32[:],
+    mono_pcm: const f32[:],
+    win:      const f32[:],
+    n:        i64,
+) {
+    let half = n >> 1;
+    guard n >= 4 && (n & 1) == 0 && half <= re.len && half <= im.len && n <= win.len else {
+        return;
+    }
+    let copy_len = if mono_pcm.len < n { mono_pcm.len } else { n };
+    let full_pairs = copy_len >> 1;
+    guard copy_len >= 0 && copy_len <= mono_pcm.len && full_pairs <= half && full_pairs * 2 <= n else {
+        return;
+    }
+    for j in 0..full_pairs {
+        let idx = j * 2;
+        guard idx >= 0 && idx + 1 < copy_len && idx + 1 < win.len else {
+            break;
+        }
+        let s0 = dsp_sanitize_f32(mono_pcm[idx], -FFT_SAMPLE_LIMIT, FFT_SAMPLE_LIMIT);
+        let s1 = dsp_sanitize_f32(mono_pcm[idx + 1], -FFT_SAMPLE_LIMIT, FFT_SAMPLE_LIMIT);
+        re[j] = s0 * win[idx];
+        im[j] = s1 * win[idx + 1];
+    }
+    var zero_start = full_pairs;
+    if (copy_len & 1) != 0 && full_pairs < half {
+        let last_idx = full_pairs * 2;
+        if last_idx >= 0 && last_idx < copy_len && last_idx < win.len {
+            let s0 = dsp_sanitize_f32(mono_pcm[last_idx], -FFT_SAMPLE_LIMIT, FFT_SAMPLE_LIMIT);
+            re[full_pairs] = s0 * win[last_idx];
+            im[full_pairs] = FFT_ZERO_F32;
+            zero_start = full_pairs + 1;
+        }
+    }
+    for j in zero_start..half {
+        re[j] = FFT_ZERO_F32;
+        im[j] = FFT_ZERO_F32;
+    }
+}
+
 fn fft_analyze_slices(
     re:           f32[:],
     im:           f32[:],
@@ -457,28 +622,117 @@ fn fft_analyze_slices(
     guard n >= min_size && n <= max_size && (n & (n - 1)) == 0 else {
         return 0, false;
     }
+    guard log2_n >= min_log2 && log2_n <= max_log2 && (1 << log2_n) == n else {
+        return 0, false;
+    }
     guard win.len >= n && re.len >= n && im.len >= n else {
         return 0, false;
     }
     let half = n >> 1;
+    let quarter = half >> 1;
     let bin_count = half + 1;
-    guard mag_db.len >= bin_count else {
+    guard mag_db.len >= bin_count && tw_re.len >= half && tw_im.len == tw_re.len else {
         return 0, false;
     }
 
-    fft_fill_windowed(re, im, mono_pcm, win[0..n], n);
-    guard fft_execute_slices(re, im, tw_re, tw_im, n, log2_n, min_size, max_size, min_log2, max_log2) else {
-        return 0, false;
+    // Real-input FFT optimization: pack even/odd windowed samples into complex N/2 buffer.
+    fft_pack_windowed_real(re, im, mono_pcm, win[0..n], n);
+    fft_bit_reverse(re, im, half);
+
+    var half_len: i64 = 1;
+    var step:     i64 = half;
+    for _ in 0..(log2_n - 1) {
+        fft_butterfly_stage_slices(tw_re, tw_im, re, im, half, half_len, step);
+        half_len <<= 1;
+        step >>= 1;
     }
 
-    let win_gain: f64 = if use_blackman { FFT_BLACKMAN_A0 } else { 0.5 };
-    let dc_scale: f64 = n * win_gain;
-    let ac_scale: f64 = n * (win_gain * 0.5);
-    let alpha:    f32 = dsp_sanitize_f32(smoothing, FFT_ZERO_F32, FFT_MAX_SMOOTHING);
+    let win_gain:    f64 = if use_blackman { FFT_BLACKMAN_A0 } else { 0.5 };
+    let dc_scale:    f64 = n * win_gain;
+    let ac_scale:    f64 = n * (win_gain * 0.5);
+    let inv_dc_sq:   f64 = 1.0 / (dc_scale * dc_scale);
+    let inv_ac_sq:   f64 = 1.0 / (ac_scale * ac_scale);
+    let alpha:       f32 = dsp_sanitize_f32(smoothing, FFT_ZERO_F32, FFT_MAX_SMOOTHING);
+    let one_m_alpha: f32 = FFT_ONE_F32 - alpha;
 
-    for k in 0..bin_count {
-        let scale = if k == 0 || k == half { dc_scale } else { ac_scale };
-        mag_db[k] = fft_bin_to_db(re[k], im[k], scale, mag_db[k], alpha);
+    // Unpack exact complex bins [0..half] and fuse normalized dBFS conversion.
+    let z0r = re[0];
+    let z0i = im[0];
+    let dc_re = z0r + z0i;
+    let ny_re = z0r - z0i;
+    re[0] = dc_re;
+    im[0] = FFT_ZERO_F32;
+    re[half] = ny_re;
+    im[half] = FFT_ZERO_F32;
+
+    let q_re = re[quarter];
+    let q_im = -im[quarter];
+    re[quarter] = q_re;
+    im[quarter] = q_im;
+
+    guard quarter > 0 && quarter < half && half < re.len && half < im.len && half < mag_db.len && quarter < tw_re.len else {
+        return 0, false;
+    }
+    if alpha > FFT_ZERO_F32 {
+        mag_db[0] = fft_smooth_db(fft_mag2_to_db(dc_re, FFT_ZERO_F32, inv_dc_sq), mag_db[0], alpha, one_m_alpha);
+        mag_db[half] = fft_smooth_db(fft_mag2_to_db(ny_re, FFT_ZERO_F32, inv_dc_sq), mag_db[half], alpha, one_m_alpha);
+        mag_db[quarter] = fft_smooth_db(fft_mag2_to_db(q_re, q_im, inv_ac_sq), mag_db[quarter], alpha, one_m_alpha);
+        for k in 1..quarter {
+            let mk = half - k;
+            guard mk >= 0 && mk < half else { break; }
+            let zkr = re[k];
+            let zki = im[k];
+            let zmkr = re[mk];
+            let zmki = im[mk];
+            let ar = 0.5 * (zkr + zmkr);
+            let ai = 0.5 * (zki - zmki);
+            let br = 0.5 * (zki + zmki);
+            let bi = 0.5 * (zmkr - zkr);
+            let wr = tw_re[k];
+            let wi = tw_im[k];
+            let tr = wr * br - wi * bi;
+            let ti = wr * bi + wi * br;
+            let xkr = ar + tr;
+            let xki = ai + ti;
+            let xmkr = ar - tr;
+            let xmki = ti - ai;
+            re[k] = xkr;
+            im[k] = xki;
+            re[mk] = xmkr;
+            im[mk] = xmki;
+            mag_db[k] = fft_smooth_db(fft_mag2_to_db(xkr, xki, inv_ac_sq), mag_db[k], alpha, one_m_alpha);
+            mag_db[mk] = fft_smooth_db(fft_mag2_to_db(xmkr, xmki, inv_ac_sq), mag_db[mk], alpha, one_m_alpha);
+        }
+    } else {
+        mag_db[0] = fft_mag2_to_db(dc_re, FFT_ZERO_F32, inv_dc_sq);
+        mag_db[half] = fft_mag2_to_db(ny_re, FFT_ZERO_F32, inv_dc_sq);
+        mag_db[quarter] = fft_mag2_to_db(q_re, q_im, inv_ac_sq);
+        for k in 1..quarter {
+            let mk = half - k;
+            guard mk >= 0 && mk < half else { break; }
+            let zkr = re[k];
+            let zki = im[k];
+            let zmkr = re[mk];
+            let zmki = im[mk];
+            let ar = 0.5 * (zkr + zmkr);
+            let ai = 0.5 * (zki - zmki);
+            let br = 0.5 * (zki + zmki);
+            let bi = 0.5 * (zmkr - zkr);
+            let wr = tw_re[k];
+            let wi = tw_im[k];
+            let tr = wr * br - wi * bi;
+            let ti = wr * bi + wi * br;
+            let xkr = ar + tr;
+            let xki = ai + ti;
+            let xmkr = ar - tr;
+            let xmki = ti - ai;
+            re[k] = xkr;
+            im[k] = xki;
+            re[mk] = xmkr;
+            im[mk] = xmki;
+            mag_db[k] = fft_mag2_to_db(xkr, xki, inv_ac_sq);
+            mag_db[mk] = fft_mag2_to_db(xmkr, xmki, inv_ac_sq);
+        }
     }
     return bin_count, true;
 }

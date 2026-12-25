@@ -30,7 +30,88 @@ const COMP_RELEASE_ZERO_EPS: f64 = -1e-9;
 
 // Power-of-two ring capacity for `DelayLine` / `StereoDelayLine` (~2.73 s at 48 kHz).
 const DELAY_LINE_CAP:        i64 = 131072;
+const DELAY_LINE_MASK:       i64 = 131071;
 const DELAY_MAX_USABLE_SAMP: i64 = 131068;
+
+// Exact table of `2^(-k)` for `k in 0..24`, avoiding exponentiation loops in `nodes_fast_db_to_lin`.
+const NODES_POW2_NEG: f64[25] = [
+    1.0,
+    0.5,
+    0.25,
+    0.125,
+    0.0625,
+    0.03125,
+    0.015625,
+    0.0078125,
+    0.00390625,
+    0.001953125,
+    0.0009765625,
+    0.00048828125,
+    0.000244140625,
+    0.0001220703125,
+    6.103515625e-5,
+    3.0517578125e-5,
+    1.52587890625e-5,
+    7.62939453125e-6,
+    3.814697265625e-6,
+    1.9073486328125e-6,
+    9.5367431640625e-7,
+    4.76837158203125e-7,
+    2.384185791015625e-7,
+    1.1920928955078125e-7,
+    5.960464477539063e-8,
+];
+
+// Midpoint reciprocals and base-2 logarithms for `m` in `[0.5, 1.0)` (64 bins, |d| <= 0.0078).
+const NODES_LOG2_INV: f64[64] = [
+    1.9844961240310077, 1.9541984732824427, 1.9248120300751879, 1.8962962962962964,
+    1.8686131386861313, 1.8417266187050361, 1.8156028368794326, 1.7902097902097902,
+    1.7655172413793103, 1.7414965986394557, 1.7181208053691275, 1.695364238410596,
+    1.673202614379085, 1.6516129032258065, 1.6305732484076434, 1.6100628930817611,
+    1.5900621118012421, 1.5705521472392638, 1.5515151515151515, 1.532934131736527,
+    1.514792899408284, 1.4970760233918128, 1.4797687861271676, 1.4628571428571429,
+    1.4463276836158192, 1.4301675977653632, 1.4143646408839778, 1.3989071038251366,
+    1.3837837837837839, 1.3689839572192513, 1.3544973544973544, 1.3403141361256545,
+    1.3264248704663213, 1.3128205128205128, 1.2994923857868019, 1.2864321608040201,
+    1.2736318407960199, 1.2610837438423645, 1.248780487804878, 1.2367149758454106,
+    1.2248803827751196, 1.2132701421800949, 1.2018779342723005, 1.1906976744186046,
+    1.1797235023041475, 1.1689497716894977, 1.158371040723982, 1.147982062780269,
+    1.1377777777777778, 1.1277533039647578, 1.1179039301310043, 1.1082251082251082,
+    1.0987124463519313, 1.0893617021276596, 1.0801687763713079, 1.0711297071129706,
+    1.0622406639004149, 1.0534979423868314, 1.0448979591836736, 1.0364372469635628,
+    1.0281124497991967, 1.0199203187250996, 1.0118577075098814, 1.003921568627451,
+];
+
+const NODES_LOG2_VAL: f64[64] = [
+    -0.98877274457674591, -0.96657699846254974, -0.94471756449881039, -0.92318440294916915,
+    -0.90196791703947332, -0.8810589272764926, -0.86044864760120643, -0.84012866322161062,
+    -0.82009090998506551, -0.80032765516363558, -0.78083147953783838, -0.76159526067492112,
+    -0.7426121573073482, -0.72387559472576246, -0.70537925110837296, -0.68711704471564461,
+    -0.66908312188538299, -0.6512718457689225, -0.63367778575418421, -0.61629570752594776,
+    -0.59912056371781564, -0.58214748511410219, -0.5653717723632754, -0.54878888816767124,
+    -0.53239444991700258, -0.5161842227357436, -0.50015411291679468, -0.48430016171595752,
+    -0.46861853948368787, -0.45310554011236331, -0.43775757577892732, -0.42257117196425131,
+    -0.40754296273191959, -0.39266968625038934, -0.37794818054362372, -0.36337537945635118,
+    -0.34894830882107136, -0.33466408281482379, -0.32051990049455398, -0.30651304250067479,
+    -0.29264086791911725, -0.27890081129281485, -0.26529037977416176, -0.25180715041053969,
+    -0.23844876755552069, -0.22521294039882658, -0.21209744060856844, -0.19910010007969528,
+    -0.18621880878296293, -0.17345151270908502, -0.16079621190305607, -0.14825095858394247,
+    -0.13581385534571977, -0.12348305343500028, -0.11125675110174089, -0.099133192019251443,
+    -0.087110663770038385, -0.075187496394219094, -0.063362060997429442, -0.051632768415322348,
+    -0.039998067931919061, -0.02845644604922801, -0.017006425305689871, -0.0056465631411420627,
+];
+
+// Fractional table `2^(-j/32)` for `j in 0..32`, enabling branchless degree-4 `exp2`.
+const NODES_EXP2_NEG32: f64[32] = [
+    1.0, 0.97857206208770009, 0.9576032806985737, 0.93708381705514998,
+    0.91700404320467122, 0.89735453750155358, 0.87812608018664973, 0.85930964906123897,
+    0.8408964152537145, 0.82287773907698247, 0.80524516597462714, 0.78799042255394325,
+    0.77110541270397037, 0.75458221379671142, 0.73841307296974967, 0.72259040348852333,
+    0.70710678118654757, 0.69195494098191601, 0.67712777346844633, 0.66261832157987066,
+    0.64841977732550482, 0.63452547859586661, 0.620928906036742, 0.60762367999023448,
+    0.59460355750136051, 0.58186242938878874, 0.56939431737834578, 0.55719337129794622,
+    0.54525386633262884, 0.53357020033841185, 0.52213689121370688, 0.51094857432705831,
+];
 
 // 4th-order Butterworth Q factors (cascaded 2nd-order sections) for 2x/4x WaveShaper anti-aliasing.
 const WS_BUTTER_Q1:     f64 = 1.3065629648763766;
@@ -275,11 +356,153 @@ fn process_sample_stereo(c: CompressorStereo&, l: f32, r: f32) -> f32, f32 {
     return out.l, out.r;
 }
 
+checkfree inline fn nodes_fast_log2_pos(x: f64) -> f64 {
+    var m = x;
+    var exp: i64 = 0;
+    if m < 1.52587890625e-5 || m >= 65536.0 {
+        while m >= 65536.0 {
+            m *= 1.52587890625e-5;
+            exp += 16;
+        }
+        while m < 1.52587890625e-5 {
+            m *= 65536.0;
+            exp -= 16;
+        }
+    }
+    if m >= 256.0 {
+        m *= 0.00390625;
+        exp += 8;
+    } else if m < 0.00390625 {
+        m *= 256.0;
+        exp -= 8;
+    }
+    if m >= 16.0 {
+        m *= 0.0625;
+        exp += 4;
+    } else if m < 0.0625 {
+        m *= 16.0;
+        exp -= 4;
+    }
+    if m >= 4.0 {
+        m *= 0.25;
+        exp += 2;
+    } else if m < 0.25 {
+        m *= 4.0;
+        exp -= 2;
+    }
+    if m >= 1.0 {
+        m *= 0.5;
+        exp += 1;
+    } else if m < 0.5 {
+        m *= 2.0;
+        exp -= 1;
+    }
+    if m >= 1.0 {
+        m *= 0.5;
+        exp += 1;
+    }
+    var idx: i64 = ((m - 0.5) * 128.0) as! i64;
+    if idx < 0 { idx = 0; }
+    if idx > 63 { idx = 63; }
+    let d = m * NODES_LOG2_INV[idx] - 1.0;
+    let ln_rel = d * (1.0 + d * (-0.5 + d * ((1.0 / 3.0) - 0.25 * d)));
+    return exp + NODES_LOG2_VAL[idx] + ln_rel * DSP_INV_LN2;
+}
+
+checkfree inline fn nodes_fast_db_to_lin(db: f64) -> f64 {
+    if db >= 0.0 {
+        return 1.0;
+    }
+    if !(db > DSP_DB_FLOOR) {
+        return 0.0;
+    }
+    let neg_scaled = -db * (0.05 * DSP_LOG2_10 * 32.0);
+    var k_all: i64 = neg_scaled as! i64;
+    if k_all < 0 { k_all = 0; }
+    if k_all > 768 { k_all = 768; }
+    let r = (k_all - neg_scaled) * (DSP_LN2 / 32.0);
+    let frac_k = k_all & 31;
+    var int_k = k_all >> 5;
+    if int_k > 24 { int_k = 24; }
+    let e = 1.0 + r * (1.0 + r * (0.5 + r * ((1.0 / 6.0) + r * (1.0 / 24.0))));
+    return e * NODES_EXP2_NEG32[frac_k] * NODES_POW2_NEG[int_k];
+}
+
+struct CompCached {
+    threshold_db:   f64 = 0.0,
+    knee_db:        f64 = 0.0,
+    half_knee:      f64 = 0.0,
+    slope:          f64 = 0.0,
+    inv_2knee:      f64 = 0.0,
+    lower_knee_lin: f64 = 0.0,
+    om_att:         f64 = 0.0,
+    om_rel:         f64 = 0.0,
+}
+
+inline fn compressor_make_cached(c: const CompressorStereo&) -> CompCached {
+    let half_knee = 0.5 * c.config.knee_db;
+    let lower_db = c.config.threshold_db - half_knee;
+    return CompCached {
+        threshold_db:   c.config.threshold_db,
+        knee_db:        c.config.knee_db,
+        half_knee:      half_knee,
+        slope:          (1.0 / c.config.ratio) - 1.0,
+        inv_2knee:      if c.config.knee_db > 0.0 { 1.0 / (2.0 * c.config.knee_db) } else { 0.0 },
+        lower_knee_lin: dsp_db_to_lin(lower_db),
+        om_att:         1.0 - c.attack_coeff,
+        om_rel:         1.0 - c.release_coeff,
+    };
+}
+
+checkfree inline fn compressor_step_cached(p: const CompCached&, gain_db: f64&, peak_abs: f64) -> f64 {
+    var target_db: f64 = 0.0;
+    if peak_abs > p.lower_knee_lin && peak_abs > DSP_MIN_LIN_EPS {
+        let in_db = max((20.0 * DSP_LOG10_2) * nodes_fast_log2_pos(peak_abs), DSP_DB_FLOOR);
+        let over = in_db - p.threshold_db;
+        if p.knee_db <= 0.0 {
+            target_db = if over > 0.0 { p.slope * over } else { 0.0 };
+        } else if 2.0 * over < -p.knee_db {
+            target_db = 0.0;
+        } else if 2.0 * over > p.knee_db {
+            target_db = p.slope * over;
+        } else {
+            let delta = over + p.half_knee;
+            target_db = p.slope * (delta * delta) * p.inv_2knee;
+        }
+    }
+    var cur = gain_db;
+    if target_db == 0.0 && cur == 0.0 {
+        return 1.0;
+    }
+    var next_db = if target_db < cur {
+        cur + p.om_att * (target_db - cur)
+    } else {
+        cur + p.om_rel * (target_db - cur)
+    };
+    if ((next_db - next_db) != 0.0) || next_db > 0.0 || (target_db == 0.0 && next_db > COMP_RELEASE_ZERO_EPS) {
+        next_db = 0.0;
+    }
+    gain_db = next_db;
+    return nodes_fast_db_to_lin(next_db);
+}
+
 // Compresses a mono `f32` audio buffer in place without bounds checks.
 checkfree fn process_mono(c: CompressorStereo&, buf: f32[:]) {
-    for i in 0..buf.len {
-        buf[i] = c.process_sample_mono(buf[i]);
+    guard c.initialized else {
+        for i in 0..buf.len {
+            buf[i] = nodes_finite_f32(buf[i]);
+        }
+        return;
     }
+    let p = compressor_make_cached(c);
+    var gain_db = if dsp_is_finite(c.gain_db) && c.gain_db <= 0.0 { c.gain_db } else { 0.0 };
+    for i in 0..buf.len {
+        let cx = nodes_finite_f32(buf[i]);
+        let gain = compressor_step_cached(p, gain_db, abs(cx));
+        buf[i] = (cx * gain) as f32;
+    }
+    c.gain_db = gain_db;
+    c.reduction_db = gain_db;
 }
 
 // Compresses an interleaved stereo `f32` buffer (`L, R, ...`) in place.
@@ -289,23 +512,52 @@ checkfree fn process_stereo(c: CompressorStereo&, interleaved: f32[:]) {
     guard frames > 0 && frames * 2 <= interleaved.len else {
         return;
     }
+    guard c.initialized else {
+        for f in 0..frames {
+            let idx = f * 2;
+            interleaved[idx] = nodes_finite_f32(interleaved[idx]);
+            interleaved[idx + 1] = nodes_finite_f32(interleaved[idx + 1]);
+        }
+        return;
+    }
+    let p = compressor_make_cached(c);
+    var gain_db = if dsp_is_finite(c.gain_db) && c.gain_db <= 0.0 { c.gain_db } else { 0.0 };
     for f in 0..frames {
         let idx = f * 2;
-        let out = compressor_step_stereo_pair(c, interleaved[idx], interleaved[idx + 1]);
-        interleaved[idx] = out.l;
-        interleaved[idx + 1] = out.r;
+        let cl = nodes_finite_f32(interleaved[idx]);
+        let cr = nodes_finite_f32(interleaved[idx + 1]);
+        let peak: f64 = max(abs(cl), abs(cr));
+        let gain = compressor_step_cached(p, gain_db, peak);
+        interleaved[idx] = (cl * gain) as f32;
+        interleaved[idx + 1] = (cr * gain) as f32;
     }
+    c.gain_db = gain_db;
+    c.reduction_db = gain_db;
 }
 
 // Compresses planar stereo `left` and `right` buffers in place.
 checkfree fn process_planar(c: CompressorStereo&, left: f32[:], right: f32[:]) {
     let frames = min(left.len, right.len);
     guard frames > 0 && frames <= left.len && frames <= right.len else { return; }
-    for f in 0..frames {
-        let out = compressor_step_stereo_pair(c, left[f], right[f]);
-        left[f] = out.l;
-        right[f] = out.r;
+    guard c.initialized else {
+        for f in 0..frames {
+            left[f] = nodes_finite_f32(left[f]);
+            right[f] = nodes_finite_f32(right[f]);
+        }
+        return;
     }
+    let p = compressor_make_cached(c);
+    var gain_db = if dsp_is_finite(c.gain_db) && c.gain_db <= 0.0 { c.gain_db } else { 0.0 };
+    for f in 0..frames {
+        let cl = nodes_finite_f32(left[f]);
+        let cr = nodes_finite_f32(right[f]);
+        let peak: f64 = max(abs(cl), abs(cr));
+        let gain = compressor_step_cached(p, gain_db, peak);
+        left[f] = (cl * gain) as f32;
+        right[f] = (cr * gain) as f32;
+    }
+    c.gain_db = gain_db;
+    c.reduction_db = gain_db;
 }
 
 // ---- 2. DelayNode (`DelayLine` / `StereoDelayLine`) -------------------------
@@ -544,19 +796,48 @@ checkfree fn process_stereo(d: StereoDelayLine&, interleaved: f32[:], delay_s: f
     let frames = interleaved.len / 2;
     guard d.state.initialized && frames > 0 && frames * 2 <= interleaved.len else { return; }
     let d_samps = delay_seconds_to_samples(d.state, delay_s);
-    var wp = d.state.write_pos % DELAY_LINE_CAP;
-    for f in 0..frames {
-        let idx = f * 2;
-        let w = wp % DELAY_LINE_CAP;
-        d.buf_l[w] = nodes_finite_f32(interleaved[idx]);
-        d.buf_r[w] = nodes_finite_f32(interleaved[idx + 1]);
-        interleaved[idx] = nodes_finite_f32(
-            delay_read_at(d.buf_l[..], w, d_samps, d.state.max_delay_samples, d.state.interp),
-        );
-        interleaved[idx + 1] = nodes_finite_f32(
-            delay_read_at(d.buf_r[..], w, d_samps, d.state.max_delay_samples, d.state.interp),
-        );
-        wp = (w + 1) % DELAY_LINE_CAP;
+    let max_cap: f64 = DELAY_MAX_USABLE_SAMP;
+    let clamped_d = clamp(nodes_finite_f64(d_samps, 0.0), 0.0, min(d.state.max_delay_samples, max_cap));
+    let int_d: i64 = clamp(clamped_d as! i64, 0, DELAY_MAX_USABLE_SAMP);
+    let frac:  f32 = (clamped_d - int_d) as f32;
+    var wp = d.state.write_pos & DELAY_LINE_MASK;
+    if frac <= 0.0 {
+        for f in 0..frames {
+            let idx = f * 2;
+            let w = wp & DELAY_LINE_MASK;
+            let rp = (w - int_d) & DELAY_LINE_MASK;
+            d.buf_l[w] = nodes_finite_f32(interleaved[idx]);
+            d.buf_r[w] = nodes_finite_f32(interleaved[idx + 1]);
+            interleaved[idx] = nodes_finite_f32(d.buf_l[rp]);
+            interleaved[idx + 1] = nodes_finite_f32(d.buf_r[rp]);
+            wp = (w + 1) & DELAY_LINE_MASK;
+        }
+    } else if d.state.interp == DelayInterp.Linear {
+        for f in 0..frames {
+            let idx = f * 2;
+            let w = wp & DELAY_LINE_MASK;
+            let rp0 = (w - int_d) & DELAY_LINE_MASK;
+            let rp1 = (rp0 - 1) & DELAY_LINE_MASK;
+            d.buf_l[w] = nodes_finite_f32(interleaved[idx]);
+            d.buf_r[w] = nodes_finite_f32(interleaved[idx + 1]);
+            let yl0 = d.buf_l[rp0];
+            let yl1 = d.buf_l[rp1];
+            let yr0 = d.buf_r[rp0];
+            let yr1 = d.buf_r[rp1];
+            interleaved[idx] = nodes_finite_f32(yl0 + frac * (yl1 - yl0));
+            interleaved[idx + 1] = nodes_finite_f32(yr0 + frac * (yr1 - yr0));
+            wp = (w + 1) & DELAY_LINE_MASK;
+        }
+    } else {
+        for f in 0..frames {
+            let idx = f * 2;
+            let w = wp & DELAY_LINE_MASK;
+            d.buf_l[w] = nodes_finite_f32(interleaved[idx]);
+            d.buf_r[w] = nodes_finite_f32(interleaved[idx + 1]);
+            interleaved[idx] = nodes_finite_f32(delay_read_cubic_causal(d.buf_l[..], w, int_d, frac));
+            interleaved[idx + 1] = nodes_finite_f32(delay_read_cubic_causal(d.buf_r[..], w, int_d, frac));
+            wp = (w + 1) & DELAY_LINE_MASK;
+        }
     }
     d.state.write_pos = wp;
 }
@@ -837,20 +1118,44 @@ checkfree inline fn waveshaper_eval_fast(curve: const f32[:], meta: const WsCurv
     let frac = v - idx;
     let y0: f64 = nodes_finite_f32(curve[idx]);
     let y1: f64 = nodes_finite_f32(curve[idx + 1]);
-    return (1.0 - frac) * y0 + frac * y1;
+    return y0 + frac * (y1 - y0);
+}
+
+// Fast lookup for `WaveShaper.curve` whose entries were already sanitized to finite `f32` in `set_curve`.
+checkfree inline fn waveshaper_eval_sanitized_s(
+    curve:    const f32[:],
+    half_nm1: f64,
+    nm1:      f64,
+    nm2:      i64,
+    y_lo:     f64,
+    y_hi:     f64,
+    x:        f64,
+) -> f64 {
+    let n = curve.len;
+    let v = x * half_nm1 + half_nm1;
+    if !(v > 0.0) { return y_lo; }
+    if v >= nm1 { return y_hi; }
+    var idx: i64 = v as! i64;
+    if idx < 0 { idx = 0; }
+    if idx > nm2 { idx = nm2; }
+    guard idx >= 0 && idx + 1 < n else { return y_hi; }
+    let frac = v - idx;
+    let y0: f64 = curve[idx];
+    let y1: f64 = curve[idx + 1];
+    return y0 + frac * (y1 - y0);
 }
 
 inline fn waveshaper_biquad_f64(c: const BiquadCoeffs&, st: BiquadState&, xf: f64) -> f64 {
     let y = c.b0 * xf + st.z1;
     var z1 = c.b1 * xf - c.a1 * y + st.z2;
     var z2 = c.b2 * xf - c.a2 * y;
-    if !dsp_is_finite(y) || !dsp_is_finite(z1) || !dsp_is_finite(z2) {
+    if ((y - y) + (z1 - z1) + (z2 - z2)) != 0.0 {
         st.z1 = 0.0;
         st.z2 = 0.0;
         return 0.0;
     }
-    if z1 > -BIQUAD_DENORMAL_EPS && z1 < BIQUAD_DENORMAL_EPS { z1 = 0.0; }
-    if z2 > -BIQUAD_DENORMAL_EPS && z2 < BIQUAD_DENORMAL_EPS { z2 = 0.0; }
+    if abs(z1) < BIQUAD_DENORMAL_EPS { z1 = 0.0; }
+    if abs(z2) < BIQUAD_DENORMAL_EPS { z2 = 0.0; }
     st.z1 = z1;
     st.z2 = z2;
     return y;
@@ -1053,6 +1358,306 @@ checkfree fn waveshaper_process_curve_stereo(
     }
 }
 
+inline fn ws_bq_raw(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64, z1: f64&, z2: f64&, xf: f64) -> f64 {
+    let y = b0 * xf + z1;
+    let nz1 = b1 * xf - a1 * y + z2;
+    let nz2 = b2 * xf - a2 * y;
+    z1 = nz1;
+    z2 = nz2;
+    return y;
+}
+
+// Precomputed exact 4-step block state-space representation of two cascaded DF-II-T biquads.
+// Eliminates serial 4-subsample dependency chains with identical transfer function (~1e-15).
+struct WsBlock4 {
+    // Upsampler (zero-stuffed [4*x, 0, 0, 0] -> 4 outputs u0..u3, 4 next states).
+    u0:  f64[4] = [0.0; 4],
+    u1:  f64[4] = [0.0; 4],
+    u2:  f64[4] = [0.0; 4],
+    u3:  f64[4] = [0.0; 4],
+    ux:  f64[4] = [0.0; 4],
+    ua0: f64[2] = [0.0; 2],
+    ua1: f64[2] = [0.0; 2],
+    ua2: f64[4] = [0.0; 4],
+    ua3: f64[4] = [0.0; 4],
+    ub:  f64[4] = [0.0; 4],
+    // Downsampler ([s0, s1, s2, s3] -> final output out_3, 4 next states).
+    os:  f64[4] = [0.0; 4],
+    ox:  f64[4] = [0.0; 4],
+    da0: f64[2] = [0.0; 2],
+    da1: f64[2] = [0.0; 2],
+    da2: f64[4] = [0.0; 4],
+    da3: f64[4] = [0.0; 4],
+    db0: f64[4] = [0.0; 4],
+    db1: f64[4] = [0.0; 4],
+    db2: f64[4] = [0.0; 4],
+    db3: f64[4] = [0.0; 4],
+}
+
+checkfree fn ws_build_block4(c1: const BiquadCoeffs&, c2: const BiquadCoeffs&) -> WsBlock4 {
+    var m = WsBlock4 { .. };
+    // Propagate unit state basis vectors (col 0..3).
+    for col in 0..4 {
+        var s: f64[4] = [0.0; 4];
+        s[col] = 1.0;
+        var ys: f64[4] = [0.0; 4];
+        for k in 0..4 {
+            let y1 = ws_bq_raw(c1.b0, c1.b1, c1.b2, c1.a1, c1.a2, s[0], s[1], 0.0);
+            ys[k] = ws_bq_raw(c2.b0, c2.b1, c2.b2, c2.a1, c2.a2, s[2], s[3], y1);
+        }
+        m.u0[col] = ys[0];
+        m.u1[col] = ys[1];
+        m.u2[col] = ys[2];
+        m.u3[col] = ys[3];
+        if col < 2 {
+            m.ua0[col] = s[0];
+            m.ua1[col] = s[1];
+            m.da0[col] = s[0];
+            m.da1[col] = s[1];
+        }
+        m.ua2[col] = s[2];
+        m.ua3[col] = s[3];
+        m.os[col] = ys[3];
+        m.da2[col] = s[2];
+        m.da3[col] = s[3];
+    }
+    // Propagate upsampler input [4.0, 0.0, 0.0, 0.0].
+    var us: f64[4] = [0.0; 4];
+    for k in 0..4 {
+        let xin: f64 = if k == 0 { 4.0 } else { 0.0 };
+        let y1 = ws_bq_raw(c1.b0, c1.b1, c1.b2, c1.a1, c1.a2, us[0], us[1], xin);
+        m.ux[k] = ws_bq_raw(c2.b0, c2.b1, c2.b2, c2.a1, c2.a2, us[2], us[3], y1);
+    }
+    m.ub[0] = us[0];
+    m.ub[1] = us[1];
+    m.ub[2] = us[2];
+    m.ub[3] = us[3];
+    // Propagate downsampler unit input basis vectors s[col] = 1.0.
+    for col in 0..4 {
+        var ds:     f64[4] = [0.0; 4];
+        var last_y: f64    = 0.0;
+        for k in 0..4 {
+            let xin: f64 = if k == col { 1.0 } else { 0.0 };
+            let y1 = ws_bq_raw(c1.b0, c1.b1, c1.b2, c1.a1, c1.a2, ds[0], ds[1], xin);
+            last_y = ws_bq_raw(c2.b0, c2.b1, c2.b2, c2.a1, c2.a2, ds[2], ds[3], y1);
+        }
+        m.ox[col] = last_y;
+        m.db0[col] = ds[0];
+        m.db1[col] = ds[1];
+        m.db2[col] = ds[2];
+        m.db3[col] = ds[3];
+    }
+    return m;
+}
+
+inline fn ws_finite4(z0: f64, z1: f64, z2: f64, z3: f64) -> bool {
+    return ((z0 - z0) + (z1 - z1) + (z2 - z2) + (z3 - z3)) == 0.0;
+}
+
+inline fn ws_denormal_flush4(z0: f64&, z1: f64&, z2: f64&, z3: f64&) {
+    if abs(z0) < BIQUAD_DENORMAL_EPS { z0 = 0.0; }
+    if abs(z1) < BIQUAD_DENORMAL_EPS { z1 = 0.0; }
+    if abs(z2) < BIQUAD_DENORMAL_EPS { z2 = 0.0; }
+    if abs(z3) < BIQUAD_DENORMAL_EPS { z3 = 0.0; }
+}
+
+checkfree fn waveshaper_process_stereo_x4_sanitized(
+    flt:         WaveShaperFilter&,
+    curve:       const f32[:],
+    meta:        const WsCurveInfo&,
+    interleaved: f32[:],
+    frames:      i64,
+) {
+    guard curve.len >= 2 && curve.len <= WS_MAX_CURVE_LEN else { return; }
+    guard frames > 0 && frames * 2 <= interleaved.len else { return; }
+    let m = ws_build_block4(flt.c1, flt.c2);
+    let c_half_nm1 = meta.half_nm1;
+    let c_nm1 = min(meta.nm1, 4095.0);
+    let c_nm2 = curve.len - 2;
+    let c_y_lo = meta.y_lo;
+    let c_y_hi = meta.y_hi;
+
+    var ul0 = flt.up_l1.z1;
+    var ul1 = flt.up_l1.z2;
+    var ul2 = flt.up_l2.z1;
+    var ul3 = flt.up_l2.z2;
+    var dl0 = flt.dn_l1.z1;
+    var dl1 = flt.dn_l1.z2;
+    var dl2 = flt.dn_l2.z1;
+    var dl3 = flt.dn_l2.z2;
+    var ur0 = flt.up_r1.z1;
+    var ur1 = flt.up_r1.z2;
+    var ur2 = flt.up_r2.z1;
+    var ur3 = flt.up_r2.z2;
+    var dr0 = flt.dn_r1.z1;
+    var dr1 = flt.dn_r1.z2;
+    var dr2 = flt.dn_r2.z1;
+    var dr3 = flt.dn_r2.z2;
+
+    // Small C-stack tile (zero data stacks) decouples up / curve / dn to relieve XMM register pressure.
+    var sub_l: f64[128] = [0.0; 128];
+    var sub_r: f64[128] = [0.0; 128];
+
+    var off: i64 = 0;
+    while off < frames {
+        let rem = frames - off;
+        let chunk = if rem < 32 { rem } else { 32 };
+        let sub_n = chunk * 4;
+        guard off >= 0 && chunk > 0 && chunk <= 32 && sub_n <= 128 && (off + chunk) * 2 <= interleaved.len else {
+            break;
+        }
+
+        // Pass 1: 4x zero-stuffed upsampling (left then right to keep register pressure low).
+        for i in 0..chunk {
+            let fi = (off + i) * 2;
+            guard fi >= 0 && fi + 1 < interleaved.len else { break; }
+            let xl: f64 = nodes_finite_f32(interleaved[fi]);
+            let base = i * 4;
+            guard base >= 0 && base + 3 < 128 else { break; }
+            sub_l[base] = m.u0[0] * ul0 + m.u0[1] * ul1 + m.u0[2] * ul2 + m.u0[3] * ul3 + m.ux[0] * xl;
+            sub_l[base + 1] = m.u1[0] * ul0 + m.u1[1] * ul1 + m.u1[2] * ul2 + m.u1[3] * ul3 + m.ux[1] * xl;
+            sub_l[base + 2] = m.u2[0] * ul0 + m.u2[1] * ul1 + m.u2[2] * ul2 + m.u2[3] * ul3 + m.ux[2] * xl;
+            sub_l[base + 3] = m.u3[0] * ul0 + m.u3[1] * ul1 + m.u3[2] * ul2 + m.u3[3] * ul3 + m.ux[3] * xl;
+            let nul0 = m.ua0[0] * ul0 + m.ua0[1] * ul1 + m.ub[0] * xl;
+            let nul1 = m.ua1[0] * ul0 + m.ua1[1] * ul1 + m.ub[1] * xl;
+            let nul2 = m.ua2[0] * ul0 + m.ua2[1] * ul1 + m.ua2[2] * ul2 + m.ua2[3] * ul3 + m.ub[2] * xl;
+            let nul3 = m.ua3[0] * ul0 + m.ua3[1] * ul1 + m.ua3[2] * ul2 + m.ua3[3] * ul3 + m.ub[3] * xl;
+            if !ws_finite4(nul0, nul1, nul2, nul3) {
+                ul0 = 0.0;
+                ul1 = 0.0;
+                ul2 = 0.0;
+                ul3 = 0.0;
+            } else {
+                ul0 = nul0;
+                ul1 = nul1;
+                ul2 = nul2;
+                ul3 = nul3;
+            }
+        }
+        ws_denormal_flush4(ul0, ul1, ul2, ul3);
+        for i in 0..chunk {
+            let fi = (off + i) * 2;
+            guard fi >= 0 && fi + 1 < interleaved.len else { break; }
+            let xr: f64 = nodes_finite_f32(interleaved[fi + 1]);
+            let base = i * 4;
+            guard base >= 0 && base + 3 < 128 else { break; }
+            sub_r[base] = m.u0[0] * ur0 + m.u0[1] * ur1 + m.u0[2] * ur2 + m.u0[3] * ur3 + m.ux[0] * xr;
+            sub_r[base + 1] = m.u1[0] * ur0 + m.u1[1] * ur1 + m.u1[2] * ur2 + m.u1[3] * ur3 + m.ux[1] * xr;
+            sub_r[base + 2] = m.u2[0] * ur0 + m.u2[1] * ur1 + m.u2[2] * ur2 + m.u2[3] * ur3 + m.ux[2] * xr;
+            sub_r[base + 3] = m.u3[0] * ur0 + m.u3[1] * ur1 + m.u3[2] * ur2 + m.u3[3] * ur3 + m.ux[3] * xr;
+            let nur0 = m.ua0[0] * ur0 + m.ua0[1] * ur1 + m.ub[0] * xr;
+            let nur1 = m.ua1[0] * ur0 + m.ua1[1] * ur1 + m.ub[1] * xr;
+            let nur2 = m.ua2[0] * ur0 + m.ua2[1] * ur1 + m.ua2[2] * ur2 + m.ua2[3] * ur3 + m.ub[2] * xr;
+            let nur3 = m.ua3[0] * ur0 + m.ua3[1] * ur1 + m.ua3[2] * ur2 + m.ua3[3] * ur3 + m.ub[3] * xr;
+            if !ws_finite4(nur0, nur1, nur2, nur3) {
+                ur0 = 0.0;
+                ur1 = 0.0;
+                ur2 = 0.0;
+                ur3 = 0.0;
+            } else {
+                ur0 = nur0;
+                ur1 = nur1;
+                ur2 = nur2;
+                ur3 = nur3;
+            }
+        }
+        ws_denormal_flush4(ur0, ur1, ur2, ur3);
+
+        // Pass 2: curve evaluation (zero filter state live, zero pointer aliasing on curve metadata).
+        for s in 0..sub_n {
+            sub_l[s] = waveshaper_eval_sanitized_s(curve, c_half_nm1, c_nm1, c_nm2, c_y_lo, c_y_hi, sub_l[s]);
+            sub_r[s] = waveshaper_eval_sanitized_s(curve, c_half_nm1, c_nm1, c_nm2, c_y_lo, c_y_hi, sub_r[s]);
+        }
+
+        // Pass 3: 4x downsampling & decimation (left then right to keep register pressure low).
+        for i in 0..chunk {
+            let base = i * 4;
+            let fi = (off + i) * 2;
+            guard base >= 0 && base + 3 < 128 && fi >= 0 && fi + 1 < interleaved.len else { break; }
+            let sl0 = sub_l[base];
+            let sl1 = sub_l[base + 1];
+            let sl2 = sub_l[base + 2];
+            let sl3 = sub_l[base + 3];
+            var out_l = m.os[0] * dl0 + m.os[1] * dl1 + m.os[2] * dl2 + m.os[3] * dl3
+                + m.ox[0] * sl0 + m.ox[1] * sl1 + m.ox[2] * sl2 + m.ox[3] * sl3;
+            let ndl0 = m.da0[0] * dl0 + m.da0[1] * dl1
+                + m.db0[0] * sl0 + m.db0[1] * sl1 + m.db0[2] * sl2 + m.db0[3] * sl3;
+            let ndl1 = m.da1[0] * dl0 + m.da1[1] * dl1
+                + m.db1[0] * sl0 + m.db1[1] * sl1 + m.db1[2] * sl2 + m.db1[3] * sl3;
+            let ndl2 = m.da2[0] * dl0 + m.da2[1] * dl1 + m.da2[2] * dl2 + m.da2[3] * dl3
+                + m.db2[0] * sl0 + m.db2[1] * sl1 + m.db2[2] * sl2 + m.db2[3] * sl3;
+            let ndl3 = m.da3[0] * dl0 + m.da3[1] * dl1 + m.da3[2] * dl2 + m.da3[3] * dl3
+                + m.db3[0] * sl0 + m.db3[1] * sl1 + m.db3[2] * sl2 + m.db3[3] * sl3;
+            if ((out_l - out_l) != 0.0) || !ws_finite4(ndl0, ndl1, ndl2, ndl3) {
+                dl0 = 0.0;
+                dl1 = 0.0;
+                dl2 = 0.0;
+                dl3 = 0.0;
+                out_l = 0.0;
+            } else {
+                dl0 = ndl0;
+                dl1 = ndl1;
+                dl2 = ndl2;
+                dl3 = ndl3;
+            }
+            interleaved[fi] = nodes_finite_f32(out_l as f32);
+        }
+        ws_denormal_flush4(dl0, dl1, dl2, dl3);
+        for i in 0..chunk {
+            let base = i * 4;
+            let fi = (off + i) * 2;
+            guard base >= 0 && base + 3 < 128 && fi >= 0 && fi + 1 < interleaved.len else { break; }
+            let sr0 = sub_r[base];
+            let sr1 = sub_r[base + 1];
+            let sr2 = sub_r[base + 2];
+            let sr3 = sub_r[base + 3];
+            var out_r = m.os[0] * dr0 + m.os[1] * dr1 + m.os[2] * dr2 + m.os[3] * dr3
+                + m.ox[0] * sr0 + m.ox[1] * sr1 + m.ox[2] * sr2 + m.ox[3] * sr3;
+            let ndr0 = m.da0[0] * dr0 + m.da0[1] * dr1
+                + m.db0[0] * sr0 + m.db0[1] * sr1 + m.db0[2] * sr2 + m.db0[3] * sr3;
+            let ndr1 = m.da1[0] * dr0 + m.da1[1] * dr1
+                + m.db1[0] * sr0 + m.db1[1] * sr1 + m.db1[2] * sr2 + m.db1[3] * sr3;
+            let ndr2 = m.da2[0] * dr0 + m.da2[1] * dr1 + m.da2[2] * dr2 + m.da2[3] * dr3
+                + m.db2[0] * sr0 + m.db2[1] * sr1 + m.db2[2] * sr2 + m.db2[3] * sr3;
+            let ndr3 = m.da3[0] * dr0 + m.da3[1] * dr1 + m.da3[2] * dr2 + m.da3[3] * dr3
+                + m.db3[0] * sr0 + m.db3[1] * sr1 + m.db3[2] * sr2 + m.db3[3] * sr3;
+            if ((out_r - out_r) != 0.0) || !ws_finite4(ndr0, ndr1, ndr2, ndr3) {
+                dr0 = 0.0;
+                dr1 = 0.0;
+                dr2 = 0.0;
+                dr3 = 0.0;
+                out_r = 0.0;
+            } else {
+                dr0 = ndr0;
+                dr1 = ndr1;
+                dr2 = ndr2;
+                dr3 = ndr3;
+            }
+            interleaved[fi + 1] = nodes_finite_f32(out_r as f32);
+        }
+        ws_denormal_flush4(dr0, dr1, dr2, dr3);
+
+        off += chunk;
+    }
+
+    flt.up_l1.z1 = ul0;
+    flt.up_l1.z2 = ul1;
+    flt.up_l2.z1 = ul2;
+    flt.up_l2.z2 = ul3;
+    flt.dn_l1.z1 = dl0;
+    flt.dn_l1.z2 = dl1;
+    flt.dn_l2.z1 = dl2;
+    flt.dn_l2.z2 = dl3;
+    flt.up_r1.z1 = ur0;
+    flt.up_r1.z2 = ur1;
+    flt.up_r2.z1 = ur2;
+    flt.up_r2.z2 = ur3;
+    flt.dn_r1.z1 = dr0;
+    flt.dn_r1.z2 = dr1;
+    flt.dn_r2.z1 = dr2;
+    flt.dn_r2.z2 = dr3;
+}
+
 checkfree inline fn waveshaper_active_curve(ws: const WaveShaper&) -> const f32[:] {
     let n = ws.curve_len;
     guard ws.has_curve && n >= 2 && n <= ws.curve.len else {
@@ -1076,6 +1681,12 @@ checkfree fn process_planar(ws: WaveShaper&, left: f32[:], right: f32[:]) {
 // Processes an interleaved stereo buffer in place through `ws`.
 checkfree fn process_stereo(ws: WaveShaper&, interleaved: f32[:]) {
     let curve = waveshaper_active_curve(ws);
+    if ws.oversample == WaveShaperOversample.X4 && curve.len >= 2 {
+        let frames = interleaved.len / 2;
+        let meta = ws_curve_info(curve);
+        waveshaper_process_stereo_x4_sanitized(ws.filter, curve, meta, interleaved, frames);
+        return;
+    }
     waveshaper_process_curve_stereo(ws.filter, ws.oversample, curve, interleaved);
 }
 
@@ -1265,6 +1876,63 @@ checkfree fn process_planar(f: IirFilter&, left: f32[:], right: f32[:]) {
 checkfree fn process_stereo(f: IirFilter&, interleaved: f32[:]) {
     let frames = interleaved.len / 2;
     guard frames > 0 && frames * 2 <= interleaved.len else { return; }
+    if f.coeffs.initialized && f.coeffs.order == 3 && f.coeffs.tap_count == 4 {
+        let b0 = f.coeffs.b[0];
+        let b1 = f.coeffs.b[1];
+        let b2 = f.coeffs.b[2];
+        let b3 = f.coeffs.b[3];
+        let a1 = f.coeffs.a[1];
+        let a2 = f.coeffs.a[2];
+        let a3 = f.coeffs.a[3];
+        var lz0 = f.left.z[0];
+        var lz1 = f.left.z[1];
+        var lz2 = f.left.z[2];
+        var rz0 = f.right.z[0];
+        var rz1 = f.right.z[1];
+        var rz2 = f.right.z[2];
+        for i in 0..frames {
+            let idx = i * 2;
+            let xl: f64 = nodes_finite_f32(interleaved[idx]);
+            let xr: f64 = nodes_finite_f32(interleaved[idx + 1]);
+            var yl = b0 * xl + lz0;
+            let nlz0 = b1 * xl - a1 * yl + lz1;
+            let nlz1 = b2 * xl - a2 * yl + lz2;
+            let nlz2 = b3 * xl - a3 * yl;
+            if ((yl - yl) + (nlz0 - nlz0) + (nlz1 - nlz1) + (nlz2 - nlz2)) != 0.0 {
+                lz0 = 0.0;
+                lz1 = 0.0;
+                lz2 = 0.0;
+                yl = 0.0;
+            } else {
+                lz0 = if abs(nlz0) < IIR_DENORMAL_EPS { 0.0 } else { nlz0 };
+                lz1 = if abs(nlz1) < IIR_DENORMAL_EPS { 0.0 } else { nlz1 };
+                lz2 = if abs(nlz2) < IIR_DENORMAL_EPS { 0.0 } else { nlz2 };
+            }
+            var yr = b0 * xr + rz0;
+            let nrz0 = b1 * xr - a1 * yr + rz1;
+            let nrz1 = b2 * xr - a2 * yr + rz2;
+            let nrz2 = b3 * xr - a3 * yr;
+            if ((yr - yr) + (nrz0 - nrz0) + (nrz1 - nrz1) + (nrz2 - nrz2)) != 0.0 {
+                rz0 = 0.0;
+                rz1 = 0.0;
+                rz2 = 0.0;
+                yr = 0.0;
+            } else {
+                rz0 = if abs(nrz0) < IIR_DENORMAL_EPS { 0.0 } else { nrz0 };
+                rz1 = if abs(nrz1) < IIR_DENORMAL_EPS { 0.0 } else { nrz1 };
+                rz2 = if abs(nrz2) < IIR_DENORMAL_EPS { 0.0 } else { nrz2 };
+            }
+            interleaved[idx] = nodes_finite_f32(yl as f32);
+            interleaved[idx + 1] = nodes_finite_f32(yr as f32);
+        }
+        f.left.z[0] = lz0;
+        f.left.z[1] = lz1;
+        f.left.z[2] = lz2;
+        f.right.z[0] = rz0;
+        f.right.z[1] = rz1;
+        f.right.z[2] = rz2;
+        return;
+    }
     for i in 0..frames {
         let idx = i * 2;
         interleaved[idx] = f.coeffs.process_sample(f.left, interleaved[idx]);
