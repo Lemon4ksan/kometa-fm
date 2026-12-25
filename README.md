@@ -41,13 +41,15 @@ Single-threaded decode (`goose build -O2`, zero heap allocations, zero `libm`, z
 
 | Format | kometa (Pure Goose) | MSamples/s | ffmpeg (1T C+SIMD) | vs ffmpeg | Heap allocs |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `flac` | 1,482.7x RT | 130.78 MS/s | 628.3x RT | 236.0% | 0 |
-| `mp3_128k` | 1,381.8x RT | 121.88 MS/s | 491.3x RT | 281.2% | 0 |
-| `aac_adts_128k` | 2,157.1x RT | 190.26 MS/s | 776.0x RT | 278.0% | 0 |
-| `ogg_vorbis` | 1,407.7x RT | 124.15 MS/s | 636.9x RT | 221.0% | 0 |
-| `ogg_opus_silk` | 1,727.3x RT | 82.91 MS/s | 640.4x RT | 269.7% | 0 |
-| `eac3` | 2,102.5x RT | 201.84 MS/s | 715.4x RT | 293.9% | 0 |
-| `dsd_dsf` | 1,443.5x RT | 127.32 MS/s | 372.2x RT | 387.8% | 0 |
+| `flac` | 1,118.3x RT | 98.63 MS/s | 652.6x RT | 171.4% | 0 |
+| `mp3_128k` | 1,024.7x RT | 90.38 MS/s | 652.2x RT | 157.1% | 0 |
+| `aac_adts_128k` | 2,036.2x RT | 179.60 MS/s | 675.3x RT | 301.5% | 0 |
+| `ogg_vorbis` | 982.9x RT | 86.70 MS/s | 648.9x RT | 151.5% | 0 |
+| `ogg_opus_silk` | 1,080.5x RT | 51.87 MS/s | 409.2x RT | 264.1% | 0 |
+| `eac3` | 1,887.7x RT | 181.22 MS/s | 386.1x RT | 488.9% | 0 |
+| `dsd_dsf` | 1,192.2x RT | 105.15 MS/s | 332.1x RT | 359.0% | 0 |
+| `ape` | 1,489.0x RT | 131.33 MS/s | 643.7x RT | 231.3% | 0 |
+| `mpc_sv8` | 6,825.8x RT | 327.64 MS/s | 3,400.1x RT | 200.8% | 0 |
 
 All 38 codec variants and freestanding 48 kHz DSP numbers are in [`BENCHMARKS.md`](BENCHMARKS.md).
 
