@@ -164,107 +164,153 @@ inline fn mpc_dct2_32(x: const f32[:], out: f32[32]&) {
     out[31] = o_out[15];
 }
 
+inline fn mpc_dct2_32_16(x: const f32[:], out: f32[32]&) {
+    var od: f32[16] = [0.0; 16];
+    for i in 16 {
+        od[i] = x[i] * MPC_DCT_C32[i];
+    }
+    var e_out: f32[16] = [0.0; 16];
+    var o_out: f32[16] = [0.0; 16];
+    mpc_dct2_16(x, 0, e_out[..], 0);
+    mpc_dct2_16(od[..], 0, o_out[..], 0);
+    for i in 15 {
+        out[2 * i] = e_out[i];
+        out[2 * i + 1] = o_out[i] + o_out[i + 1];
+    }
+    out[30] = e_out[15];
+    out[31] = o_out[15];
+}
+
+// Computes ring-ordered `[d32[16..31], -d32[0], -d32[15..1]]` for `active_bands > 8`.
+fn mpc_dct2_32_hi_ring(slot_in: const f32[:], row: f32[32]&, active_bands: i64) {
+    var d32: f32[32] = [0.0; 32];
+    if active_bands <= 16 {
+        mpc_dct2_32_16(slot_in, d32);
+    } else {
+        mpc_dct2_32(slot_in, d32);
+    }
+    for j in 16 {
+        row[j] = d32[16 + j];
+    }
+    row[16] = -d32[0];
+    for j in 1..16 {
+        row[16 + j] = -d32[16 - j];
+    }
+}
+
 // Runs 32-subband polyphase synthesis over 36 contiguous slots (`sb_buf[slot * 32 + sb]`)
 // into interleaved `out_pcm` (`ch_stride` = 1 or 2).
+// Uses a 16-slot x 32-float double-buffered half-ring inside `v_buf[..1024]` (`[d32[16..31], -d32[0], -d32[15..1]]`).
+// `active_bands` is a guaranteed upper bound on non-zero subbands (`0..32`).
 checkfree fn mpc_synth_polyphase(
-    sb_buf:    const f32[:],
-    v_buf:     f32[:],
-    v_pos:     i64&,
-    out_pcm:   f32[:],
-    ch_idx:    i64,
-    ch_stride: i64,
+    sb_buf:       const f32[:],
+    v_buf:        f32[:],
+    v_pos:        i64&,
+    out_pcm:      f32[:],
+    ch_idx:       i64,
+    ch_stride:    i64,
+    active_bands: i64,
 ) {
     guard sb_buf.len >= MPC_FRAME_SAMPLES && v_buf.len >= MPC_SYNTH_RING_LEN else { return; }
     guard ch_stride == 1 || ch_stride == 2 else { return; }
     guard ch_idx == 0 || (ch_stride == 2 && ch_idx == 1) else { return; }
-    guard out_pcm.len >= MPC_FRAME_SAMPLES * ch_stride else { return; }
+    let need_out = MPC_FRAME_SAMPLES * ch_stride;
+    guard need_out > 0 && out_pcm.len >= need_out else { return; }
 
-    var pos = v_pos & MPC_SYNTH_RING_MASK;
-    var d32: f32[32] = [0.0; 32];
+    var pos = v_pos & 511;
+    var row: f32[32] = [0.0; 32];
+    var lo:  f32[16] = [0.0; 16];
+    var hi:  f32[16] = [0.0; 16];
+    let v = v_buf[..MPC_SYNTH_RING_LEN];
+    let out_s = out_pcm[..need_out];
+    let c_off = ch_idx & 1;
+    let ab = clamp(active_bands, 0, MPC_SUBBANDS);
 
     for ss in MPC_SLOTS {
         let slot_off = ss * MPC_SUBBANDS;
         let slot_in = sb_buf[slot_off..slot_off + MPC_SUBBANDS];
 
-        pos = (pos - 64) & MPC_SYNTH_RING_MASK;
-        let base = pos & 960;
+        pos = (pos - 32) & 511;
+        let base = pos & 480;
 
-        mpc_dct2_32(slot_in, d32);
-        v_buf[base + 16] = 0.0;
-        for r in 32 {
-            v_buf[base + 17 + r] = -d32[31 - r];
+        if ab <= 8 {
+            for j in 32 {
+                row[j] = 0.0;
+            }
+            for b in ab {
+                let x = slot_in[b];
+                let boff = b * 32;
+                let basis = MPC_DCT32_8_RING[boff..boff + 32];
+                for j in 32 {
+                    row[j] += x * basis[j];
+                }
+            }
+        } else {
+            mpc_dct2_32_hi_ring(slot_in, row, ab);
         }
-        for j in 1..17 {
-            v_buf[base + 16 - j] = -v_buf[base + 16 + j];
-        }
-        for j in 1..16 {
-            v_buf[base + 48 + j] = v_buf[base + 48 - j];
+        v[base..base + 32].copy_from(row[..]);
+        v[base + 512..base + 544].copy_from(row[..]);
+
+        let r = v[base..base + 512];
+        for j in 16 {
+            let e0 = r[j];       let o0 = r[48 + j];
+            let e1 = r[64 + j];  let o1 = r[112 + j];
+            let e2 = r[128 + j]; let o2 = r[176 + j];
+            let e3 = r[192 + j]; let o3 = r[240 + j];
+            let e4 = r[256 + j]; let o4 = r[304 + j];
+            let e5 = r[320 + j]; let o5 = r[368 + j];
+            let e6 = r[384 + j]; let o6 = r[432 + j];
+            let e7 = r[448 + j]; let o7 = r[496 + j];
+
+            let l0 = (e0 * MPC_SYNTH_WE[j] + o0 * MPC_SYNTH_WO[j])
+                   + (e1 * MPC_SYNTH_WE[16 + j] + o1 * MPC_SYNTH_WO[16 + j]);
+            let l1 = (e2 * MPC_SYNTH_WE[32 + j] + o2 * MPC_SYNTH_WO[32 + j])
+                   + (e3 * MPC_SYNTH_WE[48 + j] + o3 * MPC_SYNTH_WO[48 + j]);
+            let l2 = (e4 * MPC_SYNTH_WE[64 + j] + o4 * MPC_SYNTH_WO[64 + j])
+                   + (e5 * MPC_SYNTH_WE[80 + j] + o5 * MPC_SYNTH_WO[80 + j]);
+            let l3 = (e6 * MPC_SYNTH_WE[96 + j] + o6 * MPC_SYNTH_WO[96 + j])
+                   + (e7 * MPC_SYNTH_WE[112 + j] + o7 * MPC_SYNTH_WO[112 + j]);
+            lo[j] = (l0 + l1) + (l2 + l3);
+
+            let h0 = (e0 * MPC_SYNTH_WER[j] + o0 * MPC_SYNTH_WOR[j])
+                   + (e1 * MPC_SYNTH_WER[16 + j] + o1 * MPC_SYNTH_WOR[16 + j]);
+            let h1 = (e2 * MPC_SYNTH_WER[32 + j] + o2 * MPC_SYNTH_WOR[32 + j])
+                   + (e3 * MPC_SYNTH_WER[48 + j] + o3 * MPC_SYNTH_WOR[48 + j]);
+            let h2 = (e4 * MPC_SYNTH_WER[64 + j] + o4 * MPC_SYNTH_WOR[64 + j])
+                   + (e5 * MPC_SYNTH_WER[80 + j] + o5 * MPC_SYNTH_WOR[80 + j]);
+            let h3 = (e6 * MPC_SYNTH_WER[96 + j] + o6 * MPC_SYNTH_WOR[96 + j])
+                   + (e7 * MPC_SYNTH_WER[112 + j] + o7 * MPC_SYNTH_WOR[112 + j]);
+            hi[j] = (h0 + h1) + (h2 + h3);
         }
 
-        let ve0 = v_buf[base..base + 32];
-        let e1 = (base + 128) & 992; let ve1 = v_buf[e1..e1 + 32];
-        let e2 = (base + 256) & 992; let ve2 = v_buf[e2..e2 + 32];
-        let e3 = (base + 384) & 992; let ve3 = v_buf[e3..e3 + 32];
-        let e4 = (base + 512) & 992; let ve4 = v_buf[e4..e4 + 32];
-        let e5 = (base + 640) & 992; let ve5 = v_buf[e5..e5 + 32];
-        let e6 = (base + 768) & 992; let ve6 = v_buf[e6..e6 + 32];
-        let e7 = (base + 896) & 992; let ve7 = v_buf[e7..e7 + 32];
-        let o0 = (base + 96) & 992;  let vo0 = v_buf[o0..o0 + 32];
-        let o1 = (base + 224) & 992; let vo1 = v_buf[o1..o1 + 32];
-        let o2 = (base + 352) & 992; let vo2 = v_buf[o2..o2 + 32];
-        let o3 = (base + 480) & 992; let vo3 = v_buf[o3..o3 + 32];
-        let o4 = (base + 608) & 992; let vo4 = v_buf[o4..o4 + 32];
-        let o5 = (base + 736) & 992; let vo5 = v_buf[o5..o5 + 32];
-        let o6 = (base + 864) & 992;
-        let o7 = (base + 992) & 992;
-        guard o6 >= 0 && o6 + 32 <= v_buf.len && o7 >= 0 && o7 + 32 <= v_buf.len else { return; }
-        let vo6 = v_buf[o6..o6 + 32];
-        let vo7 = v_buf[o7..o7 + 32];
+        lo[0] += ((r[32] * MPC_SYNTH_WO0[0] + r[96] * MPC_SYNTH_WO0[1])
+                + (r[160] * MPC_SYNTH_WO0[2] + r[224] * MPC_SYNTH_WO0[3]))
+               + ((r[288] * MPC_SYNTH_WO0[4] + r[352] * MPC_SYNTH_WO0[5])
+                + (r[416] * MPC_SYNTH_WO0[6] + r[480] * MPC_SYNTH_WO0[7]));
+        let mid = ((r[48] * MPC_SYNTH_WO16[0] + r[112] * MPC_SYNTH_WO16[1])
+                 + (r[176] * MPC_SYNTH_WO16[2] + r[240] * MPC_SYNTH_WO16[3]))
+                + ((r[304] * MPC_SYNTH_WO16[4] + r[368] * MPC_SYNTH_WO16[5])
+                 + (r[432] * MPC_SYNTH_WO16[6] + r[496] * MPC_SYNTH_WO16[7]));
 
         let sample_off = ss * 32;
         if ch_stride == 1 {
-            let dst = out_pcm[sample_off..sample_off + 32];
-            for j in 32 {
-                dst[j] = ve0[j] * MPC_SYNTH_WIN[j]
-                    + vo0[j] * MPC_SYNTH_WIN[32 + j]
-                    + ve1[j] * MPC_SYNTH_WIN[64 + j]
-                    + vo1[j] * MPC_SYNTH_WIN[96 + j]
-                    + ve2[j] * MPC_SYNTH_WIN[128 + j]
-                    + vo2[j] * MPC_SYNTH_WIN[160 + j]
-                    + ve3[j] * MPC_SYNTH_WIN[192 + j]
-                    + vo3[j] * MPC_SYNTH_WIN[224 + j]
-                    + ve4[j] * MPC_SYNTH_WIN[256 + j]
-                    + vo4[j] * MPC_SYNTH_WIN[288 + j]
-                    + ve5[j] * MPC_SYNTH_WIN[320 + j]
-                    + vo5[j] * MPC_SYNTH_WIN[352 + j]
-                    + ve6[j] * MPC_SYNTH_WIN[384 + j]
-                    + vo6[j] * MPC_SYNTH_WIN[416 + j]
-                    + ve7[j] * MPC_SYNTH_WIN[448 + j]
-                    + vo7[j] * MPC_SYNTH_WIN[480 + j];
+            guard sample_off >= 0 && sample_off + 32 <= out_s.len else { return; }
+            let dst = out_s[sample_off..sample_off + 32];
+            dst[..16].copy_from(lo[..]);
+            dst[16] = mid;
+            for j in 1..16 {
+                dst[32 - j] = hi[j];
             }
         } else {
             let out_off = sample_off * 2;
-            guard out_off >= 0 && out_off + 64 <= out_pcm.len else { return; }
-            let dst = out_pcm[out_off..out_off + 64];
-            let c_off = ch_idx & 1;
-            for j in 32 {
-                let acc = ve0[j] * MPC_SYNTH_WIN[j]
-                    + vo0[j] * MPC_SYNTH_WIN[32 + j]
-                    + ve1[j] * MPC_SYNTH_WIN[64 + j]
-                    + vo1[j] * MPC_SYNTH_WIN[96 + j]
-                    + ve2[j] * MPC_SYNTH_WIN[128 + j]
-                    + vo2[j] * MPC_SYNTH_WIN[160 + j]
-                    + ve3[j] * MPC_SYNTH_WIN[192 + j]
-                    + vo3[j] * MPC_SYNTH_WIN[224 + j]
-                    + ve4[j] * MPC_SYNTH_WIN[256 + j]
-                    + vo4[j] * MPC_SYNTH_WIN[288 + j]
-                    + ve5[j] * MPC_SYNTH_WIN[320 + j]
-                    + vo5[j] * MPC_SYNTH_WIN[352 + j]
-                    + ve6[j] * MPC_SYNTH_WIN[384 + j]
-                    + vo6[j] * MPC_SYNTH_WIN[416 + j]
-                    + ve7[j] * MPC_SYNTH_WIN[448 + j]
-                    + vo7[j] * MPC_SYNTH_WIN[480 + j];
-                dst[j * 2 + c_off] = acc;
+            guard out_off >= 0 && out_off + 64 <= out_s.len else { return; }
+            let dst = out_s[out_off..out_off + 64];
+            for j in 16 {
+                dst[j * 2 + c_off] = lo[j];
+            }
+            dst[32 + c_off] = mid;
+            for j in 1..16 {
+                dst[(32 - j) * 2 + c_off] = hi[j];
             }
         }
     }
@@ -653,9 +699,7 @@ fn mpc_sv7_decode_frame_sb(
     }
 
     // 4. Decode & requantize 36 subband samples per active band, plus MS / IS stereo.
-    for i in (MPC_FRAME_SAMPLES * 2) {
-        sb_buf[i] = 0.0;
-    }
+    // Caller passes a zero-initialized `sb_buf` (`MPC_FRAME_SAMPLES * 2` floats).
 
     for b in 0..(max_band + 1) {
         let rL = dec.res[b * 2];
@@ -1027,8 +1071,8 @@ fn flush(dec: MpcDecoder&) {
 
 // Resets `MpcDecoder` completely to uninitialized defaults.
 fn reset(dec: MpcDecoder&) {
-    dec.flush();
     dec.header = MpcHeader { .. };
+    dec.flush();
     dec.initialized = false;
     dec.byte_pos = 0;
     dec.data_end = -1;
@@ -1051,14 +1095,32 @@ struct Sv8BitReader {
 }
 
 checkfree fn refill(r: Sv8BitReader&, src: const u8[:], end_off: i64) {
-    let slen = src.len;
-    var pos = r.byte_pos;
-    while r.bit_count <= 56 && pos >= 0 && pos < slen && pos < end_off {
-        r.bit_buf |= (src[pos] as u64) << ((56 - r.bit_count) as! u32);
-        pos += 1;
-        r.bit_count += 8;
+    guard end_off > 0 else { return; }
+    let lim = if end_off <= src.len { end_off } else { src.len };
+    let start = r.byte_pos;
+    guard start >= 0 && start < lim else { return; }
+    let rest = src[start..lim];
+    let rlen = rest.len;
+    var i: i64 = 0;
+    var bb = r.bit_buf;
+    var bc = r.bit_count;
+    while bc <= 32 && i + 4 <= rlen {
+        let w: u64 = ((rest[i] as u64) << 24)
+            | ((rest[i + 1] as u64) << 16)
+            | ((rest[i + 2] as u64) << 8)
+            | rest[i + 3];
+        bb |= w << ((32 - bc) as! u32);
+        bc += 32;
+        i += 4;
     }
-    r.byte_pos = pos;
+    while bc <= 56 && i < rlen {
+        bb |= (rest[i] as u64) << ((56 - bc) as! u32);
+        i += 1;
+        bc += 8;
+    }
+    r.bit_buf = bb;
+    r.bit_count = bc;
+    r.byte_pos = start + i;
 }
 
 fn read_u32(r: Sv8BitReader&, src: const u8[:], end_off: i64, n: i32) -> u32, bool {
@@ -1122,8 +1184,38 @@ fn read_tb(r: Sv8BitReader&, src: const u8[:], end_off: i64, range_n: i64) -> i6
     return v, true;
 }
 
+// Cold level-2 subtable lookup for `sv8_huff_decode`.
+fn sv8_huff_decode_sub(
+    r:         Sv8BitReader&,
+    src:       const u8[:],
+    end_off:   i64,
+    root_bits: i32,
+    e1:        u32,
+) -> i32, bool {
+    guard r.bit_count > root_bits else { return 0, false; }
+    r.bit_buf <<= root_bits as! u64;
+    r.bit_count -= root_bits;
+    let sub_w:   i32 = ((e1 >> 24) & 0x7F) as! i32;
+    let sub_off: i64 = e1 & 0x00FF_FFFF;
+    guard sub_w >= 1 && sub_w <= 16 else { return 0, false; }
+    if r.bit_count < sub_w {
+        r.refill(src, end_off);
+    }
+    guard r.bit_count > 0 else { return 0, false; }
+    let idx2: i64 = (r.bit_buf >> ((64 - sub_w) as! u64)) as! i64;
+    let tbl_idx2 = sub_off + idx2;
+    guard tbl_idx2 >= 0 && tbl_idx2 < MPC_SV8_HUFF_LUT.len else { return 0, false; }
+    let e2 = MPC_SV8_HUFF_LUT[tbl_idx2];
+    guard (e2 & 0x8000_0000) == 0 else { return 0, false; }
+    let ln2: i32 = ((e2 >> 24) & 0x7F) as! i32;
+    guard ln2 > 0 && ln2 <= r.bit_count else { return 0, false; }
+    r.bit_buf <<= ln2 as! u64;
+    r.bit_count -= ln2;
+    return (e2 & 0xFFFF) as! i32, true;
+}
+
 // Decodes one symbol from `MPC_SV8_HUFF_LUT` using MSB-first 2-level lookup.
-fn sv8_huff_decode(
+inline fn sv8_huff_decode(
     r:         Sv8BitReader&,
     src:       const u8[:],
     end_off:   i64,
@@ -1133,9 +1225,11 @@ fn sv8_huff_decode(
     if r.bit_count < 24 {
         r.refill(src, end_off);
     }
-    guard r.bit_count > 0 else { return 0, false; }
+    guard r.bit_count > 0 && root_bits >= 1 && root_bits <= 16 else { return 0, false; }
     let idx1: i64 = (r.bit_buf >> ((64 - root_bits) as! u64)) as! i64;
-    let e1 = MPC_SV8_HUFF_LUT[root_off + idx1];
+    let tbl_idx1 = root_off + idx1;
+    guard tbl_idx1 >= 0 && tbl_idx1 < MPC_SV8_HUFF_LUT.len else { return 0, false; }
+    let e1 = MPC_SV8_HUFF_LUT[tbl_idx1];
     if (e1 & 0x8000_0000) == 0 {
         let ln: i32 = ((e1 >> 24) & 0x7F) as! i32;
         guard ln > 0 && ln <= r.bit_count else { return 0, false; }
@@ -1143,35 +1237,33 @@ fn sv8_huff_decode(
         r.bit_count -= ln;
         return (e1 & 0xFFFF) as! i32, true;
     }
-    guard r.bit_count > root_bits else { return 0, false; }
-    r.bit_buf <<= root_bits as! u64;
-    r.bit_count -= root_bits;
-    let sub_w:   i32 = ((e1 >> 24) & 0x7F) as! i32;
-    let sub_off: i64 = e1 & 0x00FF_FFFF;
-    if r.bit_count < sub_w {
-        r.refill(src, end_off);
-    }
-    guard r.bit_count > 0 else { return 0, false; }
-    let idx2: i64 = (r.bit_buf >> ((64 - sub_w) as! u64)) as! i64;
-    let e2 = MPC_SV8_HUFF_LUT[sub_off + idx2];
-    guard (e2 & 0x8000_0000) == 0 else { return 0, false; }
-    let ln2: i32 = ((e2 >> 24) & 0x7F) as! i32;
-    guard ln2 > 0 && ln2 <= r.bit_count else { return 0, false; }
-    r.bit_buf <<= ln2 as! u64;
-    r.bit_count -= ln2;
-    return (e2 & 0xFFFF) as! i32, true;
+    return r.sv8_huff_decode_sub(src, end_off, root_bits, e1);
 }
 
 // Decodes `HuffRes[0]` unary leading-zero count (`0^z 1` for `z < 16`, `0^16` without trailing `1`) mapped through `MPC_SV8_RES0_MAP`.
-fn sv8_read_res0(r: Sv8BitReader&, src: const u8[:], end_off: i64) -> i32, bool {
+inline fn sv8_read_res0(r: Sv8BitReader&, src: const u8[:], end_off: i64) -> i32, bool {
+    if r.bit_count < 16 {
+        r.refill(src, end_off);
+    }
+    let avail = r.bit_count;
+    guard avail > 0 else { return 0, false; }
+    let top16: u32 = (r.bit_buf >> 48) as! u32;
     var z: i64 = 0;
-    while z < 16 {
-        let b, ok = r.read_u32(src, end_off, 1);
-        guard ok else { return 0, false; }
-        if b != 0 {
-            break;
+    if top16 == 0 {
+        guard avail >= 16 else { return 0, false; }
+        z = 16;
+        r.bit_buf <<= 16;
+        r.bit_count -= 16;
+    } else {
+        var mask: u32 = 0x8000;
+        while (top16 & mask) == 0 {
+            z += 1;
+            mask >>= 1;
         }
-        z += 1;
+        let need: i32 = (z + 1) as! i32;
+        guard need <= avail else { return 0, false; }
+        r.bit_buf <<= need as! u64;
+        r.bit_count -= need;
     }
     return MPC_SV8_RES0_MAP[z], true;
 }
@@ -1295,9 +1387,14 @@ fn sv8_decode_q_samples(
                 guard oks else { return CodecError.InvalidHuffmanCode; }
                 sym = s;
             }
-            let d0 = (sym / 25) - 2;
-            let d1 = ((sym / 5) % 5) - 2;
-            let d2 = (sym % 5) - 2;
+            guard sym >= 0 && sym < 125 else { return CodecError.CorruptedBitstream; }
+            let d0_u = (sym * 41) >> 10;
+            let rem5 = sym - d0_u * 25;
+            let d1_u = (rem5 * 52) >> 8;
+            let d2_u = rem5 - d1_u * 5;
+            let d0 = d0_u - 2;
+            let d1 = d1_u - 2;
+            let d2 = d2_u - 2;
             q_vals[j * 3] = d0;
             q_vals[j * 3 + 1] = d1;
             q_vals[j * 3 + 2] = d2;
@@ -1312,16 +1409,27 @@ fn sv8_decode_q_samples(
         }
         return CodecError.None;
     }
-    if res_val == 3 || res_val == 4 {
-        let base = if res_val == 3 { 7 } else { 9 };
-        let mid = if res_val == 3 { 3 } else { 4 };
-        let off = if res_val == 3 { MPC_SV8_Q3_OFF } else { MPC_SV8_Q4_OFF };
-        let bits = if res_val == 3 { MPC_SV8_Q3_BITS } else { MPC_SV8_Q4_BITS };
+    if res_val == 3 {
         for j in 18 {
-            let sym, oks = br.sv8_huff_decode(src, end_off, off, bits);
+            let sym, oks = br.sv8_huff_decode(src, end_off, MPC_SV8_Q3_OFF, MPC_SV8_Q3_BITS);
             guard oks else { return CodecError.InvalidHuffmanCode; }
-            q_vals[j * 2] = (sym / base) - mid;
-            q_vals[j * 2 + 1] = (sym % base) - mid;
+            guard sym >= 0 && sym < 49 else { return CodecError.CorruptedBitstream; }
+            let q = (sym * 37) >> 8;
+            let r = sym - q * 7;
+            q_vals[j * 2] = q - 3;
+            q_vals[j * 2 + 1] = r - 3;
+        }
+        return CodecError.None;
+    }
+    if res_val == 4 {
+        for j in 18 {
+            let sym, oks = br.sv8_huff_decode(src, end_off, MPC_SV8_Q4_OFF, MPC_SV8_Q4_BITS);
+            guard oks else { return CodecError.InvalidHuffmanCode; }
+            guard sym >= 0 && sym < 81 else { return CodecError.CorruptedBitstream; }
+            let q = (sym * 57) >> 9;
+            let r = sym - q * 9;
+            q_vals[j * 2] = q - 4;
+            q_vals[j * 2 + 1] = r - 4;
         }
         return CodecError.None;
     }
@@ -1385,9 +1493,6 @@ fn mpc_sv8_decode_frame_sb(
     guard sb_buf.len >= MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES else {
         return dec.ap_bit_pos, CodecError.OutputBufferTooSmall;
     }
-    for i in (MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES) {
-        sb_buf[i] = 0.0;
-    }
     var br, ok_br = sv8_seek_abs_bit(pay_off, dec.ap_bit_pos, src, end_off);
     guard ok_br else { return dec.ap_bit_pos, CodecError.NeedMoreInput; }
 
@@ -1435,16 +1540,32 @@ fn mpc_sv8_decode_frame_sb(
             if prev_r < 3 || prev_r == 17 {
                 let d0, okd = br.sv8_read_res0(src, end_off);
                 guard okd else { return dec.ap_bit_pos, CodecError.InvalidHuffmanCode; }
+                guard prev_r >= 0 && prev_r < 18 && d0 >= 0 && d0 < 18 else {
+                    return dec.ap_bit_pos, CodecError.CorruptedBitstream;
+                }
                 let pos = MPC_SV8_RES_RING_POS[prev_r];
                 let dpos = MPC_SV8_RES_RING_POS[d0];
                 guard pos >= 0 && dpos >= 0 else { return dec.ap_bit_pos, CodecError.CorruptedBitstream; }
-                r_val = MPC_SV8_RES_RING[(pos + dpos) % 17];
+                var np = pos + dpos;
+                if np >= 17 {
+                    np -= 17;
+                }
+                guard np >= 0 && np < 17 else { return dec.ap_bit_pos, CodecError.CorruptedBitstream; }
+                r_val = MPC_SV8_RES_RING[np];
             } else {
                 let sym, oks = br.sv8_huff_decode(src, end_off, MPC_SV8_RES1_OFF, MPC_SV8_RES1_BITS);
                 guard oks else { return dec.ap_bit_pos, CodecError.InvalidHuffmanCode; }
+                guard prev_r >= 0 && prev_r < 18 else { return dec.ap_bit_pos, CodecError.CorruptedBitstream; }
                 let pos = MPC_SV8_RES_RING_POS[prev_r];
                 guard pos >= 0 else { return dec.ap_bit_pos, CodecError.CorruptedBitstream; }
-                r_val = MPC_SV8_RES_RING[(pos + sym - 16 + 17) % 17];
+                var np = pos + sym - 16;
+                if np < 0 {
+                    np += 17;
+                } else if np >= 17 {
+                    np -= 17;
+                }
+                guard np >= 0 && np < 17 else { return dec.ap_bit_pos, CodecError.CorruptedBitstream; }
+                r_val = MPC_SV8_RES_RING[np];
             }
             guard r_val >= 0 && r_val <= 17 && r_val != 16 else {
                 return dec.ap_bit_pos, CodecError.CorruptedBitstream;
@@ -1565,18 +1686,19 @@ fn mpc_sv8_decode_frame_sb(
             guard qerr.ok() else { return dec.ap_bit_pos, qerr; }
 
             let sbase = idx * 3;
+            guard r >= 0 && r < MPC_CC.len else { return dec.ap_bit_pos, CodecError.CorruptedBitstream; }
             let cc = if r == 17 { 1.0 } else { MPC_CC[r] };
-            let sc0 = MPC_SCF[clamp(dec.scf[sbase] + MPC_SCF_BIAS_SV8, 0, 143)];
-            let sc1 = MPC_SCF[clamp(dec.scf[sbase + 1] + MPC_SCF_BIAS_SV8, 0, 143)];
-            let sc2 = MPC_SCF[clamp(dec.scf[sbase + 2] + MPC_SCF_BIAS_SV8, 0, 143)];
+            let g0 = cc * MPC_SCF[clamp(dec.scf[sbase] + MPC_SCF_BIAS_SV8, 0, 143)];
+            let g1 = cc * MPC_SCF[clamp(dec.scf[sbase + 1] + MPC_SCF_BIAS_SV8, 0, 143)];
+            let g2 = cc * MPC_SCF[clamp(dec.scf[sbase + 2] + MPC_SCF_BIAS_SV8, 0, 143)];
             for s in 12 {
-                sb_buf[ch_off + s * MPC_SUBBANDS + b] = q_vals[s] * cc * sc0;
+                sb_buf[ch_off + s * MPC_SUBBANDS + b] = q_vals[s] * g0;
             }
             for s in 12..24 {
-                sb_buf[ch_off + s * MPC_SUBBANDS + b] = q_vals[s] * cc * sc1;
+                sb_buf[ch_off + s * MPC_SUBBANDS + b] = q_vals[s] * g1;
             }
             for s in 24..36 {
-                sb_buf[ch_off + s * MPC_SUBBANDS + b] = q_vals[s] * cc * sc2;
+                sb_buf[ch_off + s * MPC_SUBBANDS + b] = q_vals[s] * g2;
             }
         }
     }
@@ -1622,7 +1744,7 @@ fn init(dec: MpcDecoder&, src: const u8[:]) -> CodecError {
             return sv8_err;
         }
         dec.initialized = true;
-        dec.flush();
+        dec.skip_samples = dec.header.beg_silence;
         dec.byte_pos = dec.header.data_offset;
         return CodecError.None;
     }
@@ -1636,7 +1758,6 @@ fn init(dec: MpcDecoder&, src: const u8[:]) -> CodecError {
         dec.header = hdr;
         dec.data_end = mpc_strip_trailing_tags(src, hdr.data_offset);
         dec.initialized = true;
-        dec.flush();
         dec.byte_pos = hdr.data_offset;
         dec.sv7_bit_pos = 8;
         dec.sv7_frame_idx = 0;
@@ -1811,27 +1932,68 @@ fn mpc_sv8_next_ap(dec: MpcDecoder&, src: const u8[:]) -> bool, bool, CodecError
     return false, false, CodecError.NeedMoreInput;
 }
 
-// Decodes the next Musepack audio frame from `src` into interleaved `f32` PCM (`out_interleaved_f32`).
-// Enforces SV7 `last_frame_samples` / SV8 `beg_silence` + `raw_samples` gapless trimming and rolls
-// back full decoder state transactionally on any error (including `OutputBufferTooSmall`).
-//
-// Example:
-//   let res = dec.decode_chunk(mpc_bytes, out_pcm[..]);
-fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
-    guard dec.initialized else { return DecodeResult { err: CodecError.InvalidHeader }; }
-    if dec.eos {
-        return DecodeResult { err: CodecError.None };
+// Decodes one SV7 or SV8 frame into zero-initialized `sb_buf`. Returns `(raw_n, is_eos, err)`.
+fn mpc_decode_one_frame_sb(
+    dec:     MpcDecoder&,
+    src:     const u8[:],
+    sv7_end: i64,
+    sb_buf:  f32[:],
+) -> i64, bool, CodecError {
+    if dec.header.version == MpcVersion.Sv7 {
+        if dec.header.frame_count > 0 && dec.sv7_frame_idx >= dec.header.frame_count {
+            dec.eos = true;
+            return 0, true, CodecError.None;
+        }
+        let next_bit, ferr = dec.mpc_sv7_decode_frame_sb(src, sv7_end, sb_buf);
+        if !ferr.ok() {
+            return 0, false, ferr;
+        }
+        dec.sv7_bit_pos = next_bit;
+        dec.sv7_frame_idx += 1;
+        dec.byte_pos = dec.header.data_offset + (dec.sv7_bit_pos >> 3);
+        let raw_n: i64 = if dec.header.true_gapless && dec.header.frame_count > 0 && dec.sv7_frame_idx == dec.header.frame_count {
+            dec.header.last_frame_samples
+        } else {
+            MPC_FRAME_SAMPLES
+        };
+        return raw_n, false, CodecError.None;
     }
-    let channels: i64 = dec.header.channels;
-    guard channels == 1 || channels == 2 else {
-        return DecodeResult { err: CodecError.UnsupportedChannelLayout };
+    if dec.header.version == MpcVersion.Sv8 {
+        if dec.ap_frame_rem <= 0 {
+            let _, is_eos, aerr = dec.mpc_sv8_next_ap(src);
+            if !aerr.ok() {
+                return 0, false, aerr;
+            }
+            if is_eos {
+                return 0, true, CodecError.None;
+            }
+        }
+        let is_first = dec.ap_frame_rem == dec.header.frames_per_packet;
+        let next_bit, serr = dec.mpc_sv8_decode_frame_sb(
+            src,
+            dec.ap_chunk_off,
+            dec.ap_chunk_end,
+            is_first,
+            sb_buf,
+        );
+        if !serr.ok() {
+            return 0, false, serr;
+        }
+        dec.ap_bit_pos = next_bit;
+        dec.ap_frame_rem -= 1;
+        if dec.ap_frame_rem == 0 {
+            dec.byte_pos = dec.ap_chunk_end;
+            dec.ap_bit_pos = 0;
+        }
+        return MPC_FRAME_SAMPLES, false, CodecError.None;
     }
-    guard out_interleaved_f32.len >= channels else {
-        return DecodeResult { err: CodecError.OutputBufferTooSmall };
-    }
+    return 0, false, CodecError.InvalidHeader;
+}
 
+// Slow path for `decode_chunk` when `dec.skip_samples > 0` (gapless trim / seek).
+// Saves the full `synth_v` ring because skipped frames mutate filterbank state before loop exit.
+fn decode_chunk_skip(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:], channels: i64) -> DecodeResult {
     let entry_ckpt = mpc_save_cursor(dec);
-
     var committed = false;
     defer if !committed {
         mpc_restore_cursor(dec, entry_ckpt);
@@ -1850,69 +2012,28 @@ fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:])
             dec.ap_frame_rem = 0;
             committed = true;
             return DecodeResult {
-                bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
+                bytes_consumed: max(0, dec.byte_pos - entry_ckpt.frame.byte_pos),
                 frames_written: 0,
                 err:            CodecError.None,
             };
         }
-
-        var raw_n: i64 = MPC_FRAME_SAMPLES;
-        if dec.header.version == MpcVersion.Sv7 {
-            if dec.header.frame_count > 0 && dec.sv7_frame_idx >= dec.header.frame_count {
-                dec.eos = true;
-                committed = true;
-                return DecodeResult {
-                    bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
-                    frames_written: 0,
-                    err:            CodecError.None,
-                };
-            }
-            let next_bit, ferr = dec.mpc_sv7_decode_frame_sb(src, sv7_end, sb_buf[..]);
-            if !ferr.ok() {
-                return DecodeResult { err: ferr };
-            }
-            dec.sv7_bit_pos = next_bit;
-            dec.sv7_frame_idx += 1;
-            dec.byte_pos = dec.header.data_offset + (dec.sv7_bit_pos >> 3);
-            if dec.header.true_gapless && dec.header.frame_count > 0 && dec.sv7_frame_idx == dec.header.frame_count {
-                raw_n = dec.header.last_frame_samples;
-            }
-        } else if dec.header.version == MpcVersion.Sv8 {
-            if dec.ap_frame_rem <= 0 {
-                let _, is_eos, aerr = dec.mpc_sv8_next_ap(src);
-                if !aerr.ok() {
-                    return DecodeResult { err: aerr };
-                }
-                if is_eos {
-                    committed = true;
-                    return DecodeResult {
-                        bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
-                        frames_written: 0,
-                        err:            CodecError.None,
-                    };
-                }
-            }
-            let is_first = dec.ap_frame_rem == dec.header.frames_per_packet;
-            let next_bit, serr = dec.mpc_sv8_decode_frame_sb(
-                src,
-                dec.ap_chunk_off,
-                dec.ap_chunk_end,
-                is_first,
-                sb_buf[..],
-            );
-            if !serr.ok() {
-                return DecodeResult { err: serr };
-            }
-            dec.ap_bit_pos = next_bit;
-            dec.ap_frame_rem -= 1;
-            if dec.ap_frame_rem == 0 {
-                dec.byte_pos = dec.ap_chunk_end;
-                dec.ap_bit_pos = 0;
-            }
-        } else {
-            return DecodeResult { err: CodecError.InvalidHeader };
+        let raw_n, is_eos, ferr = dec.mpc_decode_one_frame_sb(src, sv7_end, sb_buf[..]);
+        if !ferr.ok() {
+            return DecodeResult { err: ferr };
         }
-
+        if is_eos {
+            committed = true;
+            return DecodeResult {
+                bytes_consumed: max(0, dec.byte_pos - entry_ckpt.frame.byte_pos),
+                frames_written: 0,
+                err:            CodecError.None,
+            };
+        }
+        let active_bands: i64 = if dec.header.version == MpcVersion.Sv8 {
+            dec.sv8_prev_mb
+        } else {
+            (dec.header.max_band as i64) + 1
+        };
         for ch in channels {
             var vp = dec.synth_v_pos[ch];
             mpc_synth_polyphase(
@@ -1922,18 +2043,20 @@ fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:])
                 frame_pcm[..],
                 ch,
                 channels,
+                active_bands,
             );
             dec.synth_v_pos[ch] = vp;
         }
-
         let drop_u = min(raw_n as u64, dec.skip_samples);
         let drop: i64 = drop_u as! i64;
         dec.skip_samples -= drop_u;
         let avail = raw_n - drop;
         if avail <= 0 {
+            for i in (MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES) {
+                sb_buf[i] = 0.0;
+            }
             continue;
         }
-
         var take = avail;
         if dec.header.total_frames > 0 {
             let rem_out = dec.header.total_frames - dec.emitted_samples;
@@ -1946,12 +2069,11 @@ fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:])
             dec.ap_frame_rem = 0;
             committed = true;
             return DecodeResult {
-                bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
+                bytes_consumed: max(0, dec.byte_pos - entry_ckpt.frame.byte_pos),
                 frames_written: 0,
                 err:            CodecError.None,
             };
         }
-
         let need_f32 = take * channels;
         guard out_interleaved_f32.len >= need_f32 else {
             return DecodeResult { err: CodecError.OutputBufferTooSmall };
@@ -1965,7 +2087,7 @@ fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:])
         }
         committed = true;
         return DecodeResult {
-            bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
+            bytes_consumed: max(0, dec.byte_pos - entry_ckpt.frame.byte_pos),
             frames_written: take,
             err:            CodecError.None,
         };
@@ -1973,31 +2095,153 @@ fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:])
     return DecodeResult { err: CodecError.None };
 }
 
-// Snapshot of `MpcDecoder` stream cursor and filterbank state for rollback across decode loops.
-struct MpcCursorCheckpoint {
-    eos:             bool      = false,
-    byte_pos:        i64       = 0,
-    sv7_bit_pos:     i64       = 0,
-    sv7_frame_idx:   u64       = 0,
-    ap_chunk_off:    i64       = 0,
-    ap_chunk_end:    i64       = 0,
-    ap_bit_pos:      i64       = 0,
-    ap_frame_rem:    i64       = 0,
-    sv8_prev_mb:     i64       = 0,
-    emitted_samples: u64       = 0,
-    skip_samples:    u64       = 0,
-    rng_state:       u32       = 0x55555555,
-    res:             i32[64]   = [0; 64],
-    ms_flags:        u8[32]    = [0; 32],
-    old_scf:         i32[64]   = [0; 64],
-    scf_valid:       u8[64]    = [0; 64],
-    scf:             i32[192]  = [0; 192],
-    synth_v:         f32[2048] = [0.0; 2048],
-    synth_v_pos:     i64[2]    = [0; 2],
+// Decodes the next Musepack audio frame from `src` into interleaved `f32` PCM (`out_interleaved_f32`).
+// Enforces SV7 `last_frame_samples` / SV8 `beg_silence` + `raw_samples` gapless trimming and rolls
+// back full decoder state transactionally on any error (including `OutputBufferTooSmall`).
+//
+// Example:
+//   let res = dec.decode_chunk(mpc_bytes, out_pcm[..]);
+fn decode_chunk(dec: MpcDecoder&, src: const u8[:], out_interleaved_f32: f32[:]) -> DecodeResult {
+    guard dec.initialized else { return DecodeResult { err: CodecError.InvalidHeader }; }
+    if dec.eos {
+        return DecodeResult { err: CodecError.None };
+    }
+    let channels: i64 = dec.header.channels;
+    guard channels == 1 || channels == 2 else {
+        return DecodeResult { err: CodecError.UnsupportedChannelLayout };
+    }
+    guard out_interleaved_f32.len >= channels else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
+    }
+    if dec.header.total_frames > 0 && dec.emitted_samples >= dec.header.total_frames {
+        dec.eos = true;
+        dec.ap_frame_rem = 0;
+        return DecodeResult { err: CodecError.None };
+    }
+    if dec.skip_samples > 0 {
+        return dec.decode_chunk_skip(src, out_interleaved_f32, channels);
+    }
+
+    // Fast path (`skip_samples == 0`): exactly one frame decoded, and `synth_v` is not touched
+    // until bitstream decoding and output-buffer validation succeed.
+    let entry_ckpt = mpc_save_frame_cursor(dec);
+    var committed = false;
+    defer if !committed {
+        mpc_restore_frame_cursor(dec, entry_ckpt);
+    }
+    let sv7_end = if dec.header.version == MpcVersion.Sv7 {
+        mpc_strip_trailing_tags(src, dec.header.data_offset)
+    } else {
+        src.len
+    };
+    var sb_buf: f32[MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES] = [0.0; MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES];
+    let raw_n, is_eos, ferr = dec.mpc_decode_one_frame_sb(src, sv7_end, sb_buf[..]);
+    if !ferr.ok() {
+        return DecodeResult { err: ferr };
+    }
+    if is_eos {
+        committed = true;
+        return DecodeResult {
+            bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
+            frames_written: 0,
+            err:            CodecError.None,
+        };
+    }
+
+    var take = raw_n;
+    if dec.header.total_frames > 0 {
+        let rem_out = dec.header.total_frames - dec.emitted_samples;
+        if (take as u64) > rem_out {
+            take = rem_out as! i64;
+        }
+    }
+    if take <= 0 {
+        dec.eos = true;
+        dec.ap_frame_rem = 0;
+        committed = true;
+        return DecodeResult {
+            bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
+            frames_written: 0,
+            err:            CodecError.None,
+        };
+    }
+
+    let need_f32 = take * channels;
+    guard out_interleaved_f32.len >= need_f32 else {
+        return DecodeResult { err: CodecError.OutputBufferTooSmall };
+    }
+    let active_bands: i64 = if dec.header.version == MpcVersion.Sv8 {
+        dec.sv8_prev_mb
+    } else {
+        (dec.header.max_band as i64) + 1
+    };
+    if take == MPC_FRAME_SAMPLES {
+        for ch in channels {
+            var vp = dec.synth_v_pos[ch];
+            mpc_synth_polyphase(
+                sb_buf[ch * MPC_FRAME_SAMPLES..(ch + 1) * MPC_FRAME_SAMPLES],
+                dec.synth_v[ch * MPC_SYNTH_RING_LEN..(ch + 1) * MPC_SYNTH_RING_LEN],
+                vp,
+                out_interleaved_f32,
+                ch,
+                channels,
+                active_bands,
+            );
+            dec.synth_v_pos[ch] = vp;
+        }
+    } else {
+        var frame_pcm: f32[MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES] = [0.0; MPC_MAX_CHANNELS * MPC_FRAME_SAMPLES];
+        for ch in channels {
+            var vp = dec.synth_v_pos[ch];
+            mpc_synth_polyphase(
+                sb_buf[ch * MPC_FRAME_SAMPLES..(ch + 1) * MPC_FRAME_SAMPLES],
+                dec.synth_v[ch * MPC_SYNTH_RING_LEN..(ch + 1) * MPC_SYNTH_RING_LEN],
+                vp,
+                frame_pcm[..],
+                ch,
+                channels,
+                active_bands,
+            );
+            dec.synth_v_pos[ch] = vp;
+        }
+        out_interleaved_f32[..need_f32].copy_from(frame_pcm[..need_f32]);
+    }
+    dec.emitted_samples += take as u64;
+    if dec.header.total_frames > 0 && dec.emitted_samples >= dec.header.total_frames {
+        dec.eos = true;
+        dec.ap_frame_rem = 0;
+    }
+    committed = true;
+    return DecodeResult {
+        bytes_consumed: max(0, dec.byte_pos - entry_ckpt.byte_pos),
+        frames_written: take,
+        err:            CodecError.None,
+    };
 }
 
-fn mpc_save_cursor(dec: const MpcDecoder&) -> MpcCursorCheckpoint {
-    return MpcCursorCheckpoint {
+// Snapshot of `MpcDecoder` bitstream cursor and prediction state (excluding `synth_v`).
+struct MpcFrameCheckpoint {
+    eos:             bool     = false,
+    byte_pos:        i64      = 0,
+    sv7_bit_pos:     i64      = 0,
+    sv7_frame_idx:   u64      = 0,
+    ap_chunk_off:    i64      = 0,
+    ap_chunk_end:    i64      = 0,
+    ap_bit_pos:      i64      = 0,
+    ap_frame_rem:    i64      = 0,
+    sv8_prev_mb:     i64      = 0,
+    emitted_samples: u64      = 0,
+    skip_samples:    u64      = 0,
+    rng_state:       u32      = 0x55555555,
+    res:             i32[64]  = [0; 64],
+    ms_flags:        u8[32]   = [0; 32],
+    old_scf:         i32[64]  = [0; 64],
+    scf_valid:       u8[64]   = [0; 64],
+    scf:             i32[192] = [0; 192],
+}
+
+fn mpc_save_frame_cursor(dec: const MpcDecoder&) -> MpcFrameCheckpoint {
+    return MpcFrameCheckpoint {
         eos:             dec.eos,
         byte_pos:        dec.byte_pos,
         sv7_bit_pos:     dec.sv7_bit_pos,
@@ -2015,12 +2259,10 @@ fn mpc_save_cursor(dec: const MpcDecoder&) -> MpcCursorCheckpoint {
         old_scf:         dec.old_scf,
         scf_valid:       dec.scf_valid,
         scf:             dec.scf,
-        synth_v:         dec.synth_v,
-        synth_v_pos:     dec.synth_v_pos,
     };
 }
 
-fn mpc_restore_cursor(dec: MpcDecoder&, ckpt: const MpcCursorCheckpoint&) {
+fn mpc_restore_frame_cursor(dec: MpcDecoder&, ckpt: const MpcFrameCheckpoint&) {
     dec.eos = ckpt.eos;
     dec.byte_pos = ckpt.byte_pos;
     dec.sv7_bit_pos = ckpt.sv7_bit_pos;
@@ -2038,6 +2280,25 @@ fn mpc_restore_cursor(dec: MpcDecoder&, ckpt: const MpcCursorCheckpoint&) {
     dec.old_scf.copy_from(ckpt.old_scf[..]);
     dec.scf_valid.copy_from(ckpt.scf_valid[..]);
     dec.scf.copy_from(ckpt.scf[..]);
+}
+
+// Snapshot of `MpcDecoder` stream cursor and filterbank state for rollback across decode loops.
+struct MpcCursorCheckpoint {
+    frame:       MpcFrameCheckpoint = MpcFrameCheckpoint { .. },
+    synth_v:     f32[2048]          = [0.0; 2048],
+    synth_v_pos: i64[2]             = [0; 2],
+}
+
+fn mpc_save_cursor(dec: const MpcDecoder&) -> MpcCursorCheckpoint {
+    return MpcCursorCheckpoint {
+        frame:       mpc_save_frame_cursor(dec),
+        synth_v:     dec.synth_v,
+        synth_v_pos: dec.synth_v_pos,
+    };
+}
+
+fn mpc_restore_cursor(dec: MpcDecoder&, ckpt: const MpcCursorCheckpoint&) {
+    mpc_restore_frame_cursor(dec, ckpt.frame);
     dec.synth_v.copy_from(ckpt.synth_v[..]);
     dec.synth_v_pos.copy_from(ckpt.synth_v_pos[..]);
 }
