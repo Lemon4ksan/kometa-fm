@@ -163,11 +163,22 @@ inline fn celt_bitexact_log2tan(isin_in: i32, icos_in: i32) -> i32 {
     return ((ls - lc) << 11) + t_sin - t_cos;
 }
 
-// Exact integer floor(sqrt(val)) for `val > 0` (used by triangular theta PDF and PVQ n==3).
+// Exact integer floor(sqrt(val)) for `val > 0` (used by triangular theta PDF and PVQ n==3 / k==2).
 checkfree inline fn celt_isqrt32(val_in: u32) -> u32 {
     guard val_in > 0 else { return 0; }
     if val_in < 256 {
         return CELT_ISQRT_256[val_in];
+    }
+    if val_in < 16777216 {
+        let xf: f32 = val_in;
+        var r: u32 = (xf * celt_rsqrt_pos_f32(xf)) as! u32;
+        while r * r > val_in {
+            r -= 1;
+        }
+        while (r + 1) * (r + 1) <= val_in {
+            r += 1;
+        }
+        return r;
     }
     var val = val_in;
     var g:      u32 = 0;
@@ -1060,28 +1071,56 @@ checkfree fn celt_cwrsi_sparse(n_in: i64, k_in: i64, idx_in: u32, nz_pos: i32[:]
             }
             let h_n: u32 = h_row[n];
             guard h_n > 0 else { return cnt, yy_i; }
-            let h_k: u32 = h_row[k];
             let neg = idx >= h_n;
             let target: u32 = if neg { idx - h_n } else { h_n - 1 - idx };
-            if target < h_k {
-                pos += n - k;
-                idx -= h_n - h_k;
-                n = k;
-                continue;
-            }
+            // First nonzero pulse in PVQ lies at `pos == 0` (`d == n`) ~61% of the time and `pos <= 3` ~91%.
+            // Probe `h_row[n - 1]` (same cache line as `h_n`) BEFORE touching the cold `h_row[k]` entry.
+            guard n - 1 >= k && n - 1 < h_row.len else { return cnt, yy_i; }
             var lo = k;
             var hi = n;
-            while hi - lo > 1 {
-                let mid = (lo + hi) >> 1;
-                guard mid >= 0 && mid < h_row.len else { return cnt, yy_i; }
-                let lt = target < h_row[mid];
-                hi = if lt { mid } else { hi };
-                lo = if lt { lo } else { mid };
+            var h_lo: u32 = 0;
+            var h_hi: u32 = h_n;
+            let h_m1 = h_row[n - 1];
+            if target >= h_m1 {
+                lo = n - 1;
+                h_lo = h_m1;
+            } else {
+                let h_k: u32 = h_row[k];
+                if target < h_k {
+                    pos += n - k;
+                    idx -= h_n - h_k;
+                    n = k;
+                    continue;
+                }
+                h_lo = h_k;
+                hi = n - 1;
+                h_hi = h_m1;
+                var step: i64 = 1;
+                while hi - lo > step {
+                    let probe = hi - step;
+                    guard probe >= 0 && probe < h_row.len else { return cnt, yy_i; }
+                    let h_p = h_row[probe];
+                    if target >= h_p {
+                        lo = probe;
+                        h_lo = h_p;
+                        break;
+                    }
+                    hi = probe;
+                    h_hi = h_p;
+                    step <<= 1;
+                }
+                while hi - lo > 1 {
+                    let mid = (lo + hi) >> 1;
+                    guard mid >= 0 && mid < h_row.len else { return cnt, yy_i; }
+                    let h_m = h_row[mid];
+                    let lt = target < h_m;
+                    hi = if lt { mid } else { hi };
+                    lo = if lt { lo } else { mid };
+                    h_hi = if lt { h_m } else { h_hi };
+                    h_lo = if lt { h_lo } else { h_m };
+                }
             }
-            guard lo >= 0 && lo < h_row.len && hi >= 0 && hi < h_row.len else { return cnt, yy_i; }
             let d = hi;
-            let h_lo = h_row[lo];
-            let h_hi = h_row[hi];
             pos += n - d;
             idx = if neg { target - h_lo } else { h_hi - 1 - target };
             let k0 = k;
@@ -1266,16 +1305,30 @@ checkfree fn celt_exp_rotation1(x: f32[:], len: i64, stride: i64, c: f32, s: f32
     }
 }
 
-// Specialized stride-1 Givens rotation keeping the carried element in an FP register
-// to eliminate store-to-load forwarding stalls in both forward and backward sweeps.
+// Specialized stride-1 Givens rotation using 2-step fused matrix updates to halve
+// the serial FP recurrence latency in both forward and backward sweeps.
 checkfree fn celt_exp_rotation1_s1(x: f32[:], len: i64, c: f32, s: f32) {
     guard len >= 2 && len <= x.len else { return; }
     let ms = -s;
+    let cc = c * c;
+    let cs = c * s;
+    let ss = s * s;
+    let cms = -cs;
     let lim = len - 1;
     let x_hi = x[1..len];
     guard x_hi.len >= lim else { return; }
     var prev = x[0];
-    for i in lim {
+    var i: i64 = 0;
+    while i >= 0 && i + 2 <= lim {
+        let i1 = i + 1;
+        let x1 = x_hi[i];
+        let x2 = x_hi[i1];
+        x[i] = c * prev + ms * x1;
+        x[i1] = cs * prev + cc * x1 + ms * x2;
+        prev = ss * prev + (cs * x1 + c * x2);
+        i += 2;
+    }
+    if i >= 0 && i < lim {
         let x2 = x_hi[i];
         x[i] = c * prev + ms * x2;
         prev = c * x2 + s * prev;
@@ -1284,11 +1337,19 @@ checkfree fn celt_exp_rotation1_s1(x: f32[:], len: i64, c: f32, s: f32) {
     if len >= 3 {
         let b_cnt = len - 2;
         var next = x[len - 2];
-        for k in b_cnt {
-            let i = b_cnt - 1 - k;
-            guard i >= 0 && i < lim else { break; }
-            let x1 = x[i];
-            x_hi[i] = c * next + s * x1;
+        var j: i64 = b_cnt - 1;
+        while j >= 1 && j < lim {
+            let j0 = j - 1;
+            let x1 = x[j];
+            let x0 = x[j0];
+            x_hi[j] = c * next + s * x1;
+            x_hi[j0] = cms * next + cc * x1 + s * x0;
+            next = ss * next + (c * x0 + cms * x1);
+            j -= 2;
+        }
+        if j == 0 {
+            let x1 = x[0];
+            x_hi[0] = c * next + s * x1;
             next = c * x1 + ms * next;
         }
         x[0] = next;
@@ -1716,6 +1777,37 @@ checkfree fn celt_alg_unquant(
 checkfree fn celt_haar1(x: f32[:], n0_in: i64, stride: i64) {
     let n0 = n0_in >> 1;
     guard stride >= 1 && n0 >= 0 && stride * 2 * n0 <= x.len else { return; }
+    // 98%+ of CELT Haar calls use `stride == 1` or `stride == 2`.
+    if stride == 1 {
+        let len2 = n0 * 2;
+        guard len2 >= 0 && len2 <= x.len else { return; }
+        var i0: i64 = 0;
+        while i0 >= 0 && i0 + 2 <= len2 {
+            let x0 = x[i0];
+            let x1 = x[i0 + 1];
+            x[i0] = CELT_INV_SQRT2 * (x0 + x1);
+            x[i0 + 1] = CELT_INV_SQRT2 * (x0 - x1);
+            i0 += 2;
+        }
+        return;
+    }
+    if stride == 2 {
+        let len4 = n0 * 4;
+        guard len4 >= 0 && len4 <= x.len else { return; }
+        var b: i64 = 0;
+        while b >= 0 && b + 4 <= len4 {
+            let a0 = x[b];
+            let a1 = x[b + 1];
+            let b0 = x[b + 2];
+            let b1 = x[b + 3];
+            x[b] = CELT_INV_SQRT2 * (a0 + b0);
+            x[b + 1] = CELT_INV_SQRT2 * (a1 + b1);
+            x[b + 2] = CELT_INV_SQRT2 * (a0 - b0);
+            x[b + 3] = CELT_INV_SQRT2 * (a1 - b1);
+            b += 4;
+        }
+        return;
+    }
     if stride >= 4 {
         for j in n0 {
             let base = j * stride * 2;
@@ -2159,6 +2251,98 @@ recursive fn celt_quant_partition(
     return cm;
 }
 
+checkfree fn celt_wht2_deint_fwd(src: const f32[:], dst: f32[:], n0: i64) {
+    let n = n0 * 2;
+    guard n0 >= 0 && n >= n0 && n <= src.len && n <= dst.len else { return; }
+    let d0 = dst[0..n0];
+    let d1 = dst[n0..n];
+    guard d0.len >= n0 && d1.len >= n0 else { return; }
+    var s: i64 = 0;
+    for j in n0 {
+        guard s >= 0 && s + 2 <= n else { break; }
+        let a = src[s];
+        let b = src[s + 1];
+        d0[j] = CELT_INV_SQRT2 * (a - b);
+        d1[j] = CELT_INV_SQRT2 * (a + b);
+        s += 2;
+    }
+}
+
+checkfree fn celt_wht2_int_inv(src: const f32[:], dst: f32[:], n0: i64) {
+    let n = n0 * 2;
+    guard n0 >= 0 && n >= n0 && n <= src.len && n <= dst.len else { return; }
+    let s0 = src[0..n0];
+    let s1 = src[n0..n];
+    guard s0.len >= n0 && s1.len >= n0 else { return; }
+    var d: i64 = 0;
+    for j in n0 {
+        guard d >= 0 && d + 2 <= n else { break; }
+        let v0 = s1[j];
+        let v1 = s0[j];
+        dst[d] = CELT_INV_SQRT2 * (v0 + v1);
+        dst[d + 1] = CELT_INV_SQRT2 * (v0 - v1);
+        d += 2;
+    }
+}
+
+checkfree fn celt_wht4_deint_fwd(src: const f32[:], dst: f32[:], n0: i64) {
+    let n2 = n0 * 2;
+    let n3 = n0 * 3;
+    let n = n0 * 4;
+    guard n0 >= 0 && n2 >= n0 && n3 >= n2 && n >= n3 && n <= src.len && n <= dst.len else { return; }
+    let d0 = dst[0..n0];
+    let d1 = dst[n0..n2];
+    let d2 = dst[n2..n3];
+    let d3 = dst[n3..n];
+    guard d0.len >= n0 && d1.len >= n0 && d2.len >= n0 && d3.len >= n0 else { return; }
+    var s: i64 = 0;
+    for j in n0 {
+        guard s >= 0 && s + 4 <= n else { break; }
+        let x0 = src[s];
+        let x1 = src[s + 1];
+        let x2 = src[s + 2];
+        let x3 = src[s + 3];
+        let sum01 = x0 + x1;
+        let dif01 = x0 - x1;
+        let sum23 = x2 + x3;
+        let dif23 = x2 - x3;
+        d0[j] = 0.5 * (dif01 + dif23);
+        d1[j] = 0.5 * (dif01 - dif23);
+        d2[j] = 0.5 * (sum01 - sum23);
+        d3[j] = 0.5 * (sum01 + sum23);
+        s += 4;
+    }
+}
+
+checkfree fn celt_wht4_int_inv(src: const f32[:], dst: f32[:], n0: i64) {
+    let n2 = n0 * 2;
+    let n3 = n0 * 3;
+    let n = n0 * 4;
+    guard n0 >= 0 && n2 >= n0 && n3 >= n2 && n >= n3 && n <= src.len && n <= dst.len else { return; }
+    let s0 = src[0..n0];
+    let s1 = src[n0..n2];
+    let s2 = src[n2..n3];
+    let s3 = src[n3..n];
+    guard s0.len >= n0 && s1.len >= n0 && s2.len >= n0 && s3.len >= n0 else { return; }
+    var d: i64 = 0;
+    for j in n0 {
+        guard d >= 0 && d + 4 <= n else { break; }
+        let v0 = s3[j];
+        let v1 = s0[j];
+        let v2 = s2[j];
+        let v3 = s1[j];
+        let s02 = v0 + v2;
+        let d02 = v0 - v2;
+        let s13 = v1 + v3;
+        let d13 = v1 - v3;
+        dst[d] = 0.5 * (s02 + s13);
+        dst[d + 1] = 0.5 * (s02 - s13);
+        dst[d + 2] = 0.5 * (d02 + d13);
+        dst[d + 3] = 0.5 * (d02 - d13);
+        d += 4;
+    }
+}
+
 fn celt_quant_band(
     ctx:                 CeltBandCtx&,
     x:                   f32[:],
@@ -2188,6 +2372,47 @@ fn celt_quant_band(
             celt_scale_copy_f32(lowband_out, x, n, CELT_SQRT_N[n]);
         }
         return cm & 1;
+    }
+    // Fused WHT + deinterleave/interleave fast paths for the dominant `b_blk == 1`, `tf_change in {-1, -2}` cases.
+    if b_blk_in == 1 && n >= 0 && n <= had_tmp.len && n <= x.len && (!has_lowband || (has_lowband_scratch && n <= lowband_scratch.len && n <= lowband_in.len)) {
+        if ctx.tf_change == -1 && (n & 1) == 0 {
+            let n0 = n >> 1;
+            let lb = if has_lowband {
+                guard n <= lowband_scratch.len else { return 0; }
+                celt_wht2_deint_fwd(lowband_in, lowband_scratch, n0);
+                lowband_scratch[..n]
+            } else {
+                lowband_in
+            };
+            let fill2 = fill_in | (fill_in << 1);
+            var cm = celt_quant_partition(ctx, had_tmp[..n], n, b, 2, lb, has_lowband, lm, gain, fill2, pvq_iy, ec, pkt);
+            celt_wht2_int_inv(had_tmp, x, n0);
+            if has_lowband_out && n >= 0 && n <= 176 {
+                celt_scale_copy_f32(lowband_out, x, n, CELT_SQRT_N[n]);
+            }
+            cm |= cm >> 1;
+            return cm & 1;
+        }
+        if ctx.tf_change == -2 && (n & 3) == 0 {
+            let n0 = n >> 2;
+            let lb = if has_lowband {
+                guard n <= lowband_scratch.len else { return 0; }
+                celt_wht4_deint_fwd(lowband_in, lowband_scratch, n0);
+                lowband_scratch[..n]
+            } else {
+                lowband_in
+            };
+            var fill4 = fill_in | (fill_in << 1);
+            fill4 |= fill4 << 2;
+            var cm = celt_quant_partition(ctx, had_tmp[..n], n, b, 4, lb, has_lowband, lm, gain, fill4, pvq_iy, ec, pkt);
+            celt_wht4_int_inv(had_tmp, x, n0);
+            if has_lowband_out && n >= 0 && n <= 176 {
+                celt_scale_copy_f32(lowband_out, x, n, CELT_SQRT_N[n]);
+            }
+            cm |= cm >> 2;
+            cm |= cm >> 1;
+            return cm & 1;
+        }
     }
 
     let n0 = n;
@@ -2538,6 +2763,7 @@ fn celt_quant_all_bands(
         let x_sl = x_buf[e0..e1];
         let lb_x = if effective_lowband { norm_x[lb_pos..lb_pos + n] } else { norm_x[0..n] };
         let out_x = norm_x[e0..e1];
+        let need_norm_out = i + 1 < end;
         let has_scratch = n <= 256;
 
         if has_y {
@@ -2554,11 +2780,11 @@ fn celt_quant_all_bands(
                 let b_half = b >> 1;
                 let cm0 = celt_quant_band(
                     ctx, x_sl, n, b_half, b_blk, lb_x, effective_lowband, lm,
-                    out_x, true, 1.0, scratch[..], has_scratch, fill_x, pvq_iy, had_tmp, ec, pkt,
+                    out_x, need_norm_out, 1.0, scratch[..], has_scratch, fill_x, pvq_iy, had_tmp, ec, pkt,
                 );
                 let cm1 = celt_quant_band(
                     ctx, y_sl, n, b_half, b_blk, lb_y, effective_lowband, lm,
-                    out_y, true, 1.0, scratch[..], has_scratch, fill_y, pvq_iy, had_tmp, ec, pkt,
+                    out_y, need_norm_out, 1.0, scratch[..], has_scratch, fill_y, pvq_iy, had_tmp, ec, pkt,
                 );
                 guard i * 2 + 1 < collapse_masks.len else { break; }
                 collapse_masks[i * 2] = cm0 as! u8;
@@ -2567,7 +2793,7 @@ fn celt_quant_all_bands(
                 let fill_st = fill_x | (fill_y << (b_blk as! u32));
                 let cm = celt_quant_band_stereo(
                     ctx, x_sl, y_sl, n, b, b_blk, lb_x, effective_lowband, lm,
-                    out_x, true, scratch[..], has_scratch, fill_st, pvq_iy, had_tmp, ec, pkt,
+                    out_x, need_norm_out, scratch[..], has_scratch, fill_st, pvq_iy, had_tmp, ec, pkt,
                 );
                 guard i * 2 + 1 < collapse_masks.len else { break; }
                 collapse_masks[i * 2] = cm as! u8;
@@ -2576,7 +2802,7 @@ fn celt_quant_all_bands(
         } else {
             let cm = celt_quant_band(
                 ctx, x_sl, n, b, b_blk, lb_x, effective_lowband, lm,
-                out_x, true, 1.0, scratch[..], has_scratch, fill_x, pvq_iy, had_tmp, ec, pkt,
+                out_x, need_norm_out, 1.0, scratch[..], has_scratch, fill_x, pvq_iy, had_tmp, ec, pkt,
             );
             guard i < collapse_masks.len else { break; }
             collapse_masks[i] = cm as! u8;
@@ -2934,7 +3160,33 @@ checkfree fn celt_fft_radix4_m15_s8(buf: f32[:], n: i64) {
         re1[0] = p1r + p3i; im1[0] = p1i - p3r;
         re3[0] = p1r - p3i; im3[0] = p1i + p3r;
 
-        for j in 14 {
+        // Process `k = 1..12` in exact 4-wide chunks for clean SSE2 vectorization, then `k = 13, 14`.
+        for j in 12 {
+            let k = j + 1;
+            let w1r = CELT_TW_R4_M15_W1R[j]; let w1i = CELT_TW_R4_M15_W1I[j];
+            let w2r = CELT_TW_R4_M15_W2R[j]; let w2i = CELT_TW_R4_M15_W2I[j];
+            let w3r = CELT_TW_R4_M15_W3R[j]; let w3i = CELT_TW_R4_M15_W3I[j];
+
+            let r0 = re0[k];
+            let m0 = im0[k];
+            let r1 = re1[k] * w1r - im1[k] * w1i;
+            let m1 = re1[k] * w1i + im1[k] * w1r;
+            let r2 = re2[k] * w2r - im2[k] * w2i;
+            let m2 = re2[k] * w2i + im2[k] * w2r;
+            let r3 = re3[k] * w3r - im3[k] * w3i;
+            let m3 = re3[k] * w3i + im3[k] * w3r;
+
+            let s0r = r0 + r2; let s0i = m0 + m2;
+            let s1r = r0 - r2; let s1i = m0 - m2;
+            let s2r = r1 + r3; let s2i = m1 + m3;
+            let s3r = r1 - r3; let s3i = m1 - m3;
+
+            re0[k] = s0r + s2r; im0[k] = s0i + s2i;
+            re2[k] = s0r - s2r; im2[k] = s0i - s2i;
+            re1[k] = s1r + s3i; im1[k] = s1i - s3r;
+            re3[k] = s1r - s3i; im3[k] = s1i + s3r;
+        }
+        for j in 12..14 {
             let k = j + 1;
             let w1r = CELT_TW_R4_M15_W1R[j]; let w1i = CELT_TW_R4_M15_W1I[j];
             let w2r = CELT_TW_R4_M15_W2R[j]; let w2i = CELT_TW_R4_M15_W2I[j];
@@ -3166,72 +3418,52 @@ checkfree fn celt_mdct_backward(
     let dst_w = out[out_off..out_end];
     guard dst_w.len >= w_len else { return; }
 
-    // Half 1a (`r in 0..30`): both ends fall inside the 120-sample TDAC windows (4 windowed writes).
+    // Paired Half 1a + 2b (`r in 0..30`): write adjacent TDAC window pairs to eliminate stride-2 RFO passes.
     for r in 30 {
-        guard r < n4 else { return; }
-        let cr = buf[r];
-        let ci = buf[480 + r];
+        let rb = n4 - 1 - r;
+        guard r < n4 && rb >= 0 && rb < n4 else { return; }
+        let cr_a = buf[r];
+        let ci_a = buf[480 + r];
+        let cr_b = buf[rb];
+        let ci_b = buf[480 + rb];
         let r2 = r * 2;
-        let k0 = 59 - r2;
+        let k0p = 58 - r2;
         let k1 = 60 + r2;
-        let k2 = n2 + k0;
+        let k2p = n2 + k0p;
         let k3 = n2 + k1;
-        guard k0 >= 0 && k0 < CELT_OVERLAP && k1 >= 0 && k1 < CELT_OVERLAP else { return; }
-        guard k2 >= 0 && k2 < w_len && k3 >= 0 && k3 < w_len else { return; }
-        let w0 = CELT_WINDOW120[k0];
+        guard k0p >= 0 && k0p + 1 < CELT_OVERLAP && k1 >= 0 && k1 + 1 < CELT_OVERLAP else { return; }
+        guard k2p >= 0 && k2p + 1 < w_len && k3 >= 0 && k3 + 1 < w_len else { return; }
+        let w0p = CELT_WINDOW120[k0p];
+        let w0 = CELT_WINDOW120[k0p + 1];
         let w1 = CELT_WINDOW120[k1];
-        dst_w[k0] = -ci * w0;
-        dst_w[k1] = ci * w1;
-        dst_w[k2] = -cr * w1;
-        dst_w[k3] = -cr * w0;
+        let w1p = CELT_WINDOW120[k1 + 1];
+        dst_w[k0p] = cr_b * w0p;
+        dst_w[k0p + 1] = -ci_a * w0;
+        dst_w[k1] = ci_a * w1;
+        dst_w[k1 + 1] = -cr_b * w1p;
+        dst_w[k2p] = ci_b * w1p;
+        dst_w[k2p + 1] = -cr_a * w1;
+        dst_w[k3] = -cr_a * w0;
+        dst_w[k3 + 1] = ci_b * w0p;
     }
-    // Half 1b (`r in 30..m2`): interior flat-window region (2 direct writes, 2 dead stores skipped).
+    // Paired Half 1b + 2a (`r in 30..m2`): contiguous 2-float ascending and descending interior writes.
     for r in 30..m2 {
-        guard r < n4 else { return; }
-        let cr = buf[r];
-        let ci = buf[480 + r];
+        let rb = n4 - 1 - r;
+        guard r < n4 && rb >= 0 && rb < n4 else { return; }
+        let cr_a = buf[r];
+        let ci_a = buf[480 + r];
+        let cr_b = buf[rb];
+        let ci_b = buf[480 + rb];
         let r2 = r * 2;
         let k1 = 60 + r2;
-        let k2 = n2 + 59 - r2;
-        guard k1 >= 0 && k1 < w_len && k2 >= 0 && k2 < w_len else { return; }
-        dst_w[k1] = ci;
-        dst_w[k2] = -cr;
-    }
-
-    // Half 2a (`j in 0..(m2 - 30)`): interior flat-window region (2 direct writes, 2 dead stores skipped).
-    let split = m2 - 30;
-    guard split >= 0 && split <= m2 else { return; }
-    for j in split {
-        let r = m2 + j;
-        guard r >= 0 && r < n4 else { return; }
-        let cr = buf[r];
-        let ci = buf[480 + r];
-        let rev = n4 - 1 - j * 2;
-        let k1 = 60 + rev;
-        let k2 = n2 + 59 - rev;
-        guard k1 >= 0 && k1 < w_len && k2 >= 0 && k2 < w_len else { return; }
-        dst_w[k1] = -cr;
-        dst_w[k2] = ci;
-    }
-    // Half 2b (`j in (m2 - 30)..m2`): both ends fall inside the 120-sample TDAC windows (4 windowed writes).
-    for j in split..m2 {
-        let r = m2 + j;
-        guard r >= 0 && r < n4 else { return; }
-        let cr = buf[r];
-        let ci = buf[480 + r];
-        let rev = n4 - 1 - j * 2;
-        let k0 = 59 - rev;
-        let k1 = 60 + rev;
-        let k2 = n2 + k0;
-        let k3 = n2 + k1;
-        guard k0 >= 0 && k0 < CELT_OVERLAP && k1 >= 0 && k1 < CELT_OVERLAP else { return; }
-        guard k2 >= 0 && k2 < w_len && k3 >= 0 && k3 < w_len else { return; }
-        let w0 = CELT_WINDOW120[k0];
-        let w1 = CELT_WINDOW120[k1];
-        dst_w[k0] = cr * w0;
-        dst_w[k1] = -cr * w1;
-        dst_w[k2] = ci * w1;
-        dst_w[k3] = ci * w0;
+        let k1p = k1 + 1;
+        let k2p = n2 + 58 - r2;
+        let k2 = k2p + 1;
+        guard k1 >= 0 && k1 < w_len && k1p >= 0 && k1p < w_len && k2p >= 0 && k2p < w_len && k2 >= 0 && k2 < w_len else { return; }
+        dst_w[k1] = ci_a;
+        dst_w[k1p] = -cr_b;
+        dst_w[k2p] = ci_b;
+        dst_w[k2] = -cr_a;
     }
 }
 

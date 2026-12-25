@@ -6,6 +6,7 @@
 namespace kometa_codec;
 
 import std;
+import .opus_tables;
 
 const EC_SYM_BITS:    i32 = 8;
 const EC_SYM_MAX:     u32 = 255;
@@ -127,6 +128,27 @@ inline fn ec_decode(dec: OpusRangeDec&, ft: u32) -> u32 {
     return ft - m;
 }
 
+// Fast exact `ec_decode` for `2 <= ft <= 256` (always holds in `ec_dec_uint`) using `CELT_SUDIV_MUL`,
+// eliminating the first 32-bit unsigned division without fallback code bloat.
+inline fn ec_decode_u8(dec: OpusRangeDec&, ft: u32) -> u32 {
+    let r: u32 = dec.rng;
+    var ext: u32 = 0;
+    if ft >= 2 && ft <= 256 && r <= EC_CODE_TOP {
+        let mul: u64 = CELT_SUDIV_MUL[ft];
+        ext = ((r * mul) >> 32) as! u32;
+        if ext * ft > r {
+            ext -= 1;
+        }
+    } else if ft > 0 {
+        ext = r / ft;
+    }
+    dec.ext = ext;
+    guard ext > 0 else { return 0; }
+    let s: u32 = dec.val / ext;
+    let m: u32 = if s + 1 < ft { s + 1 } else { ft };
+    return ft - m;
+}
+
 // Computes the cumulative frequency in `[0, 1 << bits)` using a power-of-two scale.
 inline fn ec_decode_bin(dec: OpusRangeDec&, bits: u32) -> u32 {
     guard bits < 32 else { return 0; }
@@ -232,7 +254,7 @@ inline fn ec_dec_uint(dec: OpusRangeDec&, buf: const u8[:], ft_in: u32) -> u32 {
     if ftb > EC_UINT_BITS {
         ftb -= EC_UINT_BITS;
         let ft:    u32 = (ft_m1 >> (ftb as! u32)) + 1;
-        let s:     u32 = dec.ec_decode(ft);
+        let s:     u32 = dec.ec_decode_u8(ft);
         let rem_s: u32 = dec.ext * (ft - s - 1);
         dec.val -= rem_s;
         dec.rng = if s > 0 { dec.ext } else { dec.rng - rem_s };
@@ -244,7 +266,7 @@ inline fn ec_dec_uint(dec: OpusRangeDec&, buf: const u8[:], ft_in: u32) -> u32 {
         dec.error = true;
         return ft_m1;
     } else {
-        let s:     u32 = dec.ec_decode(ft_in);
+        let s:     u32 = dec.ec_decode_u8(ft_in);
         let rem_s: u32 = dec.ext * (ft_in - s - 1);
         dec.val -= rem_s;
         dec.rng = if s > 0 { dec.ext } else { dec.rng - rem_s };
