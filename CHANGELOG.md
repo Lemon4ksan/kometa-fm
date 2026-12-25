@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.2.0](https://github.com/Lemon4ksan/kometa-fm/compare/v0.1.0...v0.2.0) (2026-12-25)
+
+
+### Features
+
+* add relay/ vertical slice, logbook docs, AGENTS.md, and harness fixes ([#3](https://github.com/Lemon4ksan/kometa-fm/issues/3)) ([83b4a3d](https://github.com/Lemon4ksan/kometa-fm/commit/83b4a3d404c626553f8abd9b2e81e7772e9f306a))
+
+
+### Bug Fixes
+
+* **ingest,ipc:** preserve redirect SSRF policy, parse IPv6/v4-mapped hosts, and fix Win32 quoting ([#4](https://github.com/Lemon4ksan/kometa-fm/issues/4)) ([25ba724](https://github.com/Lemon4ksan/kometa-fm/commit/25ba7240c3c15d0bd397859dbfff9bd31d97fa07))
+* **mpc:** satisfy goose v2026.5 checkfree bounds proofs in mpc_synth_polyphase ([7d02f0b](https://github.com/Lemon4ksan/kometa-fm/commit/7d02f0b03d7e1395c8bcf3ddd8404c2ef5d3a12b))
+
+
+### Performance Improvements
+
+* **aac:** speed up SBR QMF/HF, reset tracking, and AAC-LC stereo/Huffman paths ([344d861](https://github.com/Lemon4ksan/kometa-fm/commit/344d8617a00bc5b75396f314ed6a776eee3c24bc))
+* **ape:** bypass trivial range divs, add GM reciprocal LUT, deduplicate predictor history ([3360200](https://github.com/Lemon4ksan/kometa-fm/commit/3360200af79ebbcfbf2af20ae1a1f67c1de59479))
+* **dsp:** accelerate FFT, WaveShaper 4x, compressor, IIR, and delay ([203f1c3](https://github.com/Lemon4ksan/kometa-fm/commit/203f1c33e4ca0447e1e5952858e3af50403a7184))
+* **mpc:** double-ring PQMF, SSE DCT32_8 basis, fast SV8 bitreader/Huff, drop synth_v copy ([c69e16b](https://github.com/Lemon4ksan/kometa-fm/commit/c69e16b764cbebb9af91eb075d3c3d2df0148a76))
+* **opus:** accelerate CELT WHT, PVQ search, isqrt32, MDCT, FFT, and ec_dec_uint ([6452c95](https://github.com/Lemon4ksan/kometa-fm/commit/6452c9562c511d894898d305a5236552867ed5ac))
+
 ## 0.1.0 (2026-12-16)
 
 
