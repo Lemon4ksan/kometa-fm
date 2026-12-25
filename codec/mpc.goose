@@ -222,13 +222,15 @@ checkfree fn mpc_synth_polyphase(
     var lo:  f32[16] = [0.0; 16];
     var hi:  f32[16] = [0.0; 16];
     let v = v_buf[..MPC_SYNTH_RING_LEN];
+    let sb = sb_buf[..MPC_FRAME_SAMPLES];
     let out_s = out_pcm[..need_out];
     let c_off = ch_idx & 1;
     let ab = clamp(active_bands, 0, MPC_SUBBANDS);
+    var slot_off: i64 = 0;
 
     for ss in MPC_SLOTS {
-        let slot_off = ss * MPC_SUBBANDS;
-        let slot_in = sb_buf[slot_off..slot_off + MPC_SUBBANDS];
+        guard slot_off >= 0 && slot_off <= sb.len - MPC_SUBBANDS else { return; }
+        let slot_in = sb[slot_off..slot_off + MPC_SUBBANDS];
 
         pos = (pos - 32) & 511;
         let base = pos & 480;
@@ -237,13 +239,15 @@ checkfree fn mpc_synth_polyphase(
             for j in 32 {
                 row[j] = 0.0;
             }
+            var boff: i64 = 0;
             for b in ab {
+                guard boff >= 0 && boff <= MPC_DCT32_8_RING.len - 32 else { break; }
                 let x = slot_in[b];
-                let boff = b * 32;
                 let basis = MPC_DCT32_8_RING[boff..boff + 32];
                 for j in 32 {
                     row[j] += x * basis[j];
                 }
+                boff += 32;
             }
         } else {
             mpc_dct2_32_hi_ring(slot_in, row, ab);
@@ -292,27 +296,37 @@ checkfree fn mpc_synth_polyphase(
                 + ((r[304] * MPC_SYNTH_WO16[4] + r[368] * MPC_SYNTH_WO16[5])
                  + (r[432] * MPC_SYNTH_WO16[6] + r[496] * MPC_SYNTH_WO16[7]));
 
-        let sample_off = ss * 32;
         if ch_stride == 1 {
-            guard sample_off >= 0 && sample_off + 32 <= out_s.len else { return; }
-            let dst = out_s[sample_off..sample_off + 32];
+            guard slot_off <= out_s.len - 32 else { return; }
+            let dst = out_s[slot_off..slot_off + 32];
+            guard dst.len >= 32 else { return; }
             dst[..16].copy_from(lo[..]);
             dst[16] = mid;
-            for j in 1..16 {
-                dst[32 - j] = hi[j];
+            for k in 15 {
+                let hk = 15 - k;
+                guard hk >= 0 && hk < 16 else { return; }
+                dst[17 + k] = hi[hk];
             }
         } else {
-            let out_off = sample_off * 2;
-            guard out_off >= 0 && out_off + 64 <= out_s.len else { return; }
+            let out_off = slot_off * 2;
+            guard out_off >= 0 && out_off <= out_s.len - 64 else { return; }
             let dst = out_s[out_off..out_off + 64];
+            let dst_ch = dst[c_off..64];
+            guard dst_ch.len >= 63 else { return; }
             for j in 16 {
-                dst[j * 2 + c_off] = lo[j];
+                let d0 = j * 2;
+                guard d0 >= 0 && d0 < 63 else { return; }
+                dst_ch[d0] = lo[j];
             }
-            dst[32 + c_off] = mid;
-            for j in 1..16 {
-                dst[(32 - j) * 2 + c_off] = hi[j];
+            dst_ch[32] = mid;
+            for k in 15 {
+                let d1 = 34 + k * 2;
+                let hk = 15 - k;
+                guard d1 >= 0 && d1 < 63 && hk >= 0 && hk < 16 else { return; }
+                dst_ch[d1] = hi[hk];
             }
         }
+        slot_off += MPC_SUBBANDS;
     }
 
     v_pos = pos;
